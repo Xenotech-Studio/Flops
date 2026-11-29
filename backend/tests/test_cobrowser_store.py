@@ -964,8 +964,8 @@ def test_shared_create_http_keeps_legacy_creation_and_replay_has_no_side_effects
     async def finish_push():
         pass
 
-    def push(*args):
-        pushes.append(args)
+    def push(*args, **kwargs):
+        pushes.append((args, kwargs))
         return finish_push()
 
     tree = ast.parse((Path(__file__).parents[2] / "server.py").read_text())
@@ -998,15 +998,23 @@ def test_shared_create_http_keeps_legacy_creation_and_replay_has_no_side_effects
             redis, U, "conv", first_legacy.json()["shared_tab"]["shared_tab_id"], selection_before["revision"],
         )["selection"]
         assert len(selections) == len(metadata) == len(pushes) == 3
+        assert [kwargs for _args, kwargs in pushes] == [
+            {"activate": True, "claim_mutation_id": ""},
+            {"activate": True, "claim_mutation_id": ""},
+            {"activate": True, "claim_mutation_id": "same-create"},
+        ]
+        background = client.post(path, json=dict(body, mutation_id="background-create", select=False))
+        assert background.status_code == 200
+        assert pushes[-1][1] == {"activate": False, "claim_mutation_id": "background-create"}
         replay = client.post(path, json=keyed_body)
         assert replay.status_code == 200
         assert replay.json() == {"ok": True, "shared_tab": tab, "selection": None}
         assert S.get_shared_selection(redis, U, "conv") == selection_after_click
-        assert len(selections) == len(metadata) == len(pushes) == 3
-        assert len(S.list_shared_tabs(redis, U, "conv")) == 3
+        assert len(selections) == 3 and len(metadata) == len(pushes) == 4
+        assert len(S.list_shared_tabs(redis, U, "conv")) == 4
         assert S.delete_shared_tab(redis, U, tab["shared_tab_id"], tab["generation"])["ok"]
         assert client.post(path, json=keyed_body).status_code == 409
-        assert len(S.list_shared_tabs(redis, U, "conv")) == 2
+        assert len(S.list_shared_tabs(redis, U, "conv")) == 3
 
 
 def test_concurrent_shared_create_returns_one_atomic_creation_marker(pytestconfig, monkeypatch):
@@ -1056,8 +1064,8 @@ def test_real_navigate_handler_turns_a_neutral_newtab_into_one_local_instance_an
     async def changed(*args):
         changes.append(args)
 
-    async def push(*args):
-        pushes.append(args)
+    async def push(*args, **kwargs):
+        pushes.append((args, kwargs))
 
     tree = ast.parse((Path(__file__).parents[2] / "server.py").read_text())
     handler = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
@@ -1096,4 +1104,5 @@ def test_real_navigate_handler_turns_a_neutral_newtab_into_one_local_instance_an
     assert tab["canonical_revision"] == neutral["canonical_revision"] + 1
     assert [row["device_id"] for row in tab["instances"]] == ["synthetic-mac"]
     assert changes == [(U, "neutral-conv")]
-    assert len(pushes) == 1 and pushes[0][1] == "synthetic-mac"
+    assert len(pushes) == 1 and pushes[0][0][1] == "synthetic-mac"
+    assert pushes[0][1] == {"activate": False}

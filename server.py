@@ -7691,7 +7691,10 @@ async def cobrowser_windows_open(
 # Shared-tab v2.  These routes intentionally sit beside v1 instead of changing
 # its payloads in place: an offline old Desktop must never reinterpret a new
 # tab identity as its own device-bound WebContentsView.
-async def _cobrowser_push_shared_instance(user_id: str, device_id: str, tab: Dict[str, Any]) -> None:
+async def _cobrowser_push_shared_instance(
+    user_id: str, device_id: str, tab: Dict[str, Any], *, activate: bool = True,
+    claim_mutation_id: str = "",
+) -> None:
     if not user_id or not device_id or not tab:
         return
     raw_instances = tab.get("instances")
@@ -7708,6 +7711,7 @@ async def _cobrowser_push_shared_instance(user_id: str, device_id: str, tab: Dic
                 "sharedTabId": tab.get("shared_tab_id"), "generation": tab.get("generation"),
                 "instanceId": row.get("instance_id"), "url": tab.get("canonical_url"),
                 "ownerConversationId": tab.get("conversation_id"),
+                "activate": activate, "claimMutationId": claim_mutation_id or None,
             }}, stream_sink=None, timeout_seconds=10.0,
             conversation_id=str(tab.get("conversation_id") or "") or None,
         )
@@ -7804,7 +7808,9 @@ async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depend
     selection: Optional[Dict[str, Any]] = None
     if body.get("select", True) is False:
         await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, cid)
-        asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+        asyncio.create_task(_cobrowser_push_shared_instance(
+            user_id, did, tab, activate=False, claim_mutation_id=mutation_id,
+        ))
         return {"ok": True, "shared_tab": tab, "selection": None}
     for _attempt in range(2):
         current = await asyncio.to_thread(cobrowser_store.get_shared_selection, redis_client_user, user_id, cid)
@@ -7821,7 +7827,9 @@ async def cobrowser_shared_tabs_open(body: Dict[str, Any], user_id: str = Depend
     if selection is not None:
         await _inbox_sse_notify_cobrowser_shared_selection(user_id, cid, selection)
     await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, cid)
-    asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+    asyncio.create_task(_cobrowser_push_shared_instance(
+        user_id, did, tab, activate=True, claim_mutation_id=mutation_id,
+    ))
     return {"ok": True, "shared_tab": tab, "selection": selection}
 
 
@@ -7834,7 +7842,7 @@ async def cobrowser_shared_instance_open(body: Dict[str, Any], user_id: str = De
     if not tab:
         raise HTTPException(status_code=409, detail="shared tab deleted or generation is stale")
     await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(tab.get("conversation_id") or ""))
-    asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab))
+    asyncio.create_task(_cobrowser_push_shared_instance(user_id, did, tab, activate=True))
     return {"ok": True, "shared_tab": tab}
 
 
@@ -7861,7 +7869,7 @@ async def cobrowser_shared_tab_navigate(body: Dict[str, Any], user_id: str = Dep
             for row in cast("List[Dict[str, Any]]", tab.get("instances") or []):
                 replica_device = str(row.get("device_id") or "")
                 if replica_device:
-                    asyncio.create_task(_cobrowser_push_shared_instance(user_id, replica_device, tab))
+                    asyncio.create_task(_cobrowser_push_shared_instance(user_id, replica_device, tab, activate=False))
         await _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id, str(shared_tab.get("conversation_id") or ""))
     return result
 
