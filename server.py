@@ -280,6 +280,7 @@ from agent.conversation_system.history_export import (
     tool_calls_name_first_in_messages,
 )
 from agent.conversation_system.data import hybrid_store  # noqa: E402  (Redis-cache + SQLite source-of-truth for conv/msg/comp)
+from agent.tools.executor_reconcile import ExecutorReconciliationHold
 from agent.conversation_system.store import (
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
@@ -6346,52 +6347,40 @@ async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnu
 #   （_get_live_pending_user_interaction）已覆盖「再无触发点」的会话；旧独立 key
 #   残留由其 TTL 自然消亡。）
 
-@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
-async def _startup_executor_death_sweeper() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
-    """执行端掉线对账守护：周期性拉出宽限已到期（executor_pending_death ZSET）仍未重连的执行端，
-    把其名下僵尸后台任务从各会话运行集里剔除，让 tab ⏳ / pill 熄灯。
+async def _sweep_disconnected_executors(
+    hold: ExecutorReconciliationHold, monotonic_now: float,
+) -> None:
+    redis_user = redis_client_user
+    if redis_user is None or not hold.ready(monotonic_now):
+        return
 
-    覆盖「执行端断电（≠ 干净 SIGTERM，不发 task_finished）后再没回来」——此前这类任务要等会话 SET 的
-    24h TTL 才过期（且被同会话其它任务的 SADD 反复续命，可能远超 24h）。重连的执行端会在宽限内 auth 时
-    clear 标记 + 补发 task_snapshot 差集精确剔除死任务，轮不到本 sweeper。"""
+    due = await asyncio.to_thread(due_executor_pending_deaths, redis_user, time.time())
+    for uid, dev in due:
+        async with _executor_ws_lock:
+            still_connected = (uid, dev) in _executor_ws_connections
+        if should_reconcile_disconnected(still_connected=still_connected):
+            pairs = await asyncio.to_thread(get_running_bg_tasks_for_device, redis_user, uid, dev)
+            if pairs:
+                await _reap_dead_bg_tasks_for_device(uid, dev, pairs, reason="disconnect_grace_expired")
+            await _reap_shared_actor_tasks(uid, dev, None, reason="disconnect_grace_expired")
+        await asyncio.to_thread(clear_executor_pending_death, redis_user, uid, dev)
+
+
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+async def _startup_executor_death_sweeper() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册
+    """周期性清理宽限已过且仍离线的执行端任务。"""
     if redis_client_user is None:
         return
-    log = logging.getLogger(__name__)
+    release_file = os.environ.get("FLOPS_EXECUTOR_RECONCILE_RELEASE_FILE")
+    hold = ExecutorReconciliationHold(Path(release_file) if release_file else None)
 
-    def _due_devices_sync() -> List[Tuple[str, str]]:
-        return due_executor_pending_deaths(redis_client_user, time.time())
-
-    def _running_pairs_sync(uid: str, dev: str) -> List[Tuple[str, str]]:
-        return get_running_bg_tasks_for_device(redis_client_user, uid, dev)
-
-    async def _loop():
-        SWEEP_INTERVAL = 30  # 宽限 90s，30s 一扫 → 掉线到熄灯最长约 90~120s
-        await asyncio.sleep(30)  # 让开 startup 拥塞期
+    async def _loop() -> None:
         while True:
+            await asyncio.sleep(30)
             try:
-                due = await asyncio.to_thread(_due_devices_sync)
-                for uid, dev in due:
-                    # 已重连的设备（宽限内回来）此刻应仍在连接表里——跳过对账，顺手清标记。
-                    async with _executor_ws_lock:
-                        still_connected = (uid, dev) in _executor_ws_connections
-                    if not should_reconcile_disconnected(still_connected=still_connected):
-                        await asyncio.to_thread(
-                            clear_executor_pending_death, redis_client_user, uid, dev
-                        )
-                        continue
-                    pairs = await asyncio.to_thread(_running_pairs_sync, uid, dev)
-                    if pairs:
-                        await _reap_dead_bg_tasks_for_device(
-                            uid, dev, pairs, reason="disconnect_grace_expired"
-                        )
-                    await _reap_shared_actor_tasks(uid, dev, None, reason="disconnect_grace_expired")
-                    # 对账完成（无论有没有僵尸任务）：清掉待对账标记，避免下一轮重复处理。
-                    await asyncio.to_thread(
-                        clear_executor_pending_death, redis_client_user, uid, dev
-                    )
+                await _sweep_disconnected_executors(hold, time.monotonic())
             except Exception:
-                log.exception("executor death sweeper sweep failed")
-            await asyncio.sleep(SWEEP_INTERVAL)
+                logger.exception("executor death sweeper sweep failed")
 
     asyncio.create_task(_loop())
 

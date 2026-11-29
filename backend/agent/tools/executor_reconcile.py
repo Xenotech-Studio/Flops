@@ -29,11 +29,34 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 # 执行端 WS 掉线后给多久宽限等它重连（覆盖网抖 / server --reload 重启）。
 # 逾期未回才对账其僵尸任务；断电重启的执行端通常在这之前就重连并靠快照差集收敛了。
 EXECUTOR_PENDING_DEATH_GRACE_SECONDS = 90
+
+
+class ExecutorReconciliationHold:
+    """Delay timeout-based reconciliation until a maintenance window releases it."""
+
+    def __init__(self, release_file: Path | None) -> None:
+        if release_file is not None:
+            if not release_file.is_absolute() or not release_file.parent.is_dir():
+                raise ValueError("Executor reconciliation release file requires an existing absolute parent")
+            if release_file.exists() or release_file.is_symlink():
+                raise ValueError("Executor reconciliation release file must be fresh")
+        self._release_file = release_file
+        self._resume_at: float | None = None
+
+    def ready(self, monotonic_now: float) -> bool:
+        if self._release_file is None:
+            return True
+        if self._resume_at is None:
+            if not self._release_file.is_file() or self._release_file.is_symlink():
+                return False
+            self._resume_at = monotonic_now + EXECUTOR_PENDING_DEATH_GRACE_SECONDS
+        return monotonic_now >= self._resume_at
 
 
 def parse_snapshot_task_ids(payload: Dict[str, Any]) -> Optional[Set[str]]:
@@ -84,6 +107,7 @@ def should_reconcile_disconnected(*, still_connected: bool) -> bool:
 
 __all__ = [
     "EXECUTOR_PENDING_DEATH_GRACE_SECONDS",
+    "ExecutorReconciliationHold",
     "parse_snapshot_task_ids",
     "dead_tasks_from_snapshot",
     "pending_death_deadline",

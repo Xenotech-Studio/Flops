@@ -74,3 +74,17 @@ Flops 和 GitDoc 上述具名 Redis URL 支持对应的 `_FILE` 环境变量。�
 FlowDoc、FlowDrive 与 FlowTask 的具名回切同样关闭 `FLOPS_ACCOUNT_PEER_URL`，保留各业务 Redis URL，通过 `FLOPS_LEGACY_ACCOUNT_REDIS_URL_FILE` 选择原 DB 7 账号与会话。FlowDrive 的旧根目录映射也使用该具名连接，需给原 `user_root:*` 和实际上传进度键授权。FlowTask 的业务写和账号查询继续走各自连接。回切不得通过恢复默认身份的写权限实现。
 
 隔离验收由 `scripts/full_authority_acl_harness.py` 执行完整 Flops lifespan，并使用真实具名 Redis ACL；它阻断 TCP 外联，验证本地账号、会话、对话、ChatV2 运行登记和启动工作器。URL 选择 DB 7 的具名身份需要 `SELECT`。该测试角色用于隔离验收，不能作为生产键白名单。双服务公开并发探针为 `scripts/cross_service_account_harness.py`。四服务探针还验证原会话在回切后真实重新认证，以及 GitDoc 独立业务 Redis 的持久化恢复。GitDoc 演练以 AOF 测试崩溃后的数据、ACL 与清理回执，生产原共享 Redis 的 RDB 仍受快照恢复点约束。
+
+### 执行端掉线对账保护
+
+启用后台任务保护的候选版本接受 `FLOPS_EXECUTOR_RECONCILE_RELEASE_FILE`。
+为每个启动使用单独的绝对路径，父目录由维护执行器创建并限制访问，启动前释放文件必须不存在。
+等待期间，掉线逾期扫描保留原登记；重连快照和真实完成事件照常处理。
+在入口恢复且确认本次受影响的物理设备已重新连接并上报任务快照后，维护执行器才创建释放文件。
+服务观察到该文件后另等完整 90 秒，再按常规周期恢复扫描。
+释放前回滚时，先封写、核验 Redis 回滚镜像，再用同一候选构建和新的释放路径启动 Flops。
+回滚启动设 `FLOPS_SQLITE_ACCOUNTS=0`，移除 `FLOPS_ACCOUNT_PEERS`，用核验过的回滚 Redis 身份。
+出现启动失败或部分设备未回连时保留保护并告警，由操作方核实设备状态后释放。
+
+此保护覆盖后台任务登记。WebSocket 重载会断开传输，内存中的前台调用和端口中继需独立排空。
+切换仍须先关闭旧写入口、核验 Redis 实际权限并在共同停写点验证可恢复快照。

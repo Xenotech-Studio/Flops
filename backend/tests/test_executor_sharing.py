@@ -13,6 +13,7 @@ import base64
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -570,6 +571,98 @@ def test_snapshot_and_disconnect_reap_shared_tasks():
     with _Patched(_inbox_sse_notify_task_status=_noop_notify):
         _run(server._reap_shared_actor_tasks(owner, did, None, reason="disconnect_grace_expired"))
     assert (cid2, tid2) not in get_running_bg_tasks_for_device(r, guest, pub)
+
+
+
+def test_maintenance_hold_preserves_running_shared_command(tmp_path, monkeypatch):
+    from agent.conversation_system.store import due_executor_pending_deaths, mark_executor_pending_death
+    from agent.tools.executor_reconcile import ExecutorReconciliationHold
+    from scripts.account_peer_harness import isolated_http
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
+
+    monkeypatch.setattr(server.app.state, "redis_user", r, raising=False)
+    registry = _load_registry_module().BgTaskRegistry(gc_interval_seconds=3600)
+    owner, guest, did = _ids()
+    _register(owner, did)
+    xs.grant(r, owner, did, guest)
+    tid, cid = _shared_task(owner, guest, did, None)
+    pub = xs.compose_shared_id(owner, did)
+    release_file = tmp_path / "release"
+    hold = ExecutorReconciliationHold(release_file)
+    token = server.issue_or_reuse_access_token(r, owner, "test executor")
+
+    def authenticate(ws):
+        ws.send(json.dumps({
+            "type": "auth", "access_token": token, "device_id": did,
+            "core_version": "99.0.0", "capabilities": ["executor.command.exec", ESCROW_CAP],
+        }))
+        assert json.loads(ws.recv(timeout=5))["type"] == "auth_ok"
+
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+    ) as child:
+        try:
+            registry.register(task_id=tid, proc=child, log_path=tmp_path / "output", conversation_id=cid)
+            with isolated_http(server.app) as base:
+                ws = connect(base.replace("http:", "ws:") + "/api/ws/executor")
+                authenticate(ws)
+                started = registry._build_started_payload(tid)
+                ws.send(json.dumps(started))
+                assert json.loads(ws.recv(timeout=5))["type"] == "task_event_ack"
+                assert r.sismember(running_bg_tasks_key(guest, cid), tid)
+            with pytest.raises(ConnectionClosed) as disconnected:
+                ws.recv(timeout=5)
+            assert disconnected.value.rcvd.code == 1012
+            ws.close()
+            mark_executor_pending_death(r, owner, did, time.time() - 1)
+            assert (owner, did) in due_executor_pending_deaths(r, time.time())
+            _run(server._sweep_disconnected_executors(hold, 600))
+            release_file.touch()
+            with pytest.raises(ValueError, match="fresh"):
+                ExecutorReconciliationHold(release_file)
+            _run(server._sweep_disconnected_executors(hold, 601))
+            _run(server._sweep_disconnected_executors(hold, 690))
+            assert child.poll() is None
+            assert r.sismember(running_bg_tasks_key(guest, cid), tid)
+            assert (cid, tid) in get_running_bg_tasks_for_device(r, guest, pub)
+
+            reconnect_events: List[Dict[str, Any]] = []
+            registry.set_async_event_sender(reconnect_events.append)
+            with isolated_http(server.app) as base:
+                with connect(base.replace("http:", "ws:") + "/api/ws/executor") as ws:
+                    authenticate(ws)
+                    for event in reconnect_events:
+                        ws.send(json.dumps(event))
+                    # A start sent after the snapshot provides an ordering barrier on this socket.
+                    ws.send(json.dumps(started))
+                    assert json.loads(ws.recv(timeout=5))["type"] == "task_event_ack"
+                    assert json.loads(ws.recv(timeout=5))["type"] == "task_event_ack"
+                    assert r.sismember(running_bg_tasks_key(guest, cid), tid)
+                    assert child.poll() is None
+        finally:
+            if child.stdin is not None:
+                child.stdin.close()
+            try:
+                assert registry.wait_task(tid, timeout_seconds=5)["exit_code"] == 0
+            finally:
+                child.wait(timeout=10)
+                registry._shutdown_event.set()
+
+    finished = registry._build_finished_payload(tid)
+    _drive_executor(owner, did, [finished, finished])
+    assert not r.sismember(running_bg_tasks_key(guest, cid), tid)
+    assert len([event for event in _pending(guest, cid) if event["task_id"] == tid]) == 1
+
+    stale_tid, stale_cid = _shared_task(owner, guest, did, None)
+    _drive_executor(owner, did, [{"type": "task_started", "task_id": stale_tid, "conversation_id": stale_cid}])
+    mark_executor_pending_death(r, owner, did, time.time() - 1)
+    assert r.sismember(running_bg_tasks_key(guest, stale_cid), stale_tid)
+    with _Patched(_inbox_sse_notify_task_status=_noop_notify):
+        _run(server._sweep_disconnected_executors(hold, 691))
+    assert not r.sismember(running_bg_tasks_key(guest, stale_cid), stale_tid)
+    assert (owner, did) not in due_executor_pending_deaths(r, time.time())
 
 
 def test_terminal_forward_and_revoke_closes_guest_channels():
