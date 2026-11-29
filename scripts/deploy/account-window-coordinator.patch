@@ -1,0 +1,198 @@
+--- execute-account-window.sh
++++ execute-account-window.sh
+@@ -9,6 +9,24 @@
+ git_verified=0
+ fence_changed=0
+ done_ok=0
++flops_gate_open=0
++flops_gate_closed=0
++guard="$root/flops-guard/admission"
++guard_pin() {
++ local approved revision tip
++ approved=$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["source"])' "$root/flops-guard-approval.json") || return
++ revision=$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$root/flops-guard-approval.json") || return
++ [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return
++ [[ "$(git -C "$approved" rev-parse HEAD)" = "$revision" ]] || return
++ tip=$(git -C "$approved" ls-remote --exit-code origin refs/heads/master) || return
++ [[ "${tip%%$'\t'*}" = "$revision" ]]
++}
++admission() {
++ local approved
++ approved=$("$py" -c 'import json,sys; print(json.load(open(sys.argv[1]))["source"])' "$root/flops-guard-approval.json") || return
++ "$py" "$approved/scripts/account_window_admission.py" --marker "$guard" \
++   --lock "$root/account-writer.lock" --lock-fd 9 --port 9994 "$1"
++}
+ when() { printf '%s %s\n' "$(date -u +'%FT%TZ')" "$*"; }
+ listen() { ss -Hln "( sport = :$1 )" | awk 'NF{x=1}END{exit !x}'; }
+ health() {
+@@ -34,10 +52,16 @@
+   return
+  fi
+  when "Stopping forward progress at phase $phase (exit $status)"
+- if [[ "$phase" = ingress ]]; then
+-  sudo -n nft delete table inet flops_account_cutover
++ if [[ "$phase" = admission || "$phase" = ingress ]]; then
++  if (( flops_gate_closed )); then admission reopen || return; fi
++  if [[ "$phase" = ingress ]]; then sudo -n nft delete table inet flops_account_cutover; fi
+   return
+  fi
++ if (( flops_gate_open )); then
++  # Whole-service network fence remains in place while the app marker comes back.
++  (set -C; : > "$guard") || return
++  flops_gate_open=0
++ fi
+  for i in "${!services[@]}"; do
+   f="$root/authority-${services[i]}.pid"
+   if [[ -f "$f" ]]; then
+@@ -82,33 +106,57 @@
+    fi
+    mode=legacy
+    if [[ "${services[i]}" = gitdoc-server ]] && (( git_verified )); then mode=isolated-legacy; fi
+-   launch "${services[i]}" "$mode"
++   launch "${services[i]}" "$mode" || { recovery_ok=0; continue; }
+    health "${ports[i]}" 60 || recovery_ok=0
+   fi
+  done
+- recovery_ok=1
+  for p in "${ports[@]}"; do health "$p" 12 || recovery_ok=0; done
+- if (( recovery_ok )); then
+-  sudo -n nft delete table inet flops_account_cutover
+-  when 'Legacy service health restored and ingress reopened'
+- else
+-  when 'Rollback health gate failed. Ingress remains closed.'
++ if (( recovery_ok )) && admission reopen; then
++  if curl -fsS --noproxy '*' -m 3 -o /dev/null http://127.0.0.1:9994/api/server-info; then
++   sudo -n nft delete table inet flops_account_cutover || return
++   when 'Legacy service health restored and ingress reopened'
++   return
++  fi
++  (set -C; : > "$guard") || return
+  fi
++ when 'Rollback health gate failed. Network ingress remains closed.'
++
+ }
+ exec 9>"$root/account-writer.lock"
+ flock -n 9 || exit 1
++guard_pin || { when 'Candidate is not the approved published release'; exit 1; }
+ if sudo -n nft list table inet flops_account_cutover >/dev/null 2>&1; then exit 1; fi
+ if find "$root" -maxdepth 1 -name 'authority-*.pid' | grep -q .; then exit 1; fi
+ "$py" "$root/wait-shared-terminals.py" --check-only
+ "$py" "$root/extra-target-terminal.py"
+-"$py" "$root/stop-old.py" preflight
+-sudo -n nft -f "$root/account-window.nft"
+-phase=ingress
++phase=admission
+ trap recovery EXIT
+ trap 'exit 143' TERM
+ trap 'exit 130' INT
++admission close
++flops_gate_closed=1
++# Wait with new Flops admission closed and the old executor WebSockets still up.
++# A timeout exits through recovery before any service or ACL was touched.
++drained=0
++for ((attempt=0;attempt<24;attempt++)); do
++ if [[ -e "$root/cancel-automatic-cutover" ]]; then exit 1; fi
++ if result=$("$py" "$root/stop-old.py" preflight 2>&1); then
++  drained=1
++  break
++ fi
++ case "$result" in
++  *'live task memberships are on other physical executors'*|*'A new ChatV2 run is active'*) sleep 5 ;;
++  *) when 'Unrecognized drain response; leaving existing processes running'; exit 1 ;;
++ esac
++done
++if (( !drained )); then when 'Drain budget expired; leaving existing processes running'; exit 1; fi
++sudo -n nft -f "$root/account-window.nft"
++phase=ingress
+ when 'Maintenance ingress gate enabled; waiting for existing requests briefly'
+ sleep 10
++"$py" "$root/stop-old.py" preflight
++# The guarded rollback identity must be available before stopping any service.
++"$py" "$root/runtime-control.py" provision
+ phase=drain
+ "$py" "$root/stop-old.py"
+ phase=backup
+@@ -116,7 +164,6 @@
+ point=$(awk '/^Snapshot directory / {print $3}' "$root/common-point.log")
+ [[ -d "$point" ]]
+ phase=credentials
+-"$py" "$root/runtime-control.py" provision
+ git_conf=$("$py" "$root/runtime-control.py" git-conf)
+ sudo -n systemd-run --quiet --uid="$(id -un)" --unit=flops-cutover-gitdoc-redis17 \
+  --property=Type=exec --property=UMask=0077 /bin/bash -c 'exec redis-server "$1" >> "$2" 2>&1' \
+@@ -141,6 +188,10 @@
+  when "${services[i]} returned HTTP 200"
+ done
+ phase=verify
++# The new processes only accepted health probes while starting. Exercise public
++# routes locally while the independent network fence still rejects external ingress.
++admission reopen
++flops_gate_open=1
+ "$py" "$root/verify-account-window.py" "$point"
+ "$py" "$root/check-window.py" persist
+ phase=commit
+--- runtime-control.py
++++ runtime-control.py
+@@ -2,7 +2,7 @@
+ from importlib import import_module
+ from pathlib import Path
+ from urllib.parse import urlencode
+-import hashlib,json,os,secrets,sys,tempfile
++import hashlib,json,os,secrets,sys,tempfile,time
+ from redis import Redis
+ root=Path(__file__).resolve().parent
+ release=Path((root/'account-release-path').read_text().strip()).resolve()
+@@ -91,6 +91,19 @@
+  else:
+   if service=='Flops': env['PYTHONPATH']=str(current/'backend')
+   args.append('--reload')
++ if service=='Flops':
++  guard=json.loads((root/'flops-guard-approval.json').read_text())
++  approved=Path(guard['source']).resolve(strict=True)
++  marker=root/'flops-guard'/'admission'
++  release_marker=marker.with_name(f'reconcile-{mode}-{time.time_ns()}')
++  env.pop('FLOPS_USER_REDIS_URL_FILE',None)
++  if not enabled:
++   env['FLOPS_USER_REDIS_URL']=url(data,'rollback',7)
++  secure_file(release_marker.with_suffix('.launch'),mode)
++  args=[sys.executable,str(approved/'scripts/account_window_flops.py'),
++        '--source',str(approved),'--runtime',str(release/service),'--revision',guard['revision'],
++        '--mode',mode,'--gate',str(marker),'--release-marker',str(release_marker),
++        '--port',str(port),'--host','0.0.0.0','--working-directory',str(current)]
+  if enabled:
+   secure_file(root/('authority-'+service+'.pid'),str(os.getpid()))
+  os.chdir(current)
+--- wait-and-resume.py
++++ wait-and-resume.py
+@@ -82,29 +82,8 @@
+    time.sleep(30)
+   preflight.verify(payload)
+   receipt('preflight-verified')
+-  deferred_at=None
+-  active_work_notified=False
+-  while True:
+-   if (ROOT/'cancel-automatic-cutover').exists():
+-    receipt('blocked','Local cancellation signal present')
+-    return 1
+-   target=subprocess.run([sys.executable,str(ROOT/'stop-old.py'),'pin-reconnect'],
+-                         stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=15,text=True)
+-   if target.returncode==0: break
+-   reason=target.stdout
+-   if 'live task memberships are on other physical executors' not in reason and 'A new ChatV2 run is active' not in reason:
+-    receipt('blocked','Unrecognized executor drain result')
+-    return 1
+-   if deferred_at is None: deferred_at=time.monotonic()
+-   # Short jobs can quiesce without becoming a permanent block.
+-   if time.monotonic()-deferred_at>=600:
+-    receipt('deferred','Verified unrelated work is still active; preserving the production window',
+-            notify=not active_work_notified)
+-    active_work_notified=True
+-    time.sleep(45)
+-   else:
+-    receipt('deferred','Other active work is draining')
+-    time.sleep(15)
++  # The bounded drain belongs inside the writer-locked window. Before
++  # stopping anything it proves admission is closed on the existing listener.
+   preflight.verify(payload)
+   complete,_=watch.observe()
+   status,extra_proof=extra.observe()
