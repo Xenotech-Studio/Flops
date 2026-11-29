@@ -3270,6 +3270,14 @@ from agent.conversation_system.task_origin import task_origin
 
 app = FastAPI()
 app.add_middleware(DeviceAttributionMiddleware)
+_account_gate_file = os.environ.get("FLOPS_ACCOUNT_MAINTENANCE_FILE")
+if _account_gate_file:
+    from infra.maintenance_gate import AccountMaintenanceGate
+
+    _account_gate_path = Path(_account_gate_file)
+    if not _account_gate_path.is_absolute():
+        raise RuntimeError("Account maintenance file requires an absolute path")
+    app.add_middleware(AccountMaintenanceGate, marker=_account_gate_path)
 
 
 
