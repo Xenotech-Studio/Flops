@@ -1374,10 +1374,6 @@ function AdminSubscriptionEntitlements({ getAuthHeaders, draft, setDraft }) {
       <header className="admin-entitlements-toolbar">
         <h2 id="admin-entitlements-title">订阅权益</h2>
         <div className="admin-entitlements-actions">
-          <button type="button" className="filter-toggle-button" disabled={loading || saving}
-            onClick={() => void load()}>
-            刷新
-          </button>
           {dirty ? (
             <>
               <button type="button" className="filter-toggle-button" disabled={loading || saving}
@@ -1392,6 +1388,10 @@ function AdminSubscriptionEntitlements({ getAuthHeaders, draft, setDraft }) {
           ) : (
             <button type="button" className="filter-toggle-button" disabled>未编辑</button>
           )}
+          <button type="button" className="filter-toggle-button" disabled={loading || saving}
+            onClick={() => void load()}>
+            刷新
+          </button>
         </div>
       </header>
       {(loading || saving) && (
@@ -1412,7 +1412,9 @@ function AdminSubscriptionEntitlements({ getAuthHeaders, draft, setDraft }) {
             <tbody>
               <tr>
                 <th scope="row">普通用户</th>
-                {Object.keys(mapping.entitlements).map((id) => <td key={id}>无权益</td>)}
+                {Object.keys(mapping.entitlements).map((id) => (
+                  <td key={id} className="admin-entitlements-readonly">无权益（不可编辑）</td>
+                ))}
               </tr>
               {mapping.tiers.map((tier) => (
                 <tr key={tier.id}>
