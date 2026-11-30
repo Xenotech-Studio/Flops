@@ -126,7 +126,7 @@ from agent.llm_system import responses_metadata
 from agent.llm_system.stream_chunks import ResponsesStateFinishChunk, ReasoningEvidenceFinishChunk
 from flops_agent.entities.contracts import ProviderStreamChunk
 from agent.llm_system import request_log
-from agent.conversation_system import reply_recommendations, run_thinking
+from agent.conversation_system import protected_reply, reply_recommendations, run_thinking
 from agent.llm_system.request_log import write_llm_request_log
 from agent.llm_system import request_capture
 from agent.llm_system.stream_diagnostics import EmptyLLMResponseError, UnusableLLMResponseError, MANAGED_RETRY_KWARG
@@ -641,10 +641,10 @@ class FlopsRunner(Runner):
 
     @override
     async def drive(self) -> RunStatus:
-        from .protected_wait import ProtectedWaitRun
+        from .protected_wait import ProtectedConversationRun
 
         context = self.context
-        if not isinstance(context, ProtectedWaitRun):
+        if not isinstance(context, ProtectedConversationRun):
             return await super().drive()
         status = RunStatus.DONE
         try:
@@ -711,6 +711,7 @@ class FlopsRunner(Runner):
         self.continue_agent = False
         self.background_trigger = False
         self._recommendation_request: Dict[str, Any] | None = None
+        self._recommendation_agent: tuple[str, str, str] | None = None
         self.send_queue_trigger = False
         self._send_queue_trigger_consumed = False
         self.inject_zwsp_user_for_llm = False
@@ -2469,7 +2470,7 @@ class FlopsRunner(Runner):
             or request is None or self.had_tools
             or not reply_recommendations.accepts_reply(self.finish_reason)
             or not self.assistant_text.strip() or self.runtime.llm is None
-            or (not encrypted and keys.get("k_agent") is not None)
+            or (not encrypted and keys.get("k_agent") is not None and self._recommendation_agent is None)
         ):
             return
         final = self.final_messages[-1]
@@ -2489,6 +2490,7 @@ class FlopsRunner(Runner):
             self.runtime.llm, redis_clients.redis_client_user, self.user_id, self.conversation_id,
             rid, mid, encrypted, keys.get("k_conv"),
             request, answer, self.model_for_user or "", locale,
+            agent_binding=self._recommendation_agent, agent_key=keys.get("k_agent"),
         )
 
     async def _teardown_run(self) -> None:
@@ -3152,6 +3154,16 @@ class FlopsRunner(Runner):
 
     def _record_recommendation_wire(self, request: Dict[str, Any]) -> None:
         self._recommendation_request = None
+        self._recommendation_agent = None
+        if not self.session.meta.get("encrypted"):
+            try:
+                self._recommendation_agent = protected_reply.binding(
+                    redis_clients.redis_client_user, self.user_id, self.conversation_id,
+                )
+            except Exception:
+                return
+            if self._recommendation_agent is not None and (self.keys or {}).get("k_agent") is None:
+                return
         messages = request["messages"]
         if messages and (messages[-1].get("prefix") or messages[-1].get("partial")):
             # Prefix completion requires the assistant prefix to be the last item.

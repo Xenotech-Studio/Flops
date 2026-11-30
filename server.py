@@ -3845,7 +3845,7 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     非加密对话：take 返回 None，contextvar 不动，chat_stream 走正常非加密路径。
     """
     rid = meta.run_id
-    if rid.startswith(_protected_wait.RUN_PREFIX):
+    if _protected_wait.is_protected_run(rid):
         if _chatv2_store is not None:
             await asyncio.to_thread(_chatv2_store.mark_finished, rid, status="stopped")
         await asyncio.to_thread(
@@ -16738,6 +16738,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
         "active_device_id",
         "bound_device_id",
         "bound_agent_id",
+        "agent_binding_revision",
         "flowdoc_auth_header",
         "chat_v2_unread",
         "active_chat_v2_run_id",
@@ -16948,6 +16949,96 @@ async def get_reply_recommendations(
         reply_recommendations.get_result, redis_client_user, user_id, conversation_id,
     )
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/conversations/{conversation_id}/protected-replies")
+async def get_protected_replies(
+    conversation_id: str, user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    from agent.conversation_system import protected_reply
+
+    def read() -> list[dict[str, Any]]:
+        return protected_reply.store().history_for(
+            user_id, conversation_id,
+            lambda scope: protected_reply.authorized(redis_client_user, scope, tail=False),
+        )
+
+    return JSONResponse(content=await asyncio.to_thread(read), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/conversations/{conversation_id}/protected-replies")
+async def submit_protected_reply(
+    conversation_id: str, body: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    from agent.conversation_system import protected_reply, reply_recommendations
+
+    scope = protected_reply.parse_scope(body.get("scope"), user_id, conversation_id)
+    if scope is None or set(body) != {"scope", "options_id", "turn_id", "ciphertext", "key_wire"}:
+        raise HTTPException(400, "Invalid protected reply")
+    options_id, turn_id, ciphertext, wire = (body[name] for name in ("options_id", "turn_id", "ciphertext", "key_wire"))
+    if not all(isinstance(value, str) and value for value in (options_id, turn_id, ciphertext, wire)):
+        raise HTTPException(400, "Invalid protected reply")
+    if options_id != scope.source_run_id or len(turn_id) > 80 or len(wire) > 4096 or len(ciphertext) > 24000:
+        raise HTTPException(400, "Invalid protected reply")
+    try:
+        key = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire, validate=True))
+    except Exception:
+        raise HTTPException(403, "Protected reply unavailable") from None
+    outcome: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    run: _ChatV2Run | None = None
+    state = "busy"
+    async with _chat_start_gate(user_id, conversation_id):
+        ordinary = (scope.source_run_id, scope.source_message_id, scope.source_message_version, False)
+        if await runtime.active_run_async(conversation_id, owner_id=user_id):
+            state = "busy"
+        elif len(key) != 32 or await asyncio.to_thread(
+            reply_recommendations._current, redis_client_user, user_id, conversation_id,  # pyright: ignore[reportPrivateUsage] — same gate as publishing
+        ) != ordinary or not await asyncio.to_thread(protected_reply.authorized, redis_client_user, scope):
+            state = "revoked"
+        else:
+            session = await runtime.load_session(conversation_id, owner_id=user_id, create_if_missing=False)
+            if session is None:
+                state = "revoked"
+            else:
+                model = get_conversation_model(user_id, session.meta)
+                storage = await asyncio.to_thread(protected_reply.store)
+
+                def permitted() -> bool:
+                    return (
+                        run is not None and not run.stop_requested
+                        and protected_reply.authorized(redis_client_user, scope)
+                        and not _get_live_pending_user_interaction(user_id, conversation_id)
+                        and not send_queue_count(user_id, conversation_id)
+                    )
+
+                async def execute() -> None:
+                    result = "failed"
+                    try:
+                        result = await storage.submit(
+                            scope, key, options_id, turn_id, ciphertext, lambda _: permitted(),
+                            lambda messages, text: protected_reply.respond(runtime.llm, messages, text, model),
+                            model=model,
+                        )
+                    finally:
+                        if not outcome.done():
+                            outcome.set_result(result)
+
+                run = cast(
+                    _ChatV2Run,
+                    runtime.start(session, run_id=_protected_wait.REPLY_RUN_PREFIX + uuid.uuid4().hex,
+                                  context=_protected_wait.ProtectedConversationRun(execute)),
+                )
+                run.user_id = user_id
+                run.conversation_id = conversation_id
+                await run.initialize_store()
+    if run is not None:
+        try:
+            state = await asyncio.wait_for(asyncio.shield(outcome), timeout=12)
+        except asyncio.TimeoutError:
+            state = "pending"
+    return JSONResponse(content={"state": "accepted" if state == "complete" else state, "turn_id": turn_id},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/conversations/{conversation_id}/meta")
@@ -17465,7 +17556,13 @@ async def post_conversation_agent(
         raise HTTPException(status_code=409, detail="请先停止当前生成，再切换 agent")
     profile = get_agent_profile(redis_client_user, user_id, aid)
     if conv.get("bound_agent_id") != aid:
-        if not patch_conversation_root_meta(redis_client_user, key, patch={"bound_agent_id": aid}):
+        if _chat_has_shared_run_store():
+            async with _chat_start_gate(user_id, conversation_id):
+                if await runtime.active_run_async(conversation_id, owner_id=user_id):
+                    raise HTTPException(status_code=409, detail="请先停止当前生成，再切换 agent")
+                if not patch_conversation_root_meta(redis_client_user, key, patch={"bound_agent_id": aid}):
+                    raise HTTPException(status_code=409, detail="对话状态已变化，请刷新后重试")
+        elif not patch_conversation_root_meta(redis_client_user, key, patch={"bound_agent_id": aid}):
             raise HTTPException(status_code=409, detail="对话状态已变化，请刷新后重试")
     conv["bound_agent_id"] = aid
     conv["agent_profile"] = profile
@@ -18070,7 +18167,7 @@ async def _spawn_send_queue_drain_run_unlocked(
             return
         active_id = runtime.active_run(conversation_id, owner_id=user_id)
         if active_id is not None:
-            if active_id.startswith(_protected_wait.RUN_PREFIX):
+            if _protected_wait.is_protected_run(active_id):
                 active = runtime.runs.find(conversation_id)
                 if active is not None and active.id == active_id and active.task is not None:
                     active.task.add_done_callback(lambda _: asyncio.create_task(
@@ -18600,7 +18697,7 @@ async def chat_stream(
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
 ) -> StreamingResponse:
-    if str(request.get("internal_resume_run_id") or "").strip().startswith(_protected_wait.RUN_PREFIX):
+    if _protected_wait.is_protected_run(str(request.get("internal_resume_run_id") or "").strip()):
         raise HTTPException(409, "Protected receipt requires a fresh key")
     if not _chat_has_shared_run_store() or (request.get("subscribe_only") and not any(request.get(field) for field in (
         "internal_resume_run_id", "background_trigger", "resume_user_interaction", "send_queue_trigger",
@@ -18710,7 +18807,7 @@ async def _chat_stream(
                 active_id = runtime.active_run(conversation_id, owner_id=user_id)
                 active = (
                     await _chat_v2_get_run(user_id, conversation_id, active_id)
-                    if active_id and not active_id.startswith(_protected_wait.RUN_PREFIX)
+                    if active_id and not _protected_wait.is_protected_run(active_id)
                     else None
                 )
                 if active is not None:
@@ -18724,7 +18821,7 @@ async def _chat_stream(
 
         if _chatv2_store is not None and _chat_has_shared_run_store():
             latest = await asyncio.to_thread(_chatv2_store.get_latest_run_id, user_id, conversation_id)
-            if latest.startswith(_protected_wait.RUN_PREFIX) and await asyncio.to_thread(_chat_v2_run_is_live, latest):
+            if _protected_wait.is_protected_run(latest) and await asyncio.to_thread(_chat_v2_run_is_live, latest):
                 raise HTTPException(409, "Protected receipt is being processed")
 
         # 组合合法性（400 序列与文案在 ChatRequest.validate，逐条与历史内联同序同文）

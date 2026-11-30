@@ -15,14 +15,22 @@ from flops_agent.crypto.aes import AesGcmError, aes_gcm_decrypt, aes_gcm_encrypt
 from subsystems.external_wait_system import WaitError, notification_fields
 
 RUN_PREFIX = "protected-wait-"
+REPLY_RUN_PREFIX = "protected-reply-"
+
+
+def is_protected_run(run_id: str) -> bool:
+    return run_id.startswith((RUN_PREFIX, REPLY_RUN_PREFIX))
 TIMEOUT = 20.0
 RETRY_SECONDS = 30.0
 MAX_SUMMARY = 1500
 
 
 @dataclass
-class ProtectedWaitRun:
+class ProtectedConversationRun:
     execute: Callable[[], Awaitable[None]]
+
+
+ProtectedWaitRun = ProtectedConversationRun
 
 
 def open_receipt(blob: str, key: bytes, binding: dict[str, str]) -> dict[str, str] | None:

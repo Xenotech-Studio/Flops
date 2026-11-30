@@ -142,7 +142,9 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 from agent.identity_system.storage import _agent_record_key
 
                 agent_id = "recommendation-test-protected-agent"
-                client_redis.set(_agent_record_key(TEST_USER, agent_id), json.dumps({"encrypted": True}))
+                client_redis.set(_agent_record_key(TEST_USER, agent_id), json.dumps({
+                    "encrypted": True, "created_at": "fixture", "k_agent_blob": "wrapped-fixture",
+                }))
                 assert patch_conversation_root_meta(client_redis, f"conversation:{TEST_USER}:{cid}",
                                                     {"bound_agent_id": agent_id})
             result_path = "/api/chat/v2/reply-recommendations"
@@ -165,11 +167,6 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     for frame in frames
                 ]
             assert any(frame.get("done") is True for frame in frames)
-            if agent_encrypted:
-                assert len(calls) == 1
-                assert (TEST_USER, cid) not in replies._tasks
-                assert (await client.get(result_path, params=params)).json() is None
-                return
             await asyncio.wait_for(entered.wait(), timeout=2)
             assert (await client.get(result_path, params=params)).json() is None
             release.set()
@@ -198,6 +195,21 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     TEST_USER, cid, result["run_id"], result["assistant_msg_id"], result["message_version"],
                 ))
                 assert CUSTOM.encode() not in raw
+            elif agent_encrypted:
+                from agent.conversation_system import protected_reply
+                from agent.conversation_system.protected_reply_envelope import open_envelope
+
+                scope = protected_reply.parse_scope(result["scope"], TEST_USER, cid)
+                assert scope is not None and scope.agent_id == agent_id
+                assert "options" not in result
+                assert open_envelope(KEY, scope, "options", result["options_id"], result["ciphertext"]) == [CUSTOM]
+                assert CUSTOM.encode() not in protected_reply.store().path.read_bytes()
+                assert patch_conversation_root_meta(client_redis, f"conversation:{TEST_USER}:{cid}",
+                                                    {"bound_agent_id": ""})
+                assert patch_conversation_root_meta(client_redis, f"conversation:{TEST_USER}:{cid}",
+                                                    {"bound_agent_id": agent_id})
+                assert (await client.get(result_path, params=params)).json() is None
+                return
             else:
                 assert result["options"] == [CUSTOM]
             assert CUSTOM not in caplog.text and "must stay" not in caplog.text

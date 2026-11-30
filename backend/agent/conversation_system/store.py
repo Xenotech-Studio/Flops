@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 import logging
 import os
 from flops_agent.crypto import aes_gcm_encrypt
@@ -2622,6 +2623,8 @@ def patch_conversation_root_meta(
     if patch:
         for k, v in patch.items():
             if meta.get(k) != v:
+                if k == "bound_agent_id":
+                    meta["agent_binding_revision"] = uuid4().hex
                 meta[k] = v
                 changed = True
     if remove_fields:

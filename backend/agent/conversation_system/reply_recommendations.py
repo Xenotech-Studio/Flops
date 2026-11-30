@@ -20,6 +20,7 @@ from flops_agent.engine.stream import StreamAccumulator
 from flops_agent.entities.contracts import FinishStreamChunk, ToolCallStreamChunk
 
 from .data import completions
+from .protected_reply_envelope import ReplyScope
 from .store import pending_user_injection_key
 
 logger = logging.getLogger(__name__)
@@ -217,6 +218,8 @@ def _current(redis: Any, uid: str, cid: str) -> tuple[str, str, int, bool] | Non
 
 
 def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
+    from . import protected_reply
+
     if redis is None:
         return None
     identity = _current(redis, uid, cid)
@@ -228,8 +231,15 @@ def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
     result = json.loads(raw)
     if result["conversation_id"] != cid or result["expires_at"] <= time.time():
         return None
+    if "scope" in result:
+        scope = protected_reply.parse_scope(result["scope"], uid, cid)
+        if scope is None or not protected_reply.authorized(redis, scope):
+            return None
+    elif not identity[3] and protected_reply.binding(redis, uid, cid) is not None:
+        return None
     if identity != (
-        result["run_id"], result["assistant_msg_id"], result["message_version"], "ciphertext" in result,
+        result["run_id"], result["assistant_msg_id"], result["message_version"],
+        "ciphertext" in result and "scope" not in result,
     ):
         return None
     return result if _current(redis, uid, cid) == identity else None
@@ -273,7 +283,9 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
 async def _generate(
     llm: Any, redis: Any, uid: str, cid: str, rid: str, mid: str, encrypted: bool,
     key: bytes | None, main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
+    agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
 ) -> None:
+    from . import protected_reply
     usage: dict[str, int] = {}
     outcome = "obsolete"
     deadline = time.monotonic() + TIMEOUT
@@ -286,6 +298,9 @@ async def _generate(
             return
         if await asyncio.to_thread(_current, redis, uid, cid) != identity:
             return
+        scope = ReplyScope(uid, cid, *agent_binding, rid, mid, version) if agent_binding else None
+        if scope and (not agent_key or not await asyncio.to_thread(protected_reply.authorized, redis, scope)):
+            return
         request = build_request(main, answer, model, locale)
         collect = asyncio.create_task(_collect(llm, request, locale, usage))
         while not collect.done():
@@ -296,21 +311,38 @@ async def _generate(
             if not (await asyncio.wait({collect}, timeout=min(0.35, remaining)))[0]:
                 if await asyncio.to_thread(_current, redis, uid, cid) != identity:
                     return
+                if scope and not await asyncio.to_thread(protected_reply.authorized, redis, scope):
+                    return
         options = collect.result()
         if await asyncio.to_thread(_current, redis, uid, cid) != identity:
             return
         if time.monotonic() >= deadline:
             outcome = "timeout"
             return
+        expires_at = time.time() + TTL
         result = {
             "conversation_id": cid,
             "run_id": rid,
             "assistant_msg_id": mid,
             "message_version": version,
-            "expires_at": time.time() + TTL,
+            "expires_at": expires_at,
             "options": options,
         }
-        if encrypted:
+        if scope and agent_key:
+            if not await asyncio.to_thread(protected_reply.authorized, redis, scope):
+                return
+            def publish() -> dict[str, Any] | None:
+                storage = protected_reply.store()
+                storage.expire_offers(time.time())
+                storage.publish(scope, agent_key, rid, options, [*request["messages"][:-1]],
+                                expires_at, model)
+                return storage.read_offer(scope, rid, lambda value: protected_reply.authorized(redis, value))
+            protected = await asyncio.to_thread(publish)
+            if protected is None:
+                return
+            result.pop("options")
+            result.update(protected)
+        elif encrypted:
             if key is None:
                 outcome = "key_unavailable"
                 return
@@ -337,6 +369,7 @@ async def _generate(
 def schedule(
     llm: Any, redis: Any, uid: str, cid: str, rid: str, mid: str, encrypted: bool,
     key: bytes | None, main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
+    *, agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
 ) -> None:
     if encrypted and not key:
         logger.info("reply_recommendation run=%s outcome=key_unavailable", rid)
@@ -349,7 +382,7 @@ def schedule(
         logger.info("reply_recommendation run=%s outcome=capacity", rid)
         return
     task = contextvars.Context().run(asyncio.create_task, _generate(
-        llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale,
+        llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale, agent_binding, agent_key,
     ))
 
     def completed(finished: asyncio.Task[None]) -> None:
