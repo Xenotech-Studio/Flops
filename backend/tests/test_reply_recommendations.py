@@ -55,6 +55,32 @@ def test_options(ids, custom, count):
         assert len(replies.parse_options(raw, 0)) == count
 
 
+def test_common_reply_catalog_labels_match_parser_and_tool():
+    expected = {
+        "explain_more": ("再解释一下", "Explain a bit more"),
+        "show_example": ("给我一个例子", "Give me an example"),
+        "summarize": ("总结一下", "Summarize that"),
+        "next_steps": ("下一步怎么做？", "What should I do next?"),
+        "continue": ("继续", "Continue"),
+        "go_ahead": ("就这么做", "Go ahead with that"),
+        "what_next": ("接下来呢？", "What comes next?"),
+        "ok": ("OK", "OK"),
+        "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
+        "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
+    }
+    for locale in (0, 1):
+        request = replies.build_request(
+            {"messages": []}, {"role": "assistant", "content": "Done."}, "deepseek/deepseek-flash", locale,
+        )
+        tool = request["tools"][0]["function"]
+        assert tool["parameters"]["properties"]["common_ids"]["items"]["enum"] == list(expected)
+        labels = {key: pair[locale] for key, pair in expected.items()}
+        assert json.dumps(labels, ensure_ascii=False) in request["messages"][-1]["content"]
+        for key, label in labels.items():
+            raw = json.dumps({"common_ids": [key], "custom_reply": None})
+            assert replies.parse_options(raw, locale) == [label]
+
+
 def test_keeps_wire_history_and_routes_only_recommendation_tool():
     messages = [
         {"role": "system", "content": "system"},
