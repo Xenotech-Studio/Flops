@@ -43,7 +43,8 @@ def _record(value: object) -> dict[str, Any]:
     return cast(dict[str, Any], value) if isinstance(value, dict) else {}
 
 
-def expected_relay() -> str:
+def expected_global_chain() -> list[str]:
+    """Read a fail-closed routing hint. Clash may change it before dialing."""
     started = time.monotonic()
 
     def read(path: str, field: str, expected_type: type, stage: str) -> tuple[Any, float]:
@@ -52,55 +53,51 @@ def expected_relay() -> str:
             document = inspect(path)
         except OSError:
             raise PreflightError(f'{stage}_read_failed', check_started, started) from None
-        if not isinstance(document, dict):
-            raise PreflightError(f'{stage}_invalid_response', check_started, started)
-        value = cast(dict[str, Any], document).get(field)
+        value = _record(document).get(field)
         if not isinstance(value, expected_type):
             raise PreflightError(f'{stage}_invalid_response', check_started, started)
         return value, check_started
 
     mode, check_started = read('/configs', 'mode', str, 'configs')
-    if mode != 'rule':
-        raise PreflightError('mode_not_rule', check_started, started)
-
-    rules, check_started = read('/rules', 'rules', list, 'rules')
-    for entry in cast(list[Any], rules):
-        rule = _record(entry)
-        if not isinstance(rule.get('type'), str):
-            raise PreflightError('rules_invalid_response', check_started, started)
-        if rule['type'] == 'Match':
-            chosen = rule.get('proxy')
-            if not isinstance(chosen, str) or not chosen:
-                raise PreflightError('match_route_invalid', check_started, started)
-            break
-        if rule['type'] not in ('Domain', 'DomainSuffix', 'DomainKeyword'):
-            raise PreflightError('non_domain_rule_before_match', check_started, started)
-    else:
-        raise PreflightError('match_missing', check_started, started)
+    if mode != 'global':
+        raise PreflightError('mode_not_global', check_started, started)
 
     proxies, check_started = read('/proxies', 'proxies', dict, 'proxies')
-    # Separate endpoint reads can span a reload. Reject an inconsistent set.
-    if chosen not in proxies:
-        raise PreflightError('match_route_missing', check_started, started)
-    route = _record(proxies[chosen])
-    if not isinstance(route.get('type'), str):
-        raise PreflightError('proxies_invalid_response', check_started, started)
-    if route['type'] != 'Relay':
-        raise PreflightError('match_not_relay', check_started, started)
-    raw_hops = route.get('all')
-    if not isinstance(raw_hops, list):
-        raise PreflightError('proxies_invalid_response', check_started, started)
-    hops = cast(list[Any], raw_hops)
-    if any(not isinstance(hop, str) for hop in hops):
-        raise PreflightError('proxies_invalid_response', check_started, started)
-    if any(hop not in proxies for hop in hops):
-        raise PreflightError('relay_hop_missing', check_started, started)
-    hop_types = [_record(proxies[hop]).get('type') for hop in hops]
-    if any(not isinstance(kind, str) for kind in hop_types):
-        raise PreflightError('proxies_invalid_response', check_started, started)
-    if hop_types != ['Trojan', 'Socks5']:
-        raise PreflightError('relay_hop_types_mismatch', check_started, started)
-    return chosen
+    leaf_types = {'Trojan', 'Socks5', 'Shadowsocks', 'ShadowsocksR', 'Vmess', 'Http', 'Snell'}
+
+    def chain(name: str, seen: frozenset[str], within_relay: bool = False) -> list[str]:
+        if name in seen or len(seen) >= 16:
+            raise PreflightError('global_route_cycle_or_depth', check_started, started)
+        route = _record(proxies.get(name))
+        kind = route.get('type')
+        if isinstance(kind, str) and kind in leaf_types:
+            return [name]
+        if kind == 'Selector':
+            choice = route.get('now')
+            members = route.get('all')
+            if not isinstance(choice, str) or not isinstance(members, list) or choice not in members:
+                raise PreflightError('global_selection_unverified', check_started, started)
+            selected = chain(choice, seen | {name}, within_relay)
+            # Relay unwraps the Selector before dialing the hop.
+            return selected if within_relay else [*selected, name]
+        if kind == 'Relay' and not within_relay:
+            members = route.get('all')
+            if not isinstance(members, list):
+                raise PreflightError('global_relay_unverified', check_started, started)
+            relay_members = cast(list[Any], members)
+            if not relay_members or len(relay_members) > 16:
+                raise PreflightError('global_relay_unverified', check_started, started)
+            hops: list[list[str]] = []
+            for hop in relay_members:
+                if not isinstance(hop, str):
+                    raise PreflightError('global_relay_unverified', check_started, started)
+                hops.append(chain(hop, seen | {name}, True))
+            return hops[0] if len(hops) == 1 else [name]
+        raise PreflightError('global_route_not_verified_proxy', check_started, started)
+
+    if _record(proxies.get('GLOBAL')).get('type') != 'Selector':
+        raise PreflightError('global_selection_unverified', check_started, started)
+    return chain('GLOBAL', frozenset())
 
 
 class ExistingClashBridge(bridge_module.Bridge):
@@ -142,7 +139,7 @@ class ExistingClashBridge(bridge_module.Bridge):
         self, target: ipaddress.IPv4Address,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         try:
-            relay = await asyncio.to_thread(expected_relay)
+            expected_chain = await asyncio.to_thread(expected_global_chain)
         except PreflightError as exc:
             print(
                 f'member bridge policy preflight rejected code={exc} '
@@ -161,8 +158,7 @@ class ExistingClashBridge(bridge_module.Bridge):
                     metadata = cast(dict[str, Any], connection.get('metadata') or {})
                     if str(metadata.get('sourcePort')) == str(port):
                         if (metadata.get('sourceIP') == '127.0.0.1'
-                                and connection.get('rule') == 'Match'
-                                and (connection.get('chains') or []) == [relay]
+                                and (connection.get('chains') or []) == expected_chain
                                 and str(metadata.get('destinationIP')) == str(target)
                                 and str(metadata.get('destinationPort')) == '443'
                                 and not metadata.get('host')):
@@ -170,13 +166,13 @@ class ExistingClashBridge(bridge_module.Bridge):
                             return reader, writer
                         raise OSError('Clash observed a different destination or route')
                 await asyncio.sleep(.1)
-            raise OSError('Clash did not report the expected relay flow')
+            raise OSError('Clash did not report the expected Global flow')
         except (ValueError, KeyError, TypeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
             raise OSError('Clash upstream unavailable') from exc
         except OSError as exc:
             label = str(exc) if str(exc) in (
                 'Clash observed a different destination or route',
-                'Clash did not report the expected relay flow',
+                'Clash did not report the expected Global flow',
                 'Clash route inspection failed',
             ) else type(exc).__name__
             print('member bridge upstream rejected ('+label+')', flush=True)
