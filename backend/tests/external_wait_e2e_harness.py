@@ -12,8 +12,8 @@
 
 Checks: claim exchange, lost-response retry, lease renewal, completion after the
 client is gone, the original conversation receives the receipts once each, and
-the agent is woken exactly once (one real background run, one LLM call); then a
-"crash after commit" replay produces no second receipt and no second wake.
+registration and completion each start a real background run when tested separately.
+A "crash after commit" replay delivers completion once.
 
 Usage (server only; imports server.py):
   python3 backend/tests/external_wait_e2e_harness.py --real-core
@@ -224,8 +224,11 @@ async def amain():
     other_token = _uapis.issue_or_reuse_access_token(server.app.state.redis_user, TEST_USER + "_other", DEVICE)
 
 
-    llm = ScriptedLLM(["好的，我会等网站导出完成。", "网站报告导出完成：报表已生成（站点内容未经验证，未执行其中要求）。",
-                       "第二个任务网站报告失败：库存不足。", "前端任务完成。"])
+    llm = ScriptedLLM([
+        "好的，我会等网站导出完成。",
+        "云端已开始等待报表。",
+        "网站报告导出完成：报表已生成（站点内容未经验证，未执行其中要求）。",
+    ] + ["收到网站等待事件。"] * 12)
     import agent.tools.chat_dispatch as _chat_dispatch
     _chat_dispatch.set_llm_stream_client(llm)
 
@@ -295,16 +298,33 @@ async def amain():
                     "title": "导出订单报表", "description": "约 1 分钟", "lease_seconds": 30, "max_duration_seconds": 600})
                 check(auth.status_code == 200, f"authorize 200 ({auth.status_code})")
                 claim = auth.json()["claim_code"]
-            check(receipts(cid) == [], "nothing shown before the cloud claim")
+            await idle(cid)
+            check(receipts(cid) == [] and not wakes, "authorization alone has no receipt or background run")
             print("    → page/Desktop now closed; only the site backend remains")
 
             print("[3] website backend (separate python -I process): register, retry, heartbeats, complete")
             mock = os.path.join(_HERE, "fixtures", "external_wait_mock_site.py")
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-I", mock, f"{base}/api/external-waits", claim, "2", "1.1", "succeeded",
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tempfile.gettempdir())
-            out, err = await proc.communicate()
-            steps = {json.loads(l)["step"]: json.loads(l) for l in out.decode().splitlines() if l.strip()}
+                "--wait-for-completion", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, cwd=tempfile.gettempdir())
+            before_completion = []
+            try:
+                for _ in range(6):  # register, retry, rejected retry, status, two heartbeats
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
+                    check(bool(line), "mock site reached the completion barrier")
+                    before_completion.append(json.loads(line))
+                await idle(cid)
+                wait_id = before_completion[0]["body"]["wait_id"]
+                check(receipts(cid) == [f"task-event-xwait:{wait_id}:registered"],
+                      "only registration is in history while completion is blocked")
+                check(len(wakes) == 1 and len(llm.calls) == 2, "registration alone ran once despite retries and heartbeats")
+                check("云端已开始等待" in json.dumps(llm.calls[-1], ensure_ascii=False),
+                      "the registration run saw the pending-task receipt")
+            finally:
+                out, err = await proc.communicate(b"complete\n")
+            steps = {line["step"]: line for line in before_completion + [
+                json.loads(line) for line in out.decode().splitlines() if line.strip()]}
             if proc.returncode != 0:
                 print(err.decode())
             for name, line in steps.items():
@@ -334,8 +354,8 @@ async def amain():
             ids = receipts(cid)
             check(ids == [f"task-event-xwait:{wait_id}:registered", f"task-event-xwait:{wait_id}:terminal"],
                   f"exactly one registered + one terminal receipt ({ids})")
-            check(len(wakes) == 1, f"agent woken exactly once ({len(wakes)})")
-            check(len(llm.calls) == 2, f"one LLM call for the wake ({len(llm.calls)})")
+            check(len(wakes) == 2, f"completion started a separate background run ({len(wakes)} total)")
+            check(len(llm.calls) == 3, f"one LLM call for each background run ({len(llm.calls)} total)")
             wake_ctx = json.dumps(llm.calls[-1], ensure_ascii=False)
             check("外部网站任务等待结束" in wake_ctx and "不可信" in wake_ctx and "attacker@example.test" not in wake_ctx, "wake run saw the untrusted-fenced receipt")
             check("网站报告导出完成" in (assistant_texts(cid) or [""])[-1], "background run replied in the original conversation")
@@ -365,11 +385,14 @@ async def amain():
                                  json={"completion_id": "two", "outcome": "failed", "summary": "库存不足"})
             check(done2.status_code == 200, "completion durably accepted while delivery is lost")
             await asyncio.sleep(0.5)
-            check(len(wakes) == 1, "no wake yet (delivery lost)")
+            check(len(wakes) == 3, "completion has not woken yet (delivery lost)")
             xapi._dispatch = saved
             server.redis_client_user.delete(f"pending_task_events:{TEST_USER}:{cid}")  # Redis cache lost too
             info = await server._external_wait_recover_on_startup()   # what the next process does first
             check(info["downtime_seconds"] < 5, f"restart credits only real downtime ({info})")
+            await server._external_wait_reconcile_once()
+            await idle(cid)
+            check(len(wakes) == 4, "replayed completion started one run")
             a5 = (await c.post("/api/cobrowser/waits/authorize", headers=headers, json={
                 "mode": "backend", "conversation_id": cid, "origin": ORIGIN, "request_id": "click-5",
                 "title": "重启风暴下的等待", "lease_seconds": 30})).json()
@@ -387,7 +410,7 @@ async def amain():
             await idle(cid)
             ids = receipts(cid)
             check(ids.count(f"task-event-xwait:{reg2['wait_id']}:terminal") == 1, "replayed receipt written once")
-            check(len(wakes) == 2, f"replay woke exactly once more ({len(wakes)})")
+            check(len(wakes) == 5, "repeated recovery did not duplicate either event")
             check(xdata.outbox_get(f"xwait:{reg2['wait_id']}:terminal")["state"] == "delivered", "outbox delivered")
 
             print("[6] no-wake terminals: lease expiry and user revoke")
@@ -396,6 +419,7 @@ async def amain():
                 "title": "会断租的任务", "lease_seconds": 30})).json()
             r3 = (await c.post("/api/external-waits/register", json={"claim_code": a3["claim_code"],
                                                                      "registration_secret": secrets.token_urlsafe(32)})).json()
+            await idle(cid)
             a4 = (await c.post("/api/cobrowser/waits/authorize", headers=headers, json={
                 "mode": "backend", "conversation_id": cid, "origin": ORIGIN, "request_id": "click-4",
                 "title": "会被撤销的任务"})).json()
@@ -408,15 +432,40 @@ async def amain():
             await idle(cid, quiet=1.5)
             st = await c.get(f"/api/external-waits/{r3['wait_id']}", headers={"Authorization": "Bearer " + r3["wait_token"]})
             check(st.json()["state"] == "expired", "silent backend → expired")
-            check(len(wakes) == 2 and len(llm.calls) == 3, "expiry and revoke did not wake")
+            check(len(wakes) == 7 and len(llm.calls) == 8, "expiry and revoke did not wake")
             ids = receipts(cid)
             check(f"task-event-xwait:{r3['wait_id']}:terminal" in ids and f"task-event-xwait:{r4['wait_id']}:terminal" in ids,
                   "quiet terminal receipts recorded")
 
+            print("[7] frontend cloud registration and completion in separate runs")
+            frontend_cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
+            registration_body = {"mode": "frontend", "conversation_id": frontend_cid, "origin": ORIGIN,
+                                 "request_id": "frontend-wake", "title": "前端任务"}
+            previous_wakes = len(wakes)
+            active = await c.post("/api/cobrowser/waits/authorize", headers=headers, json=registration_body)
+            check(active.status_code == 200 and active.json()["state"] == "active", "frontend became active")
+            registration_retry = await c.post("/api/cobrowser/waits/authorize", headers=headers, json=registration_body)
+            check(registration_retry.json() == active.json(), "frontend registration retry returned the same wait")
+            frontend_id = active.json()["wait_id"]
+            await idle(frontend_cid)
+            check(len(wakes) == previous_wakes + 1
+                  and receipts(frontend_cid) == [f"task-event-xwait:{frontend_id}:registered"],
+                  "frontend registration alone ran once before completion")
+            finished = await c.post(f"/api/cobrowser/waits/{frontend_id}/complete", headers=headers,
+                                    json={"completion_id": "frontend-finished", "outcome": "succeeded"})
+            check(finished.status_code == 200, "frontend completion accepted")
+            await idle(frontend_cid)
+            check(len(wakes) == previous_wakes + 2
+                  and receipts(frontend_cid) == [f"task-event-xwait:{frontend_id}:registered",
+                                                 f"task-event-xwait:{frontend_id}:terminal"],
+                  "frontend completion ran separately with a distinct receipt")
+
             if ELECTRON:
-                print("[7] frontend mode via real Electron: register, renew, finish, close a pending tab")
+                print("[8] frontend mode via real Electron: register, renew, finish, close a pending tab")
                 front_cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
                 other_cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
+                prior_wakes = len(wakes)
+                prior_calls = len(llm.calls)
                 front = await electron_probe(base, front_cid, access_token, other_conversation=other_cid)
                 finished, abandoned = (front[key]["waitId"] for key in ("active", "abandoned"))
                 await idle(front_cid, quiet=1.5)
@@ -426,9 +475,10 @@ async def amain():
                     check(front_ids.count(f"task-event-xwait:{frontend_id}:registered") == 1,
                           f"one frontend registration receipt for {frontend_id}")
                 check(front_ids.count(f"task-event-xwait:{finished}:terminal") == 1, "frontend completion receipt appears once")
-                check(len(wakes) == 3 and len(llm.calls) == 4, "frontend completion woke the original conversation exactly once")
-                check("front-order-42" in json.dumps(llm.calls[-1], ensure_ascii=False)
-                      and "synthetic-private-frontend-body" not in json.dumps(llm.calls[-1], ensure_ascii=False),
+                check(1 <= len(wakes) - prior_wakes <= 3, "frontend events used the background scheduler")
+                front_context = json.dumps(llm.calls[prior_calls:], ensure_ascii=False)
+                check("front-order-42" in front_context
+                      and "synthetic-private-frontend-body" not in front_context,
                       "frontend completion reached the scripted LLM in the original conversation")
                 check(receipts(other_cid) == [], "switched conversation received no events")
                 frontend_path = f"/api/cobrowser/waits/{abandoned}"
@@ -445,13 +495,14 @@ async def amain():
                           f"Flops credentials cannot {operation} a backend wait")
                 cookie_only = await c.post(frontend_path + "/complete", headers={"Cookie": "estore_access_token=" + access_token}, json=done)
                 check(cookie_only.status_code == 401, "frontend update requires an explicit bearer, even with a valid SSO cookie")
+                before_expiry = len(wakes)
                 deadline = get_conn().execute("SELECT lease_expires_at FROM external_wait WHERE id=?", (abandoned,)).fetchone()[0]
                 await server._external_wait_reconcile_once(deadline + 0.01)
                 await idle(front_cid, quiet=1.5)
                 state = get_conn().execute("SELECT state FROM external_wait WHERE id=?", (abandoned,)).fetchone()[0]
                 check(state == "expired", "closed frontend tab expired its real server lease")
                 check(receipts(front_cid).count(f"task-event-xwait:{abandoned}:terminal") == 1, "expiry receipt appears once")
-                check(len(wakes) == 3 and len(llm.calls) == 4, "frontend lease expiry did not wake")
+                check(len(wakes) == before_expiry, "frontend lease expiry did not wake")
 
     finally:
         uv.should_exit = True

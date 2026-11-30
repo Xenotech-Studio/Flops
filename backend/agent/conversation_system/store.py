@@ -1340,7 +1340,7 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str,
 def has_wakeable_pending_task_events(r: Any, user_id: str, conversation_id: str) -> bool:
     """队列里是否有**可以单独唤醒** agent 的事件。
 
-    事件带 ``wake: False`` 表示只登记、不唤醒（如外部网站等待的登记回执、租约过期）：它们照样被
+    事件带 ``wake: False`` 表示只投递、不唤醒（如外部网站等待租约过期）：它们照样被
     活跃 run 的 Inbox / 下一次 run 的入口 drain 消费，但不能成为自主起 run 的理由。缺省（所有既有事件）
     视为可唤醒，行为不变。"""
     return any(ev.get("wake") is not False

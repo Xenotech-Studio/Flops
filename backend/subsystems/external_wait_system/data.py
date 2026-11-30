@@ -26,7 +26,7 @@ from infra.sqlite import get_conn
 
 TERMINAL_STATES: Tuple[str, ...] = ("succeeded", "failed", "cancelled", "revoked", "expired", "timed_out")
 SITE_OUTCOMES: Tuple[str, ...] = ("succeeded", "failed", "cancelled")
-# Only results the site reports about its own business task may wake the agent.
+# Only business outcomes reported by the site may wake the agent at termination.
 WAKE_STATES = frozenset(SITE_OUTCOMES)
 
 _SCHEMA: Tuple[str, ...] = (
@@ -354,7 +354,7 @@ def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
         "state": "active", "status": "running",
         "lease_seconds": lease, "max_deadline": _iso(deadline),
     })
-    return fresh, _insert_event(conn, fresh, payload, wake=False, now=now)
+    return fresh, _insert_event(conn, fresh, payload, wake=True, now=now)
 
 
 def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float

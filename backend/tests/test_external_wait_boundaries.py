@@ -1,5 +1,5 @@
 """Go-live boundaries for external waits: lease recovery clock, outbox dedup under
-concurrency/restart, registration never wakes, encrypted retention. Isolated DBs only."""
+concurrency/restart, registration scheduling, encrypted retention. Isolated DBs only."""
 import asyncio
 import json
 import threading
@@ -129,7 +129,7 @@ def test_concurrent_and_replayed_delivery_one_copy_one_wake(env, monkeypatch):
         await asyncio.gather(*[env.server._external_wait_deliver_locked(eid) for _ in range(8)])
         await env.server._external_wait_reconcile_once()
         await env.server._external_wait_reconcile_once()
-        assert len(env.wakes) == 1
+        assert len(env.wakes) == 2
         assert receipts(env, cid).count(f"task-event-{eid}") == 1
         assert env.xdata.outbox_get(eid)["state"] == "delivered"
     run(main())
@@ -155,8 +155,8 @@ def test_busy_run_that_ends_without_consuming_is_woken_once_later(env, monkeypat
 
     async def main():
         async with client(env) as c:
-            _, w = await claimed(env, c, cid)
             set_busy(env, monkeypatch, cid, True)
+            _, w = await claimed(env, c, cid)
             await c.post(f"/api/external-waits/{w['wait_id']}/complete", headers=bearer(w["wait_token"]),
                          json={"completion_id": "b", "outcome": "succeeded"})
             await settle(env)
@@ -173,9 +173,9 @@ def test_busy_run_that_ends_without_consuming_is_woken_once_later(env, monkeypat
     run(main())
 
 
-# ── registration never opens a run ──────────────────────────────────────────
+# ── registration in an already active run ──────────────────────────────────────────
 
-def test_registration_receipt_never_opens_or_extends_a_run(env, monkeypatch):
+def test_busy_run_consumes_registration_without_opening_another_run(env, monkeypatch):
     cid = make_conv(env)
     spawns = spawn_counter(env, monkeypatch)
 
@@ -190,27 +190,16 @@ def test_registration_receipt_never_opens_or_extends_a_run(env, monkeypatch):
             from agent.conversation_system.inbox import FlopsInbox
             session = SimpleNamespace(owner_id=UID, session_id=cid)
             assert await FlopsInbox().poll(session, "turn") == []
-            assert [m["_msg_id"] for m in await FlopsInbox().poll(session, "step")] == ["task-event-" + eid]
+            messages = await FlopsInbox().poll(session, "step")
+            assert [m["_msg_id"] for m in messages] == ["task-event-" + eid]
+            from agent.conversation_system.task_events import acknowledge_persisted_task_events
+            env.server._persist_pending_task_events_now(UID, cid)
+            acknowledge_persisted_task_events(env.r, UID, cid, {messages[0]["_msg_id"]})
             set_busy(env, monkeypatch, cid, False)
-            for t in (0, 40, 80):
-                await env.server._external_wait_reconcile_once(env.xdata.now_ts() + t)
+            await env.server._external_wait_reconcile_once()
             assert spawns == [] and env.wakes == []
-            assert receipts(env, cid) == ["task-event-" + eid]   # published quietly once idle
-            # Every other wake trigger sees no wakeable event either.
-            await env.server._maybe_spawn_background_run_for_task(UID, cid)
-            assert env.wakes == []
-    run(main())
-
-
-def test_encrypted_registration_with_another_keyed_trigger_does_not_wake(env, monkeypatch):
-    cid = make_conv(env, encrypted=True)
-
-    async def main():
-        async with client(env) as c:
-            await claimed(env, c, cid)
-            # Even a trigger that brings a key does not start a run for a registration alone.
-            await env.server._maybe_spawn_background_run_for_task(UID, cid, "k-conv-wire", None)
-            assert env.wakes == []
+            assert receipts(env, cid) == ["task-event-" + eid]
+            assert env.xdata.outbox_get(eid)["state"] == "delivered"
     run(main())
 
 
@@ -236,7 +225,7 @@ def test_encrypted_keyless_retains_no_site_text_and_attempts_once(env, monkeypat
             await settle(env)
             for t in (0, 40, 80, 120):
                 await env.server._external_wait_reconcile_once(env.xdata.now_ts() + t)
-        assert len(spawns) == 1 and env.wakes == []      # one attempt (SKIP, no key), no spin, no run
+        assert len(spawns) == 2 and env.wakes == []  # one attempt per event, no key, no run
         from infra.sqlite import get_conn
         stored = json.dumps([dict(r) for r in get_conn().execute("SELECT * FROM external_wait")], ensure_ascii=False)
         stored += json.dumps([dict(r) for r in get_conn().execute("SELECT * FROM external_wait_outbox")], ensure_ascii=False)

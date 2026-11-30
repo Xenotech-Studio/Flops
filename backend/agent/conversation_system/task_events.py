@@ -399,8 +399,8 @@ def _format_external_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
         lines.append("")
         reporter = "原网页" if event.get("mode") == "frontend" else "该站点的后端"
         lines.append(
-            f"用户在内建浏览器里同意让 Flops 等待这个网站任务完成；{reporter}会在任务结束时回报。"
-            "这条是登记回执，无需回复、轮询或重新打开页面。"
+            "用户已在内建浏览器授权，云端已开始等待该网站任务。"
+            f"任务完成由{reporter}另行回报。"
         )
         return "\n".join(lines)
 

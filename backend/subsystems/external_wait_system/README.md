@@ -12,8 +12,8 @@
 - 投递到对话由 server.py 经 `set_hooks(conversation_probe=, dispatch=)` 注入（本包不 import agent 层）。
 
 ## 状态机
-前端模式在可信桥获得用户同意后直接进入 `active`，无认领码或等待 token。后端模式经 `authorized`（Flops 授权、尚未认领：不显示、不写消息）→ `register` → `active`（亮 ⏳、写一条 wake=false 登记回执）→ 终态之一：
-- 站点上报：`succeeded` / `failed` / `cancelled`（业务取消）——**唯一可唤醒** agent 的三种；
+前端模式在可信桥获得用户同意后直接进入 `active`，无认领码或等待 token。后端模式经 `authorized`（Flops 授权、尚未认领：不显示、不写消息）→ `register` → `active`（亮 ⏳、写一条 wake=true 登记事件）→ 终态之一：
+- 站点上报：`succeeded` / `failed` / `cancelled`（业务取消）——这三种业务终态可唤醒 agent；
 - `revoked`（用户撤销）、`expired`（站点停止续租；不等于网站任务失败）、`timed_out`（到达最长时长）——只写回执、不唤醒。
 `authorized` 过期或被撤销 → `void`（静默）。终态幂等：同 `completion_id`、状态与结果标识重放回 200 `idempotent`，其它一律 409。截止期在每次请求时就地结算，另有服务端周期 sweep 兜底。
 
@@ -21,9 +21,9 @@
 
 **投递**（server.py `_external_wait_deliver_locked`，可被派发、sweep、重启、其它 worker 重复调用）：
 - 入 Redis 队列用 Lua 按 `notification_id` 原子去重（`push_pending_task_event_once`），并发/重放只留一份；
-- 唤醒是单飞的：outbox 行的 `last_wake_at` CAS；只有 wake 事件、只有对话空闲时才尝试；对话忙时交给活跃 run 的 Inbox（静默回执可在空闲时补投、对话入口或当前 run 收束时落历史，且不会触发额外模型步骤），run 收束了却没消费 → 下一次 sweep 补唤醒（≥30 秒一次）；加密/加密 Agent 缺钥目标每次（重新）入队只尝试一次，不空转；
+- 登记与站点业务终态分别可唤醒，同一次 run 可消费多个事件。唤醒是单飞的：outbox 行的 `last_wake_at` CAS；只有 wake 事件、只有对话空闲时才尝试；对话忙时交给活跃 run 的 Inbox（静默回执可在空闲时补投、对话入口或当前 run 收束时落历史，且不会触发额外模型步骤），run 收束了却没消费 → 下一次 sweep 补唤醒（≥30 秒一次）；加密/加密 Agent 缺钥目标每次（重新）入队只尝试一次，不空转；
 - wake 事件"已送达"= 回执在历史里**且**已被某次 run 消费出队列（只写了卡不算）；wake=false 事件写进历史即送达；
-- wake=false（登记、过期、超时、撤销）任何路径都不调后台触发；`has_wakeable_pending_task_events` 保证它们也不会成为别的唤醒入口的理由。
+- wake=false（过期、超时、撤销）任何路径都不调后台触发；`has_wakeable_pending_task_events` 保证它们也不会成为别的唤醒入口的理由。
 
 **留存边界**：两种模式都在写入 SQLite、outbox 或 Redis 前丢弃标题、说明、进度和结果正文。终态仅携带状态与可选的不透明标识 `result.ref`，格式为 1–64 位 ASCII 字母、数字、下划线或短横线。该边界与对话和绑定 Agent 的加密状态无关。
 
