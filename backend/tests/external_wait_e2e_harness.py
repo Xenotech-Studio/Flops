@@ -223,6 +223,11 @@ async def amain():
     server.startup_event()
     from agent.llm_system import user_provider_keys as _upk
     _upk.set_user_provider_key(TEST_USER, "deepseek", "sk-external-wait-harness-fake")
+    from agent.conversation_system.store import create_empty_conversation
+    from agent.identity_system.storage import set_agent_profile
+    # Empty profiles also represent a missing record in /meta. Seed a known
+    # ordinary bound Agent so the Electron proof exercises plain notifications.
+    set_agent_profile(server.redis_client_user, TEST_USER, "default", display_name="隔离测试 Agent")
     server._suggest_conversation_title_sync = lambda *a, **k: (False, "", None)
     access_token = _uapis.issue_or_reuse_access_token(server.app.state.redis_user, TEST_USER, DEVICE)
     other_token = _uapis.issue_or_reuse_access_token(server.app.state.redis_user, TEST_USER + "_other", DEVICE)
@@ -284,7 +289,6 @@ async def amain():
         async with httpx.AsyncClient(base_url=base, timeout=30, trust_env=False) as c:
             if "--encrypted-notifications" in sys.argv:
                 assert ELECTRON and not REAL_CORE, "use --electron with the isolated synthetic Core key provider"
-                from agent.conversation_system.store import create_empty_conversation
                 from subsystems.external_wait_system import data
                 import uuid
 
@@ -569,6 +573,8 @@ async def amain():
             if ELECTRON:
                 print("[8] frontend mode via real Electron: register, renew, finish, close a pending tab")
                 front_cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
+                create_empty_conversation(server.redis_client_user, TEST_USER, front_cid, {
+                    "encrypted": False, "bound_agent_id": "default", "title": "前端隔离回执"})
                 other_cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
                 prior_wakes = len(wakes)
                 prior_calls = len(llm.calls)
