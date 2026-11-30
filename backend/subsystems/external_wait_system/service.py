@@ -21,7 +21,7 @@ import secrets
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlsplit
 
 from . import data
@@ -140,6 +140,42 @@ def normalize_origin(value: Any) -> str:
     return f"{u.scheme}://{host}{port}"
 
 
+def notification_fields(value: Any, origin: str) -> Dict[str, str]:
+    if not isinstance(value, dict):
+        raise WaitError(400, "invalid_params", field="notification")
+    fields = cast(Dict[str, Any], value)
+    if set(fields) - {"title", "subtitle", "agentText", "url"}:
+        raise WaitError(400, "invalid_params", field="notification")
+    result: Dict[str, str] = {}
+    for name, limit in (("title", 120), ("subtitle", 240), ("agentText", 600), ("url", 2048)):
+        if name not in fields:
+            continue
+        raw = fields[name]
+        if not isinstance(raw, str):
+            raise WaitError(400, "invalid_params", field="notification." + name)
+        field = "notification." + name
+        if name == "url":
+            try:
+                u = urlsplit(raw)
+                if (len(raw) > limit or any(not 33 <= ord(ch) <= 126 for ch in raw)
+                        or "\\" in raw or "@" in u.netloc or not u.netloc
+                        or normalize_origin(f"{u.scheme}://{u.netloc}") != origin
+                        or (u.scheme != "https" and not _development_host(u.hostname))):
+                    raise ValueError
+            except (ValueError, WaitError):
+                raise WaitError(400, "invalid_params", field=field) from None
+            result[name] = raw
+        else:
+            text = clean_text(raw, field, max_chars=limit)
+            if text:
+                result[name] = text
+    return result
+
+
+def _development_host(host: Optional[str]) -> bool:
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
 def _bounded_int(value: Any, field: str, *, default: int, lo: int, hi: int) -> int:
     if value is None:
         return default
@@ -168,7 +204,8 @@ def cancel_frontend_authorization(user_id: str, body: Dict[str, Any], *, now: fl
                                               origin=origin, request_id=request_id, now=now)
 
 
-def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float) -> Tuple[Dict[str, Any], List[str]]:
+def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float,
+              probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     mode = body.get("mode")
     if mode not in ("backend", "frontend"):
@@ -189,6 +226,11 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
     max_duration = _bounded_int(body.get("max_duration_seconds"), "maxDurationSeconds",
                                 default=lim.max_duration_default_seconds, lo=max(lease, 60),
                                 hi=lim.max_duration_max_seconds)
+    notification = None
+    if "notification" in body:
+        if body.get("notification_consent") is not True:
+            raise WaitError(400, "invalid_params", field="notification_consent")
+        notification = notification_fields(body["notification"], origin)
     code = _new_secret("fxc_") if mode == "backend" else None
     expires = now + lim.claim_ttl_seconds
     old_id = data.wait_id_for_request(user_id, origin, request_id)
@@ -200,7 +242,7 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
             max_duration_seconds=max_duration, claim_hash=data.digest(code) if code else None,
             claim_expires_at=expires if code else None,
             max_active_per_conversation=lim.max_active_per_conversation, max_active_per_user=lim.max_active_per_user,
-            now=now,
+            now=now, notification=notification, probe=probe,
         )
     except WaitError as exc:
         exc.extra["_events"] = settled
@@ -223,7 +265,8 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
     }, settled + events
 
 
-def register(claim_code: Any, registration_secret: Any, *, now: float) -> Tuple[Dict[str, Any], List[str]]:
+def register(claim_code: Any, registration_secret: Any, *, now: float,
+             probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     if not isinstance(claim_code, str) or not _CLAIM.match(claim_code):
         raise WaitError(404, "not_found")
@@ -238,7 +281,7 @@ def register(claim_code: Any, registration_secret: Any, *, now: float) -> Tuple[
     try:
         view, events, idempotent = data.register(
             claim_hash=claim_hash, proof_hash=_proof_hash(registration_secret),
-            token_hash=data.digest(token), now=now)
+            token_hash=data.digest(token), now=now, probe=probe)
     except WaitError as exc:
         exc.extra["_events"] = settled
         raise
@@ -297,7 +340,8 @@ def _result_fields(body: Dict[str, Any]) -> Tuple[str, str]:
 
 
 def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, now: float,
-              user_id: Optional[str] = None) -> Tuple[Dict[str, Any], List[str]]:
+              user_id: Optional[str] = None,
+              probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], List[str]]:
     completion_id = body.get("completion_id")
     if not isinstance(completion_id, str) or not _COMPLETION_ID.fullmatch(completion_id):
         raise WaitError(400, "invalid_params", field="completion_id")
@@ -309,7 +353,9 @@ def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, n
         ref, marker = _result_fields(body)
         view, events, idempotent = data.complete(
             wait_id=wait_id, token_hash=token_hash, completion_id=completion_id, outcome=str(outcome),
-            result_ref=ref, result_body=marker, now=now, user_id=user_id)
+            result_ref=ref, result_body=marker, now=now, user_id=user_id, probe=probe,
+            parse_notification=(lambda origin: notification_fields(body["notification"], origin))
+            if "notification" in body else None)
     except WaitError as exc:
         exc.extra["_events"] = settled
         raise

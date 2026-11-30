@@ -4373,6 +4373,30 @@ def _external_wait_conversation_probe(user_id: str, conversation_id: str) -> Opt
     return bool(conv.get("encrypted")) or bool(kcb) or bool(kab)
 
 
+def _external_wait_notification_protection(user_id: str, conversation_id: str) -> Optional[bool]:
+    protected = _external_wait_conversation_probe(user_id, conversation_id)
+    if protected is not False or redis_client_user is None:
+        return protected
+    try:
+        conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        if not conv:
+            return True
+        _merge_conv_meta_from_redis_meta_key(conv, redis_client_user, f"conversation:{user_id}:{conversation_id}")
+    except Exception:
+        return True
+    if conv.get("encrypted"):
+        return True
+    bound = str(conv.get("bound_agent_id") or "").strip()
+    if not bound:
+        return False
+    from agent.identity_system.storage import agent_record_access_facts
+    try:
+        facts = agent_record_access_facts(redis_client_user, user_id, bound)
+    except Exception:
+        return True
+    return facts is None or facts[0]
+
+
 def _external_wait_conversation_encrypted(user_id: str, conversation_id: str) -> bool:
     try:
         conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)  # pyright: ignore[reportArgumentType] —— 调用方已确认 redis_client_user 已注入
@@ -4466,12 +4490,19 @@ async def _external_wait_deliver_locked(event_id: str) -> None:
         await asyncio.to_thread(xdata.outbox_mark_final, event_id, "delivered", time.time())
         return True
 
+    if ("notification" in payload
+            and await asyncio.to_thread(_external_wait_notification_protection, uid, cid) is not False):
+        payload.pop("notification")
+        await asyncio.to_thread(xdata.outbox_strip_notification, event_id)
     if await settled():
         return
     in_hist = await asyncio.to_thread(_external_wait_receipt_in_history, cid, event_id)
     pushed = False
     if not in_hist:
-        pushed = await asyncio.to_thread(push_pending_task_event_once, redis_client_user, uid, cid, dict(payload))
+        queued = dict(payload)
+        if queued.pop("notification", None):
+            queued["notification_available"] = True
+        pushed = await asyncio.to_thread(push_pending_task_event_once, redis_client_user, uid, cid, queued)
     first = ev["state"] == "pending"
     if first or pushed:
         await asyncio.to_thread(xdata.outbox_mark_queued, event_id, now)
@@ -4535,7 +4566,22 @@ async def _external_wait_reconcile_once(now: Optional[float] = None) -> None:
             await _external_wait_deliver(str(ev["event_id"]))
 
 
-_external_wait.set_hooks(conversation_probe=_external_wait_conversation_probe, dispatch=_external_wait_dispatch)
+_external_wait.set_hooks(conversation_probe=_external_wait_conversation_probe, dispatch=_external_wait_dispatch,
+                         notification_probe=_external_wait_notification_protection)
+def _external_wait_notification_for_delivery(user_id: str, conversation_id: str,
+                                             event_id: str) -> Optional[Dict[str, Any]]:
+    row = _external_wait.data.outbox_get(event_id)
+    if row is None or row["user_id"] != user_id or row["conversation_id"] != conversation_id:
+        return None
+    if _external_wait_notification_protection(user_id, conversation_id) is not False:
+        _external_wait.data.outbox_strip_notification(event_id)
+        return None
+    notification = row["payload"].get("notification")
+    return cast(Dict[str, Any], notification) if isinstance(notification, dict) else None
+
+
+from agent.conversation_system.task_events import set_external_wait_notification_loader
+set_external_wait_notification_loader(_external_wait_notification_for_delivery)
 
 
 async def _external_wait_recover_on_startup() -> Dict[str, Any]:

@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 from infra.sqlite import get_conn
 
@@ -92,7 +92,8 @@ _SCHEMA: Tuple[str, ...] = (
     """,
 )
 _ADDED_COLUMNS: Dict[str, Dict[str, str]] = {
-    "external_wait": {"registration_proof_hash": "TEXT"},
+    "external_wait": {"registration_proof_hash": "TEXT", "notification_allowed": "INTEGER DEFAULT 0",
+                      "registration_notification": "TEXT"},
     "external_wait_outbox": {"last_wake_at": "REAL"},
 }
 
@@ -248,7 +249,7 @@ def _settle_due(conn: sqlite3.Connection, row: sqlite3.Row, now: float) -> Tuple
         elif row["lease_expires_at"] is not None and now >= float(row["lease_expires_at"]):
             events.append(_terminate(conn, row, "expired", now))
     elif row["state"] == "authorized" and row["claim_expires_at"] is not None and now >= float(row["claim_expires_at"]):
-        conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL WHERE id=? AND state='authorized'",
+        conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL, registration_notification=NULL WHERE id=? AND state='authorized'",
                      (now, row["id"]))
     if events or row["state"] in ("active", "authorized"):
         fresh = _row(conn, row["id"])
@@ -286,10 +287,14 @@ def wait_id_for_request(user_id: str, origin: str, request_id: str) -> Optional[
 def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, request_id: str,
               encrypted: bool, lease_seconds: int, max_duration_seconds: int,
               claim_hash: Optional[str], claim_expires_at: Optional[float], max_active_per_conversation: int,
-              max_active_per_user: int, now: float) -> Tuple[Dict[str, Any], bool, List[str]]:
+              max_active_per_user: int, now: float,
+              notification: Optional[Dict[str, str]] = None,
+              probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], bool, List[str]]:
     """Activate frontend waits atomically; issue an unclaimed code for backend waits."""
-    fingerprint = digest(json.dumps([conversation_id, mode, lease_seconds,
-                                     max_duration_seconds], ensure_ascii=False))
+    fingerprint_parts: List[Any] = [conversation_id, mode, lease_seconds, max_duration_seconds]
+    if notification is not None:
+        fingerprint_parts.append(notification)
+    fingerprint = digest(json.dumps(fingerprint_parts, ensure_ascii=False, sort_keys=True))
     with _write() as conn:
         old = conn.execute("SELECT * FROM external_wait WHERE user_id=? AND origin=? AND request_id=?",
                            (user_id, origin, request_id)).fetchone()
@@ -319,14 +324,16 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
         ).fetchone()
         if int(busy["conv"] or 0) >= max_active_per_conversation or int(busy["total"] or 0) >= max_active_per_user:
             raise WaitError(429, "quota")
+        allow_notification = notification is not None and not encrypted and probe is not None and probe(user_id, conversation_id) is False
         wait_id = "xw_" + uuid.uuid4().hex
         conn.execute(
             """INSERT INTO external_wait(id,user_id,conversation_id,mode,origin,request_id,request_fingerprint,
                  title,description,encrypted,state,claim_hash,claim_expires_at,lease_seconds,max_duration_seconds,
-                 created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?)""",
+                 created_at,notification_allowed,registration_notification)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?,?,?)""",
             (wait_id, user_id, conversation_id, mode, origin, request_id, fingerprint, "", "", int(encrypted), claim_hash, claim_expires_at,
-             lease_seconds, max_duration_seconds, now),
+             lease_seconds, max_duration_seconds, now, int(allow_notification),
+             json.dumps(notification, ensure_ascii=False) if notification and allow_notification else None),
         )
         row = _row(conn, wait_id)
         assert row is not None
@@ -339,13 +346,15 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
 # ── external, single-wait credential ─────────────────────────────────────────
 
 def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
-              token_hash: Optional[str] = None, proof_hash: Optional[str] = None) -> Tuple[sqlite3.Row, str]:
+              token_hash: Optional[str] = None, proof_hash: Optional[str] = None,
+              allow_notification: bool = True) -> Tuple[sqlite3.Row, str]:
     lease = int(row["lease_seconds"])
     deadline = now + int(row["max_duration_seconds"])
     conn.execute(
         """UPDATE external_wait SET state='active', token_hash=?, registration_proof_hash=?, registered_at=?,
-             last_heartbeat_at=?, lease_expires_at=?, max_deadline=? WHERE id=?""",
-        (token_hash, proof_hash, now, now, min(now + lease, deadline), deadline, row["id"]),
+             last_heartbeat_at=?, lease_expires_at=?, max_deadline=?, registration_notification=NULL,
+             notification_allowed=CASE WHEN ? THEN notification_allowed ELSE 0 END WHERE id=?""",
+        (token_hash, proof_hash, now, now, min(now + lease, deadline), deadline, int(allow_notification), row["id"]),
     )
     fresh = _row(conn, row["id"])
     assert fresh is not None
@@ -354,10 +363,13 @@ def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
         "state": "active", "status": "running",
         "lease_seconds": lease, "max_deadline": _iso(deadline),
     })
+    if allow_notification and row["registration_notification"]:
+        payload["notification"] = json.loads(row["registration_notification"])
     return fresh, _insert_event(conn, fresh, payload, wake=True, now=now)
 
 
-def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float
+def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
+             probe: Optional[Callable[[str, str], Optional[bool]]] = None
              ) -> Tuple[Dict[str, Any], List[str], bool]:
     """Exchange a claim code + the backend's registration secret for the wait token.
 
@@ -375,7 +387,9 @@ def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float
         row, events = _settle_due(conn, row, now)
         state = row["state"]
         if state == "authorized":
-            fresh, event = _activate(conn, row, now, token_hash=token_hash, proof_hash=proof_hash)
+            allow = bool(row["notification_allowed"]) and probe is not None and probe(row["user_id"], row["conversation_id"]) is False
+            fresh, event = _activate(conn, row, now, token_hash=token_hash, proof_hash=proof_hash,
+                                     allow_notification=allow)
             return public_view(fresh), [*events, event], False
         if state == "void":
             raise WaitError(410, "claim_expired")
@@ -423,11 +437,17 @@ def heartbeat(*, wait_id: str, token_hash: Optional[str], min_interval_seconds: 
 
 
 def complete(*, wait_id: str, token_hash: Optional[str], completion_id: str, outcome: str,
-             result_ref: str, result_body: str, now: float, user_id: Optional[str] = None) -> Tuple[Dict[str, Any], List[str], bool]:
+             result_ref: str, result_body: str, now: float, user_id: Optional[str] = None,
+             probe: Optional[Callable[[str, str], Optional[bool]]] = None,
+             parse_notification: Optional[Callable[[str], Dict[str, str]]] = None) -> Tuple[Dict[str, Any], List[str], bool]:
     """Deduplicate by completion id and retained business fields."""
-    fingerprint = digest(json.dumps([outcome, result_ref]))
     with _write() as conn:
         row, events = _settle_due(conn, _authorized_row(conn, wait_id, token_hash, user_id), now)
+        notification = parse_notification(row["origin"]) if parse_notification and row["notification_allowed"] else None
+        parts: List[Any] = [outcome, result_ref]
+        if notification is not None:
+            parts.append(notification)
+        fingerprint = digest(json.dumps(parts, sort_keys=True))
         if row["state"] in TERMINAL_STATES:
             if row["completion_id"] == completion_id and row["completion_fingerprint"] == fingerprint:
                 return {**public_view(row), "result_body": row["result_body"] or "none"}, events, True
@@ -436,7 +456,10 @@ def complete(*, wait_id: str, token_hash: Optional[str], completion_id: str, out
             raise WaitError(409, "not_active", state=row["state"])
         conn.execute("UPDATE external_wait SET completion_id=?, completion_fingerprint=?, result_body=? WHERE id=?",
                      (completion_id, fingerprint, result_body, wait_id))
-        events.append(_terminate(conn, row, outcome, now, {"outcome": outcome, "result_ref": result_ref, "result_body": result_body}))
+        payload: Dict[str, Any] = {"outcome": outcome, "result_ref": result_ref, "result_body": result_body}
+        if notification and probe is not None and probe(row["user_id"], row["conversation_id"]) is False:
+            payload["notification"] = notification
+        events.append(_terminate(conn, row, outcome, now, payload))
         fresh = _row(conn, wait_id)
         assert fresh is not None
         return {**public_view(fresh), "result_body": result_body}, events, False
@@ -479,7 +502,7 @@ def revoke(*, user_id: str, wait_id: str, now: float) -> Tuple[Dict[str, Any], L
             raise WaitError(404, "not_found")
         row, events = _settle_due(conn, row, now)
         if row["state"] == "authorized":
-            conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL WHERE id=? AND state='authorized'",
+            conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL, registration_notification=NULL WHERE id=? AND state='authorized'",
                          (now, wait_id))
         elif row["state"] == "active":
             events.append(_terminate(conn, row, "revoked", now))
@@ -602,6 +625,12 @@ def outbox_claim_wake(event_id: str, now: float, *, previous_wake_at: Optional[f
                  AND state IN ('pending','queued') AND last_wake_at IS ?
                  AND (last_wake_at IS NULL OR last_wake_at <= ?)""",
             (now, event_id, previous_wake_at, now - min_gap_seconds)).rowcount == 1
+
+
+def outbox_strip_notification(event_id: str) -> None:
+    with _write() as conn:
+        conn.execute("UPDATE external_wait_outbox SET payload=json_remove(payload, '$.notification') WHERE event_id=? AND json_type(payload, '$.notification') IS NOT NULL",
+                     (event_id,))
 
 
 def outbox_mark_final(event_id: str, state: str, now: float) -> None:

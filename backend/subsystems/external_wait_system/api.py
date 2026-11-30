@@ -34,15 +34,18 @@ ConversationProbe = Callable[[str, str], Optional[bool]]
 Dispatcher = Callable[[List[str]], Coroutine[Any, Any, None]]
 
 _probe: Optional[ConversationProbe] = None
+_notification_probe: Optional[ConversationProbe] = None
 _dispatch: Optional[Dispatcher] = None
 _MAX_BODY_BYTES = 16 * 1024
 
 
-def set_hooks(*, conversation_probe: ConversationProbe, dispatch: Dispatcher) -> None:
+def set_hooks(*, conversation_probe: ConversationProbe, dispatch: Dispatcher,
+              notification_probe: Optional[ConversationProbe] = None) -> None:
     """``conversation_probe(user, conv)`` → None if not the user's conversation,
     else whether its content (or its bound agent) is encrypted."""
-    global _probe, _dispatch
+    global _probe, _dispatch, _notification_probe
     _probe = conversation_probe
+    _notification_probe = notification_probe
     _dispatch = dispatch
 
 
@@ -101,7 +104,7 @@ def _require_bridge_bearer(request: Request) -> None:
 async def authorize_wait(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if body.get("mode") == "frontend":
+        if body.get("mode") == "frontend" or "notification" in body:
             _require_bridge_bearer(request)
         cid = str(body.get("conversation_id") or "")
         if _probe is None:
@@ -110,7 +113,7 @@ async def authorize_wait(request: Request, user_id: str = Depends(get_current_us
         if encrypted is None:
             raise WaitError(404, "conversation_not_found")
         result, events = await asyncio.to_thread(service.authorize, user_id, body, encrypted=bool(encrypted),
-                                         now=data.now_ts())
+                                         now=data.now_ts(), probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=False)
     _schedule(events)
@@ -173,7 +176,7 @@ async def frontend_complete(wait_id: str, request: Request,
         _require_bridge_bearer(request)
         body = await _json_body(request, required=True)
         view, events = await asyncio.to_thread(service.complete, wait_id, None, body,
-                                               now=data.now_ts(), user_id=user_id)
+                                               now=data.now_ts(), user_id=user_id, probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=False)
     _schedule(events)
@@ -186,8 +189,10 @@ async def frontend_complete(wait_id: str, request: Request,
 async def external_register(request: Request) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
+        if "notification" in body:
+            raise WaitError(400, "invalid_params", field="notification")
         result, events = await asyncio.to_thread(service.register, body.get("claim_code"),
-                                                 body.get("registration_secret"), now=data.now_ts())
+                                                 body.get("registration_secret"), now=data.now_ts(), probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=True)
     _schedule(events)
@@ -211,7 +216,7 @@ async def external_complete(wait_id: str, request: Request) -> JSONResponse:
     try:
         token_hash = service.parse_bearer(request.headers.get("authorization"))
         body = await _json_body(request, required=True)
-        view, events = await asyncio.to_thread(service.complete, wait_id, token_hash, body, now=data.now_ts())
+        view, events = await asyncio.to_thread(service.complete, wait_id, token_hash, body, now=data.now_ts(), probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=True)
     _schedule(events)

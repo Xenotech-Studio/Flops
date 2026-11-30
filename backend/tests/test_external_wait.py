@@ -103,7 +103,7 @@ def client(env):
 
 async def authorize(c, cid, **over):
     body = {"mode": "backend", "conversation_id": cid, "origin": ORIGIN, "title": "导出报表", **over}
-    headers = {"Authorization": "Bearer fixture"} if body["mode"] == "frontend" else {}
+    headers = {"Authorization": "Bearer fixture"} if body["mode"] == "frontend" or "notification" in body else {}
     return await c.post("/api/cobrowser/waits/authorize", headers=headers, json=body)
 
 

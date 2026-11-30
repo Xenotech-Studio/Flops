@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoBrowser 回执测试 · 20 秒</title>
+</head>
+<body>
+  <h1>CoBrowser 回执测试 · 20 秒</h1>
+  <p>在隔离测试服务和测试对话中打开本页。登记成功后请停留在此标签页，20 秒后本页会发送完成回执。</p>
+  <button id="start" type="button">开始测试</button>
+  <p id="status" role="status"></p>
+  <script>
+    const start = document.querySelector('#start');
+    const status = document.querySelector('#status');
+    start.addEventListener('click', async () => {
+      const api = window.flops;
+      if (api?.waitNotificationVersion !== 1 || typeof api.finishTask !== 'function') {
+        status.textContent = '请在支持新版回执的 CoBrowser 中打开。';
+        return;
+      }
+      start.disabled = true;
+      status.textContent = '等待用户确认及服务端登记…';
+      try {
+        const wait = await api.waitForTask({
+          schemaVersion: 1, mode: 'frontend', title: '20 秒回执测试', leaseSeconds: 60,
+          notification: {
+            title: '报表已进入队列',
+            subtitle: '预计 20 秒后生成演示报表',
+            agentText: '演示报表正在准备，完成时将发送第二条回执。',
+          },
+        });
+        if (!wait.success) {
+          status.textContent = '登记失败 ' + wait.reason;
+          return;
+        }
+        status.textContent = '已登记，20 秒后发送完成回执。';
+        await new Promise(resolve => setTimeout(resolve, 20000));
+        const result = await api.finishTask(wait.waitId, {
+          completionId: 'finish-demo', outcome: 'succeeded',
+          notification: {
+            title: '演示报表已生成',
+            subtitle: '可以打开同源结果页',
+            agentText: '演示数据已生成，共 3 行。此处没有真实订单。',
+            url: new URL('./target.html', location.href).href,
+          },
+        });
+        status.textContent = result.success ? '完成回执已送达服务端。' : '完成失败 ' + result.reason;
+      } catch {
+        status.textContent = '测试未完成。';
+      } finally {
+        start.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

@@ -25,7 +25,7 @@
 - wake 事件"已送达"= 回执在历史里**且**已被某次 run 消费出队列（只写了卡不算）；wake=false 事件写进历史即送达；
 - wake=false（过期、超时、撤销）任何路径都不调后台触发；`has_wakeable_pending_task_events` 保证它们也不会成为别的唤醒入口的理由。
 
-**留存边界**：两种模式都在写入 SQLite、outbox 或 Redis 前丢弃标题、说明、进度和结果正文。终态仅携带状态与可选的不透明标识 `result.ref`，格式为 1–64 位 ASCII 字母、数字、下划线或短横线。该边界与对话和绑定 Agent 的加密状态无关。
+**留存边界**：两种模式在写入 SQLite、outbox 或 Redis 前丢弃旧标题、说明、进度和结果正文。终态仅携带状态与可选的不透明标识 `result.ref`，格式为 1–64 位 ASCII 字母、数字、下划线或短横线。该边界与对话和绑定 Agent 的加密状态无关。
 
 ## 依赖
 - `infra.sqlite`
@@ -50,3 +50,9 @@ Flops 用户鉴权端点。CoBrowser 可信桥在用户逐次确认后调用 aut
 ## 存储
 - SQLite：`external_wait`、`external_wait_outbox`、`external_wait_clock`（存活时钟）。新列以 ALTER 增量加入，可回滚。outbox 行进入历史（稳定 `_msg_id = task-event-{event_id}` 已在 `messages`）后标 `delivered` 并清掉站点文本；对话已删则 `dropped`。
 - Redis（只是缓存）：`pending_task_events:{uid}:{cid}` 投递队列（事件带 `wake` 标记，`has_wakeable_pending_task_events` 让 wake=false 事件永不单独起 run），`running_bg_tasks:{uid}:{cid}` 里放 wait_id 作 ⏳。两者丢失都由 outbox 补投恢复。
+
+## 自定义回执
+
+可信浏览器逐次确认后，`authorize` 可同时传 `notification_consent: true` 和 `notification`。登记文案与本次授权绑定，后端兑换端点拒收该字段。前端和后端的 `complete` 可以独立提交同结构的文案，旧授权只产生最小回执。文案上限和同源链接规则见 [网站接入文档](../../../docs/userdoc/cobrowser-web-api/wait-for-task.md)。
+
+只有明确为明文的对话及绑定 Agent 才保留自定义文案。服务端在后端兑换、完成、outbox 投递和聊天投影时重新检查保护状态。Redis 队列只存事件与可用标记。登记暂存副本在认领、取消或过期时清除，outbox 进入终态交付后清除文案。受保护或保护状态未知时投递最小回执。

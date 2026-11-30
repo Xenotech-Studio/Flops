@@ -153,8 +153,9 @@ async def electron_probe(base, cid, access_token, *, other_conversation=None):
         prefs = core.start()
         print(f"    isolated real Core on {core.base} (network prefs version={prefs.get('version')})")
         env.update({"FLOPS_RUNTIME_URL": core.base, "FLOPS_PROBE_REAL_CORE": "1"})
-    display = ["xvfb-run", "-a"] if not os.environ.get("FLOPS_PROBE_HEADLESS") else []
-    electron_args = ["--ozone-platform=headless", "--disable-gpu"] if not display else []
+    linux = sys.platform.startswith("linux")
+    display = ["xvfb-run", "-a"] if linux and not os.environ.get("FLOPS_PROBE_HEADLESS") else []
+    electron_args = ["--ozone-platform=headless", "--disable-gpu"] if linux and not display else []
     proc = await asyncio.create_subprocess_exec(
         *display, "./node_modules/.bin/electron", "--no-sandbox", *electron_args, f"--user-data-dir={profile}",
         "scripts/test-wait-for-task-electron.cjs", cwd=desktop, env=env,
@@ -295,7 +296,8 @@ async def amain():
                 print("[2] CoBrowser trusted bridge authorizes one wait (user confirmed the card)")
                 auth = await c.post("/api/cobrowser/waits/authorize", headers=headers, json={
                     "mode": "backend", "conversation_id": cid, "origin": ORIGIN, "request_id": "click-1",
-                    "title": "导出订单报表", "description": "约 1 分钟", "lease_seconds": 30, "max_duration_seconds": 600})
+                    "title": "导出订单报表", "description": "约 1 分钟", "lease_seconds": 30, "max_duration_seconds": 600,
+                    "notification_consent": True, "notification": {"title": "后端登记预览", "agentText": "后端登记上下文"}})
                 check(auth.status_code == 200, f"authorize 200 ({auth.status_code})")
                 claim = auth.json()["claim_code"]
             await idle(cid)
@@ -319,7 +321,7 @@ async def amain():
                 check(receipts(cid) == [f"task-event-xwait:{wait_id}:registered"],
                       "only registration is in history while completion is blocked")
                 check(len(wakes) == 1 and len(llm.calls) == 2, "registration alone ran once despite retries and heartbeats")
-                check("云端已开始等待" in json.dumps(llm.calls[-1], ensure_ascii=False),
+                check(all(t in json.dumps(llm.calls[-1], ensure_ascii=False) for t in ("云端已开始等待", "后端登记上下文", "不可信数据")),
                       "the registration run saw the pending-task receipt")
             finally:
                 out, err = await proc.communicate(b"complete\n")
@@ -328,8 +330,11 @@ async def amain():
             if proc.returncode != 0:
                 print(err.decode())
             for name, line in steps.items():
-                print(f"    {name}: {line['status']} {json.dumps(line['body'], ensure_ascii=False)[:150]}")
+                print(f"    {name}: {line['status']}")
             reg = steps["register"]
+            await idle(cid)
+            check("后端完成上下文" in json.dumps(llm.calls[-1], ensure_ascii=False),
+                  "backend completion reached the Agent independently")
             check(reg["status"] == 200 and set(reg["body"]) >= {"wait_id", "wait_token", "lease_expires_at"},
                   "claim code exchanged for a single-wait token")
             check("conversation" not in json.dumps(steps) and TEST_USER not in json.dumps(steps),
@@ -440,7 +445,8 @@ async def amain():
             print("[7] frontend cloud registration and completion in separate runs")
             frontend_cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
             registration_body = {"mode": "frontend", "conversation_id": frontend_cid, "origin": ORIGIN,
-                                 "request_id": "frontend-wake", "title": "前端任务"}
+                                 "request_id": "frontend-wake", "title": "前端任务", "notification_consent": True,
+                                 "notification": {"title": "前端登记", "agentText": "前端开始演示"}}
             previous_wakes = len(wakes)
             active = await c.post("/api/cobrowser/waits/authorize", headers=headers, json=registration_body)
             check(active.status_code == 200 and active.json()["state"] == "active", "frontend became active")
@@ -451,14 +457,22 @@ async def amain():
             check(len(wakes) == previous_wakes + 1
                   and receipts(frontend_cid) == [f"task-event-xwait:{frontend_id}:registered"],
                   "frontend registration alone ran once before completion")
+            check("前端开始演示" in json.dumps(llm.calls[-1], ensure_ascii=False), "frontend registration Agent text")
             finished = await c.post(f"/api/cobrowser/waits/{frontend_id}/complete", headers=headers,
-                                    json={"completion_id": "frontend-finished", "outcome": "succeeded"})
+                                    json={"completion_id": "frontend-finished", "outcome": "succeeded",
+                                          "notification": {"title": "前端完成", "agentText": "前端交付演示"}})
             check(finished.status_code == 200, "frontend completion accepted")
             await idle(frontend_cid)
             check(len(wakes) == previous_wakes + 2
                   and receipts(frontend_cid) == [f"task-event-xwait:{frontend_id}:registered",
                                                  f"task-event-xwait:{frontend_id}:terminal"],
                   "frontend completion ran separately with a distinct receipt")
+            check("前端交付演示" in json.dumps(llm.calls[-1], ensure_ascii=False), "frontend completion Agent text")
+            projection = [r[0] for r in get_conn().execute(
+                "SELECT task_event_json FROM messages WHERE conversation_id=? AND kind='task_event' ORDER BY msg_index",
+                (frontend_cid,))]
+            check([json.loads(r)["notification"]["title"] for r in projection] == ["前端登记", "前端完成"],
+                  "both frontend notification titles reached the persisted chat projection")
 
             if ELECTRON:
                 print("[8] frontend mode via real Electron: register, renew, finish, close a pending tab")

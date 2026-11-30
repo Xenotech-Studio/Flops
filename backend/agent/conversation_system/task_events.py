@@ -6,11 +6,12 @@ import hashlib
 import json
 import logging
 
-from typing import Any, Callable, Dict, List, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from infra import redis_clients
 from agent.conversation_system.store import drain_pending_task_events, drain_user_injections
 from agent.conversation_system.session_ops import prepare_queued_user_message
+from agent.conversation_system.message_crypto import EXTERNAL_WAIT_SITE_DATA_PREFIX
 
 
 logger = logging.getLogger(__name__)
@@ -385,6 +386,26 @@ _EXTERNAL_WAIT_STATE_LABELS = {
 }
 
 
+_external_wait_notification_loader: Optional[Callable[[str, str, str], Optional[Dict[str, Any]]]] = None
+
+
+def set_external_wait_notification_loader(
+    loader: Callable[[str, str, str], Optional[Dict[str, Any]]],
+) -> None:
+    global _external_wait_notification_loader
+    _external_wait_notification_loader = loader
+
+
+def _external_wait_agent_text(event: Dict[str, Any]) -> str:
+    notification = event.get("notification")
+    value = cast(Dict[str, Any], notification).get("agentText") if isinstance(notification, dict) else None
+    if not isinstance(value, str) or not value:
+        return ""
+    delimiters = str.maketrans({"<": "\\u003c", ">": "\\u003e", "[": "\\u005b", "]": "\\u005d"})
+    encoded = json.dumps(value, ensure_ascii=False).translate(delimiters)
+    return EXTERNAL_WAIT_SITE_DATA_PREFIX + encoded
+
+
 def _format_external_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
     """渲染外部网站任务的最小回执。"""
     phase = str(event.get("phase") or "")
@@ -402,7 +423,7 @@ def _format_external_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
             "用户已在内建浏览器授权，云端已开始等待该网站任务。"
             f"任务完成由{reporter}另行回报。"
         )
-        return "\n".join(lines)
+        return "\n".join(lines) + _external_wait_agent_text(event)
 
     state = str(event.get("state") or "")
     lines = [f"【外部网站任务等待结束 · {_EXTERNAL_WAIT_STATE_LABELS.get(state, state or '未知')}】"]
@@ -426,7 +447,7 @@ def _format_external_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
             "Flops 已停止等待，但这**不代表网站任务失败**——只是站点没再续租或超过了最长等待时间。"
             "需要时可以请用户到来源站点确认任务状态。"
         )
-    return "\n".join(lines)
+    return "\n".join(lines) + _external_wait_agent_text(event)
 
 
 def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> Any:
@@ -546,8 +567,25 @@ def _delivery_messages(user_id: str, conversation_id: str, events: List[Dict[str
     from agent.crypto_system.crypto_context import get_active_kconv
     from .store import pending_task_events_key
 
+    projected: List[Dict[str, Any]] = []
+    for event in events:
+        if event.get("kind") != "external_wait":
+            projected.append(event)
+            continue
+        clean = {k: v for k, v in event.items() if k not in ("notification", "notification_available")}
+        if event.get("notification_available") and _external_wait_notification_loader is not None:
+            try:
+                notification = _external_wait_notification_loader(
+                    user_id, conversation_id, str(event.get("notification_id") or ""),
+                )
+            except Exception:
+                logger.warning("External wait notification unavailable; delivering minimal receipt")
+                notification = None
+            if notification:
+                clean["notification"] = notification
+        projected.append(clean)
     output: List[Dict[str, Any]] = []
-    for event, message in zip(events, render_task_events_as_messages(events, arrival)):
+    for event, projection, message in zip(events, projected, render_task_events_as_messages(projected, arrival)):
         mid = message["_msg_id"]
         canonical = message_canonical_state(conversation_id, mid, owner_id=user_id)
         if canonical is False:
@@ -562,6 +600,10 @@ def _delivery_messages(user_id: str, conversation_id: str, events: List[Dict[str
                 raise ValueError("completion disappeared during delivery")
             key = get_active_kconv()
             message = decrypt_message_for_use(stored, key) if key else stored
+            if event.get("notification_available") and "notification" not in projection:
+                minimal = {k: v for k, v in projection.items() if k != "_queue_receipt"}
+                message = {**message, "task_event": minimal,
+                           "content": _format_external_wait_as_meta_user_content(minimal)}
         output.append(message)
     return output
 

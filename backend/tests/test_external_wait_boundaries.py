@@ -87,8 +87,8 @@ def test_recovery_credits_only_real_downtime_once_and_never_past_deadline(env):
         assert x.recover_after_restart(t0 - 100)["downtime_seconds"] == 0
         assert abs(lease_of(live["wait_id"])[0] - (base_live + 21)) < 1e-6
         # Live ticks advance the clock, so a later restart credits only time after the last tick.
-        x.touch_clock(t0 + 50)
-        x.recover_after_restart(t0 + 52)
+        x.touch_clock(t0 + 40)
+        x.recover_after_restart(t0 + 42)
         assert abs(lease_of(live["wait_id"])[0] - (base_live + 23)) < 1e-6
     run(main())
 

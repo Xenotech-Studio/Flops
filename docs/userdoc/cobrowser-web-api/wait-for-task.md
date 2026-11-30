@@ -133,7 +133,7 @@ Authorization: Bearer fxw_…
 
 ## 4. 结果正文的契约（务必读）
 
-两种模式都仅保存业务终态和可选的 `result.ref`。结果正文留在来源站点。请用 1–64 位 ASCII 字母、数字、下划线或短横线生成不透明标识，并在站点按用户权限提供查询。标识内请勿放入网址、凭据或正文。
+两种模式的业务结果只保留终态和可选的 `result.ref`。新版 `notification` 是另行授权的短回执。结果正文留在来源站点。请用 1–64 位 ASCII 字母、数字、下划线或短横线生成不透明标识，并在站点按用户权限提供查询。标识内请勿放入网址、凭据或正文。
 
 旧接入传入 `summary`、`result.url` 或 `result.data` 时，Flops 丢弃正文，首次完成回执返回 `not_retained`。省略正文时返回 `none`。进度字段也会丢弃，心跳只续租。标题和描述仅用于本机确认卡。
 
@@ -166,3 +166,20 @@ document.getElementById('wait').onclick = async () => {
 };
 </script>
 ```
+
+## 自定义登记与完成回执
+
+此扩展需要配套 Flops 服务端。支持此扩展的 CoBrowser 暴露 `window.flops.waitNotificationVersion === 1`。在 `waitForTask(options)` 中加入可选的 `notification`，用户会看到登记预览，并明确授权本次等待的登记和完成文案。传 `{}` 可只申请完成文案权限。网页不传这个字段时，沿用既有确认、回执和唤醒行为。
+
+| 字段 | 用途 | 上限 |
+| --- | --- | --- |
+| `title` | 气泡粗体标题 | 120 字符 |
+| `subtitle` | 气泡副文案 | 240 字符 |
+| `agentText` | Agent 收到的外部不可信数据 | 600 字符 |
+| `url` | 用户点击后打开的同源结果页 | 2048 字符 |
+
+仅接受纯文本，控制字符会被移除。标题和副文案独立于 Flops 显示的实际来源、阶段与状态。链接须是与发起网页同源的绝对 HTTPS URL，环回开发地址允许 HTTP。URL 不得含账号或密码，站点无需提供带秘密的 URL。Agent 文案独立于 Flops 的事件记录，只作为内容数据。保护状态无法确认、加密对话或加密 Agent 使用最小回执。
+
+前端完成时调用 `finishTask(waitId, { completionId, outcome, notification })`。后端完成时向 `POST /api/external-waits/{wait_id}/complete` 发送 `{ completion_id, outcome, notification }`。两者的完成文案独立于登记文案。后端 `register` 只兑换凭据，登记文案已在浏览器确认时绑定。重试保持原幂等键及文案。旧的 `summary`、`result.url` 和 `result.data` 仍按旧契约丢弃。
+
+隔离测试页位于 `/_dev/browser-test/wait-notification.html`。它在登记与 20 秒后的完成分别演示不同的气泡和 Agent 文案。
