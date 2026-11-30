@@ -295,6 +295,9 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
                            (user_id, origin, request_id)).fetchone()
         if old is not None:
             old, _ = _settle_due(conn, old, now)
+            if (mode == "frontend" and old["mode"] == "frontend" and old["state"] == "void"
+                    and old["conversation_id"] == conversation_id):
+                raise WaitError(409, "request_already_used", state="void")
             if old["request_fingerprint"] != fingerprint:
                 raise WaitError(409, "request_conflict")
             if mode == "frontend" and old["state"] == "active":
@@ -447,6 +450,28 @@ def status(*, wait_id: str, token_hash: Optional[str], now: float, user_id: Opti
 
 # ── owner operations ─────────────────────────────────────────────────────────
 
+def cancel_frontend_authorization(*, user_id: str, conversation_id: str, origin: str,
+                                  request_id: str, now: float) -> List[str]:
+    """Revoke an ambiguous registration, or prevent its in-flight write."""
+    with _write() as conn:
+        row = conn.execute("SELECT * FROM external_wait WHERE user_id=? AND origin=? AND request_id=?",
+                           (user_id, origin, request_id)).fetchone()
+        if row is None:
+            conn.execute(
+                """INSERT INTO external_wait(id,user_id,conversation_id,mode,origin,request_id,request_fingerprint,
+                     title,encrypted,state,lease_seconds,max_duration_seconds,created_at,ended_at)
+                   VALUES(?,?,?,'frontend',?,?,'','',0,'void',0,0,?,?)""",
+                ("xw_" + uuid.uuid4().hex, user_id, conversation_id, origin, request_id, now, now),
+            )
+            return []
+        if row["mode"] != "frontend" or row["conversation_id"] != conversation_id:
+            raise WaitError(404, "not_found")
+        row, events = _settle_due(conn, row, now)
+        if row["state"] == "active":
+            events.append(_terminate(conn, row, "revoked", now))
+        return events
+
+
 def revoke(*, user_id: str, wait_id: str, now: float) -> Tuple[Dict[str, Any], List[str]]:
     with _write() as conn:
         row = _row(conn, wait_id)
@@ -467,7 +492,8 @@ def list_for_conversation(user_id: str, conversation_id: str, *, include_ended: 
     _ensure_schema()
     states = "" if include_ended else "AND state IN ('authorized','active')"
     rows = get_conn().execute(
-        f"SELECT * FROM external_wait WHERE user_id=? AND conversation_id=? {states} ORDER BY created_at DESC LIMIT 200",
+        f"""SELECT * FROM external_wait WHERE user_id=? AND conversation_id=?
+            AND request_fingerprint <> '' {states} ORDER BY created_at DESC LIMIT 200""",
         (user_id, conversation_id),
     ).fetchall()
     return [owner_view(r) for r in rows]

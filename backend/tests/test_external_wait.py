@@ -552,6 +552,35 @@ def test_frontend_registration_and_credential_boundaries(env):
     run(main())
 
 
+def test_cancel_ambiguous_frontend_authorization_in_either_order(env):
+    async def run():
+        cid = make_conv(env)
+        other = make_conv(env)
+        async with client(env) as c:
+            async def cancel(request_id, conversation_id=cid):
+                return await c.post("/api/cobrowser/waits/cancel-authorization",
+                                    headers={"Authorization": "Bearer fixture"},
+                                    json={"conversation_id": conversation_id, "origin": ORIGIN,
+                                          "request_id": request_id})
+
+            committed = "auto_" + secrets.token_hex(12)
+            response = await authorize(c, cid, mode="frontend", request_id=committed)
+            assert response.status_code == 200
+            assert (await cancel(committed, other)).status_code == 404
+            assert (await cancel(committed)).status_code == 200
+            assert (await cancel(committed)).status_code == 200
+            assert env.xdata.list_for_conversation(UID, cid, include_ended=True)[0]["state"] == "revoked"
+
+            delayed = "auto_" + secrets.token_hex(12)
+            assert (await cancel(delayed)).status_code == 200
+            response = await authorize(c, cid, mode="frontend", request_id=delayed)
+            assert response.status_code == 409
+            assert env.xdata.list_for_conversation(UID, cid) == []
+            assert [row["state"] for row in env.xdata.list_for_conversation(UID, cid, include_ended=True)] == ["revoked"]
+            await settle(env)
+    asyncio.run(run())
+
+
 def test_frontend_encrypted_completion_keeps_only_minimal_receipt(env):
     cid = make_conv(env, encrypted=True)
 

@@ -125,6 +125,23 @@ async def list_waits(conversation_id: str, include_ended: bool = False,
     return {"waits": rows}
 
 
+@router.post("/api/cobrowser/waits/cancel-authorization")
+async def cancel_authorization(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
+    try:
+        _require_bridge_bearer(request)
+        body = await _json_body(request, required=True)
+        cid = str(body.get("conversation_id") or "")
+        if _probe is None:
+            raise WaitError(503, "unavailable")
+        if not cid or await asyncio.to_thread(_probe, user_id, cid) is None:
+            raise WaitError(404, "conversation_not_found")
+        events = await asyncio.to_thread(service.cancel_frontend_authorization, user_id, body, now=data.now_ts())
+    except WaitError as exc:
+        return _error(exc, external=False)
+    _schedule(events)
+    return JSONResponse({"ok": True})
+
+
 @router.post("/api/cobrowser/waits/{wait_id}/revoke")
 async def revoke_wait(wait_id: str, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
     try:

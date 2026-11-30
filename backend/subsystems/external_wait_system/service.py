@@ -158,6 +158,16 @@ def _new_secret(prefix: str) -> str:
 
 # ── operations ───────────────────────────────────────────────────────────────
 
+def cancel_frontend_authorization(user_id: str, body: Dict[str, Any], *, now: float) -> List[str]:
+    conversation_id = clean_text(body.get("conversation_id"), "conversation_id", max_chars=128, required=True)
+    origin = normalize_origin(body.get("origin"))
+    request_id = body.get("request_id")
+    if not isinstance(request_id, str) or not re.fullmatch(r"auto_[0-9a-f]{24}", request_id):
+        raise WaitError(400, "invalid_params", field="requestId")
+    return data.cancel_frontend_authorization(user_id=user_id, conversation_id=conversation_id,
+                                              origin=origin, request_id=request_id, now=now)
+
+
 def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     mode = body.get("mode")
