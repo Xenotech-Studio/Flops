@@ -67,6 +67,8 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
         "ok": ("OK", "OK"),
         "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
         "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
+        "check_progress": ("进展如何", "How is it going?"),
+        "retry": ("重试", "Retry"),
     }
     for locale in (0, 1):
         request = replies.build_request(
@@ -79,6 +81,47 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
         for key, label in labels.items():
             raw = json.dumps({"common_ids": [key], "custom_reply": None})
             assert replies.parse_options(raw, locale) == [label]
+
+
+def test_background_recommendation_checks_this_runs_pending_notifications(monkeypatch):
+    cloud = {"status": "spawned", "notification_waits": {"parent": {}}}
+    local = {"spawner_conversation_id": "parent", "track": "notify", "run_id": "run"}
+    monkeypatch.setattr(replies, "get_subagent_session", lambda *_: cloud)
+    monkeypatch.setattr(replies, "get_subagent_task_assoc", lambda *_: local)
+
+    def waiting(*tasks):
+        return replies.waiting_for_background(None, "fixture", "parent", "run", set(tasks))
+
+    assert not waiting()
+    assert waiting(("cloud", "child"))
+    assert waiting(("executor", "task"))
+    cloud["status"] = "awaiting_input"
+    local["run_id"] = "previous"
+    assert not waiting(("cloud", "child"), ("executor", "task"))
+    local.update(run_id="run", completed=True)
+    assert not waiting(("executor", "task"))
+    local.update(completed=False, track="none")
+    assert not waiting(("executor", "task"))
+
+
+def test_confirmed_background_wait_publishes_progress_without_model(monkeypatch):
+    class Redis:
+        def set(self, _key, payload, *, ex):
+            assert ex == replies.TTL
+            self.result = json.loads(payload)
+
+    storage = Redis()
+    monkeypatch.setattr(completions, "get", lambda *_: {"status": "completed", "messages": [("msg", 1)]})
+    monkeypatch.setattr(replies, "_current", lambda *_: ("run", "msg", 1, False))
+    monkeypatch.setattr(replies, "get_subagent_task_assoc", lambda *_: {
+        "spawner_conversation_id": "parent", "track": "notify", "run_id": "run",
+    })
+    asyncio.run(replies._generate(
+        None, storage, "fixture", "parent", "run", "msg", False, None,
+        {"messages": []}, {"role": "assistant", "content": "后台任务已经启动。"},
+        "deepseek/deepseek-flash", 0, background_tasks={("executor", "task")},
+    ))
+    assert storage.result["options"] == ["进展如何"]
 
 
 def test_keeps_wire_history_and_routes_only_recommendation_tool():

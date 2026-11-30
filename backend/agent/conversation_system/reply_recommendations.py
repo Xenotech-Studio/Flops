@@ -21,14 +21,15 @@ from flops_agent.entities.contracts import FinishStreamChunk, ToolCallStreamChun
 
 from .data import completions
 from .protected_reply_envelope import ReplyScope
-from .store import pending_user_injection_key
+from .store import get_subagent_session, get_subagent_task_assoc, pending_user_injection_key
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "recommend_replies"
 WIRE_OBSERVER_KWARG = "_flops_wire_observer"
 RECOMMENDATION_MODEL_KWARG = "_flops_recommendation_model"
-CATALOG_VERSION = 2
+CATALOG_VERSION = 3
+PROGRESS_ID = "check_progress"
 CATALOG = {
     "explain_more": ("再解释一下", "Explain a bit more"),
     "show_example": ("给我一个例子", "Give me an example"),
@@ -40,6 +41,8 @@ CATALOG = {
     "ok": ("OK", "OK"),
     "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
     "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
+    PROGRESS_ID: ("进展如何", "How is it going?"),
+    "retry": ("重试", "Retry"),
 }
 TIMEOUT = 5
 TTL = 600
@@ -68,6 +71,25 @@ class InvalidRecommendation(ValueError):
 
 def accepts_reply(reason: str | None) -> bool:
     return reason in _stop
+
+
+def waiting_for_background(
+    redis: Any, uid: str, cid: str, rid: str, tasks: set[tuple[str, str]],
+) -> bool:
+    """Check current notification records only for delegations accepted in this run."""
+    for kind, identifier in tasks:
+        if kind == "cloud":
+            record = get_subagent_session(redis, uid, identifier) or {}
+            if record.get("status") in {"spawned", "running"} and cid in (record.get("notification_waits") or {}):
+                return True
+        else:
+            record = get_subagent_task_assoc(redis, uid, identifier) or {}
+            if (record.get("spawner_conversation_id") == cid and record.get("track") == "notify"
+                    and record.get("run_id") in (None, rid) and not record.get("completed")
+                    and not record.get("pending_question")
+                    and record.get("execution_status") in (None, "queued", "running")):
+                return True
+    return False
 
 
 def catalog_language(content: Any, answer: str) -> int:
@@ -163,6 +185,8 @@ def build_request(
         "Choose only contextually useful options. Do not propose credentials, disclosure of private data, "
         "commands, or new authorization for consequential actions. "
         "Use action-oriented common options only within the scope the user already requested. "
+        f"Choose {PROGRESS_ID} for a relevant outstanding task, not just because a reply ended. "
+        "Choose retry only when an attempt failed and repeating it is appropriate and safe. "
         f"Common options (catalog v{CATALOG_VERSION}): {json.dumps(catalog, ensure_ascii=False)}. "
         "Use 0–3 distinct common IDs and optionally one custom reply in the user's language, "
         "at most 20 Han characters and 15 other words, for 1–3 total. "
@@ -291,6 +315,7 @@ async def _generate(
     llm: Any, redis: Any, uid: str, cid: str, rid: str, mid: str, encrypted: bool,
     key: bytes | None, main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
     agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
+    background_tasks: set[tuple[str, str]] | None = None,
 ) -> None:
     from . import protected_reply
     usage: dict[str, int] = {}
@@ -309,18 +334,21 @@ async def _generate(
         if scope and (not agent_key or not await asyncio.to_thread(protected_reply.authorized, redis, scope)):
             return
         request = build_request(main, answer, model, locale)
-        collect = asyncio.create_task(_collect(llm, request, locale, usage))
-        while not collect.done():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                outcome = "timeout"
-                return
-            if not (await asyncio.wait({collect}, timeout=min(0.35, remaining)))[0]:
-                if await asyncio.to_thread(_current, redis, uid, cid) != identity:
+        if background_tasks and await asyncio.to_thread(waiting_for_background, redis, uid, cid, rid, background_tasks):
+            options = [CATALOG[PROGRESS_ID][locale]]
+        else:
+            collect = asyncio.create_task(_collect(llm, request, locale, usage))
+            while not collect.done():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    outcome = "timeout"
                     return
-                if scope and not await asyncio.to_thread(protected_reply.authorized, redis, scope):
-                    return
-        options = collect.result()
+                if not (await asyncio.wait({collect}, timeout=min(0.35, remaining)))[0]:
+                    if await asyncio.to_thread(_current, redis, uid, cid) != identity:
+                        return
+                    if scope and not await asyncio.to_thread(protected_reply.authorized, redis, scope):
+                        return
+            options = collect.result()
         if await asyncio.to_thread(_current, redis, uid, cid) != identity:
             return
         if time.monotonic() >= deadline:
@@ -377,6 +405,7 @@ def schedule(
     llm: Any, redis: Any, uid: str, cid: str, rid: str, mid: str, encrypted: bool,
     key: bytes | None, main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
     *, agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
+    background_tasks: set[tuple[str, str]] | None = None,
 ) -> None:
     if encrypted and not key:
         logger.info("reply_recommendation run=%s outcome=key_unavailable", rid)
@@ -390,6 +419,7 @@ def schedule(
         return
     task = contextvars.Context().run(asyncio.create_task, _generate(
         llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale, agent_binding, agent_key,
+        background_tasks,
     ))
 
     def completed(finished: asyncio.Task[None]) -> None:

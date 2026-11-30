@@ -712,6 +712,7 @@ class FlopsRunner(Runner):
         self.background_trigger = False
         self._recommendation_request: Dict[str, Any] | None = None
         self._recommendation_agent: tuple[str, str, str] | None = None
+        self._recommendation_background_tasks: set[tuple[str, str]] = set()
         self.send_queue_trigger = False
         self._send_queue_trigger_consumed = False
         self.inject_zwsp_user_for_llm = False
@@ -2491,6 +2492,7 @@ class FlopsRunner(Runner):
             rid, mid, encrypted, keys.get("k_conv"),
             request, answer, self.model_for_user or "", locale,
             agent_binding=self._recommendation_agent, agent_key=keys.get("k_agent"),
+            background_tasks=self._recommendation_background_tasks.copy(),
         )
 
     async def _teardown_run(self) -> None:
@@ -3413,6 +3415,16 @@ class FlopsRunner(Runner):
         """结果整形（终端折叠归一 + agent_blocks 兜底 + pending_question staging）
         + subagent duration_seconds + ask 桥接续接。"""
         tool_name = call.function.name
+        if tool_name in ("subagent_start", "subagent_continue") and isinstance(result, dict):
+            receipt = cast(Dict[str, Any], result)
+            args: Dict[str, Any] = self.parsed_tool_args or {}
+            track = receipt.get("track") or args.get("track")
+            if (track == "notify" and receipt.get("success") is not False and receipt.get("ok") is not False
+                    and receipt.get("deduped") is not True and not receipt.get("pending_question")):
+                cloud = receipt.get("agent_type") in ("flops", "grok")
+                identifier = receipt.get("session_id" if cloud else "task_id")
+                if isinstance(identifier, str) and identifier:
+                    self._recommendation_background_tasks.add(("cloud" if cloud else "executor", identifier))
         # ── 原基类 after_tool 体：终端结果归一 + 子 agent 提问桥接 staging ──
         acc_partial = self.acc_partial
         if isinstance(result, dict) and tool_name in (
