@@ -530,3 +530,88 @@ def test_attempt_id_crosses_wss_and_unix_bridge(account_fixture, monkeypatch, ca
         portal.call(echo_server.wait_closed)
         from pathlib import Path
         Path(path).unlink()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answers", "expected"), [
+    (["93.184.216.34", "93.184.216.35"], "93.184.216.34"),
+    (["93.184.216.34", "127.0.0.1"], "target_denied"),
+    (["93.184.216.34", "invalid-literal"], "upstream_unavailable"),
+])
+async def test_authenticated_codex_dns_uses_strict_tls_over_numeric_unix_bridge(
+    monkeypatch, tmp_path, answers, expected,
+):
+    import ssl
+    from member_proxy_wss_lab import certificates
+    from agent.member_proxy_system import egress as module
+
+    certificates(tmp_path)
+    host = "api.openai.com"
+    monkeypatch.setattr(module, "_DNS_HOST", "localhost")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "ca.pem"))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "leaf.key")
+    requests = []
+    body = json.dumps({
+        "Status": 0, "TC": False, "Question": [{"name": host + ".", "type": 1}],
+        "Answer": [{"name": host + ".", "type": 1, "data": item} for item in answers],
+    }).encode()
+
+    class DnsHandler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(3)
+            requests.append(tuple(self.rfile.readline() for _ in range(3)))
+            self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            with context.wrap_socket(self.connection, server_side=True) as tls:
+                with tls.makefile("rb") as stream:
+                    line = stream.readline()
+                    assert line.startswith(b"GET /resolve?") and b"type=A" in line
+                    while stream.readline() not in (b"\r\n", b""):
+                        pass
+                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: "
+                            + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+    unix_path = str(tmp_path / "dns.sock")
+    with socketserver.UnixStreamServer(unix_path, DnsHandler) as server:
+        worker = threading.Thread(target=server.handle_request)
+        worker.start()
+        try:
+            egress = Egress("", 0, (), unix_path, authenticated_codex_dns=True)
+            if expected == "93.184.216.34":
+                assert await egress.resolve(host) == expected
+            else:
+                with pytest.raises(ProxyError, match=expected):
+                    await egress.resolve(host)
+        finally:
+            worker.join(5)
+    assert not worker.is_alive()
+    assert len(requests) == 1
+    assert requests[0][0] == f"CONNECT {module._DNS_ADDRESS}:443 HTTP/1.1\r\n".encode()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_codex_dns_flag_scope_and_resolver_policy(monkeypatch):
+    from agent.member_proxy_system import egress as module
+
+    monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", "unix:///run/fixture.sock")
+    assert not Egress.from_environment().authenticated_codex_dns
+    monkeypatch.setenv("FLOPS_MEMBER_PROXY_AUTHENTICATED_CODEX_DNS", "1")
+    assert Egress.from_environment().authenticated_codex_dns
+    monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", "http://127.0.0.1:12345")
+    assert not Egress.from_environment().authenticated_codex_dns
+    monkeypatch.setattr(module, "_authenticated_addresses", pytest.fail)
+    egress = Egress("", 0, (module.ipaddress.IPv4Network(f"{module._DNS_ADDRESS}/32"),),
+                    "/run/fixture.sock", authenticated_codex_dns=True)
+    with pytest.raises(ProxyError, match="service_unavailable"):
+        await egress.resolve("api.openai.com")
+    assert await egress.resolve("93.184.216.34") == "93.184.216.34"
+
+
+def test_authenticated_dns_response_reader_enforces_absolute_deadline():
+    from agent.member_proxy_system import egress as module
+
+    conn = Mock()
+    reader = module._DeadlineReader(conn, 0)
+    with pytest.raises(TimeoutError):
+        reader.readinto(bytearray(3))
+    conn.recv_into.assert_not_called()

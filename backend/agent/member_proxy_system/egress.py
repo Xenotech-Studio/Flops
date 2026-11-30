@@ -2,16 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import io
+import json
 import ipaddress
 import os
 from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from typing import cast
+from typing_extensions import Buffer, override
+from urllib.parse import urlencode, urlsplit
 
 from .data import ProxyError
 
@@ -21,6 +27,11 @@ _DENIED = tuple(map(ipaddress.IPv4Network, (
 )))
 _LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _STATUS = re.compile(rb"HTTP/1\.[01] 200(?: [\x20-\x7e]*)?\r\n")
+_CODEX_TARGETS = frozenset({"chatgpt.com", "api.openai.com"})
+_DNS_HOST = "dns.google"
+_DNS_ADDRESS = ipaddress.IPv4Address("8.8.8.8")
+_DNS_TIMEOUT = 3.0
+_DNS_BODY_LIMIT = 16384
 
 
 ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
@@ -46,6 +57,101 @@ def denied_networks() -> tuple[ipaddress.IPv4Network, ...]:
                  os.getenv("FLOPS_MEMBER_PROXY_DENY_CIDRS", "").split(",") if raw.strip())
 
 
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, conn: ssl.SSLSocket, deadline: float) -> None:
+        super().__init__()
+        self.conn = conn
+        self.deadline = deadline
+
+    @override
+    def readable(self) -> bool:
+        return True
+
+    @override
+    def readinto(self, buffer: Buffer) -> int:
+        delay = self.deadline - time.monotonic()
+        if delay <= 0:
+            raise TimeoutError
+        self.conn.settimeout(delay)
+        return self.conn.recv_into(buffer)
+
+
+class _DeadlineResponse:
+    def __init__(self, conn: ssl.SSLSocket, deadline: float) -> None:
+        self.conn = conn
+        self.deadline = deadline
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        if mode != "rb":
+            raise ValueError("invalid resolver response mode")
+        return io.BufferedReader(_DeadlineReader(self.conn, self.deadline))
+
+
+def _authenticated_addresses(unix_path: str, name: str) -> set[ipaddress.IPv4Address]:
+    """Read an authenticated A response through the same numeric CONNECT bridge."""
+    deadline = time.monotonic() + _DNS_TIMEOUT
+
+    def remaining() -> float:
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            raise TimeoutError
+        return delay
+
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(remaining())
+        conn.connect(unix_path)
+        authority = f"{_DNS_ADDRESS}:443"
+        conn.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+        header = bytearray()
+        while not header.endswith(b"\r\n\r\n"):
+            conn.settimeout(remaining())
+            data = conn.recv(1)
+            if not data or len(header) >= 8192:
+                raise OSError("resolver CONNECT unavailable")
+            header.extend(data)
+        if not _STATUS.fullmatch(header.splitlines(keepends=True)[0]):
+            raise OSError("resolver CONNECT rejected")
+        conn.settimeout(remaining())
+        context = ssl.create_default_context()
+        with context.wrap_socket(conn, server_hostname=_DNS_HOST) as tls:
+            query = urlencode({"name": name, "type": "A"})
+            tls.settimeout(remaining())
+            tls.sendall(f"GET /resolve?{query} HTTP/1.1\r\nHost: {_DNS_HOST}\r\n"
+                        "Accept: application/dns-json\r\nConnection: close\r\n\r\n".encode("ascii"))
+            tls.settimeout(remaining())
+            with http.client.HTTPResponse(cast(socket.socket, _DeadlineResponse(tls, deadline))) as response:
+                response.begin()
+                if response.status != 200:
+                    raise OSError("resolver HTTP error")
+                tls.settimeout(remaining())
+                body = response.read(_DNS_BODY_LIMIT + 1)
+    if len(body) > _DNS_BODY_LIMIT:
+        raise ValueError("resolver response too large")
+    decoded: object = json.loads(body)
+    if not isinstance(decoded, dict):
+        raise ValueError("unexpected resolver response")
+    reply = cast(dict[str, object], decoded)
+    if (type(reply.get("Status")) is not int or reply["Status"] != 0
+            or reply.get("TC") is not False
+            or reply.get("Question") != [{"name": name + ".", "type": 1}]):
+        raise ValueError("unexpected resolver response")
+    # The fixed allowlist currently uses direct A answers. A changed answer
+    # shape fails closed instead of accepting records for unrelated names.
+    answers = reply.get("Answer")
+    if not isinstance(answers, list) or not answers:
+        raise ValueError("unexpected resolver answer")
+    addresses: set[ipaddress.IPv4Address] = set()
+    for item in cast(list[object], answers):
+        if not isinstance(item, dict):
+            raise ValueError("unexpected resolver answer")
+        record = cast(dict[str, object], item)
+        address = record.get("data")
+        if record.get("type") != 1 or record.get("name") != name + "." or not isinstance(address, str):
+            raise ValueError("unexpected resolver answer")
+        addresses.add(ipaddress.IPv4Address(address))
+    return addresses
+
+
 @dataclass(frozen=True)
 class Egress:
     host: str
@@ -53,6 +159,7 @@ class Egress:
     deny: tuple[ipaddress.IPv4Network, ...]
     unix_path: str | None = None
     unix_attempt_ids: bool = False
+    authenticated_codex_dns: bool = False
 
     @classmethod
     def from_environment(cls) -> Egress:
@@ -64,7 +171,9 @@ class Egress:
                 if (url.netloc or not path.is_absolute() or ".." in path.parts or path == Path("/")
                         or url.query or url.fragment or "\x00" in url.path):
                     raise ValueError
-                return cls("", 0, deny, str(path), os.getenv("FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID") == "1")
+                return cls("", 0, deny, str(path),
+                           os.getenv("FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID") == "1",
+                           os.getenv("FLOPS_MEMBER_PROXY_AUTHENTICATED_CODEX_DNS") == "1")
             host, port = url.hostname, url.port
             if (url.scheme != "http" or not host or not port or port == 7890
                     or host != str(ipaddress.IPv4Address(host))
@@ -82,6 +191,23 @@ class Egress:
             _LABEL.fullmatch(label) for label in name.split(".")
         ):
             raise ProxyError("target_denied")
+        if self.authenticated_codex_dns and name.lower() in _CODEX_TARGETS:
+            if self.unix_path is None or not allowed_ipv4(_DNS_ADDRESS, self.deny):
+                raise ProxyError("service_unavailable")
+            try:
+                addresses = await asyncio.wait_for(
+                    asyncio.to_thread(_authenticated_addresses, self.unix_path, name.lower()), _DNS_TIMEOUT,
+                )
+            except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, http.client.HTTPException):
+                raise ProxyError("upstream_unavailable") from None
+        else:
+            addresses = await self._system_addresses(name)
+        if not addresses or any(not allowed_ipv4(ip, self.deny) for ip in addresses):
+            raise ProxyError("target_denied")
+        return str(min(addresses))
+
+    @staticmethod
+    async def _system_addresses(name: str) -> set[ipaddress.IPv4Address]:
         try:
             literal = ipaddress.IPv4Address(name)
         except ValueError:
@@ -89,12 +215,8 @@ class Egress:
             records = await asyncio.get_running_loop().getaddrinfo(
                 name + ".", 443, family=socket.AF_INET, type=socket.SOCK_STREAM,
             )
-            addresses = {ipaddress.IPv4Address(record[4][0]) for record in records}
-        else:
-            addresses = {literal}
-        if not addresses or any(not allowed_ipv4(ip, self.deny) for ip in addresses):
-            raise ProxyError("target_denied")
-        return str(min(addresses))
+            return {ipaddress.IPv4Address(record[4][0]) for record in records}
+        return {literal}
 
     async def connect(self, host: str, *, attempt: str | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         target = await self.resolve(host)

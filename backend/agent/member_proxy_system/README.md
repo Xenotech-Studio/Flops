@@ -80,3 +80,10 @@ WSS v1 的 `hello` 可选 `attempt_id`。支持该字段的 Core 为每条 WSS �
 Unix 桥接受可选的 `X-Flops-Attempt-ID` CONNECT 请求头。WSS 服务默认使用旧版 CONNECT 格式。确认同一 Unix socket 上的桥已支持该头后，才在 WSS 服务环境中启用 `FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID=1`。回环 HTTP 上游仍使用原格式。升级可先独立启动支持新旧请求的 Unix 桥，通过已验证的 socket 切换流程让已有连接自然结束。启用 WSS 透传须另行安排可保留在途会话的 ASGI 交接。
 
 WSS 与 Unix 桥记录关联号、时间、阶段、耗时和固定结果。现有 Clash 连接匹配使用桥到 Clash 的临时源端口，仅在进程内判断。若取得 tracker，桥以同一关联号记录匹配结果。跟踪缺失时，现有 Clash 日志仍无法与该号直接配对。临时源端口、目标、账号和凭据均不得写入新增日志。
+
+
+## Codex 受限认证解析
+
+Unix 上游部署可设置 `FLOPS_MEMBER_PROXY_AUTHENTICATED_CODEX_DNS=1`。该选项默认关闭，只覆盖 Core 内置的两个 Codex 预检入口。启用后，解析请求经同一 Unix CONNECT 桥连接固定公网解析服务，并严格校验解析服务证书链和名称。仅接受对应查询的完整 A 响应，候选 IPv4 仍需通过已有的全部公网和拒绝网段检查，业务连接仍向 Unix 桥提交数字地址并由设备校验目标 TLS。
+
+解析服务不可用、回复格式异常或候选地址违反策略时失败关闭。启用和关闭均需替换 ASGI worker。上线前以隔离环境验证受信和拒绝场景，生产验收使用脱敏的固定结果及随机尝试 ID。此选项不修改 Clash 选线。
