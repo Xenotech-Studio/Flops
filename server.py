@@ -18512,6 +18512,8 @@ async def protected_wait_turn(
         if (scope is None or (scope["origin"], scope["agent_id"], scope["binding_id"]) != (origin, aid, binding_id)
                 or _external_wait_notification_protection(user_id, conversation_id) != aid):
             return None
+        if not scope["delivered"]:
+            return scope, ""
         mid = "task-event-" + eid
         if message_canonical_state(conversation_id, mid, owner_id=user_id) is not True:
             return None
@@ -18527,6 +18529,13 @@ async def protected_wait_turn(
     found = await asyncio.to_thread(load)
     if found is None:
         raise HTTPException(404, "Receipt unavailable")
+    if not found[0]["delivered"]:
+        await _external_wait_deliver(eid)
+        found = await asyncio.to_thread(load)
+        if found is None:
+            raise HTTPException(404, "Receipt unavailable")
+        if not found[0]["delivered"]:
+            return {"state": "pending" if request.get("receipt_key_wire") else "waiting_for_key"}
     wire = request.get("receipt_key_wire")
     if wire is None:
         await asyncio.to_thread(xdata.wait_for_protected_receipt_key, eid)

@@ -300,14 +300,29 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     monkeypatch.setattr(env.server.runtime, "database", FlopsDatabase(env.r))
     monkeypatch.setattr(env.server.runtime, "run_store", env.server._chatv2_store)
     calls = []
+    root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
+    profile = tmp_path / "flops-probe-agent-receipt"
+    profile.mkdir()
 
     async def summarize(model, notification):
         calls.append(notification["agentText"])
+        phase = "registered" if len(calls) == 1 else "terminal"
+        (profile / (phase + ".started")).touch()
         return "synthetic-summary-" + notification["agentText"]
 
     monkeypatch.setattr(env.server._protected_wait, "summarize", summarize)
 
-    aid = "fixture-agent"
+    publish = env.server._external_wait_publish_quiet
+    publish_attempts = {}
+
+    def delay_first_delivery(user_id, conversation_id, event_id):
+        attempts = publish_attempts.get(event_id, 0) + 1
+        publish_attempts[event_id] = attempts
+        return attempts > 2 and publish(user_id, conversation_id, event_id)
+
+    monkeypatch.setattr(env.server, "_external_wait_publish_quiet", delay_first_delivery)
+
+    aid = "default"
     env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": agent_blob}))
     cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
     ordinary_run_id = "synthetic-ordinary-run"
@@ -324,9 +339,6 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
         return active_id
 
     monkeypatch.setattr(env.server.runtime, "active_run_async", observe_active_run)
-    root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
-    profile = tmp_path / "flops-probe-agent-receipt"
-    profile.mkdir()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -382,8 +394,8 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     conn = get_conn()
     history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=?", (cid,)))
     assert len(history) == 2 and not env.wakes
-    outbox = list(conn.execute("SELECT payload, state FROM external_wait_outbox WHERE conversation_id=?", (cid,)))
-    assert len(outbox) == 2 and all(row["state"] == "delivered" for row in outbox)
+    outbox = list(conn.execute("SELECT payload, state, last_wake_at FROM external_wait_outbox WHERE conversation_id=?", (cid,)))
+    assert len(outbox) == 2 and all(row["state"] == "delivered" and row["last_wake_at"] for row in outbox)
     queue = env.r.lrange(pending_task_events_key(UID, cid), 0, -1)
     redis_cache = env.r.mget([f"conversation:{UID}:{cid}", f"conv:{cid}",
                              *(message_data_key(UID, cid, row["msg_id"]) for row in history)])
@@ -406,6 +418,7 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
             assert (await c.post(path, headers=bearer("fixture"), json=payload)).status_code == 404
 
     run(rejects_invalid_scope())
+    assert len(publish_attempts) == 2 and all(count == 3 for count in publish_attempts.values())
     assert blocked_by_ordinary_run == [ordinary_run_id]
     assert tuple(calls) == markers
     results = list(conn.execute("SELECT ciphertext FROM external_wait_protected_result WHERE event_id IN "

@@ -725,12 +725,13 @@ def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, ph
     """Authoritative enrollment and delivery facts for a protected timeline card."""
     _ensure_schema()
     row = get_conn().execute(
-        """SELECT w.*, p.ciphertext AS protected_result, p.retry_at AS protected_retry_at
+        """SELECT w.*, o.state AS delivery_state, p.ciphertext AS protected_result, p.retry_at AS protected_retry_at
              FROM external_wait w
              JOIN external_wait_outbox o ON o.wait_id=w.id AND o.event_id=?
              LEFT JOIN external_wait_protected_result p ON p.event_id=o.event_id
             WHERE w.id=? AND w.user_id=? AND w.conversation_id=? AND w.notification_allowed=?
-              AND o.state='delivered' AND w.notification_revoked=0 AND w.state NOT IN ('authorized','void','revoked')""",
+              AND (o.state='delivered' OR (o.state IN ('pending','queued') AND p.event_id IS NOT NULL))
+              AND w.notification_revoked=0 AND w.state NOT IN ('authorized','void','revoked')""",
         (event_id_for(wait_id, phase), wait_id, user_id, conversation_id, AGENT_SEALED_NOTIFICATION),
     ).fetchone()
     if row is None or (phase == "terminal" and (row["mode"] != "frontend" or row["state"] not in SITE_OUTCOMES)):
@@ -741,6 +742,7 @@ def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, ph
         "origin": row["origin"], "agent_id": row["notification_agent_id"],
         "binding_id": row["request_id"] if phase == "registered" else wait_id,
         "result": row["protected_result"], "retry_at": row["protected_retry_at"],
+        "delivered": row["delivery_state"] == "delivered",
     }
 
 
@@ -767,7 +769,10 @@ def schedule_protected_receipt(event_id: str, now: float, retry_seconds: float) 
                  WHERE ciphertext IS NULL AND retry_at<=?""",
             (event_id, now + retry_seconds, now),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount != 1:
+            return False
+        conn.execute("UPDATE external_wait_outbox SET last_wake_at=? WHERE event_id=?", (now, event_id))
+        return True
 
 
 def finish_protected_receipt(event_id: str, user_id: str, conversation_id: str, ciphertext: str) -> None:
