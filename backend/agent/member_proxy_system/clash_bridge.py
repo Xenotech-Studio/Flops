@@ -103,14 +103,6 @@ def expected_global_chain() -> list[str]:
 class ExistingClashBridge(bridge_module.Bridge):
     permission_pause = False
 
-    @override
-    async def handle(self, client: asyncio.StreamReader, reply: asyncio.StreamWriter) -> None:
-        # The base handler increments active before its first await.
-        if self.active >= 8:
-            reply.close()
-            return
-        await super().handle(client, reply)
-
     async def _open(
         self, target: ipaddress.IPv4Address,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -187,7 +179,7 @@ async def serve() -> None:
     deny = denied_networks()
     server = await asyncio.start_unix_server(ExistingClashBridge(deny).handle, path=SOCKET, limit=1024)
     SOCKET.chmod(0o600)
-    print('member proxy bridge ready: Unix socket, existing Clash, eight tunnels', flush=True)
+    print('member proxy bridge ready: Unix socket, existing Clash', flush=True)
     async with server:
         await server.serve_forever()
 

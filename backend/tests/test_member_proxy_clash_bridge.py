@@ -140,19 +140,35 @@ async def test_only_fixed_numeric_connect_and_fail_closed(controls, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_pilot_keeps_eight_tunnel_limit(monkeypatch):
+async def test_shared_unix_bridge_admits_and_releases_more_than_128(tmp_path, monkeypatch):
+    upstreams = []
+
+    async def dial(target):
+        assert str(target) == "93.184.216.34"
+        writer = Mock()
+        upstreams.append(writer)
+        return asyncio.StreamReader(), writer
+
     bridge = clash_bridge.ExistingClashBridge(())
-    base_handler = AsyncMock()
-    monkeypatch.setattr(clash_bridge.bridge_module.Bridge, "handle", base_handler)
-    reader = Mock()
-    writer = Mock()
-
-    bridge.active = 7
-    await bridge.handle(reader, writer)
-    base_handler.assert_awaited_once_with(reader, writer)
-    writer.close.assert_not_called()
-
-    bridge.active = 8
-    await bridge.handle(reader, writer)
-    assert base_handler.await_count == 1
-    writer.close.assert_called_once_with()
+    monkeypatch.setattr(bridge, "_dial", dial)
+    path = tmp_path / "bridge.sock"
+    clients = []
+    try:
+        async with await asyncio.start_unix_server(bridge.handle, path=path):
+            for _ in range(140):
+                reader, writer = await asyncio.open_unix_connection(path)
+                clients.append(writer)
+                writer.write(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
+                await writer.drain()
+                assert (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)).startswith(b"HTTP/1.1 200 ")
+            assert len(upstreams) == 140 and not any(w.close.called for w in upstreams)
+    finally:
+        for writer in clients:
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for writer in clients))
+    for _ in range(100):
+        if all(w.close.called for w in upstreams):
+            break
+        await asyncio.sleep(.01)
+    for upstream in upstreams:
+        upstream.close.assert_called_once()

@@ -1,9 +1,12 @@
 """Synthetic accounts and a loopback-only CONNECT fixture."""
 import asyncio
+import json
 import socket
 import socketserver
 import threading
 import uuid
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import redis
@@ -264,24 +267,83 @@ def test_upstream_failure_does_not_fall_back(account_fixture, monkeypatch):
             assert_error(ws, "upstream_unavailable", 1013)
 
 
-def test_account_limit_and_slot_release(account_fixture, upstream, monkeypatch):
-    _, user, token, client = account_fixture
-    monkeypatch.setattr(api, "_MAX_PER_ACCOUNT", 1)
-    set_subscription_tier(user, "shareholder")
-    with client.websocket_connect(f"wss://testserver{PATH}") as first:
-        hello(first, token)
-        assert first.receive_json()["type"] == "ready"
-        with client.websocket_connect(f"wss://testserver{PATH}") as second:
-            hello(second, token)
-            assert_error(second, "busy", 1013)
-        first.send_json({"type": "credit", "bytes": 1})
-        assert_error(first, "protocol_error")
-    with client.websocket_connect(f"wss://testserver{PATH}") as third:
-        hello(third, token)
-        assert third.receive_json()["type"] == "ready"
-        third.send_json({"type": "credit", "bytes": 1})
-        assert_error(third, "protocol_error")
-    assert len(upstream) == 2
+@pytest.mark.asyncio
+async def test_many_same_account_connections_still_authenticate_revoke_and_close(monkeypatch):
+    writers = []
+    revoked = False
+    marker = object()
+
+    class WS:
+        url = SimpleNamespace(scheme="wss")
+        headers = {}
+        app = SimpleNamespace(state=SimpleNamespace(redis_user=marker))
+
+        def __init__(self, token):
+            self.incoming = asyncio.Queue()
+            self.outgoing = asyncio.Queue()
+            self.incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({
+                "type": "hello", "version": 1, "access_token": token,
+                "host": "93.184.216.34", "port": 443,
+            })})
+
+        async def accept(self):
+            pass
+
+        async def receive(self):
+            return await self.incoming.get()
+
+        async def send_json(self, value):
+            await self.outgoing.put(value)
+
+        async def close(self, code, reason=""):
+            await self.outgoing.put(code)
+
+    async def backend(operation, *args):
+        assert args[0] is marker
+        if operation is api.account:
+            if args[1] != "synthetic":
+                raise ProxyError("invalid_token")
+            if revoked:
+                raise ProxyError("membership_required")
+            return "synthetic-member"
+        assert operation is api.charge and args[1:] == ("synthetic-member", 0)
+
+    async def dial(host):
+        assert host == "93.184.216.34"
+        writer = Mock()
+        writers.append(writer)
+        return asyncio.StreamReader(), writer
+
+    monkeypatch.setattr(api, "_backend", backend)
+    monkeypatch.setattr(api, "_egress", lambda: SimpleNamespace(connect=dial))
+    monkeypatch.setattr(api, "REVALIDATE_INTERVAL_S", .05)
+    sockets = [WS("synthetic") for _ in range(140)]
+    sessions = [asyncio.create_task(api.member_proxy(ws)) for ws in sockets]
+    try:
+        replies = await asyncio.wait_for(asyncio.gather(*(ws.outgoing.get() for ws in sockets)), 3)
+        assert all(reply["type"] == "ready" for reply in replies)
+        assert len(writers) == 140 and not any(writer.close.called for writer in writers)
+
+        invalid = WS("invalid-fixture")
+        await asyncio.wait_for(api.member_proxy(invalid), 1)
+        assert await invalid.outgoing.get() == {"type": "error", "code": "invalid_token"}
+        assert await invalid.outgoing.get() == 1008
+        assert len(writers) == 140
+
+        sessions[0].cancel()
+        await asyncio.gather(sessions[0], return_exceptions=True)
+        writers[0].close.assert_called_once()
+        revoked = True
+        await asyncio.wait_for(asyncio.gather(*sessions[1:]), 3)
+        for ws in sockets[1:]:
+            assert await ws.outgoing.get() == {"type": "error", "code": "revoked"}
+            assert await ws.outgoing.get() == 1008
+        for writer in writers:
+            writer.close.assert_called_once()
+    finally:
+        for task in sessions:
+            task.cancel()
+        await asyncio.gather(*sessions, return_exceptions=True)
 
 
 def test_status_is_authenticated_uncached_and_refreshes(account_fixture, upstream):

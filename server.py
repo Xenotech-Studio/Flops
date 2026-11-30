@@ -3197,7 +3197,7 @@ class _FlopsLLMStreamClient:
                 client = AsyncOpenAI(
                     api_key=completion_kwargs["api_key"],
                     base_url=api_base or base or "https://api.openai.com/v1",
-                    http_client=http,
+                    http_client=cast(Any, http),  # SDK also accepts legacy httpx at runtime.
                     max_retries=0,
                 )
             elif provider in ("openrouter", "deepseek", "minimax", "anthropic", "gemini", "mistral", "xai", "dashscope"):
