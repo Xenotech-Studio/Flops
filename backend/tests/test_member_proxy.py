@@ -308,7 +308,8 @@ async def test_many_same_account_connections_still_authenticate_revoke_and_close
             return "synthetic-member"
         assert operation is api.charge and args[1:] == ("synthetic-member", 0)
 
-    async def dial(host):
+    async def dial(host, *, attempt):
+        assert len(attempt) == 32
         assert host == "93.184.216.34"
         writer = Mock()
         writers.append(writer)
@@ -441,3 +442,91 @@ def test_unix_bridge_integration(account_fixture, tmp_path, monkeypatch):
                 assert dialed == ["93.184.216.34", "93.184.216.36", "93.184.216.34"]
 
     asyncio.run(asyncio.wait_for(check(), 10))
+
+
+def test_attempt_id_crosses_wss_and_unix_bridge(account_fixture, monkeypatch, capsys):
+    from agent.member_proxy_system import bridge as bridge_module
+    from agent.member_proxy_system.bridge import Bridge
+
+    redis_client, user, token, client = account_fixture
+    set_subscription_tier(user, "shareholder")
+    requested = uuid.uuid4().hex
+    dialed = []
+    disconnected = threading.Event()
+    failure = None
+
+    async def echo(reader, writer):
+        try:
+            while data := await reader.read(32768):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+            disconnected.set()
+
+    class FixtureBridge(Bridge):
+        async def _dial(self, target, *, attempt=None):
+            dialed.append(attempt)
+            if failure == "refusal":
+                raise OSError("synthetic upstream connection lost")
+            if failure == "stall":
+                await asyncio.Future()  # No response until the bridge deadline cancels the dial.
+            return await asyncio.open_connection("127.0.0.1", echo_port)
+
+    async def start_echo():
+        return await asyncio.start_server(echo, "127.0.0.1", 0)
+
+    path = f"/tmp/flops-proxy-test-{uuid.uuid4().hex}.sock"
+    monkeypatch.setenv("FLOPS_MEMBER_PROXY_UPSTREAM_URL", f"unix://{path}")
+    monkeypatch.setenv("FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID", "1")
+    monkeypatch.setattr(api, "REVALIDATE_INTERVAL_S", .05)
+    portal = client.portal
+    async def start_bridge():
+        return await asyncio.start_unix_server(FixtureBridge(()).handle, path=path)
+
+    echo_server = portal.call(start_echo)
+    echo_port = echo_server.sockets[0].getsockname()[1]
+    bridge = portal.call(start_bridge)
+    try:
+        def send(ws, credential, **extra):
+            ws.send_json({"type": "hello", "version": 1, "access_token": credential,
+                          "host": "93.184.216.34", "port": 443, **extra})
+
+        with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+            send(ws, "invalid-fixture", attempt_id=requested)
+            assert ws.receive_json() == {"type": "error", "code": "invalid_token"}
+        assert dialed == []
+        # A client may retry or reuse an ID. The ID is observational only.
+        with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+            send(ws, token, attempt_id=requested)
+            assert ws.receive_json() == {"type": "ready", "window": STREAM_WINDOW}
+            ws.send_bytes(encode_data(1, b"synthetic"))
+            frames = [ws.receive(), ws.receive()]
+            assert any(decode_data(frame.get("bytes", b"")) == (1, b"synthetic") for frame in frames)
+            redis_client.delete(f"access_token:{user}:{token}")
+            assert ws.receive_json() == {"type": "error", "code": "revoked"}
+        assert disconnected.wait(2)
+        redis_client.setex(f"access_token:{user}:{token}", 60, "fixture")
+
+        monkeypatch.setattr(bridge_module, "_TIMEOUT", .25)
+        for failure, extra in (("refusal", {}), ("stall", {"attempt_id": "invalid\nforged"})):
+            with client.websocket_connect(f"wss://testserver{PATH}") as ws:
+                send(ws, token, **extra)
+                assert ws.receive_json() == {"type": "error", "code": "upstream_unavailable"}
+        assert dialed[0] == requested
+        assert len(set(dialed)) == 3
+        assert all(len(attempt) == 32 for attempt in dialed)
+        logs = capsys.readouterr().out
+        for attempt in dialed:
+            assert f"attempt={attempt} stage=connect " in logs
+            assert f"attempt={attempt} stage=egress " in logs or f"attempt={attempt} stage=reauthorization " in logs
+        assert token not in logs and user not in logs and "93.184.216.34" not in logs
+        assert f"attempt={dialed[-1]} stage=connect outcome=deadline" in logs
+        assert "forged" not in logs
+    finally:
+        portal.call(bridge.close)
+        portal.call(bridge.wait_closed)
+        portal.call(echo_server.close)
+        portal.call(echo_server.wait_closed)
+        from pathlib import Path
+        Path(path).unlink()

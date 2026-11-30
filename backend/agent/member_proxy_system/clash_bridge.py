@@ -7,7 +7,6 @@ import asyncio
 import ipaddress
 import json
 import os
-import secrets
 import time
 import urllib.request
 from pathlib import Path
@@ -16,7 +15,7 @@ from typing import Any, cast
 from typing_extensions import override
 
 from . import bridge as bridge_module
-from .egress import denied_networks
+from .egress import attempt_id, denied_networks
 
 CONTROL = 'http://127.0.0.1:9090'
 SOCKET = Path('/run/flops-member-proxy/connect.sock')
@@ -131,9 +130,9 @@ class ExistingClashBridge(bridge_module.Bridge):
 
     @override
     async def _dial(
-        self, target: ipaddress.IPv4Address,
+        self, target: ipaddress.IPv4Address, *, attempt: str | None = None,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        attempt = secrets.token_hex(8)
+        attempt = attempt_id(attempt)
         started = stage_started = time.monotonic()
         stage = 'policy'
         outcome = 'internal_error'

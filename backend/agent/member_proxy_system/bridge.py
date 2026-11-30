@@ -6,12 +6,14 @@ import ipaddress
 import os
 import re
 import socket
+import time
 
-from .egress import allowed_ipv4, denied_networks
+from .egress import allowed_ipv4, attempt_id, denied_networks, log_attempt
 
 _HEADER = re.compile(
     rb"CONNECT (?P<ip>[0-9.]{7,15}):443 HTTP/1\.1\r\n"
-    rb"Host: (?P=ip):443\r\n\r\n"
+    rb"Host: (?P=ip):443\r\n"
+    rb"(?:X-Flops-Attempt-ID: (?P<attempt>[0-9a-f]{32})\r\n)?\r\n"
 )
 _TIMEOUT = 10
 _LIFETIME = 3600
@@ -24,25 +26,33 @@ class Bridge:
 
     async def handle(self, client: asyncio.StreamReader, reply: asyncio.StreamWriter) -> None:
         outbound: asyncio.StreamWriter | None = None
+        started = time.monotonic()
+        attempt = attempt_id()
         try:
             try:
                 header = await asyncio.wait_for(client.readuntil(b"\r\n\r\n"), _TIMEOUT)
                 match = _HEADER.fullmatch(header)
                 if match is None:
                     raise ValueError
+                if supplied := match["attempt"]:
+                    attempt = supplied.decode("ascii")
                 target = ipaddress.IPv4Address(match["ip"].decode("ascii"))
                 if not allowed_ipv4(target, self.deny):
                     raise ValueError
             except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError):
+                log_attempt("unix bridge", attempt, "connect", "target_denied", started)
                 await self._reply(reply, b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
 
             try:
-                destination, outbound = await asyncio.wait_for(self._dial(target), _TIMEOUT)
-            except (OSError, asyncio.TimeoutError):
+                destination, outbound = await asyncio.wait_for(self._dial(target, attempt=attempt), _TIMEOUT)
+            except (OSError, asyncio.TimeoutError) as exc:
+                outcome = "deadline" if isinstance(exc, asyncio.TimeoutError) else "upstream_unavailable"
+                log_attempt("unix bridge", attempt, "connect", outcome, started)
                 await self._reply(reply, b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 return
 
+            log_attempt("unix bridge", attempt, "connect", "ready", started)
             await self._reply(reply, _OK)
             tasks = (
                 asyncio.create_task(self._copy(client, outbound)),
@@ -62,7 +72,7 @@ class Bridge:
             reply.close()
 
     async def _dial(
-        self, target: ipaddress.IPv4Address,
+        self, target: ipaddress.IPv4Address, *, attempt: str | None = None,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         reader, writer = await asyncio.open_connection(
             str(target), 443, family=socket.AF_INET, flags=socket.AI_NUMERICHOST,

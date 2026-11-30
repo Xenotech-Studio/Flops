@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, cast
 
@@ -18,7 +19,7 @@ from subsystems.port_relay_system.protocol import (
 )
 
 from .data import ProxyError, account, charge, identity
-from .egress import Egress
+from .egress import Egress, attempt_id, log_attempt
 
 router = APIRouter()
 _LIFETIME = 3600
@@ -180,6 +181,13 @@ async def member_proxy(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     writer: asyncio.StreamWriter | None = None
+    attempt = attempt_id()
+    started = time.monotonic()
+    stage = "hello"
+
+    def log(outcome: str) -> None:
+        log_attempt("wss", attempt, stage, outcome, started)
+
     try:
         await ws.accept()
         egress = _egress()
@@ -192,6 +200,7 @@ async def member_proxy(ws: WebSocket) -> None:
         hello = _control(message, "bad_hello")
         if hello.get("type") != "hello" or type(hello.get("version")) is not int or hello["version"] != 1:
             raise ProxyError("bad_hello")
+        stage = "authorization"
         token, host, port = (hello.get(field) for field in ("access_token", "host", "port"))
         if not isinstance(token, str) or not 0 < len(token) <= 256:
             raise ProxyError("invalid_token")
@@ -203,8 +212,13 @@ async def member_proxy(ws: WebSocket) -> None:
         if redis is None:
             raise ProxyError("service_unavailable")
         user: str = await _backend(account, redis, token)
+        supplied_attempt = hello.get("attempt_id")
+        if supplied_attempt != token:
+            attempt = attempt_id(supplied_attempt)
         await _backend(charge, redis, user, 0)
-        reader, writer = await asyncio.wait_for(egress.connect(host), OPEN_TIMEOUT_S)
+        stage = "egress"
+        reader, writer = await asyncio.wait_for(egress.connect(host, attempt=attempt), OPEN_TIMEOUT_S)
+        stage = "reauthorization"
         try:
             current: str = await _backend(account, redis, token)
         except ProxyError:
@@ -213,13 +227,17 @@ async def member_proxy(ws: WebSocket) -> None:
             raise ProxyError("revoked")
         tunnel = _Tunnel(ws, user, token)
         await tunnel.send({"type": "ready", "window": STREAM_WINDOW})
+        log("ready")
+        stage = "relay"
         await tunnel.run(reader, writer)
         await ws.close(code=1000)
     except WebSocketDisconnect:
-        pass
+        if stage != "relay":
+            log("disconnected")
     except (ProxyError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError, RecursionError) as exc:
         code = str(exc) if isinstance(exc, ProxyError) else "upstream_unavailable"
+        log("deadline" if isinstance(exc, asyncio.TimeoutError) else code)
         try:
             await asyncio.wait_for(ws.send_json({"type": "error", "code": code}), SEND_TIMEOUT_S)
             await asyncio.wait_for(

@@ -6,8 +6,11 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from .data import ProxyError
@@ -18,6 +21,20 @@ _DENIED = tuple(map(ipaddress.IPv4Network, (
 )))
 _LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _STATUS = re.compile(rb"HTTP/1\.[01] 200(?: [\x20-\x7e]*)?\r\n")
+
+
+ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def attempt_id(value: object = None) -> str:
+    return value if isinstance(value, str) and ATTEMPT_ID.fullmatch(value) else secrets.token_hex(16)
+
+
+def log_attempt(component: str, attempt: str, stage: str, outcome: str, started: float) -> None:
+    utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    print(f"member {component} utc={utc} attempt={attempt} stage={stage} outcome={outcome} elapsed_ms={elapsed_ms}",
+          flush=True)
 
 
 def allowed_ipv4(ip: ipaddress.IPv4Address, deny: tuple[ipaddress.IPv4Network, ...]) -> bool:
@@ -35,6 +52,7 @@ class Egress:
     port: int
     deny: tuple[ipaddress.IPv4Network, ...]
     unix_path: str | None = None
+    unix_attempt_ids: bool = False
 
     @classmethod
     def from_environment(cls) -> Egress:
@@ -46,7 +64,7 @@ class Egress:
                 if (url.netloc or not path.is_absolute() or ".." in path.parts or path == Path("/")
                         or url.query or url.fragment or "\x00" in url.path):
                     raise ValueError
-                return cls("", 0, deny, str(path))
+                return cls("", 0, deny, str(path), os.getenv("FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID") == "1")
             host, port = url.hostname, url.port
             if (url.scheme != "http" or not host or not port or port == 7890
                     or host != str(ipaddress.IPv4Address(host))
@@ -78,7 +96,7 @@ class Egress:
             raise ProxyError("target_denied")
         return str(min(addresses))
 
-    async def connect(self, host: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    async def connect(self, host: str, *, attempt: str | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         target = await self.resolve(host)
         if self.unix_path is not None:
             reader, writer = await asyncio.open_unix_connection(self.unix_path, limit=8192)
@@ -88,7 +106,9 @@ class Egress:
             )
         try:
             authority = f"{target}:443"
-            writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii"))
+            trace = (f"X-Flops-Attempt-ID: {attempt_id(attempt)}\r\n"
+                     if self.unix_path is not None and self.unix_attempt_ids else "")
+            writer.write(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{trace}\r\n".encode("ascii"))
             await writer.drain()
             response = await reader.readuntil(b"\r\n\r\n")
             if not _STATUS.fullmatch(response.splitlines(keepends=True)[0]):

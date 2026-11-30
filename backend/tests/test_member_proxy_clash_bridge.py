@@ -144,7 +144,8 @@ async def test_only_fixed_numeric_connect_and_fail_closed(controls, monkeypatch,
 async def test_shared_unix_bridge_admits_and_releases_more_than_128(tmp_path, monkeypatch):
     upstreams = []
 
-    async def dial(target):
+    async def dial(target, *, attempt):
+        assert len(attempt) == 32
         assert str(target) == "93.184.216.34"
         writer = Mock()
         upstreams.append(writer)
@@ -233,7 +234,7 @@ async def test_flow_visibility_budget(controls, monkeypatch, capsys, case):
     expected = "flow_missing_peer_eof" if case == "closed_before_tracking" else "flow_missing"
     if case == "tracked_in_time":
         expected = "verified"
-    assert re.search(r"attempt=[0-9a-f]{16} stage=flow_tracking", output)
+    assert re.search(r"attempt=[0-9a-f]{32} stage=flow_tracking", output)
     assert f"stage=flow_tracking outcome={expected} " in output
     assert f"checks={2 if case == 'tracked_in_time' else 3}" in output
     assert str(target) not in output and "relay" not in output

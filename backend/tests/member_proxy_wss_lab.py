@@ -103,7 +103,7 @@ async def run_lab(state: Path, listener: socket.socket, redis_socket: str) -> No
             stream.write(token + "\n")
 
     class Fake7890(Bridge):
-        async def _dial(self, target):
+        async def _dial(self, target, *, attempt=None):
             if str(target) != TARGET:
                 raise OSError("fake upstream only serves the fixture")
             reader, writer = await super()._dial(target)
@@ -114,7 +114,7 @@ async def run_lab(state: Path, listener: socket.socket, redis_socket: str) -> No
     fake_upstream = Egress("127.0.0.1", 7890, ())
 
     class LabBridge(Bridge):
-        async def _dial(self, target):
+        async def _dial(self, target, *, attempt=None):
             try:
                 return await fake_upstream.connect(str(target))
             except (ProxyError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
@@ -132,6 +132,7 @@ async def run_lab(state: Path, listener: socket.socket, redis_socket: str) -> No
 
     bridge_path = state / "connect.sock"
     os.environ["FLOPS_MEMBER_PROXY_UPSTREAM_URL"] = f"unix://{bridge_path}"
+    os.environ["FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID"] = "1"
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(state / "leaf.pem", state / "leaf.key")
     uvicorn_config = uvicorn.Config(app, ssl_certfile=str(state / "leaf.pem"), ssl_keyfile=str(state / "leaf.key"),
@@ -167,8 +168,10 @@ async def verify(state: Path) -> None:
             assert json.load(response) == {"eligible": eligible, "configured": True}
     uri = f"wss://127.0.0.1:{port}/api/ws/member-proxy/v1"
 
-    def hello(credential: str, host: str) -> str:
-        return json.dumps({"type": "hello", "version": 1, "access_token": credential, "host": host, "port": 443})
+    def hello(credential: str, host: str, *, attempt: str | None = None) -> str:
+        fields = {"attempt_id": attempt} if attempt is not None else {}
+        return json.dumps({"type": "hello", "version": 1, "access_token": credential,
+                           "host": host, "port": 443, **fields})
 
     for credential, host, error in ((inactive, TARGET, "membership_required"), (token, "127.0.0.1", "target_denied")):
         async with websockets.connect(uri, ssl=context) as ws:
@@ -176,7 +179,7 @@ async def verify(state: Path) -> None:
             assert json.loads(await ws.recv()) == {"type": "error", "code": error}
 
     async with websockets.connect(uri, ssl=context) as ws:
-        await ws.send(hello(token, TARGET))
+        await ws.send(hello(token, TARGET, attempt=secrets.token_hex(16)))
         assert json.loads(await ws.recv())["type"] == "ready"
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         tls = context.wrap_bio(incoming, outgoing, server_hostname=TARGET)
