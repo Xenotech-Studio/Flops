@@ -30,6 +30,7 @@ from agent.conversation_system.store import send_queue_count
 
 from typing_extensions import override
 import asyncio
+import copy
 import functools
 import json
 import logging
@@ -125,7 +126,7 @@ from agent.llm_system import responses_metadata
 from agent.llm_system.stream_chunks import ResponsesStateFinishChunk, ReasoningEvidenceFinishChunk
 from flops_agent.entities.contracts import ProviderStreamChunk
 from agent.llm_system import request_log
-from agent.conversation_system import run_thinking
+from agent.conversation_system import reply_recommendations, run_thinking
 from agent.llm_system.request_log import write_llm_request_log
 from agent.llm_system import request_capture
 from agent.llm_system.stream_diagnostics import EmptyLLMResponseError, UnusableLLMResponseError, MANAGED_RETRY_KWARG
@@ -687,6 +688,7 @@ class FlopsRunner(Runner):
         self.regenerate = False
         self.continue_agent = False
         self.background_trigger = False
+        self._recommendation_request: Dict[str, Any] | None = None
         self.send_queue_trigger = False
         self._send_queue_trigger_consumed = False
         self.inject_zwsp_user_for_llm = False
@@ -2435,6 +2437,37 @@ class FlopsRunner(Runner):
         keystash 暂存）。硬取消也会到这里（框架在上抛 CancelledError 前调）；finish 自身再被取消
         （SIGTERM）则不调 —— 密钥登记留给 recovery。"""
         await self._teardown_run()
+        request = self._recommendation_request
+        self._recommendation_request = None
+        encrypted = bool(self.session.meta.get("encrypted"))
+        keys = self.keys or {}
+        if (
+            status is not RunStatus.DONE or self.suspend_marker is not None
+            or self.run.stop_requested or not self.final_messages
+            or request is None or self.had_tools
+            or not reply_recommendations.accepts_reply(self.finish_reason)
+            or not self.assistant_text.strip() or self.runtime.llm is None
+            or (not encrypted and keys.get("k_agent") is not None)
+        ):
+            return
+        final = self.final_messages[-1]
+        mid = final.get("_msg_id")
+        rid = self.chat_run_id
+        if not isinstance(mid, str) or not rid or final.get("role") != "assistant" or final.get("run_id") != rid:
+            return
+        content = final.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return
+        answer = {"role": "assistant", "content": content}
+        # The projected history already contains the user's real last message.
+        user_content = next((m.get("content") for m in reversed(request["messages"])
+                             if m.get("role") == "user" and m.get("content")), "")
+        locale = reply_recommendations.catalog_language(user_content, self.assistant_text)
+        reply_recommendations.schedule(
+            self.runtime.llm, redis_clients.redis_client_user, self.user_id, self.conversation_id,
+            rid, mid, encrypted, keys.get("k_conv"),
+            request, answer, self.model_for_user or "", locale,
+        )
 
     async def _teardown_run(self) -> None:
         """历史 _v2_worker finally 的后半段（run.finish() 之后）：清 active run 指针
@@ -3091,7 +3124,17 @@ class FlopsRunner(Runner):
         # Runtime's retry loop includes stream opening and completion validation.
         # Keep standalone callers' seam retry, but never multiply budgets here.
         _completion_kw[MANAGED_RETRY_KWARG] = getattr(self.runtime, "llm_stream_retry", None) is not None
+        if not self.background_trigger and not self.session.meta.get("subagent_spawner_conversation_id"):
+            _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
         return _completion_kw
+
+    def _record_recommendation_wire(self, request: Dict[str, Any]) -> None:
+        self._recommendation_request = None
+        messages = request["messages"]
+        if messages and (messages[-1].get("prefix") or messages[-1].get("partial")):
+            # Prefix completion requires the assistant prefix to be the last item.
+            return
+        self._recommendation_request = {**request, "messages": copy.deepcopy(messages)}
 
     async def _start_prefill_progress(self) -> None:
         """幂等起一个 prefill 脉冲 task：自己先收掉旧的（如果有）再建新的，调用方

@@ -3090,6 +3090,7 @@ _kernel_database: Optional[FlopsDatabase] = None
 
 
 from agent.llm_system.request_capture import capture_completion, note_unsupported
+from agent.conversation_system.reply_recommendations import RECOMMENDATION_MODEL_KWARG, wire_observer
 
 
 class _FlopsLLMStreamClient:
@@ -3178,6 +3179,46 @@ class _FlopsLLMStreamClient:
         return await litellm.acompletion(**completion_kwargs)  # pyright: ignore[reportUnknownMemberType]
 
     @staticmethod
+    async def _recommendation_chat_stream(
+        logical_model: str, completion_kwargs: Dict[str, Any],
+    ) -> AsyncIterator[StreamChunk]:
+        """Use the main model's route without mutating process-wide proxy settings."""
+        from agent.llm_system.proxy_config import llm_model_needs_proxy
+        from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler  # pyright: ignore[reportMissingTypeStubs]
+        from openai import AsyncOpenAI
+
+        model = completion_kwargs["model"]
+        api_base = completion_kwargs.get("api_base")
+        _, provider, _, base = litellm.get_llm_provider(model, api_base=api_base)
+        proxy = get_llm_proxy_url() if llm_model_needs_proxy(logical_model) else None
+        async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=5.0) as http:
+            if provider in ("openai", "custom_openai"):
+                completion_kwargs["max_retries"] = 0
+                client = AsyncOpenAI(
+                    api_key=completion_kwargs["api_key"],
+                    base_url=api_base or base or "https://api.openai.com/v1",
+                    http_client=http,
+                    max_retries=0,
+                )
+            elif provider in ("openrouter", "deepseek", "minimax", "anthropic", "gemini", "mistral", "xai", "dashscope"):
+                handler: Any = AsyncHTTPHandler(timeout=5.0)
+                await handler.close()
+                handler.client = http
+                client = handler
+            else:
+                raise ValueError("No scoped transport for this recommendation model")
+            completion_kwargs["client"] = client
+            source = await _FlopsLLMStreamClient._litellm_stream(**completion_kwargs)
+            stream = adapt_litellm_stream(source)
+            try:
+                async for chunk in stream:
+                    yield chunk
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+
+    @staticmethod
     async def _siwc_stream(**completion_kwargs: Any) -> AsyncIterator[StreamChunk]:
         """SIWC 后端：进程内把 Chat kwargs 翻成 OpenAI Responses 请求，**直接回四型流**。
 
@@ -3200,10 +3241,17 @@ class _FlopsLLMStreamClient:
             _xai_responses.authorize_completion(completion_kwargs)
         else:
             _x_research.reject_chat_use(str(completion_kwargs.get("model") or ""))
+        recommendation_model = completion_kwargs.pop(RECOMMENDATION_MODEL_KWARG, None)
         managed_retry = completion_kwargs.pop("_flops_retry_managed", False) is True
         max_attempts = 1 if managed_retry else self._MAX_ATTEMPTS
         self._sanitize_wire(completion_kwargs)
         _backend = _responses_backend_for_kwargs(completion_kwargs)
+        observe_wire = wire_observer.get()
+        if observe_wire is not None:
+            snapshot = dict(completion_kwargs)
+            if _backend is None:
+                snapshot.pop(_RESPONSES_BACKEND_KWARG, None)
+            observe_wire(snapshot)
         completion_kwargs.pop(_RESPONSES_BACKEND_KWARG, None)  # sentinel 绝不透传给任何后端
         _model = str(completion_kwargs.get("model") or "")
 
@@ -3218,6 +3266,8 @@ class _FlopsLLMStreamClient:
                         stream = await self._siwc_stream(**completion_kwargs)
                     else:
                         stream = await _responses_open_stream(_backend, **completion_kwargs)
+                elif isinstance(recommendation_model, str):
+                    stream = self._recommendation_chat_stream(recommendation_model, completion_kwargs)
                 else:
                     # 包装在 await 之后：首字节前的上游错误仍由上面那次 await 抛出，
                     # 落进本循环的退避重试（adapt 是 async generator，调用不触发迭代）。
@@ -16878,6 +16928,19 @@ async def get_conversation(
         json.dumps, out, ensure_ascii=False, separators=(",", ":")
     )
     return Response(content=_content, media_type="application/json")
+
+
+@app.get("/api/chat/v2/reply-recommendations")
+async def get_reply_recommendations(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    from agent.conversation_system import reply_recommendations
+
+    result = await asyncio.to_thread(
+        reply_recommendations.get_result, redis_client_user, user_id, conversation_id,
+    )
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/conversations/{conversation_id}/meta")

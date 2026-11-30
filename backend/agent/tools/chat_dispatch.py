@@ -238,7 +238,17 @@ class _FlopsLLMClient:
     """
 
     async def acompletion(self, **kw: Any) -> Any:
-        return await _llm_stream_client.acompletion(**kw)
+        from agent.conversation_system.reply_recommendations import WIRE_OBSERVER_KWARG, wire_observer
+
+        observe = kw.pop(WIRE_OBSERVER_KWARG, None)
+        if observe is None:
+            return await _llm_stream_client.acompletion(**kw)
+        observe(dict(kw))
+        token = wire_observer.set(observe)
+        try:
+            return await _llm_stream_client.acompletion(**kw)
+        finally:
+            wire_observer.reset(token)
 
 _flops_tool_executor = _FlopsToolExecutor()
 _flops_llm_client = _FlopsLLMClient()

@@ -60,6 +60,27 @@ def versions(uid: str, cid: str, rid: str) -> list[list[Any]]:
       ORDER BY m.msg_index''', (uid,cid,rid))]
 
 
+def recommendation_tail(uid: str, cid: str) -> tuple[str, str, int, bool] | None:
+    """Return the current reply identity only while it is still the conversation tail."""
+    conn = get_conn()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_run_completions'").fetchone() is None:
+        return None
+    row = conn.execute("""
+      SELECT m.role,m.run_id,m.msg_id,COALESCE(v.version,0) AS version,c.encrypted
+      FROM messages m JOIN conversations c ON c.id=m.conversation_id AND c.user_id=m.user_id
+      LEFT JOIN completion_message_versions v ON v.conversation_id=m.conversation_id AND v.msg_id=m.msg_id
+      WHERE m.user_id=? AND m.conversation_id=? AND m.is_canonical=1 AND COALESCE(m.is_meta,0)=0
+      AND NOT EXISTS (
+        SELECT 1 FROM conversation_inbound i WHERE i.user_id=m.user_id
+        AND i.conversation_id=m.conversation_id AND i.state IN ('pending', 'waiting_key')
+      )
+      ORDER BY m.msg_index DESC LIMIT 1
+    """, (uid, cid)).fetchone()
+    if row is None or row["role"] != "assistant" or not row["run_id"]:
+        return None
+    return row["run_id"], row["msg_id"], row["version"], bool(row["encrypted"])
+
+
 def capture(uid: str, cid: str, rid: str, reason: str, *, kind: str = 'flops',
             recipients: list[str] | None = None, wait_revision: str = '') -> dict[str, Any]:
     """Called synchronously at run clearance, before an async/new run can race it."""
