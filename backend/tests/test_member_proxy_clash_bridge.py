@@ -1,9 +1,7 @@
-"""Isolated tests for the loopback Clash adapter's fail-closed preflight."""
+"""Synthetic tests for Global member bridge operational checks."""
 
+import asyncio
 import ipaddress
-import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -14,116 +12,131 @@ from agent.member_proxy_system import clash_bridge
 @pytest.fixture
 def controls(monkeypatch):
     replies = {
-        "/configs": {"mode": "rule"},
-        "/rules": {"rules": [
-            {"type": "DomainSuffix"},
-            {"type": "Match", "proxy": "synthetic-route"},
-        ]},
+        "/configs": {"mode": "global"},
         "/proxies": {"proxies": {
-            "synthetic-route": {"type": "Relay", "all": ["synthetic-first", "synthetic-last"]},
-            "synthetic-first": {"type": "Trojan"},
-            "synthetic-last": {"type": "Socks5"},
+            "GLOBAL": {"type": "Selector", "now": "relay", "all": ["relay", "left", "DIRECT"]},
+            "relay": {"type": "Relay", "all": ["choice", "right"]},
+            "choice": {"type": "Selector", "now": "left", "all": ["left", "DIRECT"]},
+            "left": {"type": "Trojan"},
+            "right": {"type": "Socks5"},
+            "DIRECT": {"type": "Direct"},
         }},
     }
-    calls = []
 
     def inspect(path):
-        calls.append(path)
         reply = replies[path]
         if isinstance(reply, OSError):
             raise reply
         return reply
 
     monkeypatch.setattr(clash_bridge, "inspect", inspect)
-    return replies, calls
+    return replies
 
 
-def test_approved_preflight(controls):
-    assert clash_bridge.expected_relay() == "synthetic-route"
-    assert controls[1] == ["/configs", "/rules", "/proxies"]
+def test_global_relay_expanded_and_selector_views(controls):
+    assert clash_bridge.expected_global_chain() == ["relay", "GLOBAL"]
+    proxies = controls["/proxies"]["proxies"]
+    proxies["relay"]["all"] = ["left", "right"]
+    assert clash_bridge.expected_global_chain() == ["relay", "GLOBAL"]
+    proxies["relay"]["all"] = ["right"]
+    assert clash_bridge.expected_global_chain() == ["right", "GLOBAL"]
 
 
-@pytest.mark.parametrize(("path", "reply", "code"), [
-    ("/configs", OSError("private"), "configs_read_failed"),
-    ("/rules", OSError("private"), "rules_read_failed"),
-    ("/proxies", OSError("private"), "proxies_read_failed"),
-    ("/configs", {}, "configs_invalid_response"),
-    ("/configs", {"mode": "global"}, "mode_not_rule"),
-    ("/rules", {"rules": [None]}, "rules_invalid_response"),
-    ("/rules", {"rules": [{"type": "IPCIDR"}]}, "non_domain_rule_before_match"),
-    ("/rules", {"rules": [{"type": "Domain"}]}, "match_missing"),
-    ("/rules", {"rules": [{"type": "Match"}]}, "match_route_invalid"),
-    ("/proxies", {"proxies": {}}, "match_route_missing"),
-    ("/proxies", {"proxies": {"synthetic-route": {"type": "Selector"}}}, "match_not_relay"),
-    ("/proxies", {"proxies": {"synthetic-route": {"type": "Relay", "all": None}}},
-     "proxies_invalid_response"),
-    ("/proxies", {"proxies": {"synthetic-route": {"type": "Relay", "all": ["absent"]}}},
-     "relay_hop_missing"),
-    ("/proxies", {"proxies": {
-        "synthetic-route": {"type": "Relay", "all": ["first", "last"]},
-        "first": {"type": "Socks5"}, "last": {"type": "Trojan"},
-    }}, "relay_hop_types_mismatch"),
-])
-def test_preflight_failure_code(controls, path, reply, code):
-    controls[0][path] = reply
-    with pytest.raises(clash_bridge.PreflightError, match=f"^{code}$") as caught:
-        clash_bridge.expected_relay()
-    assert 0 <= caught.value.check_ms <= caught.value.elapsed_ms
-    assert controls[1][-1] == path
+def test_global_single_proxy(controls):
+    controls["/proxies"]["proxies"]["GLOBAL"]["now"] = "left"
+    assert clash_bridge.expected_global_chain() == ["left", "GLOBAL"]
 
 
 @pytest.mark.asyncio
-async def test_mixed_control_plane_reads_fail_closed_then_recover(monkeypatch, capsys):
-    # Model a reload between GET /rules and GET /proxies. Each generation is
-    # valid by itself, but the first scan sees the old MATCH and the new proxies.
-    generation = "synthetic-old"
-    switch_after_rules = False
+@pytest.mark.parametrize(("case", "code"), [
+    ("direct", "global_route_not_verified_proxy"),
+    ("relay-direct", "global_route_not_verified_proxy"),
+    ("not-global", "mode_not_global"),
+    ("cycle", "global_route_cycle_or_depth"),
+    ("missing", "global_selection_unverified"),
+    ("empty-relay", "global_relay_unverified"),
+    ("controller", "proxies_read_failed"),
+])
+async def test_invalid_preflight_does_not_dial(controls, monkeypatch, capsys, case, code):
+    proxies = controls["/proxies"]["proxies"]
+    if case == "direct":
+        proxies["GLOBAL"]["now"] = "DIRECT"
+    elif case == "relay-direct":
+        proxies["choice"]["now"] = "DIRECT"
+    elif case == "not-global":
+        controls["/configs"]["mode"] = "rule"
+    elif case == "cycle":
+        proxies["choice"].update(now="GLOBAL", all=["GLOBAL"])
+    elif case == "missing":
+        proxies["GLOBAL"]["now"] = "missing"
+    elif case == "empty-relay":
+        proxies["relay"]["all"] = []
+    else:
+        controls["/proxies"] = OSError("private")
 
-    class Control(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
+    bridge = clash_bridge.ExistingClashBridge(())
+    dial = AsyncMock()
+    monkeypatch.setattr(bridge, "_open", dial)
+    with pytest.raises(clash_bridge.PreflightError, match=f"^{code}$") as caught:
+        await bridge._dial(ipaddress.IPv4Address("93.184.216.34"))
+    assert 0 <= caught.value.check_ms <= caught.value.elapsed_ms
+    dial.assert_not_awaited()
+    assert "private" not in capsys.readouterr().out
 
-        def do_GET(self):
-            nonlocal generation, switch_after_rules
-            if self.path == "/configs":
-                document = {"mode": "rule"}
-            elif self.path == "/rules":
-                document = {"rules": [{"type": "Match", "proxy": generation}]}
-                if switch_after_rules:
-                    generation = "synthetic-new"
-                    switch_after_rules = False
-            else:
-                document = {"proxies": {
-                    generation: {"type": "Relay", "all": ["a", "b"]},
-                    "a": {"type": "Trojan"},
-                    "b": {"type": "Socks5"},
-                }}
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps(document).encode())
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Control) as control:
-        thread = Thread(target=control.serve_forever)
-        thread.start()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ok", "destination", "host", "chain", "refusal", "timeout"])
+async def test_only_fixed_numeric_connect_and_fail_closed(controls, monkeypatch, case):
+    target = ipaddress.IPv4Address("93.184.216.34")
+    received = []
+    done = asyncio.Event()
+    source = 0
+
+    async def upstream(reader, writer):
+        nonlocal source
         try:
-            monkeypatch.setattr(clash_bridge, "CONTROL", f"http://127.0.0.1:{control.server_port}")
-            assert clash_bridge.expected_relay() == "synthetic-old"
-            switch_after_rules = True
-            bridge = clash_bridge.ExistingClashBridge(())
-            upstream = AsyncMock()
-            monkeypatch.setattr(bridge, "_open", upstream)
-            with pytest.raises(clash_bridge.PreflightError, match="^match_route_missing$"):
-                await bridge._dial(ipaddress.IPv4Address("192.0.2.1"))
-            upstream.assert_not_awaited()
-            assert clash_bridge.expected_relay() == "synthetic-new"
+            source = writer.get_extra_info("peername")[1]
+            received.append(await reader.readuntil(b"\r\n\r\n"))
+            if case != "timeout":
+                status = b"502 Bad Gateway" if case == "refusal" else b"200 Connection Established"
+                writer.write(b"HTTP/1.1 " + status + b"\r\n\r\n")
+                await writer.drain()
+            assert await asyncio.wait_for(reader.read(), 2) == b""
         finally:
-            control.shutdown()
-            thread.join()
+            writer.close()
+            done.set()
 
-    log = capsys.readouterr().out
-    assert "code=match_route_missing check_ms=" in log
-    assert " elapsed_ms=" in log
-    assert "synthetic-" not in log
+    inspect = clash_bridge.inspect
+
+    def inspect_flow(path):
+        if path == "/connections":
+            return {"connections": [{
+                "chains": ["DIRECT", "GLOBAL"] if case == "chain" else ["relay", "GLOBAL"],
+                "metadata": {
+                    "sourceIP": "127.0.0.1", "sourcePort": source, "destinationPort": "443",
+                    "destinationIP": "93.184.216.35" if case == "destination" else str(target),
+                    "host": "replaced.example" if case == "host" else "",
+                },
+            }]}
+        return inspect(path)
+
+    assert clash_bridge.UPSTREAM == ("127.0.0.1", 7890)
+    monkeypatch.setattr(clash_bridge, "inspect", inspect_flow)
+    async with await asyncio.start_server(upstream, "127.0.0.1", 0) as server:
+        monkeypatch.setattr(clash_bridge, "UPSTREAM", server.sockets[0].getsockname())
+        bridge = clash_bridge.ExistingClashBridge(())
+        if case == "ok":
+            _, writer = await bridge._dial(target)
+            writer.close()
+            await writer.wait_closed()
+        elif case == "timeout":
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(bridge._dial(target), .25)
+        else:
+            with pytest.raises(OSError):
+                await bridge._dial(target)
+        await asyncio.wait_for(done.wait(), 2)
+    assert received == [f"CONNECT {target}:443 HTTP/1.1\r\nHost: {target}:443\r\n\r\n".encode()]
 
 
 @pytest.mark.asyncio
