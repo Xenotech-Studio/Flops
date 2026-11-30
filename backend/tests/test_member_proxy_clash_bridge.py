@@ -2,6 +2,7 @@
 
 import asyncio
 import ipaddress
+import re
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -172,3 +173,67 @@ async def test_shared_unix_bridge_admits_and_releases_more_than_128(tmp_path, mo
         await asyncio.sleep(.01)
     for upstream in upstreams:
         upstream.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["late_tracker", "late_dial", "closed_before_tracking", "tracked_in_time"])
+async def test_flow_visibility_budget(controls, monkeypatch, capsys, case):
+    target = ipaddress.IPv4Address("93.184.216.34")
+    dial_complete = tracker_visible = False
+    source_port = checks = 0
+    finished = asyncio.Event()
+
+    async def upstream(reader, writer):
+        nonlocal dial_complete, tracker_visible, source_port
+        source_port = writer.get_extra_info("peername")[1]
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await writer.drain()
+            if case == "closed_before_tracking":
+                return
+            if case == "late_tracker":
+                dial_complete = True
+            await reader.read()
+            dial_complete = tracker_visible = True
+        finally:
+            writer.close()
+            finished.set()
+
+    original = clash_bridge.inspect
+
+    def inspect(path):
+        nonlocal checks
+        if path != "/connections":
+            return original(path)
+        checks += 1
+        if tracker_visible or (case == "tracked_in_time" and checks == 2):
+            return {"connections": [{"metadata": {
+                "sourceIP": "127.0.0.1", "sourcePort": source_port,
+                "destinationIP": str(target), "destinationPort": "443", "host": "",
+            }, "chains": ["relay", "GLOBAL"]}]}
+        return {"connections": []}
+
+    monkeypatch.setattr(clash_bridge, "inspect", inspect)
+    monkeypatch.setattr(clash_bridge, "_FLOW_CHECKS", 3)
+    monkeypatch.setattr(clash_bridge, "_FLOW_POLL_S", .01)
+    async with await asyncio.start_server(upstream, "127.0.0.1", 0) as server:
+        monkeypatch.setattr(clash_bridge, "UPSTREAM", server.sockets[0].getsockname())
+        bridge = clash_bridge.ExistingClashBridge(())
+        if case == "tracked_in_time":
+            _, writer = await bridge._dial(target)
+            writer.close()
+            await writer.wait_closed()
+        else:
+            with pytest.raises(OSError, match="did not report"):
+                await bridge._dial(target)
+            assert dial_complete == (case == "late_tracker")
+        await asyncio.wait_for(finished.wait(), 2)
+    output = capsys.readouterr().out
+    expected = "flow_missing_peer_eof" if case == "closed_before_tracking" else "flow_missing"
+    if case == "tracked_in_time":
+        expected = "verified"
+    assert re.search(r"attempt=[0-9a-f]{16} stage=flow_tracking", output)
+    assert f"stage=flow_tracking outcome={expected} " in output
+    assert f"checks={2 if case == 'tracked_in_time' else 3}" in output
+    assert str(target) not in output and "relay" not in output

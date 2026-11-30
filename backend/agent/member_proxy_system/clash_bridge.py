@@ -7,6 +7,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import secrets
 import time
 import urllib.request
 from pathlib import Path
@@ -20,6 +21,8 @@ from .egress import denied_networks
 CONTROL = 'http://127.0.0.1:9090'
 SOCKET = Path('/run/flops-member-proxy/connect.sock')
 UPSTREAM = ('127.0.0.1', 7890)
+_FLOW_CHECKS = 35
+_FLOW_POLL_S = .1
 
 
 def inspect(path: str) -> Any:
@@ -130,48 +133,76 @@ class ExistingClashBridge(bridge_module.Bridge):
     async def _dial(
         self, target: ipaddress.IPv4Address,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        attempt = secrets.token_hex(8)
+        started = stage_started = time.monotonic()
+        stage = 'policy'
+        outcome = 'internal_error'
+        policy_ms = connect_ack_ms = control_ms = 0
+        checks = 0
+        writer = None
         try:
             expected_chain = await asyncio.to_thread(expected_global_chain)
+            stage_started = time.monotonic()
+            policy_ms = round((stage_started - started) * 1000)
+            stage = 'connect_ack'
+            reader, writer = await self._open(target)
+            opened = time.monotonic()
+            connect_ack_ms = round((opened - stage_started) * 1000)
+            stage_started = opened
+            stage = 'flow_tracking'
+            port = writer.get_extra_info('sockname')[1]
+            for _ in range(_FLOW_CHECKS):
+                checks += 1
+                check_started = time.monotonic()
+                try:
+                    active = await asyncio.to_thread(inspect, '/connections')
+                finally:
+                    control_ms += round((time.monotonic() - check_started) * 1000)
+                for connection in active.get('connections') or ():
+                    metadata = cast(dict[str, Any], connection.get('metadata') or {})
+                    if str(metadata.get('sourcePort')) != str(port):
+                        continue
+                    if (metadata.get('sourceIP') == '127.0.0.1'
+                            and (connection.get('chains') or []) == expected_chain
+                            and str(metadata.get('destinationIP')) == str(target)
+                            and str(metadata.get('destinationPort')) == '443'
+                            and not metadata.get('host')):
+                        outcome = 'verified'
+                        return reader, writer
+                    outcome = 'flow_mismatch'
+                    raise OSError('Clash observed a different destination or route')
+                await asyncio.sleep(_FLOW_POLL_S)
+            outcome = 'flow_missing_peer_eof' if reader.at_eof() else 'flow_missing'
+            raise OSError('Clash did not report the expected Global flow')
         except PreflightError as exc:
+            outcome = str(exc)
             print(
-                f'member bridge policy preflight rejected code={exc} '
+                f'member bridge policy preflight rejected code={exc} attempt={attempt} '
                 f'check_ms={exc.check_ms} elapsed_ms={exc.elapsed_ms}',
                 flush=True,
             )
             raise
-        writer = None
-        connected = False
-        try:
-            reader, writer = await self._open(target)
-            port = writer.get_extra_info('sockname')[1]
-            for _ in range(35):
-                active = await asyncio.to_thread(inspect, '/connections')
-                for connection in active.get('connections') or ():
-                    metadata = cast(dict[str, Any], connection.get('metadata') or {})
-                    if str(metadata.get('sourcePort')) == str(port):
-                        if (metadata.get('sourceIP') == '127.0.0.1'
-                                and (connection.get('chains') or []) == expected_chain
-                                and str(metadata.get('destinationIP')) == str(target)
-                                and str(metadata.get('destinationPort')) == '443'
-                                and not metadata.get('host')):
-                            connected = True
-                            return reader, writer
-                        raise OSError('Clash observed a different destination or route')
-                await asyncio.sleep(.1)
-            raise OSError('Clash did not report the expected Global flow')
+        except asyncio.CancelledError:
+            outcome = 'cancelled'
+            raise
         except (ValueError, KeyError, TypeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+            outcome = 'invalid_or_incomplete_response'
             raise OSError('Clash upstream unavailable') from exc
-        except OSError as exc:
-            label = str(exc) if str(exc) in (
-                'Clash observed a different destination or route',
-                'Clash did not report the expected Global flow',
-                'Clash route inspection failed',
-            ) else type(exc).__name__
-            print('member bridge upstream rejected ('+label+')', flush=True)
+        except OSError:
+            if outcome == 'internal_error':
+                outcome = 'io_error'
             raise
         finally:
-            if writer is not None and not connected:
+            if writer is not None and outcome != 'verified':
                 writer.close()
+            ended = time.monotonic()
+            print(
+                f'member bridge attempt={attempt} stage={stage} outcome={outcome} '
+                f'policy_ms={policy_ms} connect_ack_ms={connect_ack_ms} '
+                f'control_ms={control_ms} stage_ms={round((ended - stage_started) * 1000)} '
+                f'elapsed_ms={round((ended - started) * 1000)} checks={checks}',
+                flush=True,
+            )
 
 
 async def serve() -> None:
