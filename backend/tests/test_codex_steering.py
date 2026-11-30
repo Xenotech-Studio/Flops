@@ -821,3 +821,81 @@ def test_agy_fast_new_turn_failure_on_pre_sequence_session_and_inflight_supersed
     assert sess2['turn_sequence'] == 2
     assert r.llen(f'pending_task_events:{user}:{conv}') == 1
     assert server._wake_spawner_for_subagent.await_count == 1
+
+
+_SERVER_REPLAY_PROCESS = """
+import asyncio
+import os
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+
+sys.path.insert(0, str(Path.cwd() / 'backend'))
+try:
+    import config
+except ModuleNotFoundError:
+    config = sys.modules['config'] = ModuleType('config')
+config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(Path(os.environ['FLOPS_TEST_ROOT']) / 'transport-private.pem')
+import server
+from redis import Redis
+from FlopsDesktop.python_core.executor.result_outbox import ResultOutbox, acknowledge_task_event
+
+outbox = ResultOutbox(Path(sys.argv[1]))
+user, phase = sys.argv[2:]
+server.redis_client_user = Redis(db=7, decode_responses=True)
+
+async def noop(*args, **kwargs):
+    pass
+
+async def lose_process_before_ack(*args, **kwargs):
+    os._exit(79)
+
+async def accept_ack(data):
+    assert data['type'] == 'task_event_ack' and data['event'] == 'finished'
+    assert acknowledge_task_event(outbox, data)
+
+server._inbox_sse_notify_task_status = noop
+server._wake_spawner_for_subagent = lose_process_before_ack if phase == 'crash' else noop
+server._executor_event_can_wake = lambda *args: True
+websocket = SimpleNamespace(send_json=accept_ack)
+[(key, event)] = outbox.iter_pending()
+assert key == 'task-one|finished'
+asyncio.run(server._receive_codex_task_event(websocket, user, 'test-device', event))
+assert phase == 'replay' and not outbox.iter_pending()
+outbox.close()
+"""
+
+
+def test_codex_redis_commit_survives_server_process_exit_before_ack(product, tmp_path):
+    import subprocess
+
+    from FlopsDesktop.python_core.executor.result_outbox import ResultOutbox
+
+    _, r, user = product
+    path = tmp_path / 'executor-outbox.sqlite'
+    event = receipt(terminal=True)
+    outbox = ResultOutbox(path)
+    outbox.put('task-one|finished', event)
+    outbox.close()
+
+    def run(phase, expected):
+        completed = subprocess.run([sys.executable, '-c', _SERVER_REPLAY_PROCESS, str(path), user, phase],
+                                   cwd=ROOT, text=True, capture_output=True, timeout=30)
+        assert completed.returncode == expected, completed.stderr
+
+    run('crash', 79)
+    assert r.llen(f'pending_task_events:{user}:test-parent') == 1
+    assert json.loads(r.get(f'subagent_session:{user}:test-thread'))['status'] == 'done'
+    pending = ResultOutbox(path)
+    try:
+        assert pending.iter_pending() == [('task-one|finished', event)]
+    finally:
+        pending.close()
+
+    run('replay', 0)
+    assert r.llen(f'pending_task_events:{user}:test-parent') == 1
+    acked = ResultOutbox(path)
+    try:
+        assert not acked.iter_pending()
+    finally:
+        acked.close()
