@@ -3845,6 +3845,13 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
     非加密对话：take 返回 None，contextvar 不动，chat_stream 走正常非加密路径。
     """
     rid = meta.run_id
+    if rid.startswith(_protected_wait.RUN_PREFIX):
+        if _chatv2_store is not None:
+            await asyncio.to_thread(_chatv2_store.mark_finished, rid, status="stopped")
+        await asyncio.to_thread(
+            runtime.clear_session_active_run, meta.conversation_id, owner_id=meta.user_id, run_id=rid,
+        )
+        return
     log = logging.getLogger(__name__)
     if redis_client_user is not None:
         _research_meta = json.loads(redis_client_user.get(f"conversation:{meta.user_id}:{meta.conversation_id}") or "{}")
@@ -18061,7 +18068,15 @@ async def _spawn_send_queue_drain_run_unlocked(
         if send_queue_count(user_id, conversation_id) <= 0:
             _bg_trigger_log.info("SKIP(待发队列空) conv=%s", conversation_id)
             return
-        if runtime.active_run(conversation_id, owner_id=user_id) is not None:
+        active_id = runtime.active_run(conversation_id, owner_id=user_id)
+        if active_id is not None:
+            if active_id.startswith(_protected_wait.RUN_PREFIX):
+                active = runtime.runs.find(conversation_id)
+                if active is not None and active.id == active_id and active.task is not None:
+                    active.task.add_done_callback(lambda _: asyncio.create_task(
+                        _spawn_send_queue_drain_run(user_id, conversation_id, k_conv_wire, k_agent_wire,
+                                                    reuse_ambient_keys=reuse_ambient_keys)
+                    ))
             _bg_trigger_log.info("SKIP(active run, 交给收束点消费) conv=%s", conversation_id)
             return
         # 挂起中的会话不自动续：用户还没拍板那个确认/提问，待发条目留在队列里等
@@ -18441,6 +18456,133 @@ async def _chat_v2_clear_stale_active_marker(
 
 
 
+from contextlib import asynccontextmanager
+from agent.conversation_system import protected_wait as _protected_wait
+
+
+def _chat_has_shared_run_store() -> bool:
+    return _chatv2_store is not None and getattr(runtime, "run_store", None) is _chatv2_store
+
+
+@asynccontextmanager
+async def _chat_start_gate(user_id: str, conversation_id: str):
+    """Serialize run admission through the shared run store across service workers."""
+    store = _chatv2_store
+    if store is None or not _chat_has_shared_run_store():
+        raise HTTPException(503, "Chat storage unavailable")
+    lock = store.r.lock(
+        f"chat-start:{user_id}:{conversation_id}", timeout=120, blocking_timeout=5, thread_local=False,
+    )
+    if not await asyncio.to_thread(lock.acquire):
+        raise HTTPException(409, "Chat admission busy")
+    try:
+        yield
+    finally:
+        # A lease expiry is handled by the next admission; never release another owner's lock.
+        try:
+            await asyncio.to_thread(lock.release)
+        except Exception:
+            logger.warning("Chat admission release failed conv=%s", conversation_id)
+
+
+@app.post("/api/conversations/{conversation_id}/protected-wait/{wait_id}/{phase}")
+async def protected_wait_turn(
+    conversation_id: str, wait_id: str, phase: str, request: Dict[str, Any],
+    http_request: Request, user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """Advance a durable receipt with a request-scoped receipt key."""
+    if not (http_request.headers.get("Authorization") or "").lower().startswith("bearer "):
+        raise HTTPException(403, "Authenticated Desktop request required")
+    origin = request.get("origin")
+    aid = request.get("agent_id")
+    binding_id = request.get("binding_id")
+    if (phase not in ("registered", "terminal") or not isinstance(origin, str) or not origin
+            or not isinstance(aid, str) or not aid or not isinstance(binding_id, str) or not binding_id):
+        raise HTTPException(404, "Receipt unavailable")
+    binding: Dict[str, str] = {
+        "conversationId": conversation_id, "agentId": aid, "origin": origin,
+        "phase": phase, "id": binding_id,
+    }
+    xdata = _external_wait.data
+    eid = xdata.event_id_for(wait_id, phase)
+
+    def load() -> Optional[Tuple[Dict[str, Any], str]]:
+        from agent.conversation_system.data.message import get_message, message_canonical_state
+        scope = xdata.protected_receipt_scope(user_id, conversation_id, wait_id, phase)
+        if (scope is None or (scope["origin"], scope["agent_id"], scope["binding_id"]) != (origin, aid, binding_id)
+                or _external_wait_notification_protection(user_id, conversation_id) != aid):
+            return None
+        mid = "task-event-" + eid
+        if message_canonical_state(conversation_id, mid, owner_id=user_id) is not True:
+            return None
+        event: Dict[str, Any] = (get_message(conversation_id, mid) or {}).get("task_event") or {}
+        blob = event.get("notification_agent_ciphertext")
+        if (not isinstance(blob, str) or event.get("notification_conversation_id") != conversation_id
+                or (event.get("kind"), event.get("phase"), event.get("notification_agent_id"),
+                    event.get("origin"), event.get("notification_binding_id"), event.get("wait_id"))
+                != ("external_wait", phase, aid, origin, binding_id, wait_id)):
+            return None
+        return scope, blob
+
+    found = await asyncio.to_thread(load)
+    if found is None:
+        raise HTTPException(404, "Receipt unavailable")
+    wire = request.get("receipt_key_wire")
+    if wire is None:
+        await asyncio.to_thread(xdata.wait_for_protected_receipt_key, eid)
+        return {"state": "waiting_for_key"}
+    if not isinstance(wire, str) or not wire or len(wire) > 4096:
+        raise HTTPException(403, "Receipt key unavailable")
+    try:
+        receipt_key = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire, validate=True))
+    except Exception:
+        raise HTTPException(403, "Receipt key unavailable") from None
+    if len(receipt_key) != 32:
+        raise HTTPException(403, "Receipt key unavailable")
+
+    async with _chat_start_gate(user_id, conversation_id):
+        found = await asyncio.to_thread(load)
+        if found is None:
+            raise HTTPException(404, "Receipt unavailable")
+        scope, blob = found
+        notification = _protected_wait.open_receipt(blob, receipt_key, binding)
+        if notification is None:
+            raise HTTPException(403, "Receipt key unavailable")
+        if scope["result"]:
+            return {"state": "ready", "ciphertext": scope["result"]}
+        if not notification:
+            return {"state": "empty"}
+        if (await runtime.active_run_async(conversation_id, owner_id=user_id)
+                or _get_live_pending_user_interaction(user_id, conversation_id)
+                or send_queue_count(user_id, conversation_id)):
+            return {"state": "pending"}
+        session = await runtime.load_session(conversation_id, owner_id=user_id, create_if_missing=False)
+        if session is None:
+            raise HTTPException(404, "Receipt unavailable")
+        model = get_conversation_model(user_id, session.meta)
+        if not await asyncio.to_thread(xdata.schedule_protected_receipt, eid, time.time(), _protected_wait.RETRY_SECONDS):
+            return {"state": "pending"}
+
+        def still_authorized() -> bool:
+            current = load()
+            return current is not None and current[1] == blob and not run.stop_requested
+
+        async def execute() -> None:
+            summary = await _protected_wait.run_summary(model, notification, still_authorized)
+            if summary and await asyncio.to_thread(still_authorized):
+                sealed = _protected_wait.seal_result(summary, receipt_key, binding)
+                await asyncio.to_thread(xdata.finish_protected_receipt, eid, user_id, conversation_id, sealed)
+
+        run: _ChatV2Run = cast(_ChatV2Run, runtime.start(
+            session, run_id=_protected_wait.RUN_PREFIX + uuid.uuid4().hex,
+            context=_protected_wait.ProtectedWaitRun(execute),
+        ))
+        run.user_id = user_id
+        run.conversation_id = conversation_id
+        await run.initialize_store()
+    return {"state": "pending"}
+
+
 @app.post("/api/conversations/{conversation_id}/chat_v2")
 async def chat_stream(
     conversation_id: str,
@@ -18448,6 +18590,19 @@ async def chat_stream(
     http_request: Request,
     user_id: str = Depends(get_current_user_id),
     x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
+) -> StreamingResponse:
+    if str(request.get("internal_resume_run_id") or "").strip().startswith(_protected_wait.RUN_PREFIX):
+        raise HTTPException(409, "Protected receipt requires a fresh key")
+    if not _chat_has_shared_run_store() or (request.get("subscribe_only") and not any(request.get(field) for field in (
+        "internal_resume_run_id", "background_trigger", "resume_user_interaction", "send_queue_trigger",
+    ))):
+        return await _chat_stream(conversation_id, request, http_request, user_id, x_flops_device_id)
+    async with _chat_start_gate(user_id, conversation_id):
+        return await _chat_stream(conversation_id, request, http_request, user_id, x_flops_device_id)
+
+
+async def _chat_stream(
+    conversation_id: str, request: Dict[str, Any], http_request: Request, user_id: str, x_flops_device_id: str,
 ) -> StreamingResponse:
     """流式对话接口（SSE）：装载 → 贡献落位 → 起 run → 订阅流。每个调用独立并发，
     对话内轮次与工具调用串行。
@@ -18544,7 +18699,11 @@ async def chat_stream(
                     str(_req.body.get("k_conv_wire") or "") or None,
                     str(_req.body.get("k_agent_wire") or "") or None)
                 active_id = runtime.active_run(conversation_id, owner_id=user_id)
-                active = await _chat_v2_get_run(user_id, conversation_id, active_id) if active_id else None
+                active = (
+                    await _chat_v2_get_run(user_id, conversation_id, active_id)
+                    if active_id and not active_id.startswith(_protected_wait.RUN_PREFIX)
+                    else None
+                )
                 if active is not None:
                     async for frame in _chat_v2_subscribe_stream(active):
                         yield frame
@@ -18553,6 +18712,11 @@ async def chat_stream(
             response = _sse_response(acceptance_stream(), force_kconv=_kconv_bytes)
             response.headers["X-Flops-Input-Id"] = str(accepted["id"])
             return response
+
+        if _chatv2_store is not None and _chat_has_shared_run_store():
+            latest = await asyncio.to_thread(_chatv2_store.get_latest_run_id, user_id, conversation_id)
+            if latest.startswith(_protected_wait.RUN_PREFIX) and await asyncio.to_thread(_chat_v2_run_is_live, latest):
+                raise HTTPException(409, "Protected receipt is being processed")
 
         # 组合合法性（400 序列与文案在 ChatRequest.validate，逐条与历史内联同序同文）
         _req.validate()
@@ -18790,6 +18954,9 @@ async def chat_stream(
                     "[%s] durable run boundary unavailable (%s); extreme compaction will refuse",
                     request_id, type(_boundary_exc).__name__,
                 )
+
+        if _chat_has_shared_run_store():
+            await run.initialize_store()
 
         # active_chat_v2_run_id 由框架在 runtime.start() 内单一 owner 写入
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。

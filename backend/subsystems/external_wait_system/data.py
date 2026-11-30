@@ -87,6 +87,13 @@ _SCHEMA: Tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_external_wait_outbox_state ON external_wait_outbox(state, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS external_wait_protected_result (
+        event_id TEXT PRIMARY KEY REFERENCES external_wait_outbox(event_id) ON DELETE CASCADE,
+        retry_at REAL NOT NULL,
+        ciphertext TEXT
+    )
+    """,
     # Server liveness clock: lease recovery credits only real downtime, once.
     """
     CREATE TABLE IF NOT EXISTS external_wait_clock (
@@ -97,7 +104,8 @@ _SCHEMA: Tuple[str, ...] = (
 )
 _ADDED_COLUMNS: Dict[str, Dict[str, str]] = {
     "external_wait": {"registration_proof_hash": "TEXT", "notification_allowed": "INTEGER DEFAULT 0",
-                      "registration_notification": "TEXT", "notification_agent_id": "TEXT"},
+                      "registration_notification": "TEXT", "notification_agent_id": "TEXT",
+                      "notification_revoked": "INTEGER NOT NULL DEFAULT 0"},
     "external_wait_outbox": {"last_wake_at": "REAL"},
 }
 
@@ -233,6 +241,8 @@ def _insert_event(conn: sqlite3.Connection, row: sqlite3.Row, payload: Dict[str,
         (eid, row["id"], row["user_id"], row["conversation_id"], int(wake),
          json.dumps(payload, ensure_ascii=False), now),
     )
+    if payload.get("notification_agent_ciphertext"):
+        queue_protected_receipt(conn, eid)
     return eid
 
 
@@ -561,6 +571,7 @@ def revoke(*, user_id: str, wait_id: str, now: float) -> Tuple[Dict[str, Any], L
                          (now, wait_id))
         elif row["state"] == "active":
             events.append(_terminate(conn, row, "revoked", now))
+        conn.execute("UPDATE external_wait SET notification_revoked=1 WHERE id=?", (wait_id,))
         fresh = _row(conn, wait_id)
         assert fresh is not None
         return owner_view(fresh), events
@@ -708,3 +719,66 @@ def outbox_mark_final(event_id: str, state: str, now: float) -> None:
 
 def now_ts() -> float:
     return time.time()
+
+
+def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, phase: str) -> Optional[Dict[str, Any]]:
+    """Authoritative enrollment and delivery facts for a protected timeline card."""
+    _ensure_schema()
+    row = get_conn().execute(
+        """SELECT w.*, p.ciphertext AS protected_result, p.retry_at AS protected_retry_at
+             FROM external_wait w
+             JOIN external_wait_outbox o ON o.wait_id=w.id AND o.event_id=?
+             LEFT JOIN external_wait_protected_result p ON p.event_id=o.event_id
+            WHERE w.id=? AND w.user_id=? AND w.conversation_id=? AND w.notification_allowed=?
+              AND o.state='delivered' AND w.notification_revoked=0 AND w.state NOT IN ('authorized','void','revoked')""",
+        (event_id_for(wait_id, phase), wait_id, user_id, conversation_id, AGENT_SEALED_NOTIFICATION),
+    ).fetchone()
+    if row is None or (phase == "terminal" and (row["mode"] != "frontend" or row["state"] not in SITE_OUTCOMES)):
+        return None
+    if row["state"] == "active" and min(row["lease_expires_at"], row["max_deadline"]) <= now_ts():
+        return None
+    return {
+        "origin": row["origin"], "agent_id": row["notification_agent_id"],
+        "binding_id": row["request_id"] if phase == "registered" else wait_id,
+        "result": row["protected_result"], "retry_at": row["protected_retry_at"],
+    }
+
+
+def queue_protected_receipt(conn: sqlite3.Connection, event_id: str) -> None:
+    """Keep a keyless job beside its existing outbox event."""
+    conn.execute(
+        "INSERT INTO external_wait_protected_result(event_id,retry_at) VALUES(?,0) "
+        "ON CONFLICT(event_id) DO NOTHING",
+        (event_id,),
+    )
+
+
+def wait_for_protected_receipt_key(event_id: str) -> None:
+    with _write() as conn:
+        queue_protected_receipt(conn, event_id)
+
+
+def schedule_protected_receipt(event_id: str, now: float, retry_seconds: float) -> bool:
+    """Use the stable delivery ID to claim one retry window without retaining keys."""
+    with _write() as conn:
+        cursor = conn.execute(
+            """INSERT INTO external_wait_protected_result(event_id,retry_at) VALUES(?,?)
+                 ON CONFLICT(event_id) DO UPDATE SET retry_at=excluded.retry_at
+                 WHERE ciphertext IS NULL AND retry_at<=?""",
+            (event_id, now + retry_seconds, now),
+        )
+        return cursor.rowcount == 1
+
+
+def finish_protected_receipt(event_id: str, user_id: str, conversation_id: str, ciphertext: str) -> None:
+    with _write() as conn:
+        conn.execute(
+            """UPDATE external_wait_protected_result SET ciphertext=?
+                WHERE event_id=? AND ciphertext IS NULL AND EXISTS(
+                   SELECT 1 FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
+                    WHERE o.event_id=? AND w.user_id=? AND w.conversation_id=?
+                      AND w.notification_revoked=0 AND w.state NOT IN ('void','revoked','authorized')
+                      AND (w.state!='active' OR MIN(w.lease_expires_at,w.max_deadline)>?)
+                )""",
+            (ciphertext, event_id, event_id, user_id, conversation_id, now_ts()),
+        )

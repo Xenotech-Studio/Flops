@@ -639,6 +639,28 @@ class FlopsRunner(Runner):
         self.request_id: str = getattr(runtime, "request_id", "") or ""
         self._init_chat_state()
 
+    @override
+    async def drive(self) -> RunStatus:
+        from .protected_wait import ProtectedWaitRun
+
+        context = self.context
+        if not isinstance(context, ProtectedWaitRun):
+            return await super().drive()
+        status = RunStatus.DONE
+        try:
+            if not self.run.stop_requested:
+                await context.execute()
+        except asyncio.CancelledError:
+            status = RunStatus.STOPPED
+            raise
+        except Exception:
+            status = RunStatus.FAILED
+        finally:
+            self.context = None
+            await self.run.finish(status, emit_error=False)
+            await self.runtime.settle_session_markers_async(self.session, self.run.id, None)
+        return status
+
     def _init_chat_state(self) -> None:
         """一轮 chat 的全部产品状态（原 97 个 scratch 字符串键，Phase B 溶为实例属性）。
 

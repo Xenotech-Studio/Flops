@@ -213,10 +213,14 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
 
     async def main():
         async with client(env) as c:
+            registration = fields("registered", request_id, markers[0])
             auth = await authorize(c, cid, mode="frontend", request_id=request_id,
-                                   notification_consent=True, **fields("registered", request_id, markers[0]))
+                                   notification_consent=True, **registration)
             assert auth.status_code == 200, auth.text
             wid = auth.json()["wait_id"]
+            repeated = await authorize(c, cid, mode="frontend", request_id=request_id,
+                                       notification_consent=True, **registration)
+            assert repeated.status_code == 200 and repeated.json()["wait_id"] == wid
             await settle(env)
             if rebind:
                 assert patch_conversation_root_meta(env.r, f"conversation:{UID}:{cid}", {"bound_agent_id": ""})
@@ -266,7 +270,7 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
     run(main())
 
 
-def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path):
+def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkeypatch):
     import os
     from pathlib import Path
     import socket
@@ -277,15 +281,49 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path):
     if os.environ.get("FLOPS_TEST_ELECTRON_RECEIPTS") != "1":
         pytest.skip("set FLOPS_TEST_ELECTRON_RECEIPTS=1 to run the Desktop probe")
 
+    import httpx
     import uvicorn
 
     from agent.conversation_system.store import message_data_key, pending_task_events_key
     from agent.identity_system.storage import _agent_record_key
     from infra.sqlite import get_conn
 
+    from agent.conversation_system.flops_database import FlopsDatabase
+    import base64
+
+    from external_wait_e2e_harness import IsolatedCore
+    from flops_agent.crypto.aes import aes_gcm_encrypt
+
+    markers = ("synthetic-electron-agent-registration", "synthetic-electron-agent-completion")
+    user_key = b"u" * 32
+    agent_blob = base64.b64encode(aes_gcm_encrypt(b"a" * 32, user_key)).decode()
+    monkeypatch.setattr(env.server.runtime, "database", FlopsDatabase(env.r))
+    monkeypatch.setattr(env.server.runtime, "run_store", env.server._chatv2_store)
+    calls = []
+
+    async def summarize(model, notification):
+        calls.append(notification["agentText"])
+        return "synthetic-summary-" + notification["agentText"]
+
+    monkeypatch.setattr(env.server._protected_wait, "summarize", summarize)
+
     aid = "fixture-agent"
-    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic"}))
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": agent_blob}))
     cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    ordinary_run_id = "synthetic-ordinary-run"
+    env.server._chatv2_store.create_run(ordinary_run_id, UID, cid)
+    active_run = env.server.runtime.active_run_async
+    blocked_by_ordinary_run = []
+
+    async def observe_active_run(conversation_id, *, owner_id):
+        active_id = await active_run(conversation_id, owner_id=owner_id)
+        if active_id == ordinary_run_id:
+            assert not calls
+            blocked_by_ordinary_run.append(active_id)
+            env.server._chatv2_store.mark_finished(ordinary_run_id)
+        return active_id
+
+    monkeypatch.setattr(env.server.runtime, "active_run_async", observe_active_run)
     root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
     profile = tmp_path / "flops-probe-agent-receipt"
     profile.mkdir()
@@ -296,24 +334,51 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path):
         instance = uvicorn.Server(uvicorn.Config(env.server.app, lifespan="off", log_level="warning"))
         worker = threading.Thread(target=instance.run, kwargs={"sockets": [listener]}, daemon=True)
         worker.start()
+        core = IsolatedCore()
         try:
             for _ in range(100):
                 if instance.started:
                     break
                 time.sleep(0.01)
             assert instance.started
+            base = f"http://127.0.0.1:{port}"
+            (Path(core.dir) / "session.json").write_text(json.dumps({
+                "user_id": UID, "access_token": "fixture", "server_base_url": base,
+                "device_id": "synthetic-receipt-core", "k_user_base64": base64.b64encode(user_key).decode(),
+            }))
+            core.start()
+            meta_response = httpx.get(f"{base}/api/conversations/{cid}/meta", headers=bearer("fixture"), trust_env=False)
+            meta_response.raise_for_status()
+            meta = meta_response.json()
+            assert (meta.get("id"), meta.get("encrypted"), meta.get("bound_agent_id")) == (cid, False, aid)
+            assert meta["agent_profile"].get("k_agent_blob") == agent_blob
+            with httpx.Client(trust_env=False) as core_client:
+                ready = core_client.post(core.base + "/core/chat/wait_notification/seal", json={
+                    "conversationId": cid, "agentId": aid, "origin": ORIGIN,
+                    "phase": "registered", "id": "probe", "notification": {},
+                })
+                assert ready.json().get("ciphertext"), ready.text
             probe = subprocess.run(
                 ["./node_modules/.bin/electron", f"--user-data-dir={profile}", "scripts/test-wait-for-task-electron.cjs"],
                 cwd=root, capture_output=True, text=True, timeout=90,
-                env={**os.environ, "FLOPS_PROBE_SERVER": f"http://127.0.0.1:{port}",
+                env={**os.environ, "FLOPS_PROBE_SERVER": base,
                      "FLOPS_PROBE_CONVERSATION": cid, "FLOPS_PROBE_ACCESS_TOKEN": "fixture",
-                     "FLOPS_PROBE_MODE": "agent-receipt", "FLOPS_PROBE_REAL_CORE": "0"},
+                     "FLOPS_PROBE_MODE": "agent-receipt", "FLOPS_PROBE_REAL_CORE": "1",
+                     "FLOPS_RUNTIME_URL": core.base},
             )
             assert probe.returncode == 0, probe.stdout + probe.stderr
             assert "PASS real Electron displayed" in probe.stdout
+            for filename in ("core.log", "outbox.sqlite", "outbox.sqlite-wal"):
+                artifact = Path(core.dir) / filename
+                if artifact.exists():
+                    raw = artifact.read_bytes()
+                    assert all(marker.encode() not in raw for marker in markers)
         finally:
-            instance.should_exit = True
-            worker.join(timeout=10)
+            try:
+                core.stop()
+            finally:
+                instance.should_exit = True
+                worker.join(timeout=10)
     conn = get_conn()
     history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=?", (cid,)))
     assert len(history) == 2 and not env.wakes
@@ -322,6 +387,32 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path):
     queue = env.r.lrange(pending_task_events_key(UID, cid), 0, -1)
     redis_cache = env.r.mget([f"conversation:{UID}:{cid}", f"conv:{cid}",
                              *(message_data_key(UID, cid, row["msg_id"]) for row in history)])
-    snapshots = [list(map(tuple, history)), list(map(tuple, outbox)), queue, redis_cache, caplog.text]
-    for marker in ("synthetic-electron-agent-registration", "synthetic-electron-agent-completion"):
+    async def rejects_invalid_scope():
+        from agent.conversation_system.store import patch_conversation_root_meta
+
+        event = next(json.loads(row["task_event_json"]) for row in history
+                     if json.loads(row["task_event_json"])["phase"] == "registered")
+        wid = event["wait_id"]
+        payload = {"origin": event["origin"], "agent_id": aid, "binding_id": event["notification_binding_id"]}
+        path = f"/api/conversations/{cid}/protected-wait/{wid}/registered"
+        other = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+        async with client(env) as c:
+            assert (await c.post(path.replace(cid, other), headers=bearer("fixture"), json=payload)).status_code == 404
+            root_key = f"conversation:{UID}:{cid}"
+            assert patch_conversation_root_meta(env.r, root_key, {"bound_agent_id": ""})
+            assert (await c.post(path, headers=bearer("fixture"), json=payload)).status_code == 404
+            assert patch_conversation_root_meta(env.r, root_key, {"bound_agent_id": aid})
+            assert (await c.post(f"/api/cobrowser/waits/{wid}/revoke", headers=bearer("fixture"))).status_code == 200
+            assert (await c.post(path, headers=bearer("fixture"), json=payload)).status_code == 404
+
+    run(rejects_invalid_scope())
+    assert blocked_by_ordinary_run == [ordinary_run_id]
+    assert tuple(calls) == markers
+    results = list(conn.execute("SELECT ciphertext FROM external_wait_protected_result WHERE event_id IN "
+                                "(SELECT event_id FROM external_wait_outbox WHERE conversation_id=?)", (cid,)))
+    assert len(results) == 2 and all(row["ciphertext"] for row in results)
+    snapshots = [list(map(tuple, results)), list(map(tuple, history)), list(map(tuple, outbox)), queue, redis_cache, caplog.text]
+    for marker in markers:
         assert marker not in repr(snapshots)
+    for statement in conn.iterdump():
+        assert all(marker not in statement for marker in markers)
