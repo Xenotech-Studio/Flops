@@ -22,7 +22,7 @@ import secrets
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlsplit
 
 from . import data
@@ -141,10 +141,10 @@ def normalize_origin(value: Any) -> str:
     return f"{u.scheme}://{host}{port}"
 
 
-def _notification_ciphertext(body: Dict[str, Any]) -> Optional[str]:
-    if "notification_ciphertext" not in body:
+def _notification_ciphertext(body: Dict[str, Any], field: str = "notification_ciphertext") -> Optional[str]:
+    if field not in body:
         return None
-    value = body["notification_ciphertext"]
+    value = body[field]
     if isinstance(value, str) and len(value) <= 14_000:
         try:
             decoded = base64.b64decode(value, validate=True)
@@ -152,7 +152,18 @@ def _notification_ciphertext(body: Dict[str, Any]) -> Optional[str]:
                 return value
         except (ValueError, binascii.Error):
             pass
-    raise WaitError(400, "invalid_params", field="notification_ciphertext")
+    raise WaitError(400, "invalid_params", field=field)
+
+
+def _agent_notification(body: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    if "notification_agent_id" not in body and "notification_agent_ciphertext" not in body:
+        return None, None
+    agent_id = body.get("notification_agent_id")
+    if not isinstance(agent_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", agent_id):
+        raise WaitError(400, "invalid_params", field="notification_agent_id")
+    if any(field in body for field in ("notification", "notification_encrypted", "notification_ciphertext")):
+        raise WaitError(400, "invalid_params", field="notification_agent_ciphertext")
+    return agent_id, _notification_ciphertext(body, "notification_agent_ciphertext")
 
 
 def notification_fields(value: Any, origin: str) -> Dict[str, str]:
@@ -220,7 +231,7 @@ def cancel_frontend_authorization(user_id: str, body: Dict[str, Any], *, now: fl
 
 
 def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float,
-              probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], List[str]]:
+              probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     mode = body.get("mode")
     if mode not in ("backend", "frontend"):
@@ -244,6 +255,9 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
     notification = None
     sealed = body.get("notification_encrypted") is True
     ciphertext = _notification_ciphertext(body)
+    agent_id, agent_ciphertext = _agent_notification(body)
+    if agent_id is not None and body.get("notification_consent") is not True:
+        raise WaitError(400, "invalid_params", field="notification_consent")
     if sealed or ciphertext is not None:
         if not sealed or "notification" in body or body.get("notification_consent") is not True:
             raise WaitError(400, "invalid_params", field="notification_consent")
@@ -263,7 +277,8 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
             claim_expires_at=expires if code else None,
             max_active_per_conversation=lim.max_active_per_conversation, max_active_per_user=lim.max_active_per_user,
             now=now, notification=notification, probe=probe,
-            notification_encrypted=sealed, notification_ciphertext=ciphertext,
+            notification_encrypted=sealed, notification_ciphertext=agent_ciphertext or ciphertext,
+            notification_agent_id=agent_id,
         )
     except WaitError as exc:
         exc.extra["_events"] = settled
@@ -287,7 +302,7 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
 
 
 def register(claim_code: Any, registration_secret: Any, *, now: float,
-             probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], List[str]]:
+             probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     if not isinstance(claim_code, str) or not _CLAIM.match(claim_code):
         raise WaitError(404, "not_found")
@@ -362,7 +377,7 @@ def _result_fields(body: Dict[str, Any]) -> Tuple[str, str]:
 
 def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, now: float,
               user_id: Optional[str] = None,
-              probe: Optional[Callable[[str, str], Optional[bool]]] = None) -> Tuple[Dict[str, Any], List[str]]:
+              probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
     completion_id = body.get("completion_id")
     if not isinstance(completion_id, str) or not _COMPLETION_ID.fullmatch(completion_id):
         raise WaitError(400, "invalid_params", field="completion_id")
@@ -372,7 +387,9 @@ def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, n
     settled = _settle_owned(wait_id, token_hash, now, user_id)
     try:
         ref, marker = _result_fields(body)
-        if user_id is None and ("notification_ciphertext" in body or "notification_encrypted" in body):
+        agent_id, agent_ciphertext = _agent_notification(body)
+        if user_id is None and (agent_id is not None or "notification_ciphertext" in body
+                                or "notification_encrypted" in body):
             raise WaitError(400, "invalid_params", field="notification_ciphertext")
         ciphertext = _notification_ciphertext(body)
         if ciphertext is not None and "notification" in body:
@@ -380,7 +397,7 @@ def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, n
         view, events, idempotent = data.complete(
             wait_id=wait_id, token_hash=token_hash, completion_id=completion_id, outcome=str(outcome),
             result_ref=ref, result_body=marker, now=now, user_id=user_id, probe=probe,
-            notification_ciphertext=ciphertext,
+            notification_ciphertext=agent_ciphertext or ciphertext, notification_agent_id=agent_id,
             parse_notification=(lambda origin: notification_fields(body["notification"], origin))
             if "notification" in body else None)
     except WaitError as exc:

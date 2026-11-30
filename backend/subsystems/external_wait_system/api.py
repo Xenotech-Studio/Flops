@@ -34,13 +34,17 @@ ConversationProbe = Callable[[str, str], Optional[bool]]
 Dispatcher = Callable[[List[str]], Coroutine[Any, Any, None]]
 
 _probe: Optional[ConversationProbe] = None
-_notification_probe: Optional[ConversationProbe] = None
+_notification_probe: Optional[data.NotificationProbe] = None
 _dispatch: Optional[Dispatcher] = None
 _MAX_BODY_BYTES = 16 * 1024
+_NOTIFICATION_FIELDS = frozenset((
+    "notification", "notification_encrypted", "notification_ciphertext",
+    "notification_agent_id", "notification_agent_ciphertext",
+))
 
 
 def set_hooks(*, conversation_probe: ConversationProbe, dispatch: Dispatcher,
-              notification_probe: Optional[ConversationProbe] = None) -> None:
+              notification_probe: Optional[data.NotificationProbe] = None) -> None:
     """``conversation_probe(user, conv)`` → None if not the user's conversation,
     else whether its content (or its bound agent) is encrypted."""
     global _probe, _dispatch, _notification_probe
@@ -104,7 +108,7 @@ def _require_bridge_bearer(request: Request) -> None:
 async def authorize_wait(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if body.get("mode") == "frontend" or any(k in body for k in ("notification", "notification_encrypted", "notification_ciphertext")):
+        if body.get("mode") == "frontend" or _NOTIFICATION_FIELDS.intersection(body):
             _require_bridge_bearer(request)
         cid = str(body.get("conversation_id") or "")
         if _probe is None:
@@ -189,7 +193,7 @@ async def frontend_complete(wait_id: str, request: Request,
 async def external_register(request: Request) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if any(k in body for k in ("notification", "notification_encrypted", "notification_ciphertext")):
+        if _NOTIFICATION_FIELDS.intersection(body):
             raise WaitError(400, "invalid_params", field="notification")
         result, events = await asyncio.to_thread(service.register, body.get("claim_code"),
                                                  body.get("registration_secret"), now=data.now_ts(), probe=_notification_probe)

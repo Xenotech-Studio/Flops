@@ -183,3 +183,145 @@ def test_encrypted_agent_projection_is_keyed_and_bound_and_omitted_from_debug_lo
     monkeypatch.setattr(request_log, "_llm_logs_dir", lambda: tmp_path)
     request_log.write_llm_request_log(tag="synthetic-test", payload={"messages": [projected]}, force=True)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("rebind", [False, True])
+def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
+    import base64
+
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.conversation_system.task_events import project_encrypted_wait_notification
+    from agent.identity_system.storage import _agent_record_key
+    from agent.llm_system.wire_prep import build_llm_messages_with_read_pages_display_stripped
+    from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+    from infra.sqlite import get_conn
+
+    aid = "receipt-agent"
+    key = b"r" * 32
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True}))
+    cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    request_id = f"protected-receipt-{rebind}"
+    markers = ["synthetic-protected-receipt-" + phase for phase in ("registered", "terminal")]
+
+    def fields(phase, binding, title):
+        envelope = {
+            "conversationId": cid, "agentId": aid, "origin": ORIGIN,
+            "phase": phase, "id": binding, "notification": {"title": title, "agentText": title},
+        }
+        ciphertext = base64.b64encode(aes_gcm_encrypt(json.dumps(envelope).encode(), key)).decode()
+        return {"notification_agent_id": aid, "notification_agent_ciphertext": ciphertext}
+
+    async def main():
+        async with client(env) as c:
+            auth = await authorize(c, cid, mode="frontend", request_id=request_id,
+                                   notification_consent=True, **fields("registered", request_id, markers[0]))
+            assert auth.status_code == 200, auth.text
+            wid = auth.json()["wait_id"]
+            await settle(env)
+            if rebind:
+                assert patch_conversation_root_meta(env.r, f"conversation:{UID}:{cid}", {"bound_agent_id": ""})
+            completion = {"completion_id": "done", "outcome": "succeeded",
+                          **fields("terminal", wid, markers[1])}
+            path = f"/api/cobrowser/waits/{wid}/complete"
+            response = await c.post(path, headers=bearer("fixture"), json=completion)
+            assert response.status_code == 200, response.text
+            retry = await c.post(path, headers=bearer("fixture"), json=completion)
+            assert retry.json()["idempotent"] is True
+            await settle(env)
+            await settle(env)
+            conn = get_conn()
+            rows = list(conn.execute(
+                "SELECT content, task_event_json FROM messages WHERE conversation_id=? AND kind='task_event' ORDER BY msg_index",
+                (cid,),
+            ))
+            assert len(rows) == 2
+            for index, row in enumerate(rows):
+                event = json.loads(row["task_event_json"])
+                message = {"role": "user", "isMeta": True, "conversation_id": cid,
+                           "content": row["content"], "task_event": event}
+                projected = project_encrypted_wait_notification(message, key)
+                assert projected == message
+                assert build_llm_messages_with_read_pages_display_stripped([projected]) == [
+                    {"role": "user", "content": row["content"]},
+                ]
+                assert "notification" not in event and "notification_ciphertext" not in event
+                ciphertext = event.get("notification_agent_ciphertext")
+                if rebind and index == 1:
+                    assert ciphertext is None
+                    continue
+                assert event["notification_agent_id"] == aid
+                assert event["notification_conversation_id"] == cid
+                decoded = json.loads(aes_gcm_decrypt(base64.b64decode(ciphertext), key))
+                assert decoded["notification"]["title"] == markers[index]
+            assert len(env.wakes) == int(rebind)
+            stored = [
+                [tuple(row) for row in rows],
+                [tuple(row) for row in conn.execute("SELECT * FROM external_wait WHERE id=?", (wid,))],
+                [tuple(row) for row in conn.execute("SELECT * FROM external_wait_outbox WHERE wait_id=?", (wid,))],
+                env.r.lrange(f"pending_task_events:{UID}:{cid}", 0, -1),
+                caplog.text,
+            ]
+            assert all(marker not in repr(stored) for marker in markers)
+
+    run(main())
+
+
+def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path):
+    import os
+    from pathlib import Path
+    import socket
+    import subprocess
+    import threading
+    import time
+
+    if os.environ.get("FLOPS_TEST_ELECTRON_RECEIPTS") != "1":
+        pytest.skip("set FLOPS_TEST_ELECTRON_RECEIPTS=1 to run the Desktop probe")
+
+    import uvicorn
+
+    from agent.conversation_system.store import message_data_key, pending_task_events_key
+    from agent.identity_system.storage import _agent_record_key
+    from infra.sqlite import get_conn
+
+    aid = "fixture-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic"}))
+    cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
+    profile = tmp_path / "flops-probe-agent-receipt"
+    profile.mkdir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        instance = uvicorn.Server(uvicorn.Config(env.server.app, lifespan="off", log_level="warning"))
+        worker = threading.Thread(target=instance.run, kwargs={"sockets": [listener]}, daemon=True)
+        worker.start()
+        try:
+            for _ in range(100):
+                if instance.started:
+                    break
+                time.sleep(0.01)
+            assert instance.started
+            probe = subprocess.run(
+                ["./node_modules/.bin/electron", f"--user-data-dir={profile}", "scripts/test-wait-for-task-electron.cjs"],
+                cwd=root, capture_output=True, text=True, timeout=90,
+                env={**os.environ, "FLOPS_PROBE_SERVER": f"http://127.0.0.1:{port}",
+                     "FLOPS_PROBE_CONVERSATION": cid, "FLOPS_PROBE_ACCESS_TOKEN": "fixture",
+                     "FLOPS_PROBE_MODE": "agent-receipt", "FLOPS_PROBE_REAL_CORE": "0"},
+            )
+            assert probe.returncode == 0, probe.stdout + probe.stderr
+            assert "PASS real Electron displayed" in probe.stdout
+        finally:
+            instance.should_exit = True
+            worker.join(timeout=10)
+    conn = get_conn()
+    history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=?", (cid,)))
+    assert len(history) == 2 and not env.wakes
+    outbox = list(conn.execute("SELECT payload, state FROM external_wait_outbox WHERE conversation_id=?", (cid,)))
+    assert len(outbox) == 2 and all(row["state"] == "delivered" for row in outbox)
+    queue = env.r.lrange(pending_task_events_key(UID, cid), 0, -1)
+    redis_cache = env.r.mget([f"conversation:{UID}:{cid}", f"conv:{cid}",
+                             *(message_data_key(UID, cid, row["msg_id"]) for row in history)])
+    snapshots = [list(map(tuple, history)), list(map(tuple, outbox)), queue, redis_cache, caplog.text]
+    for marker in ("synthetic-electron-agent-registration", "synthetic-electron-agent-completion"):
+        assert marker not in repr(snapshots)

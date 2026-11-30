@@ -4373,28 +4373,31 @@ def _external_wait_conversation_probe(user_id: str, conversation_id: str) -> Opt
     return bool(conv.get("encrypted")) or bool(kcb) or bool(kab)
 
 
-def _external_wait_notification_protection(user_id: str, conversation_id: str) -> Optional[bool]:
+def _external_wait_notification_protection(user_id: str, conversation_id: str) -> Optional[bool | str]:
+    """Return the current receipt key scope, or fail closed when it cannot be verified."""
     protected = _external_wait_conversation_probe(user_id, conversation_id)
-    if protected is not False or redis_client_user is None:
-        return protected
+    if protected is None or redis_client_user is None:
+        return None
     try:
         conv = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
         if not conv:
-            return True
+            return None
         _merge_conv_meta_from_redis_meta_key(conv, redis_client_user, f"conversation:{user_id}:{conversation_id}")
     except Exception:
-        return True
+        return None
     if conv.get("encrypted"):
         return True
     bound = str(conv.get("bound_agent_id") or "").strip()
     if not bound:
-        return False
+        return None if protected else False
     from agent.identity_system.storage import agent_record_access_facts
     try:
         facts = agent_record_access_facts(redis_client_user, user_id, bound)
     except Exception:
-        return True
-    return facts is None or facts[0]
+        return None
+    if facts is None:
+        return None
+    return bound if facts[0] else (None if protected else False)
 
 
 def _external_wait_conversation_encrypted(user_id: str, conversation_id: str) -> bool:
