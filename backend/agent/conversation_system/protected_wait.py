@@ -5,7 +5,7 @@ import asyncio
 import base64
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Awaitable, Callable, cast
 
 from typing_extensions import override
@@ -67,7 +67,7 @@ class _ReceiptModel:
 
     async def acompletion(self, **request: Any) -> AsyncIterator[StreamChunk]:
         from agent.llm_system.auxiliary_model import get_litellm_model_and_kwargs
-        from agent.llm_system.responses_backend import FLOPS_BACKEND_KWARG
+        from agent.llm_system import codex_stream, request_capture, responses_backend
         from agent.llm_system.proxy_config import get_proxy_url, llm_model_needs_proxy
 
         wire_model, options = get_litellm_model_and_kwargs(self.model)
@@ -77,22 +77,37 @@ class _ReceiptModel:
             "openrouter": "https://openrouter.ai/api/v1",
             "deepseek": "https://api.deepseek.com/v1",
         }
-        if provider not in defaults or not name or not options.get("api_key"):
+        api_key = options.get("api_key")
+        backend = options.get(responses_backend.FLOPS_BACKEND_KWARG)
+        codex = codex_stream.CODEX_BACKEND_CONFIG
+        if provider not in defaults or not name or not isinstance(api_key, str) or not api_key:
             raise RuntimeError("Protected provider unavailable")
-        base = str(options.get("api_base") or defaults[provider]).rstrip("/")
-        if not base.startswith("https://") or options.get(FLOPS_BACKEND_KWARG):
+        if backend and backend != codex.name:
             raise RuntimeError("Protected provider unavailable")
-        proxy = get_proxy_url() if llm_model_needs_proxy(self.model) else None
 
         async def read() -> AsyncIterator[StreamChunk]:
-            async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=TIMEOUT) as client:
-                response = await client.post(
-                    base + "/chat/completions",
-                    headers={"Authorization": "Bearer " + str(options["api_key"])},
-                    json={"model": name, "max_tokens": 1024, "messages": request["messages"]},
-                )
-                response.raise_for_status()
-                choice = response.json()["choices"][0]
+            body = {"model": name, "max_tokens": 1024, "messages": request["messages"]}
+            if backend == codex.name:
+                # The selected Codex channel requires Responses. Keep store:false,
+                # suppress request capture and avoid logging upstream event fields.
+                with request_capture.scope(None):
+                    completion = await responses_backend.collect_chat_completion(
+                        body, api_key, replace(codex, log_diagnostics=False),
+                    )
+            else:
+                base = str(options.get("api_base") or defaults[provider]).rstrip("/")
+                if not base.startswith("https://"):
+                    raise RuntimeError("Protected provider unavailable")
+                proxy = get_proxy_url() if llm_model_needs_proxy(self.model) else None
+                async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=TIMEOUT) as client:
+                    response = await client.post(
+                        base + "/chat/completions",
+                        headers={"Authorization": "Bearer " + api_key},
+                        json=body,
+                    )
+                    response.raise_for_status()
+                    completion = response.json()
+            choice = completion["choices"][0]
             message = choice["message"]
             text = message.get("content")
             if (choice.get("finish_reason") != "stop" or message.get("tool_calls")

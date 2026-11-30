@@ -18570,7 +18570,7 @@ def _chat_has_shared_run_store() -> bool:
 
 
 @asynccontextmanager
-async def _chat_start_gate(user_id: str, conversation_id: str):
+async def _chat_start_gate(user_id: str, conversation_id: str, *, wait_for_slot: bool = True):
     """Serialize run admission through the shared run store across service workers."""
     store = _chatv2_store
     if store is None or not _chat_has_shared_run_store():
@@ -18578,7 +18578,7 @@ async def _chat_start_gate(user_id: str, conversation_id: str):
     lock = store.r.lock(
         f"chat-start:{user_id}:{conversation_id}", timeout=120, blocking_timeout=5, thread_local=False,
     )
-    if not await asyncio.to_thread(lock.acquire):
+    if not await asyncio.to_thread(lock.acquire, blocking=wait_for_slot):
         raise HTTPException(409, "Chat admission busy")
     try:
         yield
@@ -18656,7 +18656,9 @@ async def protected_wait_turn(
     if len(receipt_key) != 32:
         raise HTTPException(403, "Receipt key unavailable")
 
-    async with _chat_start_gate(user_id, conversation_id):
+    # Core displays the authorized receipt title when this attempt returns. It
+    # retries on 409, so leave the chat admission slot to its current holder.
+    async with _chat_start_gate(user_id, conversation_id, wait_for_slot=False):
         found = await asyncio.to_thread(load)
         if found is None:
             raise HTTPException(404, "Receipt unavailable")

@@ -134,6 +134,7 @@ class ResponsesBackendConfig:
     """保留历史指令位置；SIWC 仅接受 developer 输入，不接受 system 输入。"""
 
     legacy_stream_errors: bool = False
+    log_diagnostics: bool = True
     """保留既有后端的流中错误日志与 stop 行为（仅 SIWC 兼容）。"""
 
     use_proxy: bool = False
@@ -884,11 +885,12 @@ async def iter_chat_chunks(
                         raise ResponsesUpstreamError(502, f"{etype}: {detail_text}", retryable=False if permanent else None)
                     # 已经开始流式输出之后才失败：HTTP 状态改不了了，至少把原因留进日志。
                     detail = _as_dict(event.get("error")) or _as_dict(_as_dict(event.get("response")).get("error"))
-                    logger.error(
-                        "[%s] 上游流中失败 type=%s code=%s message=%s（已发正文=%s）",
-                        config.log_label, etype, detail.get("code"),
-                        str(detail.get("message") or "")[:_ERROR_BODY_LIMIT], saw_text,
-                    )
+                    if config.log_diagnostics:
+                        logger.error(
+                            "[%s] 上游流中失败 type=%s code=%s message=%s（已发正文=%s）",
+                            config.log_label, etype, detail.get("code"),
+                            str(detail.get("message") or "")[:_ERROR_BODY_LIMIT], saw_text,
+                        )
         if not terminal_seen and not config.legacy_stream_errors:
             raise ResponsesUpstreamError(502, "Responses 流在终止事件之前断开")
         terminal = chunk({}, finish_reason=finish_reason or ("tool_calls" if tool_index_by_item else "stop"))
@@ -928,7 +930,8 @@ async def iter_chat_chunks(
                 setattr(exc, "retryable", False)  # An upstream tool may already have run.
         raise
     finally:
-        logger.info("RESPONSES_ATTEMPT_END %s", json.dumps(diagnostics.snapshot(), ensure_ascii=False))
+        if config.log_diagnostics:
+            logger.info("RESPONSES_ATTEMPT_END %s", json.dumps(diagnostics.snapshot(), ensure_ascii=False))
 
 
 def _merge_tool_call_delta(acc: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:

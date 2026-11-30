@@ -287,6 +287,51 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind, monk
     run(main())
 
 
+def test_protected_advance_returns_while_the_chat_gate_is_held(env, monkeypatch):
+    import asyncio
+    import base64
+
+    from agent.identity_system.storage import _agent_record_key
+    from flops_agent.crypto.aes import aes_gcm_encrypt
+    from flops_agent.crypto.transport import encrypt_with_transport_pub
+
+    monkeypatch.setattr(env.server.runtime, "run_store", env.server._chatv2_store)
+    aid, binding_id = "receipt-agent", "synthetic-gate-contention"
+    key = b"r" * 32
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True}))
+    cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    envelope = {"conversationId": cid, "agentId": aid, "origin": ORIGIN, "phase": "registered",
+                "id": binding_id, "notification": {"title": "fixture"}}
+    blob = base64.b64encode(aes_gcm_encrypt(json.dumps(envelope).encode(), key)).decode()
+    wire = base64.b64encode(encrypt_with_transport_pub(env.server.TRANSPORT_KEY, key)).decode()
+
+    async def scenario():
+        async with client(env) as http:
+            response = await authorize(http, cid, mode="frontend", request_id=binding_id,
+                                       notification_consent=True, notification_agent_id=aid,
+                                       notification_agent_ciphertext=blob)
+            assert response.status_code == 200
+            wid = response.json()["wait_id"]
+            await settle(env)
+            gate = env.r.lock(f"chat-start:{UID}:{cid}", timeout=120, blocking=False)
+            assert gate.acquire()
+            try:
+                response = await asyncio.wait_for(
+                    http.post(
+                        f"/api/conversations/{cid}/protected-wait/{wid}/registered",
+                        headers=bearer("fixture"),
+                        json={"origin": ORIGIN, "agent_id": aid, "binding_id": binding_id, "receipt_key_wire": wire},
+                    ),
+                    timeout=2,
+                )
+                assert response.status_code == 409
+                assert env.xdata.outbox_get(f"xwait:{wid}:registered")["last_wake_at"] is None
+            finally:
+                gate.release()
+
+    run(scenario())
+
+
 def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkeypatch):
     import os
     from pathlib import Path
@@ -466,3 +511,64 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
         assert marker not in repr(snapshots)
     for statement in conn.iterdump():
         assert all(marker not in statement for marker in markers)
+
+
+@pytest.mark.parametrize("upstream_ok", [True, False])
+def test_protected_receipt_uses_codex_without_capture_or_diagnostics(monkeypatch, caplog, upstream_ok):
+    import logging
+    from types import SimpleNamespace
+
+    import httpx
+
+    from agent.conversation_system import protected_wait
+    from agent.llm_system import auxiliary_model, codex_stream, request_capture, responses_backend
+    from flops_agent.engine.execution import Run
+
+    marker = "synthetic-private-site-text"
+    reply = "synthetic-private-assistant-reply"
+    attempts = []
+    codex = codex_stream.CODEX_BACKEND_CONFIG
+    caplog.set_level(logging.INFO)
+
+    def provider(request):
+        assert str(request.url) == codex.endpoint
+        body = json.loads(request.content)
+        assert body["model"] == "codex-fixture" and body["store"] is False
+        assert "tools" not in body and "prompt_cache_key" not in body
+        assert "untrusted website data" in body["instructions"]
+        assert marker in json.dumps(body["input"])
+        attempts.append(True)
+        if upstream_ok:
+            events = [
+                {"type": "response.output_text.delta", "delta": reply},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            ]
+        else:
+            events = [{"type": "response.failed", "response": {
+                "status": "failed", "error": {"code": marker, "message": marker},
+            }}]
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                             text="".join("data: " + json.dumps(event) + "\n\n" for event in events))
+
+    def unexpected_capture(_):
+        pytest.fail("protected receipt entered capture")
+
+    monkeypatch.setattr(request_capture, "owner_control", unexpected_capture)
+    monkeypatch.setattr(auxiliary_model, "get_litellm_model_and_kwargs", lambda _: (
+        "openai/codex-fixture", {"api_key": "fixture", responses_backend.FLOPS_BACKEND_KWARG: codex.name},
+    ))
+    monkeypatch.setattr(responses_backend, "get_proxy_url", lambda: None)
+    monkeypatch.setattr(responses_backend, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kwargs),
+        Timeout=httpx.Timeout, HTTPError=httpx.HTTPError,
+    ))
+
+    async def scenario():
+        with request_capture.scope(request_capture.CaptureContext(UID, "fixture", "codex/fixture")):
+            turn = Run("protected-wait-fixture", session_id="fixture", owner_id=UID)
+            return await protected_wait.run_reply(turn, "codex/fixture", {"agentText": marker}, lambda: True)
+
+    assert run(scenario()) == (reply if upstream_ok else "")
+    assert len(attempts) == 1
+    assert marker not in caplog.text and reply not in caplog.text
+    assert "RESPONSES_ATTEMPT_END" not in caplog.text
