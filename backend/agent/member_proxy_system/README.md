@@ -38,6 +38,10 @@
 
 现役 7890 的单次数字 CONNECT 成功只证明协议兼容性，无法证明所有流遵循相同路由、没有重新映射，或远端代理对最终目的地执行了等价 ACL。仅在 7890 的真实最终出口可验证、且针对会员流有强制隔离时才可另行评估复用。独立本地桥默认没有连接 7890 的代码路径。
 
+评估会员桥按共享 7890 规则分流时，Clash 规则命中的 `DIRECT` 仍经 7890 入口。桥的拒绝、超时和断连都必须关闭隧道。普通 HTTP CONNECT 可以携带域名，会员桥则先校验全部 A 记录并只提交固定的数字 IPv4，不应为命中域名规则而把域名交给上游重新解析。即使客户端随后发送原域名的 TLS SNI，也不能假定两种 CONNECT 会命中同一规则。
+
+使用 `python backend/tests/member_proxy_shared_clash_lab.py /path/to/clash /path/to/Country.mmdb`，在只含回环接口的临时命名空间运行真实 Clash。实验使用公开的 GeoIP 数据和合成目标，验证同一 7890 入口的数字地址直连、数字地址代理、域名规则、拒绝和超时。实验还复现了合成 SOCKS 最终拨号器接收已校验的公网数字地址后实际连接私网的情况。要上线共享入口模式，需先在实际最终拨号处验证地址及端口守恒和拒绝策略。
+
 隔离测试可运行 `python -m pytest backend/tests/test_member_proxy.py` 和 `python backend/tests/member_proxy_namespace_harness.py`。后者要求 Linux 允许非特权 user/network namespace，在仅有回环接口的临时命名空间里测试真实 TCP 套接字，公网上的同名地址不会收到请求。它不替代部署环境的 namespace、cgroup 与最终出口 ACL 验收。
 
 ## 7890 协议联调沙箱
