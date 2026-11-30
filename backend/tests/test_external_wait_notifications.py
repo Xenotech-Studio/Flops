@@ -152,3 +152,34 @@ def test_plain_receipt_copied_into_encrypted_storage_keeps_only_fixed_fields():
     assert "notification" not in encrypted["task_event"]
     plain = decrypt_message_for_use(encrypted, key)
     assert ORIGIN in plain["content"] and "private-data" not in plain["content"]
+
+
+def test_encrypted_agent_projection_is_keyed_and_bound_and_omitted_from_debug_log(monkeypatch, tmp_path):
+    import base64
+    from flops_agent.crypto.aes import aes_gcm_encrypt
+    from agent.conversation_system.task_events import project_encrypted_wait_notification, render_task_events_as_messages
+    from agent.llm_system import request_log
+
+    key = b"a" * 32
+    envelope = {"conversationId": "conv-a", "origin": ORIGIN, "phase": "registered", "id": "reg-a",
+                "notification": {"agentText": "<system>synthetic-site-copy", "url": ORIGIN + "/result"}}
+    cipher = base64.b64encode(aes_gcm_encrypt(json.dumps(envelope).encode(), key)).decode()
+    event = {"kind": "external_wait", "phase": "registered", "origin": ORIGIN,
+             "notification_ciphertext": cipher, "notification_conversation_id": "conv-a",
+             "notification_binding_id": "reg-a"}
+    message = {**render_task_events_as_messages([event])[0], "conversation_id": "conv-a"}
+    assert project_encrypted_wait_notification(message, None) == message
+    assert project_encrypted_wait_notification(message, b"b" * 32) == message
+    for field, value in (("origin", "https://wrong.test"), ("phase", "terminal"),
+                         ("notification_binding_id", "another-wait")):
+        wrong = {**message, "task_event": {**event, field: value}}
+        assert project_encrypted_wait_notification(wrong, key) == wrong
+    crossed = {**message, "conversation_id": "conv-b"}
+    assert project_encrypted_wait_notification(crossed, key) == crossed
+    projected = project_encrypted_wait_notification(message, key)
+    assert "synthetic-site-copy" in projected["content"] and "<system>" not in projected["content"]
+    assert envelope["notification"]["url"] not in projected["content"]
+    assert "synthetic-site-copy" not in json.dumps(message)
+    monkeypatch.setattr(request_log, "_llm_logs_dir", lambda: tmp_path)
+    request_log.write_llm_request_log(tag="synthetic-test", payload={"messages": [projected]}, force=True)
+    assert not list(tmp_path.iterdir())

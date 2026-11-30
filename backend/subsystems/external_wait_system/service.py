@@ -14,6 +14,7 @@ None of them carries a user id, conversation id or any key.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import os
 import re
@@ -140,6 +141,20 @@ def normalize_origin(value: Any) -> str:
     return f"{u.scheme}://{host}{port}"
 
 
+def _notification_ciphertext(body: Dict[str, Any]) -> Optional[str]:
+    if "notification_ciphertext" not in body:
+        return None
+    value = body["notification_ciphertext"]
+    if isinstance(value, str) and len(value) <= 14_000:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+            if len(decoded) > 28 and base64.b64encode(decoded).decode("ascii") == value:
+                return value
+        except (ValueError, binascii.Error):
+            pass
+    raise WaitError(400, "invalid_params", field="notification_ciphertext")
+
+
 def notification_fields(value: Any, origin: str) -> Dict[str, str]:
     if not isinstance(value, dict):
         raise WaitError(400, "invalid_params", field="notification")
@@ -227,6 +242,11 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
                                 default=lim.max_duration_default_seconds, lo=max(lease, 60),
                                 hi=lim.max_duration_max_seconds)
     notification = None
+    sealed = body.get("notification_encrypted") is True
+    ciphertext = _notification_ciphertext(body)
+    if sealed or ciphertext is not None:
+        if not sealed or "notification" in body or body.get("notification_consent") is not True:
+            raise WaitError(400, "invalid_params", field="notification_consent")
     if "notification" in body:
         if body.get("notification_consent") is not True:
             raise WaitError(400, "invalid_params", field="notification_consent")
@@ -243,6 +263,7 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
             claim_expires_at=expires if code else None,
             max_active_per_conversation=lim.max_active_per_conversation, max_active_per_user=lim.max_active_per_user,
             now=now, notification=notification, probe=probe,
+            notification_encrypted=sealed, notification_ciphertext=ciphertext,
         )
     except WaitError as exc:
         exc.extra["_events"] = settled
@@ -351,9 +372,15 @@ def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, n
     settled = _settle_owned(wait_id, token_hash, now, user_id)
     try:
         ref, marker = _result_fields(body)
+        if user_id is None and ("notification_ciphertext" in body or "notification_encrypted" in body):
+            raise WaitError(400, "invalid_params", field="notification_ciphertext")
+        ciphertext = _notification_ciphertext(body)
+        if ciphertext is not None and "notification" in body:
+            raise WaitError(400, "invalid_params", field="notification")
         view, events, idempotent = data.complete(
             wait_id=wait_id, token_hash=token_hash, completion_id=completion_id, outcome=str(outcome),
             result_ref=ref, result_body=marker, now=now, user_id=user_id, probe=probe,
+            notification_ciphertext=ciphertext,
             parse_notification=(lambda origin: notification_fields(body["notification"], origin))
             if "notification" in body else None)
     except WaitError as exc:

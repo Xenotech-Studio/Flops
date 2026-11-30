@@ -56,6 +56,17 @@ def _truncate_for_llm_log(value: Any, *, max_chars: int) -> Any:
     return value
 
 
+def contains_wait_site_data(value: Any) -> bool:
+    from agent.conversation_system.message_crypto import EXTERNAL_WAIT_SITE_DATA_PREFIX
+    if isinstance(value, str):
+        return EXTERNAL_WAIT_SITE_DATA_PREFIX in value
+    if isinstance(value, list):
+        return any(contains_wait_site_data(item) for item in cast(List[Any], value))
+    if isinstance(value, dict):
+        return any(contains_wait_site_data(item) for item in cast(Dict[str, Any], value).values())
+    return False
+
+
 def write_llm_request_log(
     *,
     tag: str,
@@ -70,6 +81,10 @@ def write_llm_request_log(
     if not force and not FLOPS_DEBUG_LLM_LOGS:
         return
     try:
+        from agent.crypto_system.crypto_context import get_active_kconv
+        # Summaries can quote a decrypted receipt without its original marker.
+        if get_active_kconv() is not None or contains_wait_site_data(payload):
+            return
         log_dir = _llm_logs_dir()
         if subdir:
             safe_sub = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(subdir)).strip("_")

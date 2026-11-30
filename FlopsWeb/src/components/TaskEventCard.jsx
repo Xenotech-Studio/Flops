@@ -1,6 +1,7 @@
 import { useState, useCallback } from 'react';
 import { ChevronDown, Cloud, ExternalLink, Maximize2 } from 'lucide-react';
 import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
+import { aesGcmDecrypt, base64ToBytes, getCachedKConv } from '../flops-chat-ui/crypto/index.js';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
 export function formatTaskRuntime(sec) {
@@ -81,6 +82,22 @@ function TaskEventField({ label, value, mono }) {
   );
 }
 
+function openWaitNotification(ciphertext, conversationId, origin, phase, id, key) {
+  if (!key || typeof ciphertext !== 'string' || ciphertext.length > 14_000) return null;
+  try {
+    const plain = aesGcmDecrypt(base64ToBytes(ciphertext), key);
+    const envelope = JSON.parse(new TextDecoder().decode(plain));
+    if (envelope.conversationId !== conversationId || envelope.origin !== origin ||
+        envelope.phase !== phase || envelope.id !== id || !envelope.notification) return null;
+    const { title, subtitle, url } = envelope.notification;
+    const text = (value, limit) => typeof value === 'string'
+      ? [...value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()].slice(0, limit).join('') : '';
+    return { title: text(title, 120), subtitle: text(subtitle, 240), url };
+  } catch (_) {
+    return null;
+  }
+}
+
 function externalWaitLink(raw, origin) {
   if (typeof raw !== 'string' || raw.length > 2048 || /[^\x21-\x7e]|\\/.test(raw)) return '';
   try {
@@ -105,6 +122,8 @@ function externalWaitLink(raw, origin) {
  */
 export default function TaskEventCard({
   taskEvent,
+  conversationId,
+  conversationLocked = false,
   content,
   onReprocess,
   reprocessDisabled,
@@ -127,7 +146,12 @@ export default function TaskEventCard({
   const isWechat = kind === 'wechat_message';
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
-  const notification = isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
+  const sealed = isExternalWait && !conversationLocked && conversationId &&
+    ev.notification_conversation_id === conversationId && ev.notification_ciphertext;
+  const decrypted = sealed ? openWaitNotification(sealed, conversationId, ev.origin, ev.phase,
+    ev.notification_binding_id, getCachedKConv(conversationId)) : null;
+  const notification = ev.notification_ciphertext ? decrypted :
+    isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
   const notificationSubtitle = typeof notification?.subtitle === 'string' ? notification.subtitle : '';
   const notificationLink = externalWaitLink(notification?.url, ev.origin);

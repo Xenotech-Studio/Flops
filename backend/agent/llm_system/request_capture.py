@@ -485,7 +485,13 @@ class Attempt:
                     secret_values.append(value)
                     if value.lower().startswith("bearer "):
                         secret_values.append(value[7:])
-            if _credential_payload(json.loads(raw), tuple(secret_values)):
+            parsed = json.loads(raw)
+            if key is None:
+                from .request_log import contains_wait_site_data
+                if contains_wait_site_data(parsed):
+                    _writer.skip(str(control["capture_id"]), "external_wait_site_data")
+                    return
+            if _credential_payload(parsed, tuple(secret_values)):
                 _writer.skip(str(control["capture_id"]), "credential_bearing_payload")
                 return
             build = build_identity()

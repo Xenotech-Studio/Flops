@@ -2,11 +2,28 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto');
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const { transformSync } = require('esbuild');
 
 const origin = 'https://shop.example.test';
+const key = Buffer.alloc(32, 83);
+const nonce = randomBytes(12);
+const cipher = createCipheriv('aes-256-gcm', key, nonce);
+const ciphertext = Buffer.concat([nonce, cipher.update(JSON.stringify({
+  conversationId: 'fixture-original', origin, phase: 'terminal', id: 'fixture-wait',
+  notification: { title: '加密回执标题', subtitle: '加密副文案' },
+})), cipher.final(), cipher.getAuthTag()]).toString('base64');
+const fixtureCrypto = {
+  getCachedKConv: id => id === 'fixture-original' ? key : null,
+  base64ToBytes: value => Buffer.from(value, 'base64'),
+  aesGcmDecrypt: (value, k) => {
+    const d = createDecipheriv('aes-256-gcm', k, value.subarray(0, 12));
+    d.setAuthTag(value.subarray(-16));
+    return Buffer.concat([d.update(value.subarray(12, -16)), d.final()]);
+  },
+};
 const event = {
   kind: 'external_wait', phase: 'registered', origin, status: 'running',
   notification: { title: '<script>网站标题</script>', subtitle: '**站点副文案**', agentText: 'agent-only' },
@@ -18,6 +35,7 @@ for (const client of ['FlopsDesktop', 'FlopsWeb']) {
   const exports = {};
   const load = name => {
     if (name === 'react') return { ...React, useState: initial => React.useState(initial === false ? true : initial) };
+    if (name.endsWith('/crypto/index.js')) return fixtureCrypto;
     if (name.startsWith('..')) return { formatMessageTime: () => '', parseWechatSender: () => ({}) };
     return require(name);
   };
@@ -39,6 +57,16 @@ for (const client of ['FlopsDesktop', 'FlopsWeb']) {
     assert.match(render({ ...event, notification: undefined }), /网站任务等待已登记/);
     assert.match(render({ ...event, phase: 'terminal', state: 'succeeded',
       notification: { title: '网站完成', subtitle: '完成副文案' } }), /Flops · 网站任务成功 · 来源/);
+  }
+  if (client === 'FlopsWeb') {
+    const secured = { kind: 'external_wait', phase: 'terminal', origin, state: 'succeeded',
+      notification_ciphertext: ciphertext, notification_conversation_id: 'fixture-original',
+      notification_binding_id: 'fixture-wait' };
+    const render = (conversationId, conversationLocked) => renderToStaticMarkup(
+      React.createElement(Card, { taskEvent: secured, variant: 'trigger', conversationId, conversationLocked }));
+    assert.match(render('fixture-original', false), /加密回执标题/);
+    assert.doesNotMatch(render('fixture-original', true), /加密回执标题/);
+    assert.doesNotMatch(render('fixture-other', false), /加密回执标题/);
   }
   console.log(`PASS ${client} receipt cards render site copy as text with fixed provenance`);
 }

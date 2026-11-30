@@ -369,15 +369,17 @@ def _prepare_context_message(message: Dict[str, Any]) -> Dict[str, Any]:
     from agent.crypto_system.crypto_context import get_active_kconv
     from agent.conversation_system.message_crypto import ENCRYPTED_FIELDS, decrypt_message_for_use
 
+    from agent.conversation_system.task_events import project_encrypted_wait_notification
+
     encrypted_fields = [(plain, cipher) for plain, cipher in ENCRYPTED_FIELDS if message.get(cipher)]
-    if not encrypted_fields:
-        return message
     key = get_active_kconv()
+    if not encrypted_fields:
+        return project_encrypted_wait_notification(message, key)
     if key is None:
         raise ValueError("K_conv missing while preparing context history")
     source = {k: v for k, v in message.items() if not (k.endswith("_ciphertext") and v is None)}
     # 沿用普通历史读取的逐字段失败标记：损坏字段显式标记不可读，不能按空文本计量。
-    return decrypt_message_for_use(source, key)
+    return project_encrypted_wait_notification(decrypt_message_for_use(source, key), key)
 
 
 def context_wire_safe_tokens(model_id: Optional[str]) -> int:

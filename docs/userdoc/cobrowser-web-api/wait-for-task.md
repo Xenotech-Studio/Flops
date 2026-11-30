@@ -178,8 +178,21 @@ document.getElementById('wait').onclick = async () => {
 | `agentText` | Agent 收到的外部不可信数据 | 600 字符 |
 | `url` | 用户点击后打开的同源结果页 | 2048 字符 |
 
-仅接受纯文本，控制字符会被移除。标题和副文案独立于 Flops 显示的实际来源、阶段与状态。链接须是与发起网页同源的绝对 HTTPS URL，环回开发地址允许 HTTP。URL 不得含账号或密码，站点无需提供带秘密的 URL。Agent 文案独立于 Flops 的事件记录，只作为内容数据。保护状态无法确认、加密对话或加密 Agent 使用最小回执。
+仅接受纯文本，控制字符会被移除。标题和副文案独立于 Flops 显示的实际来源、阶段与状态。链接须是与发起网页同源的绝对 HTTPS URL，环回开发地址允许 HTTP。URL 不得含账号或密码，站点无需提供带秘密的 URL。Agent 文案独立于 Flops 的事件记录，只作为内容数据。保护状态无法确认，或明文对话绑定加密 Agent 时，使用最小回执。
 
 前端完成时调用 `finishTask(waitId, { completionId, outcome, notification })`。后端完成时向 `POST /api/external-waits/{wait_id}/complete` 发送 `{ completion_id, outcome, notification }`。两者的完成文案独立于登记文案。后端 `register` 只兑换凭据，登记文案已在浏览器确认时绑定。重试保持原幂等键及文案。旧的 `summary`、`result.url` 和 `result.data` 仍按旧契约丢弃。
 
 隔离测试页位于 `/_dev/browser-test/wait-notification.html`。它在登记与 20 秒后的完成分别演示不同的气泡和 Agent 文案。
+
+### 加密对话
+
+支持本机加密的 CoBrowser 暴露 `window.flops.waitEncryptedNotificationVersion === 1`，网站传参保持相同。可信 Desktop 以原对话的现有密钥封装登记文案和原网页在线时的前端完成文案。密钥留在 Flops 的既有信任边界内。云端存放密文，使用该对话既有的运行期授权时才把摘要交给 Agent。没有运行密钥时回执排队，后续授权运行会消费。UI 只有拿到该对话的密钥才显示自定义文案。
+
+| 模式 | 登记 | 完成 |
+| --- | --- | --- |
+| 前端 | Desktop 能取得原对话密钥时加密 | 原网页仍有效且 Desktop 能取得密钥时加密 |
+| 后端 | Desktop 在确认时加密，关页后兑换仍保留这份密文 | 关页或离线时仍可报告状态和结果标识，自定义文案使用最小回执 |
+
+本机缺钥时无法加密新文案，保留最小回执。后端网站没有用于加密新完成文案的对话密钥或任务公钥。等待凭据仍只用于该任务的状态和结果报告。
+
+本地隔离验收使用 `python backend/tests/external_wait_e2e_harness.py --electron --encrypted-notifications`，真实 Electron 与隔离服务端使用合成的本机密钥提供器。普通回执回归使用 `--electron`。

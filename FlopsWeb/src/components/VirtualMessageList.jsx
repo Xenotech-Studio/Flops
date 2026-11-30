@@ -340,6 +340,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
       messageId && typeof requestReprocess === 'function' ? () => requestReprocess(messageId) : undefined;
     return (
       <TaskEventCard
+        conversationId={conversationId}
+        conversationLocked={Boolean(conversation?.locked_reason || conversation?.lockedReason)}
         taskEvent={msg.task_event}
         content={msg.content}
         variant="trigger"

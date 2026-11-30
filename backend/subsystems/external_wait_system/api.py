@@ -104,7 +104,7 @@ def _require_bridge_bearer(request: Request) -> None:
 async def authorize_wait(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if body.get("mode") == "frontend" or "notification" in body:
+        if body.get("mode") == "frontend" or any(k in body for k in ("notification", "notification_encrypted", "notification_ciphertext")):
             _require_bridge_bearer(request)
         cid = str(body.get("conversation_id") or "")
         if _probe is None:
@@ -189,7 +189,7 @@ async def frontend_complete(wait_id: str, request: Request,
 async def external_register(request: Request) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if "notification" in body:
+        if any(k in body for k in ("notification", "notification_encrypted", "notification_ciphertext")):
             raise WaitError(400, "invalid_params", field="notification")
         result, events = await asyncio.to_thread(service.register, body.get("claim_code"),
                                                  body.get("registration_secret"), now=data.now_ts(), probe=_notification_probe)

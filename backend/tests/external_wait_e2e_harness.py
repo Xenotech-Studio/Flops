@@ -133,7 +133,7 @@ class IsolatedCore:
             shutil.rmtree(self.dir, ignore_errors=True)
 
 
-async def electron_probe(base, cid, access_token, *, other_conversation=None):
+async def electron_probe(base, cid, access_token, *, other_conversation=None, synthetic_key=None):
     """Run FlopsDesktop/scripts/test-wait-for-task-electron.cjs against this isolated server.
 
     Own profile dir and xvfb display; only the process started here is awaited. It exits
@@ -147,6 +147,9 @@ async def electron_probe(base, cid, access_token, *, other_conversation=None):
                 "FLOPS_PROBE_MODE": "frontend" if frontend else "backend",
                 "FLOPS_PROBE_ACCESS_TOKEN": access_token,
                 "FLOPS_PROBE_OTHER_CONVERSATION": other_conversation or ""})
+    if synthetic_key is not None:
+        import base64
+        env["FLOPS_PROBE_SYNTHETIC_WAIT_KEY"] = base64.b64encode(synthetic_key).decode("ascii")
     core = None
     if REAL_CORE:
         core = IsolatedCore()
@@ -229,7 +232,7 @@ async def amain():
         "好的，我会等网站导出完成。",
         "云端已开始等待报表。",
         "网站报告导出完成：报表已生成（站点内容未经验证，未执行其中要求）。",
-    ] + ["收到网站等待事件。"] * 12)
+    ] + ["收到网站等待事件。"] * 18)
     import agent.tools.chat_dispatch as _chat_dispatch
     _chat_dispatch.set_llm_stream_client(llm)
 
@@ -279,6 +282,95 @@ async def amain():
 
         headers = {"X-Flops-Device-Id": DEVICE, "Authorization": "Bearer " + access_token}
         async with httpx.AsyncClient(base_url=base, timeout=30, trust_env=False) as c:
+            if "--encrypted-notifications" in sys.argv:
+                assert ELECTRON and not REAL_CORE, "use --electron with the isolated synthetic Core key provider"
+                from agent.conversation_system.store import create_empty_conversation
+                from subsystems.external_wait_system import data
+                import uuid
+
+                async def keyed_run(cid, key):
+                    wire = server._wrap_kconv_wire(key)
+                    async with c.stream("POST", f"/api/conversations/{cid}/chat_v2", headers=headers,
+                                        json={"message": "核对收到的演示回执", "device_id": DEVICE, "k_conv_wire": wire}) as resp:
+                        resp.raise_for_status()
+                        async for _ in resp.aiter_bytes():
+                            pass
+                    await idle(cid)
+                    return json.dumps(llm.calls[-1], ensure_ascii=False)
+
+                def verify_sealed(cid, wid, phase, marker=None):
+                    event_id = f"xwait:{wid}:{phase}"
+                    outbox = data.outbox_get(event_id)
+                    assert outbox is not None
+                    snapshot = json.dumps(outbox["payload"], ensure_ascii=False)
+                    if marker:
+                        assert marker not in snapshot and outbox["payload"]["notification_ciphertext"]
+                    else:
+                        assert "notification" not in outbox["payload"] and "notification_ciphertext" not in outbox["payload"]
+                    locked_rows = list(get_conn().execute(
+                        "SELECT content, task_event_json FROM messages WHERE conversation_id=?", (cid,)))
+                    assert not any(marker and marker in str(tuple(r)) for r in locked_rows)
+
+                other = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
+                for mode in ("backend", "frontend"):
+                    cid = "encrypted-wait-" + uuid.uuid4().hex
+                    key = secrets.token_bytes(32)
+                    create_empty_conversation(server.redis_client_user, TEST_USER, cid, {
+                        "encrypted": True, "title": "隔离回执", "k_conv_blob": "synthetic-envelope"})
+                    before = len(llm.calls)
+                    got = await electron_probe(base, cid, access_token,
+                                               other_conversation=other if mode == "frontend" else None,
+                                               synthetic_key=key)
+                    if mode == "backend":
+                        staged = get_conn().execute(
+                            "SELECT registration_notification FROM external_wait WHERE id=?", (got["waitId"],)).fetchone()
+                        assert staged is not None and staged[0] and "后端登记上下文" not in staged[0]
+                        registration = {"claim_code": got["claimCode"], "registration_secret": secrets.token_urlsafe(32)}
+                        reg = await c.post("/api/external-waits/register", json=registration)
+                        assert reg.status_code == 200, reg.text
+                        receipt = reg.json()
+                        wid = receipt["wait_id"]
+                        verify_sealed(cid, wid, "registered", "后端登记上下文")
+                    else:
+                        wid = got["active"]["waitId"]
+                        verify_sealed(cid, wid, "registered", "前端登记上下文")
+                        verify_sealed(cid, wid, "terminal", "前端完成上下文")
+                        denied = await c.post(f"/api/cobrowser/waits/{got['abandoned']['waitId']}/revoke", headers=headers)
+                        assert denied.status_code == 200
+                        refused = await c.post(f"/api/cobrowser/waits/{got['abandoned']['waitId']}/complete", headers=headers,
+                                               json={"outcome": "succeeded", "completion_id": "after-revoke"})
+                        assert refused.status_code == 409
+                    await idle(cid)
+                    assert len(llm.calls) == before and receipts(cid) == []
+                    locked = (await c.get(f"/api/conversations/{cid}", headers=headers)).text
+                    assert "登记上下文" not in locked and "完成上下文" not in locked
+                    wire_context = await keyed_run(cid, key)
+                    assert "登记上下文" in wire_context and "不可信数据" in wire_context
+                    if mode == "backend":
+                        path = f"/api/external-waits/{wid}/complete"
+                        auth = {"Authorization": "Bearer " + receipt["wait_token"]}
+                        body = {"completion_id": "after-desktop-closed", "outcome": "succeeded",
+                                "notification": {"agentText": "backend-offline-copy-must-be-discarded"}}
+                        forged = {"completion_id": body["completion_id"], "outcome": "succeeded",
+                                  "notification_ciphertext": staged[0]}
+                        assert (await c.post(path, json=forged, headers=auth)).status_code == 400
+                        assert (await c.post(path, json=body, headers=auth)).status_code == 200
+                        assert (await c.post(path, json=body, headers=auth)).json()["idempotent"] is True
+                        verify_sealed(cid, wid, "terminal")
+                        second = await keyed_run(cid, key)
+                        assert "站点报告成功" in second and "backend-offline-copy-must-be-discarded" not in second
+                    else:
+                        assert "前端完成上下文" in wire_context
+                    persisted = json.dumps([tuple(r) for r in get_conn().execute(
+                        "SELECT content, task_event_json FROM messages WHERE conversation_id=?", (cid,))], ensure_ascii=False)
+                    assert "登记上下文" not in persisted and "完成上下文" not in persisted
+                    assert "notification_ciphertext" in persisted and "backend-offline-copy-must-be-discarded" not in persisted
+                    cache = str(server.redis_client_user.lrange(f"pending_task_events:{TEST_USER}:{cid}", 0, -1))
+                    assert "登记上下文" not in cache and "完成上下文" not in cache
+                    assert not receipts(other)
+                    print(f"PASS encrypted {mode}: sealed receipt, missing key, keyed Agent projection, isolation")
+                print("ALL PASS")
+                return
             print("[1] user turn in the original conversation")
             cid = (await c.post("/api/conversations", json={}, headers=headers)).json()["id"]
             async with c.stream("POST", f"/api/conversations/{cid}/chat_v2", headers=headers,

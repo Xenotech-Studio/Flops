@@ -406,6 +406,38 @@ def _external_wait_agent_text(event: Dict[str, Any]) -> str:
     return EXTERNAL_WAIT_SITE_DATA_PREFIX + encoded
 
 
+def project_encrypted_wait_notification(message: Dict[str, Any], key: Optional[bytes]) -> Dict[str, Any]:
+    """Open the site summary only in a keyed model projection, never in a stored message or SSE."""
+    raw_event = message.get("task_event")
+    content = message.get("content")
+    if key is None or not isinstance(raw_event, dict) or not isinstance(content, str):
+        return message
+    event = cast(Dict[str, Any], raw_event)
+    blob = event.get("notification_ciphertext")
+    cid = message.get("conversation_id")
+    if (message.get("role") != "user" or message.get("isMeta") is not True
+            or event.get("kind") != "external_wait" or not isinstance(blob, str)
+            or not cid or event.get("notification_conversation_id") != cid
+            or EXTERNAL_WAIT_SITE_DATA_PREFIX in content):
+        return message
+    from base64 import b64decode
+    from flops_agent.crypto.aes import AesGcmError, aes_gcm_decrypt
+    from subsystems.external_wait_system import WaitError, notification_fields
+    try:
+        parsed = json.loads(aes_gcm_decrypt(b64decode(blob, validate=True), key).decode("utf-8"))
+        if not isinstance(parsed, dict):
+            return message
+        envelope = cast(Dict[str, Any], parsed)
+        if [envelope.get(field) for field in ("conversationId", "origin", "phase", "id")] != [
+            cid, event.get("origin"), event.get("phase"), event.get("notification_binding_id"),
+        ]:
+            return message
+        notification = notification_fields(envelope.get("notification"), str(event.get("origin") or ""))
+    except (AesGcmError, RecursionError, ValueError, WaitError):
+        return message
+    return {**message, "content": content + _external_wait_agent_text({"notification": notification})}
+
+
 def _format_external_wait_as_meta_user_content(event: Dict[str, Any]) -> str:
     """渲染外部网站任务的最小回执。"""
     phase = str(event.get("phase") or "")
@@ -604,6 +636,8 @@ def _delivery_messages(user_id: str, conversation_id: str, events: List[Dict[str
                 minimal = {k: v for k, v in projection.items() if k != "_queue_receipt"}
                 message = {**message, "task_event": minimal,
                            "content": _format_external_wait_as_meta_user_content(minimal)}
+        if projection.get("notification_ciphertext"):
+            message = {**message, "conversation_id": conversation_id}
         output.append(message)
     return output
 
