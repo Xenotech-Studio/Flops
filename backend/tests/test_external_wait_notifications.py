@@ -186,7 +186,7 @@ def test_encrypted_agent_projection_is_keyed_and_bound_and_omitted_from_debug_lo
 
 
 @pytest.mark.parametrize("rebind", [False, True])
-def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
+def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind, monkeypatch):
     import base64
 
     from agent.conversation_system.store import patch_conversation_root_meta
@@ -211,6 +211,20 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
         ciphertext = base64.b64encode(aes_gcm_encrypt(json.dumps(envelope).encode(), key)).decode()
         return {"notification_agent_id": aid, "notification_agent_ciphertext": ciphertext}
 
+    history_signals = []
+
+    async def capture_inbox(user_id, line):
+        assert user_id == UID
+        event = json.loads(line.removeprefix("data: "))
+        assert event == {"type": "conversation_history_changed", "conversation_id": cid}
+        rows = list(get_conn().execute(
+            "SELECT msg_id FROM messages WHERE conversation_id=? AND kind='task_event' ORDER BY msg_index",
+            (cid,),
+        ))
+        history_signals.append(len(rows))
+
+    monkeypatch.setattr(env.server, "_inbox_sse_broadcast_line", capture_inbox)
+
     async def main():
         async with client(env) as c:
             registration = fields("registered", request_id, markers[0])
@@ -222,6 +236,8 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
                                        notification_consent=True, **registration)
             assert repeated.status_code == 200 and repeated.json()["wait_id"] == wid
             await settle(env)
+            assert history_signals == [1]
+            assert not env.wakes
             if rebind:
                 assert patch_conversation_root_meta(env.r, f"conversation:{UID}:{cid}", {"bound_agent_id": ""})
             completion = {"completion_id": "done", "outcome": "succeeded",
@@ -239,6 +255,7 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind):
                 (cid,),
             ))
             assert len(rows) == 2
+            assert history_signals == ([1] if rebind else [1, 2])
             for index, row in enumerate(rows):
                 event = json.loads(row["task_event_json"])
                 message = {"role": "user", "isMeta": True, "conversation_id": cid,
@@ -304,13 +321,27 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     profile = tmp_path / "flops-probe-agent-receipt"
     profile.mkdir()
 
-    async def summarize(model, notification):
+    from types import SimpleNamespace
+    from agent.llm_system import auxiliary_model
+
+    def provider(request):
+        body = json.loads(request.content)
+        assert set(body) == {"model", "max_tokens", "messages"}
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        assert "untrusted website data" in body["messages"][0]["content"]
+        notification = json.loads(body["messages"][1]["content"])
         calls.append(notification["agentText"])
         phase = "registered" if len(calls) == 1 else "terminal"
         (profile / (phase + ".started")).touch()
-        return "synthetic-summary-" + notification["agentText"]
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": "synthetic-reply-" + notification["agentText"]},
+        }]})
 
-    monkeypatch.setattr(env.server._protected_wait, "summarize", summarize)
+    monkeypatch.setattr(auxiliary_model, "get_litellm_model_and_kwargs",
+                        lambda _: ("openai/synthetic", {"api_key": "fixture"}))
+    monkeypatch.setattr(env.server._protected_wait, "httpx", SimpleNamespace(
+        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kwargs),
+    ))
 
     publish = env.server._external_wait_publish_quiet
     publish_attempts = {}
@@ -325,6 +356,12 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     aid = "default"
     env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": agent_blob}))
     cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    from agent.conversation_system.store import append_conversation_messages
+
+    append_conversation_messages(env.r, f"conversation:{UID}:{cid}", [
+        {"role": "user", "content": "synthetic prior question"},
+        {"role": "assistant", "content": "synthetic prior answer"},
+    ])
     ordinary_run_id = "synthetic-ordinary-run"
     env.server._chatv2_store.create_run(ordinary_run_id, UID, cid)
     active_run = env.server.runtime.active_run_async
@@ -392,7 +429,7 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
                 instance.should_exit = True
                 worker.join(timeout=10)
     conn = get_conn()
-    history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=?", (cid,)))
+    history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=? AND kind='task_event'", (cid,)))
     assert len(history) == 2 and not env.wakes
     outbox = list(conn.execute("SELECT payload, state, last_wake_at FROM external_wait_outbox WHERE conversation_id=?", (cid,)))
     assert len(outbox) == 2 and all(row["state"] == "delivered" and row["last_wake_at"] for row in outbox)

@@ -4547,6 +4547,8 @@ async def _external_wait_deliver_locked(event_id: str) -> None:
             return False
         if wake and await asyncio.to_thread(pending_task_event_queued, redis_client_user, uid, cid, event_id):
             return False  # card is visible but no run has consumed it yet
+        if payload.get("notification_agent_ciphertext"):
+            await _inbox_sse_notify_conversation_history_changed(uid, cid)
         await asyncio.to_thread(xdata.outbox_mark_final, event_id, "delivered", time.time())
         return True
 
@@ -12254,6 +12256,12 @@ async def post_conversation_pins(
     return state
 
 
+async def _inbox_sse_notify_conversation_history_changed(user_id: str, conversation_id: str) -> None:
+    """Invalidate history after a receipt is persisted, independently of run status."""
+    payload = {"type": "conversation_history_changed", "conversation_id": conversation_id}
+    await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps(payload)}\n\n")
+
+
 async def _inbox_sse_notify_conversation_run(
     user_id: str,
     conversation_id: str,
@@ -18600,6 +18608,8 @@ async def protected_wait_turn(
         "conversationId": conversation_id, "agentId": aid, "origin": origin,
         "phase": phase, "id": binding_id,
     }
+    from agent.conversation_system import protected_reply
+
     xdata = _external_wait.data
     eid = xdata.event_id_for(wait_id, phase)
 
@@ -18665,19 +18675,24 @@ async def protected_wait_turn(
         session = await runtime.load_session(conversation_id, owner_id=user_id, create_if_missing=False)
         if session is None:
             raise HTTPException(404, "Receipt unavailable")
+        revision = await asyncio.to_thread(protected_reply.binding, redis_client_user, user_id, conversation_id)
+        if revision is None or revision[0] != aid:
+            raise HTTPException(404, "Receipt unavailable")
         model = get_conversation_model(user_id, session.meta)
         if not await asyncio.to_thread(xdata.schedule_protected_receipt, eid, time.time(), _protected_wait.RETRY_SECONDS):
             return {"state": "pending"}
 
         def still_authorized() -> bool:
             current = load()
-            return current is not None and current[1] == blob and not run.stop_requested
+            return (current is not None and current[1] == blob and not run.stop_requested
+                    and protected_reply.binding(redis_client_user, user_id, conversation_id) == revision)
 
         async def execute() -> None:
-            summary = await _protected_wait.run_summary(model, notification, still_authorized)
-            if summary and await asyncio.to_thread(still_authorized):
-                sealed = _protected_wait.seal_result(summary, receipt_key, binding)
-                await asyncio.to_thread(xdata.finish_protected_receipt, eid, user_id, conversation_id, sealed)
+            reply = await _protected_wait.run_reply(run, model, notification, still_authorized)
+            if reply and await asyncio.to_thread(still_authorized):
+                sealed = _protected_wait.seal_reply(reply, receipt_key, binding)
+                if await asyncio.to_thread(xdata.finish_protected_receipt, eid, user_id, conversation_id, sealed):
+                    await _inbox_sse_notify_conversation_history_changed(user_id, conversation_id)
 
         run: _ChatV2Run = cast(_ChatV2Run, runtime.start(
             session, run_id=_protected_wait.RUN_PREFIX + uuid.uuid4().hex,

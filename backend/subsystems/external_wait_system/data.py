@@ -775,9 +775,9 @@ def schedule_protected_receipt(event_id: str, now: float, retry_seconds: float) 
         return True
 
 
-def finish_protected_receipt(event_id: str, user_id: str, conversation_id: str, ciphertext: str) -> None:
+def finish_protected_receipt(event_id: str, user_id: str, conversation_id: str, ciphertext: str) -> bool:
     with _write() as conn:
-        conn.execute(
+        return conn.execute(
             """UPDATE external_wait_protected_result SET ciphertext=?
                 WHERE event_id=? AND ciphertext IS NULL AND EXISTS(
                    SELECT 1 FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
@@ -786,4 +786,4 @@ def finish_protected_receipt(event_id: str, user_id: str, conversation_id: str, 
                       AND (w.state!='active' OR MIN(w.lease_expires_at,w.max_deadline)>?)
                 )""",
             (ciphertext, event_id, event_id, user_id, conversation_id, now_ts()),
-        )
+        ).rowcount == 1
