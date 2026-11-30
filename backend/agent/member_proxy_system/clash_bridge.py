@@ -159,10 +159,10 @@ class ExistingClashBridge(bridge_module.Bridge):
                     control_ms += round((time.monotonic() - check_started) * 1000)
                 for connection in active.get('connections') or ():
                     metadata = cast(dict[str, Any], connection.get('metadata') or {})
-                    if str(metadata.get('sourcePort')) != str(port):
+                    if (metadata.get('sourceIP') != '127.0.0.1'
+                            or str(metadata.get('sourcePort')) != str(port)):
                         continue
-                    if (metadata.get('sourceIP') == '127.0.0.1'
-                            and (connection.get('chains') or []) == expected_chain
+                    if ((connection.get('chains') or []) == expected_chain
                             and str(metadata.get('destinationIP')) == str(target)
                             and str(metadata.get('destinationPort')) == '443'
                             and not metadata.get('host')):

@@ -86,7 +86,10 @@ async def test_invalid_preflight_does_not_dial(controls, monkeypatch, capsys, ca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["ok", "destination", "host", "chain", "refusal", "timeout"])
+@pytest.mark.parametrize("case", [
+    "ok", "unrelated_ipv4", "unrelated_ipv6", "unrelated_mapped_ipv6",
+    "only_unrelated_ipv6", "destination", "ipv6_destination", "wrong_port", "host", "chain", "refusal", "timeout",
+])
 async def test_only_fixed_numeric_connect_and_fail_closed(controls, monkeypatch, case):
     target = ipaddress.IPv4Address("93.184.216.34")
     received = []
@@ -111,25 +114,48 @@ async def test_only_fixed_numeric_connect_and_fail_closed(controls, monkeypatch,
 
     def inspect_flow(path):
         if path == "/connections":
-            return {"connections": [{
+            current = {
                 "chains": ["DIRECT", "GLOBAL"] if case == "chain" else ["relay", "GLOBAL"],
                 "metadata": {
-                    "sourceIP": "127.0.0.1", "sourcePort": source, "destinationPort": "443",
-                    "destinationIP": "93.184.216.35" if case == "destination" else str(target),
+                    "sourceIP": "127.0.0.1", "sourcePort": source,
+                    "destinationPort": "80" if case == "wrong_port" else "443",
+                    "destinationIP": {
+                        "destination": "93.184.216.35",
+                        "ipv6_destination": "::ffff:93.184.216.34",
+                    }.get(case, str(target)),
                     "host": "replaced.example" if case == "host" else "",
                 },
-            }]}
+            }
+            other_sources = {
+                "unrelated_ipv4": "127.0.0.2",
+                "unrelated_ipv6": "::1",
+                "unrelated_mapped_ipv6": "::ffff:127.0.0.1",
+                "only_unrelated_ipv6": "::1",
+            }
+            if case in other_sources:
+                unrelated = {
+                    "chains": ["DIRECT"],
+                    "metadata": {**current["metadata"], "sourceIP": other_sources[case]},
+                }
+                matches = [unrelated] if case == "only_unrelated_ipv6" else [unrelated, current]
+                return {"connections": matches}
+            return {"connections": [current]}
         return inspect(path)
 
     assert clash_bridge.UPSTREAM == ("127.0.0.1", 7890)
     monkeypatch.setattr(clash_bridge, "inspect", inspect_flow)
+    if case == "only_unrelated_ipv6":
+        monkeypatch.setattr(clash_bridge, "_FLOW_CHECKS", 2)
     async with await asyncio.start_server(upstream, "127.0.0.1", 0) as server:
         monkeypatch.setattr(clash_bridge, "UPSTREAM", server.sockets[0].getsockname())
         bridge = clash_bridge.ExistingClashBridge(())
-        if case == "ok":
+        if case == "ok" or case.startswith("unrelated_"):
             _, writer = await bridge._dial(target)
             writer.close()
             await writer.wait_closed()
+        elif case == "only_unrelated_ipv6":
+            with pytest.raises(OSError, match="did not report"):
+                await bridge._dial(target)
         elif case == "timeout":
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(bridge._dial(target), .25)
