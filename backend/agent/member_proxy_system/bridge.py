@@ -15,20 +15,14 @@ _HEADER = re.compile(
 )
 _TIMEOUT = 10
 _LIFETIME = 3600
-_MAX_TUNNELS = 128
 _OK = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 
 
 class Bridge:
     def __init__(self, deny: tuple[ipaddress.IPv4Network, ...]) -> None:
         self.deny = deny
-        self.active = 0
 
     async def handle(self, client: asyncio.StreamReader, reply: asyncio.StreamWriter) -> None:
-        if self.active >= _MAX_TUNNELS:
-            reply.close()
-            return
-        self.active += 1
         outbound: asyncio.StreamWriter | None = None
         try:
             try:
@@ -66,7 +60,6 @@ class Bridge:
             if outbound is not None:
                 outbound.close()
             reply.close()
-            self.active -= 1
 
     async def _dial(
         self, target: ipaddress.IPv4Address,

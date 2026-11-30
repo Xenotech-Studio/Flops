@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections import Counter
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any, cast
 
@@ -22,12 +21,8 @@ from .data import ProxyError, account, charge, identity
 from .egress import Egress
 
 router = APIRouter()
-_MAX_SESSIONS = 128
-_MAX_PER_ACCOUNT = 8
 _LIFETIME = 3600
-_active = 0
-_accounts: Counter[str] = Counter()
-_TEMPORARY = {"busy", "upstream_unavailable", "service_unavailable"}
+_TEMPORARY = {"upstream_unavailable", "service_unavailable"}
 
 
 def _control(message: Mapping[str, Any], error: str) -> dict[str, Any]:
@@ -181,12 +176,9 @@ class _Tunnel:
 
 @router.websocket("/api/ws/member-proxy/v1")
 async def member_proxy(ws: WebSocket) -> None:
-    global _active
-    if ws.url.scheme != "wss" or ws.headers.get("origin") is not None or _active >= _MAX_SESSIONS:
+    if ws.url.scheme != "wss" or ws.headers.get("origin") is not None:
         await ws.close(code=1008)
         return
-    _active += 1
-    reserved: str | None = None
     writer: asyncio.StreamWriter | None = None
     try:
         await ws.accept()
@@ -211,10 +203,6 @@ async def member_proxy(ws: WebSocket) -> None:
         if redis is None:
             raise ProxyError("service_unavailable")
         user: str = await _backend(account, redis, token)
-        if _accounts[user] >= _MAX_PER_ACCOUNT:
-            raise ProxyError("busy")
-        _accounts[user] += 1
-        reserved = user
         await _backend(charge, redis, user, 0)
         reader, writer = await asyncio.wait_for(egress.connect(host), OPEN_TIMEOUT_S)
         try:
@@ -242,8 +230,3 @@ async def member_proxy(ws: WebSocket) -> None:
     finally:
         if writer is not None:
             writer.close()
-        if reserved is not None:
-            _accounts[reserved] -= 1
-            if not _accounts[reserved]:
-                del _accounts[reserved]
-        _active -= 1
