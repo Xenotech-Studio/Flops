@@ -153,6 +153,10 @@ def test_confirmed_background_wait_publishes_progress_without_model(monkeypatch)
             self.result = json.loads(payload)
 
     storage = Redis()
+    archived = []
+    from agent.conversation_system import protected_reply
+    monkeypatch.setattr(protected_reply, "binding", lambda *_: None)
+    monkeypatch.setattr(completions, "save_recommendation", lambda *args: archived.append(args))
     monkeypatch.setattr(completions, "get", lambda *_: {"status": "completed", "messages": [("msg", 1)]})
     monkeypatch.setattr(replies, "_current", lambda *_: ("run", "msg", 1, False))
     monkeypatch.setattr(replies, "get_subagent_task_assoc", lambda *_: {
@@ -164,6 +168,7 @@ def test_confirmed_background_wait_publishes_progress_without_model(monkeypatch)
         "deepseek/deepseek-flash", 0, background_tasks={("executor", "task")},
     ))
     assert storage.result["options"] == ["进展如何"]
+    assert archived[0][-3:] == ({"outcome": "ready", "call": None}, 1, '["进展如何"]')
 
 
 def test_keeps_wire_history_and_routes_only_recommendation_tool():
@@ -184,6 +189,22 @@ def test_keeps_wire_history_and_routes_only_recommendation_tool():
     assert [item["function"]["name"] for item in derived["tools"]] == [replies.TOOL_NAME]
     assert "fallbacks" not in derived
     assert main["tools"] == [{"name": "prior_tool"}]
+
+
+def test_call_summary_keeps_safe_request_parameters_only():
+    request = {
+        "max_tokens": 512,
+        "tools": [{"name": "recommend_replies", "description": "fixture-private"}],
+        "messages": [{"content": "fixture-private"}],
+        "api_base": "https://provider.test/v1?credential=fixture-private",
+        "api_key": "fixture-private",
+        "extra_headers": {"Authorization": "fixture-private"},
+        "extra_body": {"thinking": {"type": "disabled", "unexpected": "fixture-private"}},
+    }
+    assert replies._call_params(request, "fixture-model") == {
+        "model": "fixture-model", "max_tokens": 512, "tools_count": 1,
+        "extra_headers": True, "api_base": "https://provider.test", "thinking": {"type": "disabled"},
+    }
 
 
 @pytest.mark.parametrize(("encrypted", "agent_encrypted"), [(False, False), (True, False), (False, True)])
@@ -224,6 +245,8 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
         calls = []
         release = asyncio.Event()
         entered = asyncio.Event()
+        recommendation_args = {"common_ids": [], "custom_reply": draft}
+        provider_failure = False
 
         class FakeClient:
             async def acompletion(self, **kwargs):
@@ -233,10 +256,12 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     if kwargs.get("tool_choice"):
                         entered.set()
                         await release.wait()
+                        if provider_failure:
+                            raise RuntimeError("must stay private")
                         yield TextStreamChunk("must stay off the UI")
                         yield ReasoningStreamChunk("must stay private")
                         yield ToolCallStreamChunk(index=0, id="reply-test", name=replies.TOOL_NAME,
-                            arguments_delta=json.dumps({"common_ids": [], "custom_reply": draft}))
+                            arguments_delta=json.dumps(recommendation_args))
                         yield FinishStreamChunk("tool_calls", {"prompt_tokens": 99, "completion_tokens": 8})
                     else:
                         yield TextStreamChunk(answer)
@@ -281,6 +306,7 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 ]
             assert any(frame.get("done") is True for frame in frames)
             await asyncio.wait_for(entered.wait(), timeout=2)
+            assert sum(frame.get("type") == "llm_call_end" for frame in frames) == 1
             assert (await client.get(result_path, params=params)).json() is None
             release.set()
 
@@ -294,12 +320,84 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     await asyncio.sleep(0.02)
 
             result = await asyncio.wait_for(ready(), timeout=3)
+            archive_path = f"/api/conversations/{cid}/reply-recommendation-history"
+            run_query = {"run_id": result["run_id"]}
+
+            async def archived(query):
+                while True:
+                    history = await client.get(archive_path, params=query)
+                    history.raise_for_status()
+                    assert history.headers["Cache-Control"] == "no-store"
+                    if history.json()["records"]:
+                        return history.json()["records"][0]
+                    await asyncio.sleep(0.02)
+
+            card = await asyncio.wait_for(archived(run_query), timeout=3)
+            assert card["option_count"] == 1 and card["outcome"] == "ready"
+            assert card["call"]["prompt_tokens"] == 99
+            assert card["call"]["total_tokens"] == 107
+            assert card["call"]["finish_reason"] == "tool_calls"
+            assert "options" not in card and "ciphertext" not in card
+            cache_key = replies._key(
+                TEST_USER, cid, result["run_id"], result["assistant_msg_id"], result["message_version"],
+            )
+            cached = server.redis_client_user.get(cache_key)
+            server.redis_client_user.delete(cache_key)
+            assert (await client.get(result_path, params=params)).json() is None
+            export_path = {"include_options": "true"}
+            export = await client.get(archive_path, params=export_path)
+            records = export.json()["records"]
+            assert len(records) == 1
+            if encrypted or agent_encrypted:
+                assert draft not in export.text and "options" not in records[0]
+                stored = get_conn().execute("SELECT options FROM conversation_reply_recommendations WHERE conversation_id=?", (cid,)).fetchone()
+                assert draft not in stored[0]
+            from scripts.dev_decrypt_diag import read_recommendations
+            key_b64 = base64.b64encode(KEY).decode()
+            diagnostic = {"user_id": TEST_USER, "conv_id": cid, "reply_recommendations": records,
+                          "bound_agent_id": agent_id if agent_encrypted else None}
+            if encrypted:
+                diagnostic["k_conv_b64"] = key_b64
+            if agent_encrypted:
+                assert read_recommendations(diagnostic)[0]["options_unavailable"] == "missing_agent_key"
+                diagnostic["k_agent_b64"] = key_b64
+            assert read_recommendations(diagnostic)[0]["options"] == [draft]
+            server.redis_client_user.set(cache_key, cached, ex=replies.TTL)
+            monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "other-test-owner")
+            assert (await client.get(archive_path, params=export_path)).json()["records"] == []
+            monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: TEST_USER)
             assert len(calls) == 2
             assert calls[1]["messages"][:-2] == calls[0]["messages"]
             assert calls[1]["messages"][-2] == {"role": "assistant", "content": answer}
             assert calls[1]["messages"][-1]["role"] == "user"
             assert [item["function"]["name"] for item in calls[1]["tools"]] == [replies.TOOL_NAME]
             assert draft not in response.text and "must stay" not in response.text
+            assert draft not in caplog.text and "must stay" not in caplog.text
+            if agent_encrypted:
+                from agent.conversation_system import protected_reply
+
+                scope = protected_reply.parse_scope(result["scope"], TEST_USER, cid)
+                assert scope is not None
+                protected_reply.store().expire_offers(result["expires_at"] + 1)
+                assert protected_reply.store().read_offer(scope, result["options_id"], lambda _: True) is None
+            recommendation_args.update(common_ids=["continue", "what_next"], custom_reply=None)
+            follow_up = await asyncio.wait_for(
+                client.post(f"/api/conversations/{cid}/chat_v2", json={**send, "message": "请继续"}, headers=headers),
+                timeout=8,
+            )
+            follow_up.raise_for_status()
+            newest = await asyncio.wait_for(ready(), timeout=3)
+            assert newest["run_id"] != result["run_id"]
+            newest_card = await asyncio.wait_for(archived({"run_id": newest["run_id"]}), timeout=3)
+            assert newest_card["option_count"] == 2
+            export = await client.get(archive_path, params=export_path)
+            diagnostic["reply_recommendations"] = export.json()["records"]
+            exported = {entry["run_id"]: entry for entry in read_recommendations(diagnostic)}
+            assert {rid: entry["options"] for rid, entry in exported.items()} == {
+                result["run_id"]: [draft],
+                newest["run_id"]: [replies.CATALOG[choice][0] for choice in ("continue", "what_next")],
+            }
+            assert await archived(run_query) == card
             if encrypted:
                 assert "options" not in result
                 sealed = json.loads(aes_gcm_decrypt(base64.b64decode(result["ciphertext"]), KEY))
@@ -309,7 +407,6 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 ))
                 assert draft.encode() not in raw
             elif agent_encrypted:
-                from agent.conversation_system import protected_reply
                 from agent.conversation_system.protected_reply_envelope import open_envelope
 
                 scope = protected_reply.parse_scope(result["scope"], TEST_USER, cid)
@@ -322,16 +419,17 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 assert patch_conversation_root_meta(client_redis, f"conversation:{TEST_USER}:{cid}",
                                                     {"bound_agent_id": agent_id})
                 assert (await client.get(result_path, params=params)).json() is None
+                assert (await client.get(archive_path, params=export_path)).json()["records"] == []
                 return
             else:
                 assert result["options"] == [draft]
-            assert draft not in caplog.text and "must stay" not in caplog.text
             assert "outcome=ready" in caplog.text and "'prompt_tokens': 99" in caplog.text
             assert completions.recommendation_tail(TEST_USER, cid)[:3] == (
-                result["run_id"], result["assistant_msg_id"], result["message_version"],
+                newest["run_id"], newest["assistant_msg_id"], newest["message_version"],
             )
             monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "other-test-owner")
             assert (await client.get(result_path, params=params)).json() is None
+            assert (await client.get(archive_path, params=export_path)).json()["records"] == []
             monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: TEST_USER)
             if encrypted:
                 get_conn().execute("UPDATE messages SET content_ciphertext=? WHERE conversation_id=? AND msg_id=?",
@@ -339,7 +437,30 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             else:
                 get_conn().execute("UPDATE messages SET content=? WHERE conversation_id=? AND msg_id=?",
                     ("version changed", cid, result["assistant_msg_id"]))
-            assert (await client.get(result_path, params=params)).json() is None
+            assert (await client.get(archive_path, params=run_query)).json()["records"] == []
+            assert get_conn().execute(
+                "SELECT 1 FROM conversation_reply_recommendations WHERE conversation_id=? AND run_id=?",
+                (cid, result["run_id"]),
+            ).fetchone() is None
+            assert (await client.get(result_path, params=params)).json()["run_id"] == newest["run_id"]
+            if not encrypted:
+                provider_failure = True
+                failed = await client.post(
+                    f"/api/conversations/{cid}/chat_v2", json=send, headers=headers,
+                )
+                failed.raise_for_status()
+                latest = completions.recommendation_tail(TEST_USER, cid)
+                assert latest is not None and latest[0] != newest["run_id"]
+                failed_card = await asyncio.wait_for(archived({"run_id": latest[0]}), timeout=3)
+                assert failed_card["outcome"] == "request_failed"
+                assert failed_card["option_count"] == 0
+                assert failed_card["call"]["model"] == card["call"]["model"]
+                assert "must stay private" not in json.dumps(failed_card)
+                assert (await client.get(result_path, params=params)).json() is None
+                get_conn().execute("UPDATE conversations SET encrypted=1 WHERE id=?", (cid,))
+                assert get_conn().execute(
+                    "SELECT 1 FROM conversation_reply_recommendations WHERE conversation_id=?", (cid,),
+                ).fetchone() is None
 
     asyncio.run(scenario())
 
@@ -350,7 +471,15 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
 
     async def run(advance):
         closed = asyncio.Event()
+        finish_close = asyncio.Event()
+        archived = asyncio.Event()
+        saved = []
+        loop = asyncio.get_running_loop()
         current = anchor
+
+        def save(*args):
+            saved.append(args[-3:])
+            loop.call_soon_threadsafe(archived.set)
 
         class HeldClient:
             async def acompletion(self, **kwargs):
@@ -364,7 +493,10 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
                             current = None
                         await asyncio.Event().wait()
                     finally:
-                        closed.set()
+                        try:
+                            await finish_close.wait()
+                        finally:
+                            closed.set()
 
                 return stream()
 
@@ -372,12 +504,23 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
             "status": "completed", "messages": [[anchor[1], anchor[2]]],
         })
         monkeypatch.setattr(replies, "_current", lambda *_: current)
+        monkeypatch.setattr(replies.completions, "save_recommendation", save)
         monkeypatch.setattr(replies, "TIMEOUT", 0.5 if advance else 0.05)
         main = {"model": "deepseek/fixture", "messages": [{"role": "user", "content": "fixture"}]}
-        await asyncio.wait_for(replies._generate(
+        job = asyncio.create_task(replies._generate(
             HeldClient(), None, TEST_USER, "reply-test-conv", anchor[0], anchor[1],
             False, None, main, {"role": "assistant", "content": "answer"}, "deepseek/fixture", 1,
-        ), timeout=1)
+        ))
+        try:
+            await asyncio.wait_for(archived.wait(), timeout=2)
+            assert not closed.is_set()
+            [(metadata, count, options)] = saved
+            assert metadata["outcome"] == ("obsolete" if advance else "timeout")
+            assert metadata["call"]["model"] == "deepseek/fixture"
+            assert count == 0 and options is None
+        finally:
+            finish_close.set()
+            await asyncio.wait_for(job, timeout=2)
         assert closed.is_set()
 
     asyncio.run(run(False))
@@ -431,7 +574,7 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
             monkeypatch.setattr(server, "get_llm_proxy_url", lambda: upstream.base)
     locale = replies.catalog_language(question, answer)
     request = replies.build_request(main, {"role": "assistant", "content": answer}, logical_model, locale)
-    assert asyncio.run(replies._collect(server._llm_stream_client, request, locale, {})) == expected
+    assert asyncio.run(replies._collect(server._llm_stream_client, request, locale, {}, {})) == expected
     actual = upstream.calls[-1][2]
     tool = actual["tools"][0]
     assert (tool.get("function") or tool)["name"] == replies.TOOL_NAME

@@ -116,6 +116,29 @@ python scripts/dev_decrypt_diag.py --failed-summary-log ./failure.log < ./conver
 不能当作普通日志或附件转发。无密钥或无候选的任务只能查看结构化诊断，事后提供诊断包无法补采。
 旧失败记录也不回填。
 
+### 逐轮回复建议
+
+桌面端消息详情的「整轮」末尾会显示独立的「回复建议」卡片。它不计入主循环的调用次数或
+用量合计；规则直出会标明未调用模型。卡片只显示已报告的用量及白名单参数，不记录请求体、
+响应原文、推理内容或工具参数。
+
+新生成的记录按源 run 和 assistant 消息版本写入 SQLite 的
+`conversation_reply_recommendations`；`option_count` 是最终发布的选项数，
+`details.outcome=ready` 表示已发布，不表示用户看过。字段可直接用于按对话统计，
+不必读取选项或对话正文。没有历史回填；未调度、未启动、进程中断或持久化失败的任务不保证有记录。
+归档不受 composer 的 600 秒 TTL 限制。删除源消息、修改其内容版本、删除对话或切换对话加密状态都会清理相关归档。
+
+桌面端「复制诊断资料」需要显式勾选「也包含逐轮回复建议记录」。导出仅包含当前所有者有权读取
+的记录；普通选项为明文，加密对话选项保持 K_conv 密文，普通对话绑定加密 Agent 的选项保持
+作用域密文且读取时重新检查绑定与密钥版本。若没有同时授权导出该 Agent 的密钥，离线结果仍能
+看到选项数，但无法解密选项。已经分享出去的包不能撤回，勿贴到聊天、工单或日志。
+
+```bash
+python scripts/dev_decrypt_diag.py --reply-recommendations < ./conversation.diag
+```
+
+此模式不访问 Redis 或 SQLite，不解密聊天正文，只输出包内逐轮调用摘要、选项数和可解密的选项。
+
 ### 安全约束（强约束，不要省事）
 
 - **不要把 blob 复制粘贴到 LLM / IDE 对话**——会被缓存 / 上行到第三方
@@ -132,7 +155,7 @@ python scripts/dev_decrypt_diag.py --failed-summary-log ./failure.log < ./conver
 - 想看用户的中长期记忆但不想要 conv 内容 → 用户在「设置」可以看自己的 agent 记忆并截图给开发者
 - **永远不要**在生产 server 上跑 Tier 3 工具（`scripts/tier3_recover.py`）——只在隔离设备
 - **永远不要**假设"我登上 server 就能看到任何明文"——加密之后没这码事；想看就走 blob
-- Mobile / Desktop 客户端**还没有**这个「复制诊断资料」按钮——遇到 mobile / desktop 报的问题暂时只能"让用户去 web 同账号打开同对话点按钮"，或者用户在客户端截图复述
+- 移动端暂不提供「复制诊断资料」；可用同账号在 Web 或桌面端打开该对话。逐轮回复建议导出使用桌面端。
 - 服务端 hot reload（[docs/devdoc/HOT-RELOAD-RESILIENCE.md](HOT-RELOAD-RESILIENCE.md)）：改完代码即上线；崩溃看 supervisor / journal，不需要 restart 重连
 
 ---

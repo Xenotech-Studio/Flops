@@ -17071,6 +17071,23 @@ async def get_reply_recommendations(
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/conversations/{conversation_id}/reply-recommendation-history")
+async def get_reply_recommendation_history(
+    conversation_id: str,
+    run_id: str | None = Query(None, min_length=1, max_length=256),
+    after: str = Query("", max_length=256),
+    include_options: bool = False,
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    from agent.conversation_system import reply_recommendations
+
+    history = await asyncio.to_thread(
+        reply_recommendations.read_history, redis_client_user, user_id, conversation_id,
+        run_id, after, include_options=include_options,
+    )
+    return JSONResponse(content=history, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/conversations/{conversation_id}/protected-replies")
 async def get_protected_replies(
     conversation_id: str, user_id: str = Depends(get_current_user_id),

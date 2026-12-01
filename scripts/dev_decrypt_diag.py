@@ -69,6 +69,67 @@ def _decrypt_simple_field(blob_b64: str, key: bytes) -> Any:
     return json.loads(pt.decode("utf-8"))
 
 
+def read_recommendations(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    from agent.conversation_system.protected_reply_envelope import ReplyScope, open_envelope
+    from flops_agent.crypto.aes import AesGcmError
+
+    def key_for(field: str) -> bytes | None:
+        key = base64.b64decode(payload[field], validate=True) if payload.get(field) else None
+        if key is not None and len(key) != 32:
+            raise ValueError(f"Invalid {field} length")
+        return key
+
+    records = payload.get("reply_recommendations")
+    if not isinstance(records, list):
+        raise ValueError("诊断包未包含回复建议记录")
+    conv_key = key_for("k_conv_b64")
+    agent_key = key_for("k_agent_b64")
+    result = []
+    for record in records:
+        entry = {name: record[name] for name in (
+            "run_id", "assistant_msg_id", "message_version", "outcome", "option_count", "call",
+        )}
+        options = record.get("options")
+        blob = record.get("ciphertext")
+        locked = None
+        if blob:
+            options = None
+            scope_data = record.get("scope")
+            if scope_data:
+                scope = ReplyScope(**scope_data)
+                if (scope.account_id, scope.conversation_id, scope.agent_id, scope.source_run_id,
+                    scope.source_message_id, scope.source_message_version) != (
+                    payload["user_id"], payload["conv_id"], payload["bound_agent_id"], entry["run_id"],
+                    entry["assistant_msg_id"], entry["message_version"],
+                ):
+                    raise ValueError("回复建议的 Agent 作用域不匹配")
+                if agent_key:
+                    options = open_envelope(agent_key, scope, "options", entry["run_id"], blob)
+                else:
+                    locked = "missing_agent_key"
+            elif conv_key:
+                try:
+                    inner = _decrypt_simple_field(blob, conv_key)
+                    if isinstance(inner, dict) and inner.get("conversation_id") == payload["conv_id"] and all(
+                        inner.get(field) == entry[field] for field in ("run_id", "assistant_msg_id", "message_version")
+                    ):
+                        options = inner.get("options")
+                except AesGcmError:
+                    pass
+            else:
+                locked = "missing_conversation_key"
+        if options is not None:
+            if not isinstance(options, list) or len(options) != entry["option_count"] or not all(
+                isinstance(option, str) for option in options
+            ):
+                raise ValueError("回复建议选项格式或计数不匹配")
+            entry["options"] = options
+        elif entry["option_count"]:
+            entry["options_unavailable"] = locked or "invalid_ciphertext"
+        result.append(entry)
+    return result
+
+
 def _decrypt_conv(conv: Dict[str, Any], k_conv: Optional[bytes], k_agent: Optional[bytes]) -> Dict[str, Any]:
     from agent.conversation_system.message_crypto import decrypt_message_for_use
 
@@ -202,12 +263,18 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="按 JSON 输出完整结构而不是人读格式")
     ap.add_argument("--with-agent", action="store_true", help="顺带 dump 整个 agent record（需 blob 含 k_agent_b64）")
     ap.add_argument("--failed-summary-log", type=Path, help="读取一行 context_compaction_result 日志并离线解密")
+    ap.add_argument("--reply-recommendations", action="store_true", help="只从诊断包离线读取逐轮回复建议")
     args = ap.parse_args()
     if args.failed_summary_log is not None and (args.blob or args.with_agent):
         ap.error("--failed-summary-log 从 stdin 读取诊断包，无需 --blob 或 --with-agent")
 
     raw = args.blob if args.blob else sys.stdin.read()
     payload = _parse_blob(raw)
+    if args.reply_recommendations:
+        if args.failed_summary_log is not None or args.with_agent or args.blob:
+            ap.error("--reply-recommendations 只从 stdin 读取诊断包")
+        print(json.dumps(read_recommendations(payload), ensure_ascii=False, indent=2))
+        return 0
     if args.failed_summary_log is not None:
         from agent.conversation_system.rejected_summary import RejectedSummaryFormatError, decrypt_rejected_summary
         from flops_agent.crypto.aes import AesGcmError

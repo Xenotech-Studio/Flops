@@ -9,15 +9,18 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable, Coroutine
+from dataclasses import asdict
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from agent.llm_system import request_capture
 from agent.llm_system.cache_diagnostics import CACHE_DIAGNOSTIC_KWARG
 from agent.llm_system.stream_diagnostics import MANAGED_RETRY_KWARG
 from agent.llm_system.thinking_config import supported_strengths_for_model, thinking_kwargs_smart
+from agent.usage_system.metering import extract_context_cache_stats_from_usage
 from flops_agent.crypto.field_crypto import encrypt_fields_for_storage
 from flops_agent.engine.stream import StreamAccumulator
-from flops_agent.entities.contracts import FinishStreamChunk, ToolCallStreamChunk
+from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChunk, TextStreamChunk, ToolCallStreamChunk
 
 from .data import completions
 from .protected_reply_envelope import ReplyScope
@@ -320,7 +323,35 @@ def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
     return result if _current(redis, uid, cid) == identity else None
 
 
-async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[str, int]) -> list[str]:
+def read_history(redis: Any, uid: str, cid: str, rid: str | None, after: str = "",
+                 *, include_options: bool = False) -> dict[str, Any]:
+    from . import protected_reply
+
+    limit = 1 if rid else 50
+    rows = completions.recommendation_rows(uid, cid, rid, after, limit + 1, include_options=include_options)
+    records: list[dict[str, Any]] = []
+    for row in rows[:limit]:
+        scope = None
+        if row["agent_scope"]:
+            scope = protected_reply.parse_scope(json.loads(row["agent_scope"]), uid, cid)
+            if scope is None or not protected_reply.authorized(redis, scope, tail=False):
+                continue
+        record = {"run_id": row["run_id"], "assistant_msg_id": row["message_id"],
+                  "message_version": row["message_version"], "option_count": row["option_count"],
+                  **json.loads(row["details"])}
+        if include_options and row["options"] is not None:
+            if scope:
+                record.update(scope=asdict(scope), ciphertext=row["options"])
+            elif row["encrypted"]:
+                record["ciphertext"] = row["options"]
+            else:
+                record["options"] = json.loads(row["options"])
+        records.append(record)
+    return {"records": records, "next_after": rows[limit - 1]["run_id"] if len(rows) > limit else None}
+
+
+async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[str, int],
+                   call: dict[str, Any]) -> list[str]:
     messages = cast(list[dict[str, Any]], request["messages"])
     answer = messages[-2] if len(messages) >= 2 else {}
     content = answer.get("content") if answer.get("role") == "assistant" else None
@@ -329,15 +360,30 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
     terminal = None
     size = 0
     call_id: str | None = None
+    started = time.monotonic()
+    first_reasoning: float | None = None
+    first_output: float | None = None
     with request_capture.scope(None):
         stream = await llm.acompletion(**request)
         try:
             async for chunk in stream:
+                if isinstance(chunk, (TextStreamChunk, ReasoningStreamChunk, ToolCallStreamChunk)):
+                    now = time.monotonic()
+                    call.setdefault("time_to_first_token_ms", round((now - started) * 1000))
+                    if isinstance(chunk, ReasoningStreamChunk):
+                        first_reasoning = first_reasoning or now
+                    elif isinstance(chunk, ToolCallStreamChunk):
+                        first_output = first_output or now
                 if isinstance(chunk, FinishStreamChunk):
                     terminal = chunk.reason or terminal
+                    if terminal in _tool_terminal or terminal in {"length", "content_filter", "max_tokens"}:
+                        call["finish_reason"] = terminal
+                    for field, count in extract_context_cache_stats_from_usage(chunk.usage).items():
+                        if field in {"cached_tokens", "cache_creation_input_tokens"} and type(count) is int and count >= 0:
+                            call[field] = count
                     for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
                         count = (chunk.usage or {}).get(field)
-                        if isinstance(count, int) and count >= 0:
+                        if type(count) is int and count >= 0:
                             usage[field] = count
                 elif isinstance(chunk, ToolCallStreamChunk):
                     size += len(chunk.name or "") + len(chunk.arguments_delta or "")
@@ -356,7 +402,40 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
     calls = acc.tool_calls()
     if terminal not in _tool_terminal or len(calls) != 1 or calls[0].function.name != TOOL_NAME:
         raise InvalidRecommendation()
+    if first_reasoning is not None and first_output is not None and first_output >= first_reasoning:
+        call["thinking_time_ms"] = round((first_output - first_reasoning) * 1000)
     return parse_options(calls[0].function.arguments, locale, handoff=handoff)
+
+
+def _call_params(request: dict[str, Any], model: str) -> dict[str, Any]:
+    call = {"model": model, "max_tokens": request["max_tokens"], "tools_count": len(request["tools"]),
+            "extra_headers": bool(request.get("extra_headers"))}
+    temperature = request.get("temperature")
+    if isinstance(temperature, (float, int)) and not isinstance(temperature, bool) and -100 <= temperature <= 100:
+        call["temperature"] = temperature
+    thinking: dict[str, Any] = {}
+    extra_body = cast(dict[str, Any], request.get("extra_body") or {})
+    effort_levels = ("none", "minimal", "low", "medium", "high", "xhigh")
+    if request.get("reasoning_effort") in effort_levels:
+        thinking["reasoning_effort"] = request["reasoning_effort"]
+    for block in (request.get("thinking"), extra_body.get("thinking")):
+        if isinstance(block, dict):
+            mode = cast(dict[str, Any], block).get("type")
+            if mode in ("enabled", "disabled", "adaptive"):
+                thinking["type"] = mode
+    if isinstance(extra_body.get("enable_thinking"), bool):
+        thinking["enable_thinking"] = extra_body["enable_thinking"]
+    if thinking:
+        call["thinking"] = thinking
+    api_base = request.get("api_base")
+    if isinstance(api_base, str):
+        try:
+            origin = urlsplit(api_base)
+            if origin.scheme in ("http", "https") and origin.netloc and origin.username is None:
+                call["api_base"] = f"{origin.scheme}://{origin.netloc}"
+        except ValueError:
+            pass
+    return call
 
 
 async def _generate(
@@ -370,6 +449,12 @@ async def _generate(
     outcome = "obsolete"
     deadline = time.monotonic() + TIMEOUT
     collect: asyncio.Task[list[str]] | None = None
+    version: int | None = None
+    scope: ReplyScope | None = None
+    call: dict[str, Any] = {}
+    call_started = 0.0
+    count = 0
+    archived_options: str | None = None
     try:
         frozen = await asyncio.to_thread(completions.get, uid, cid, rid)
         version = next((v for m, v in (frozen or {}).get("messages", []) if m == mid), None)
@@ -385,7 +470,9 @@ async def _generate(
         if background_tasks and await asyncio.to_thread(waiting_for_background, redis, uid, cid, rid, background_tasks):
             options = [CATALOG[PROGRESS_ID][locale]]
         else:
-            collect = asyncio.create_task(_collect(llm, request, locale, usage))
+            call = _call_params(request, model)
+            call_started = time.monotonic()
+            collect = asyncio.create_task(_collect(llm, request, locale, usage, call))
             while not collect.done():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -403,7 +490,7 @@ async def _generate(
             outcome = "timeout"
             return
         expires_at = time.time() + TTL
-        result = {
+        result: dict[str, Any] = {
             "conversation_id": cid,
             "run_id": rid,
             "assistant_msg_id": mid,
@@ -432,8 +519,12 @@ async def _generate(
             sealed = encrypt_fields_for_storage({"payload": result}, key, [("payload", "ciphertext")])
             result = {k: v for k, v in result.items() if k != "options"}
             result["ciphertext"] = sealed["ciphertext"]
+        elif await asyncio.to_thread(protected_reply.binding, redis, uid, cid) is not None:
+            return
         await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version), json.dumps(result, ensure_ascii=False), ex=TTL)
         outcome = "ready"
+        count = len(options)
+        archived_options = result["ciphertext"] if scope or encrypted else json.dumps(options, ensure_ascii=False)
     except InvalidRecommendation:
         outcome = "invalid_output"
     except asyncio.CancelledError:
@@ -442,9 +533,23 @@ async def _generate(
     except Exception as exc:
         outcome = f"request_failed:{type(exc).__name__}"
     finally:
+        if call_started:
+            call["duration_ms"] = round((time.monotonic() - call_started) * 1000)
+        if collect is not None and not collect.done():
+            collect.cancel()
+        if version is not None and (scope is not None or agent_binding is None):
+            try:
+                if "total_tokens" not in usage and "prompt_tokens" in usage and "completion_tokens" in usage:
+                    call["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+                await asyncio.to_thread(
+                    completions.save_recommendation, uid, cid, rid, mid, version, encrypted,
+                    asdict(scope) if scope else None,
+                    {"outcome": outcome.partition(":")[0], "call": {**call, **usage} if call_started else None},
+                    count, archived_options,
+                )
+            except Exception as exc:
+                logger.warning("reply_recommendation_archive run=%s error_type=%s", rid, type(exc).__name__)
         if collect is not None:
-            if not collect.done():
-                collect.cancel()
             await asyncio.gather(collect, return_exceptions=True)
         logger.info("reply_recommendation run=%s outcome=%s usage=%s", rid, outcome, usage)
 

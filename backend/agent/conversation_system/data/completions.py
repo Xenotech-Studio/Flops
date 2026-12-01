@@ -45,6 +45,39 @@ CREATE TABLE IF NOT EXISTS conversation_run_completions (
  routed INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(user_id,conversation_id,run_id)
 );
+CREATE TABLE IF NOT EXISTS conversation_reply_recommendations (
+ user_id TEXT NOT NULL,
+ conversation_id TEXT NOT NULL,
+ run_id TEXT NOT NULL,
+ message_id TEXT NOT NULL,
+ message_version INTEGER NOT NULL,
+ encrypted INTEGER NOT NULL,
+ agent_scope TEXT,
+ details TEXT NOT NULL,
+ option_count INTEGER NOT NULL,
+ options TEXT,
+ PRIMARY KEY(user_id,conversation_id,run_id),
+ FOREIGN KEY(user_id,conversation_id,run_id)
+   REFERENCES conversation_run_completions(user_id,conversation_id,run_id) ON DELETE CASCADE,
+ FOREIGN KEY(conversation_id,message_id) REFERENCES messages(conversation_id,msg_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_reply_recommendations_message
+ ON conversation_reply_recommendations(conversation_id,message_id);
+CREATE TRIGGER IF NOT EXISTS completion_recommendation_first_version AFTER INSERT ON completion_message_versions
+WHEN NEW.version != 0
+BEGIN
+ DELETE FROM conversation_reply_recommendations WHERE conversation_id=NEW.conversation_id AND message_id=NEW.msg_id;
+END;
+CREATE TRIGGER IF NOT EXISTS completion_recommendation_version AFTER UPDATE OF version ON completion_message_versions
+WHEN OLD.version IS NOT NEW.version
+BEGIN
+ DELETE FROM conversation_reply_recommendations WHERE conversation_id=NEW.conversation_id AND message_id=NEW.msg_id;
+END;
+CREATE TRIGGER IF NOT EXISTS completion_recommendation_encryption AFTER UPDATE OF encrypted ON conversations
+WHEN OLD.encrypted IS NOT NEW.encrypted
+BEGIN
+ DELETE FROM conversation_reply_recommendations WHERE conversation_id=NEW.id;
+END;
 """
 
 
@@ -166,6 +199,42 @@ def get(uid: str, cid: str, rid: str) -> dict[str, Any] | None:
     row = get_conn().execute('SELECT payload FROM conversation_run_completions WHERE user_id=? AND conversation_id=? AND run_id=?',
                             (uid,cid,rid)).fetchone()
     return json.loads(row['payload']) if row else None
+
+
+def save_recommendation(uid: str, cid: str, rid: str, mid: str, version: int, encrypted: bool,
+                        scope: dict[str, Any] | None, details: dict[str, Any], count: int,
+                        options: str | None) -> None:
+    get_conn().execute("""
+        INSERT INTO conversation_reply_recommendations
+        SELECT c.user_id, c.id, m.run_id, m.msg_id, ?, c.encrypted, ?, ?, ?, ?
+          FROM conversations c JOIN messages m ON m.conversation_id=c.id AND m.user_id=c.user_id
+          LEFT JOIN completion_message_versions v ON v.conversation_id=c.id AND v.msg_id=m.msg_id
+         WHERE c.user_id=? AND c.id=? AND c.encrypted=? AND m.run_id=? AND m.msg_id=?
+           AND m.role='assistant' AND m.is_canonical=1 AND COALESCE(v.version,0)=?
+        ON CONFLICT(user_id,conversation_id,run_id) DO NOTHING
+    """, (version, json.dumps(scope) if scope else None, json.dumps(details), count, options,
+          uid, cid, encrypted, rid, mid, version))
+
+
+def recommendation_rows(uid: str, cid: str, rid: str | None, after: str, limit: int,
+                        *, include_options: bool) -> list[dict[str, Any]]:
+    conn = get_conn()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_reply_recommendations'").fetchone() is None:
+        return []
+    options_column = "r.options" if include_options else "NULL"
+    rows = conn.execute(f"""
+        SELECT r.run_id, r.message_id, r.message_version, r.encrypted, r.agent_scope,
+               r.details, r.option_count, {options_column} AS options
+          FROM conversation_reply_recommendations r
+          JOIN conversations c ON c.id=r.conversation_id AND c.user_id=r.user_id AND c.encrypted=r.encrypted
+          JOIN messages m ON m.conversation_id=c.id AND m.user_id=c.user_id AND m.msg_id=r.message_id
+             AND m.run_id=r.run_id AND m.role='assistant' AND m.is_canonical=1
+          LEFT JOIN completion_message_versions v ON v.conversation_id=c.id AND v.msg_id=m.msg_id
+         WHERE r.user_id=? AND r.conversation_id=? AND r.run_id>? AND (? IS NULL OR r.run_id=?)
+           AND COALESCE(v.version,0)=r.message_version
+         ORDER BY r.run_id LIMIT ?
+    """, (uid, cid, after, rid, rid, limit))
+    return [dict(row) for row in rows]
 
 
 def route_pending(uid: str | None = None, cid: str | None = None, rid: str | None = None) -> list[tuple[str, str]]:
