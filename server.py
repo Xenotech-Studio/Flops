@@ -6025,11 +6025,12 @@ def _subagent_cli_task_finished_push(
 ) -> None:
     """S3B：异步 CLI subagent 完成 → 更新注册表 + （track=notify）把 subagent_done 推给 spawner。
 
-    与 flops 型同一回收语义、复用 S7 的 subagent_done 渲染。track=none 只更新状态、不推。
+    复用 S7 的 subagent_done 渲染。显式打断也给 track=none 的父对话留一条实际终态。
     """
     # Keep this dependency local: focused AST tests execute this production
     # function body without the module import prelude.
     from datetime import timezone
+    from typing import cast
 
     log = logging.getLogger(__name__)
     session_id = str(assoc.get("session_id") or "").strip()
@@ -6050,6 +6051,10 @@ def _subagent_cli_task_finished_push(
         return
     data = normalize_agy_task_finished(data, kind=subagent_kind)
     rich_failure = failure_fields(data)
+    terminal_error = data.get("terminal_error")
+    user_interrupted = (data.get("execution_status") == "interrupted" and data.get("agent_ok") is False
+                        and exit_code not in (None, 0) and isinstance(terminal_error, dict)
+                        and cast(Dict[str, Any], terminal_error).get("code") == "user_interrupted")
     log_tail = str(data.get("log_tail") or "").strip()
     partial = data.get("partial") is True
     ok = (not partial and status in ("exited", "success", "done") and exit_code in (0, None)
@@ -6093,7 +6098,7 @@ def _subagent_cli_task_finished_push(
         if isinstance(raw_model, str) and raw_model.strip() and raw_model.strip().lower() not in ("auto", "default")
         else ""
     )
-    if session_id:
+    if session_id and (not user_interrupted or not rec or rec.get("task_id") in (None, "", task_id)):
         try:
             if isinstance(rec, dict):
                 title = str(data.get("title") or rec.get("title") or "")
@@ -6118,10 +6123,11 @@ def _subagent_cli_task_finished_push(
             # 会话已到终态（done/failed）→ 一个 session 不该再有任何在跑的 task：把它名下**所有**历史
             # task_id 从运行集清掉（keep=None）。兜住「某 task 的 task_finished 丢失」这类残留（本条
             # 完成的 bg_tid 随后 9815 也会 SREM，这里幂等重清 + 顺带清掉更早被顶替/丢失的兄弟 task）。
-            reap_subagent_session_running_tasks(redis_client_user, user_id, session_id)
+            if not user_interrupted:
+                reap_subagent_session_running_tasks(redis_client_user, user_id, session_id)
         except Exception:
             pass
-    if track != "notify" or not spawner:
+    if not spawner or (track != "notify" and not user_interrupted):
         log.info("[subagent-cli] task=%s track=%s（不通知 spawner）", task_id, track)
         return
     payload: Dict[str, Any] = {
@@ -14661,6 +14667,8 @@ async def _send_run_tool_and_wait_stream(
         return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
     from infra.device_attribution import current_origin_device_id
     extra: Dict[str, Any] = {"origin_device_id": current_origin_device_id()}
+    if tool_name in {"local_codex_agent", "local_claude_agent", "local_cursor_agent", "local_agy_agent"}:
+        extra["owner_dispatched"] = not ref.shared and user_id == ref.owner
     if conversation_id:
         extra["conversation_id"] = str(conversation_id).strip()
     if ref.shared:

@@ -302,6 +302,24 @@ def test_dispatch_own_device_unchanged_and_never_sends_escrow():
         server._executor_ws_connections.pop((owner, did), None)
 
 
+def test_running_agent_attribution_comes_from_the_dispatch_actor():
+    owner, guest, did = _ids()
+    _register(owner, did)
+    xs.grant(r, owner, did, guest)
+    ws = _OwnerWS()
+    _with_ws(owner, did, ws)
+    try:
+        for actor, target, expected in [(owner, did, True), (guest, xs.compose_shared_id(owner, did), False)]:
+            _run(server._send_run_tool_and_wait_stream(
+                user_id=actor, device_id=target, task_id=uuid.uuid4().hex, tool_name="local_codex_agent",
+                arguments={"owner_dispatched": not expected}, stream_sink=None, timeout_seconds=5,
+                conversation_id="fixture-conversation",
+            ))
+            assert ws.sent[-1]["owner_dispatched"] is expected
+    finally:
+        server._executor_ws_connections.pop((owner, did), None)
+
+
 def test_dispatch_rejects_browser_and_unauthorised():
     owner, guest, did = _ids()
     _register(owner, did)
@@ -812,3 +830,64 @@ def test_end_to_end_with_real_executor_registry(new_core: bool):
     else:
         assert kcw is None  # 老 Core：无钥匙 → 加密对话不会被自主起 run（事件已入队）
     assert len([e for e in _pending(guest, cid) if e["task_id"] == tid]) == 1
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_explicit_interrupt_queues_actual_failure_for_quiet_parent(native):
+    owner, _, did = _ids()
+    _register(owner, did)
+    tid, other, cid, sid = (uuid.uuid4().hex for _ in range(4))
+    from agent.tools.subagent.data import record_codex_receipt
+    from agent.conversation_system.store import set_subagent_task_assoc
+
+    event = {
+        "type": "task_finished", "task_id": tid, "conversation_id": cid,
+        "status": "killed", "exit_code": 143, "agent_ok": False,
+        "terminal_error": {"code": "user_interrupted", "message": "Fixture interrupted."},
+        "execution_status": "interrupted", "kind": "subagent", "session_id": sid,
+        "subagent_kind": "codex" if native else "cursor", "subagent_track": "none",
+        **({"codex_control": True, "turn_id": "turn-fixture", "turn_sequence": 1} if native else {}),
+    }
+    if native:
+        waiting = record_codex_receipt(r, owner, did, cid, {
+            **event, "task_id": other, "execution_status": "running", "turn_id": "new-turn",
+            "turn_sequence": 2,
+        })
+        assert not waiting["finished"]
+    else:
+        set_subagent_task_assoc(r, owner, tid, {
+            "kind": "cursor", "track": "none", "device_id": did, "session_id": sid,
+            "spawner_conversation_id": cid,
+        })
+        r.sadd(f"subagent_session_tasks:{owner}:{sid}", other)
+        r.sadd(running_bg_tasks_key(owner, cid), other)
+    tk = _test_transport_key()
+    ws, spawned, _ = _drive_executor(owner, did, [event, event], tk)
+    queued = _pending(owner, cid)
+    assert len(queued) == 1 and queued[0]["task_id"] == tid
+    assert queued[0]["status"] == "failed" and queued[0]["terminal_error"]["code"] == "user_interrupted"
+    assert r.sismember(running_bg_tasks_key(owner, cid), other)
+    assert not spawned
+    assert any(message.get("type") == "task_event_ack" for message in ws.sent)
+
+
+def test_startup_interrupt_without_session_id_is_routed_and_deduplicated():
+    owner, _, did = _ids()
+    _register(owner, did)
+    tid, cid = (uuid.uuid4().hex for _ in range(2))
+    event = {
+        "type": "task_finished", "task_id": tid, "conversation_id": cid,
+        "status": "exited", "exit_code": 130, "agent_ok": False,
+        "execution_status": "interrupted", "kind": "subagent",
+        "subagent_kind": "agy", "subagent_track": "none",
+        "terminal_error": {"code": "user_interrupted", "message": "Startup interrupted.", "source": "executor"},
+        "delivery": {"status": "not_delivered", "phase": "startup"},
+    }
+    tk = _test_transport_key()
+    ws, spawned, _ = _drive_executor(owner, did, [event, event], tk)
+    [notice] = _pending(owner, cid)
+    assert notice["status"] == "failed" and notice["task_id"] == tid
+    assert notice["terminal_error"]["code"] == "user_interrupted"
+    assert notice["delivery"]["phase"] == "startup" and not notice["session_id"]
+    assert not spawned
+    assert any(item.get("type") == "task_event_ack" for item in ws.sent)

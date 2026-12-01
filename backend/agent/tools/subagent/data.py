@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any
+from typing import Any, cast
 
 
 _RECORD = """
@@ -105,11 +105,11 @@ elseif new.background then
 end
 -- A provisional finish settles the local task, but cannot attest to the
 -- native turn's outcome. Even transcript evidence only confirms delivery.
-local notify = incoming_finish and not provisional and assoc.turn_id == new.turn_id
+local matches_finish = incoming_finish and not provisional and assoc.turn_id == new.turn_id
     and assoc.status == new.status and assoc.execution_status == new.execution_status
-    and new.track == 'notify'
+local notify = matches_finish and new.track == 'notify'
 local queued = 0
-if notify then
+if notify or (matches_finish and ARGV[5] == '1') then
   if redis.call('SET', KEYS[7], '1', 'NX', 'EX', 604800) then
     redis.call('RPUSH', KEYS[8], ARGV[4])
     redis.call('PERSIST', KEYS[8])
@@ -161,10 +161,15 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
            if k in data}}
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()
     notification["notification_id"] = notice_id
+    terminal_error = data.get("terminal_error")
+    user_interrupted = (status == "interrupted" and data.get("agent_ok") is False
+                        and data.get("exit_code") not in (None, 0) and isinstance(terminal_error, dict)
+                        and cast(dict[str, Any], terminal_error).get("code") == "user_interrupted")
     terminal, queued, notify = r.eval(_RECORD, 8,
         f"subagent_session:{user_id}:{sid}", f"subagent_task:{user_id}:{task}", f"subagent_sessions:{user_id}",
         f"running_bg_tasks:{user_id}:{conversation_id}", f"running_bg_tasks_by_device:{user_id}:{device_id}",
         f"subagent_session_tasks:{user_id}:{sid}", f"codex_done:{notice_id}",
         f"pending_task_events:{user_id}:{conversation_id}", json.dumps(record, ensure_ascii=False),
-        "1" if finished else "0", f"{conversation_id}|{task}", json.dumps(notification, ensure_ascii=False))
+        "1" if finished else "0", f"{conversation_id}|{task}", json.dumps(notification, ensure_ascii=False),
+        "1" if user_interrupted else "0")
     return {"finished": bool(terminal), "notification_queued": bool(queued), "should_notify": bool(notify)}
