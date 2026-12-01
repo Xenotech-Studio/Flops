@@ -64,6 +64,7 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
         "continue": ("继续", "Continue"),
         "go_ahead": ("就这么做", "Go ahead with that"),
         "what_next": ("接下来呢？", "What comes next?"),
+        "after_done_next": ("做完后，接下来呢？", "What should I do after that?"),
         "ok": ("OK", "OK"),
         "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
         "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
@@ -81,6 +82,14 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
         for key, label in labels.items():
             raw = json.dumps({"common_ids": [key], "custom_reply": None})
             assert replies.parse_options(raw, locale) == [label]
+
+
+@pytest.mark.parametrize("first", ["ok", "next_steps", "what_next", "after_done_next", "show_example"])
+def test_custom_follow_up_only_displaces_a_generic_lead(first):
+    custom = "重启后，我该怎么验证？"
+    choices = replies.parse_options(json.dumps({"common_ids": [first], "custom_reply": custom}), 0)
+    label = replies.CATALOG[first][0]
+    assert choices == ([label, custom] if first == "show_example" else [custom, label])
 
 
 def test_background_recommendation_checks_this_runs_pending_notifications(monkeypatch):
@@ -343,12 +352,21 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
     assert "discarded" not in caplog.text
 
 
-@pytest.mark.parametrize("backend", ["chat", "responses", "proxy"])
-def test_recommendation_through_provider_http(upstream, backend, monkeypatch):
+@pytest.mark.parametrize(("backend", "question", "answer", "ids", "custom", "expected"), [
+    ("chat", "请让开发客户端用上修复。",
+     "要让运行中的开发客户端用上修复，需要你重启 yarn dev；我没有打断当前进程。",
+     ["next_steps"], "重启后，我该怎么验证？", ["重启后，我该怎么验证？", "下一步怎么做？"]),
+    ("responses", "Tell me when the setting has been saved.",
+     "The setting is saved; no action is needed.", ["ok"], None, ["OK"]),
+    ("proxy", "The report export fails for me.",
+     "Please check the export status and tell me whether it says Pending or Failed.",
+     [], "Where can I check the export status?", ["Where can I check the export status?"]),
+])
+def test_recommendation_through_provider_http(upstream, backend, question, answer, ids, custom, expected, monkeypatch):
     import server
 
-    messages = [{"role": "user", "content": "test question"}]
-    arguments = json.dumps({"common_ids": ["show_example"], "custom_reply": None})
+    messages = [{"role": "user", "content": question}]
+    arguments = json.dumps({"common_ids": ids, "custom_reply": custom})
     main = {"api_key": "test-transport-key", "model": "openai/fixture", "messages": messages}
     logical_model = "deepseek/fixture"
     if backend == "responses":
@@ -372,12 +390,18 @@ def test_recommendation_through_provider_http(upstream, backend, monkeypatch):
             logical_model = main["model"] = "openrouter/fixture"
             main["api_base"] = "http://fixture.invalid/api/v1"
             monkeypatch.setattr(server, "get_llm_proxy_url", lambda: upstream.base)
-    request = replies.build_request(main, {"role": "assistant", "content": "fixture answer"}, logical_model, 1)
-    assert asyncio.run(replies._collect(server._llm_stream_client, request, 1, {})) == ["Give me an example"]
+    locale = replies.catalog_language(question, answer)
+    request = replies.build_request(main, {"role": "assistant", "content": answer}, logical_model, locale)
+    assert asyncio.run(replies._collect(server._llm_stream_client, request, locale, {})) == expected
     actual = upstream.calls[-1][2]
     tool = actual["tools"][0]
     assert (tool.get("function") or tool)["name"] == replies.TOOL_NAME
     choice = actual["tool_choice"]
     assert (choice.get("function") or choice)["name"] == replies.TOOL_NAME
     assert len(actual["tools"]) == 1
-    assert actual.get("input", actual.get("messages"))[-1]["role"] == "user"
+    provider_messages = actual.get("input", actual.get("messages"))
+    assert [message["role"] for message in provider_messages[-3:]] == ["user", "assistant", "user"]
+    assert question in json.dumps(provider_messages[-3], ensure_ascii=False)
+    assert answer in json.dumps(provider_messages[-2], ensure_ascii=False)
+    task = json.dumps(provider_messages[-1], ensure_ascii=False)
+    assert "make a short custom reply" in task and "unless the user already reported" in task
