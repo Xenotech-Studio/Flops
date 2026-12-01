@@ -281,6 +281,15 @@ def get_conversation(conv_id: str) -> dict[str, Any] | None:
     return _row_to_dict(row) if row is not None else None
 
 
+def allows_protected_reply_snapshot(user_id: str, conv_id: str) -> bool:
+    row = get_conn().execute(
+        """SELECT encrypted, json_extract(meta_json, '$.locked_reason') AS locked_reason
+           FROM conversations WHERE id = ? AND user_id = ?""",
+        (conv_id, user_id),
+    ).fetchone()
+    return row is not None and row["encrypted"] == 0 and not row["locked_reason"]
+
+
 def delete_conversation(conv_id: str) -> bool:
     """Delete by id. Returns True iff a row was removed.
 

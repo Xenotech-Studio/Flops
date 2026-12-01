@@ -11,7 +11,7 @@ from agent.llm_system import request_capture
 from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk
 from infra import sqlite
 
-from .data import completions
+from .data import completions, conversation
 from .data.protected_replies import ProtectedReplyStore
 from .protected_reply_envelope import ReplyScope
 
@@ -32,7 +32,7 @@ def binding(redis: Any, uid: str, cid: str) -> tuple[str, str, str] | None:
         return None
     meta = cast(dict[str, Any], meta)
     aid = meta.get("bound_agent_id")
-    if meta.get("encrypted") or not isinstance(aid, str) or not is_valid_bound_agent_id(aid):
+    if meta.get("encrypted") or meta.get("locked_reason") or not isinstance(aid, str) or not is_valid_bound_agent_id(aid):
         return None
     revision = get_agent_key_revision(redis, uid, aid)
     if not revision:
@@ -66,7 +66,7 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
     from . import reply_recommendations
 
     revision = binding(redis, uid, cid)
-    if revision is None:
+    if revision is None or not conversation.allows_protected_reply_snapshot(uid, cid):
         return {}
     agent_id, binding_revision, key_revision = revision
     profile = get_agent_profile(redis, uid, agent_id)
@@ -88,10 +88,11 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
         )
 
     history = store().history_for(uid, cid, allowed) if include_history else []
-    if binding(redis, uid, cid) != revision:
+    if (binding(redis, uid, cid) != revision
+            or not conversation.allows_protected_reply_snapshot(uid, cid)):
         return {}
     return {
-        "binding": {"id": cid, "encrypted": False, "bound_agent_id": agent_id,
+        "binding": {"id": cid, "encrypted": False, "locked_reason": None, "bound_agent_id": agent_id,
                     "agent_binding_revision": binding_revision,
                     "agent_profile": {field: profile[field] for field in
                                       ("agent_id", "encrypted", "k_agent_blob", "key_revision")}},

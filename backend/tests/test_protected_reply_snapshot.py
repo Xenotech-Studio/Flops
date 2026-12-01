@@ -104,6 +104,51 @@ def test_protected_snapshot_and_inbox_from_real_run_submit_and_revocation(monkey
             await asyncio.wait_for(wait_for_notifications(2), timeout=3)
             current = await asyncio.wait_for(read_when(lambda data: len(data.get("history", [])) == 2), timeout=3)
             assert "Protected synthetic input" not in json.dumps(current)
+            assert current["binding"]["encrypted"] is False
+            assert current["binding"]["locked_reason"] is None
+
+            for field, value in (("encrypted", True), ("locked_reason", "missing_key")):
+                assert patch_conversation_root_meta(backing, f"conversation:{uid}:{cid}", {field: value})
+                assert (await client.get(route + "/snapshot")).json() == {}
+                assert patch_conversation_root_meta(backing, f"conversation:{uid}:{cid}", {field: None})
+
+            # A stale Redis root must not hide a persisted encryption or lock change.
+            from infra.sqlite import get_conn
+            conn = get_conn()
+            original = conn.execute("SELECT meta_json FROM conversations WHERE id=?", (cid,)).fetchone()[0]
+            conn.execute("UPDATE conversations SET encrypted=1 WHERE id=?", (cid,))
+            assert (await client.get(route + "/snapshot")).json() == {}
+            conn.execute("UPDATE conversations SET encrypted=0, meta_json=? WHERE id=?",
+                         (json.dumps({"locked_reason": "title_decryption_failed"}), cid))
+            assert (await client.get(route + "/snapshot")).json() == {}
+            conn.execute("UPDATE conversations SET meta_json=? WHERE id=?", (original, cid))
+
+            def unexpected_meta(*args, **kwargs):
+                raise AssertionError("snapshot ran full conversation metadata projection")
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(server.hybrid_store, "load_conversation_meta", unexpected_meta)
+                scoped.setattr(server, "_project_pending_interaction", unexpected_meta)
+                lightweight = await client.get(route + "/snapshot")
+            assert lightweight.json()["binding"] == current["binding"]
+            assert lightweight.json()["history"] == current["history"]
+
+            # Compatibility callers can still request a large /meta response.
+            from agent.conversation_system.data import hybrid_store
+            extras = json.loads(original or "{}")
+            extras["context_size_fixture"] = "x" * 700_000
+            conn.execute("UPDATE conversations SET meta_json=? WHERE id=?", (json.dumps(extras), cid))
+            hybrid_store.invalidate_conversation_meta_cache(cid)
+            meta = await client.get(f"/api/conversations/{cid}/meta")
+            meta.raise_for_status()
+            snapshot_response = await client.get(route + "/snapshot")
+            snapshot_response.raise_for_status()
+            assert len(meta.content) > 700_000
+            assert len(snapshot_response.content) < 20_000
+            assert "context_size_fixture" not in snapshot_response.json()
+            conn.execute("UPDATE conversations SET meta_json=? WHERE id=?", (original, cid))
+            hybrid_store.invalidate_conversation_meta_cache(cid)
+
             assert (await client.get(route + "/snapshot", params={"include_history": "false"})).json()["history"] == []
 
             monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "synthetic-stranger")

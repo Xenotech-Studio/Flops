@@ -12092,7 +12092,7 @@ async def _chat_v2_sanitize_conversation_payload(
     if run is not None and not run.done:
         try:
             await run.finish()
-            runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=rid)
+            await runtime.clear_session_active_run_async(conversation_id, owner_id=user_id, run_id=rid)
         except Exception:
             logging.getLogger(__name__).exception(
                 "reconcile 补刀 finish 半死 chat_v2 run 失败 run_id=%s", rid
@@ -12100,7 +12100,7 @@ async def _chat_v2_sanitize_conversation_payload(
     # 进程内已 done 或不存在：再问 Redis
     if _chatv2_store is not None:
         try:
-            meta = _chatv2_store.get_meta(rid)
+            meta = await asyncio.to_thread(_chatv2_store.get_meta, rid)
         except Exception:
             meta = None
         if meta and meta.user_id == user_id and meta.conversation_id == conversation_id:
@@ -12117,7 +12117,7 @@ async def _chat_v2_sanitize_conversation_payload(
     # （守卫防误删并发新 run 的指针；patch_meta 手术写不碰 message_order）。
     # reason="stale"：用户此刻正打开/读会话，产品钩子不标 chat_v2_unread。
     try:
-        runtime.clear_session_active_run(
+        await runtime.clear_session_active_run_async(
             conversation_id, owner_id=user_id, run_id=rid, reason="stale"
         )
     except Exception:
@@ -17169,10 +17169,14 @@ async def get_protected_reply_snapshot(
 ) -> JSONResponse:
     from agent.conversation_system import protected_reply
 
-    snapshot = await asyncio.to_thread(
-        protected_reply.read_snapshot, redis_client_user, user_id, conversation_id, include_history=include_history,
-    )
-    return JSONResponse(content=snapshot, headers={"Cache-Control": "no-store"})
+    def build_response() -> JSONResponse:
+        snapshot = protected_reply.read_snapshot(
+            redis_client_user, user_id, conversation_id, include_history=include_history,
+        )
+        return JSONResponse(content=snapshot, headers={"Cache-Control": "no-store"})
+
+    return await asyncio.to_thread(build_response)
+
 
 
 @app.get("/api/conversations/{conversation_id}/meta")
@@ -17247,12 +17251,16 @@ async def get_conversation_meta(
         _usage_view["messages"] = [{"_msg_id": _last_id}] if _last_id else []
     out["context_usage"] = await asyncio.to_thread(
         context_usage_for_api, _usage_view, user_id=user_id, conversation_id=conversation_id,
-        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+        selected_model_id=(await asyncio.to_thread(get_conversation_model, user_id, conversation)
+                           or str(conversation.get("model") or "")),
     )
     out.pop("context_usage_snapshot", None)
     # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点内嵌卡片（四类统一）。
-    _project_pending_interaction(out, user_id, conversation_id)
-    return out
+    def render_meta() -> JSONResponse:
+        _project_pending_interaction(out, user_id, conversation_id)
+        return JSONResponse(content=out)
+
+    return await asyncio.to_thread(render_meta)
 
 
 @app.get("/api/conversations/{conversation_id}/messages/before")

@@ -418,16 +418,25 @@ def schedule(
     elif len(_tasks) >= MAX_TASKS:
         logger.info("reply_recommendation run=%s outcome=capacity", rid)
         return
-    task = contextvars.Context().run(asyncio.create_task, _generate(
-        llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale, agent_binding, agent_key,
-        background_tasks,
-    ))
+    async def generate_and_notify() -> None:
+        await _generate(
+            llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale,
+            agent_binding, agent_key, background_tasks,
+        )
+        notify = notify_ready
+        if notify is not None:
+            try:
+                await notify(uid, cid, agent_binding is not None)
+            except Exception:
+                logger.exception("reply recommendation inbox notification failed")
+
+    task = contextvars.Context().run(asyncio.create_task, generate_and_notify())
 
     def completed(finished: asyncio.Task[None]) -> None:
         if _tasks.get(slot) is finished:
             _tasks.pop(slot, None)
-            if not finished.cancelled() and notify_ready is not None:
-                asyncio.create_task(notify_ready(uid, cid, agent_binding is not None))
+        if not finished.cancelled() and (error := finished.exception()) is not None:
+            logger.error("reply recommendation task failed", exc_info=error)
 
     _tasks[slot] = task
     task.add_done_callback(completed)
