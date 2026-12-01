@@ -32,12 +32,14 @@ _log = logging.getLogger(__name__)
 
 ConversationProbe = Callable[[str, str], Optional[bool]]
 Dispatcher = Callable[[List[str]], Coroutine[Any, Any, None]]
+HistoryChanged = Callable[[str, str], Coroutine[Any, Any, None]]
 NotificationBindingProbe = Callable[[str, str], Optional[tuple[str, str, str]]]
 
 _probe: Optional[ConversationProbe] = None
 _notification_probe: Optional[data.NotificationProbe] = None
 _notification_binding_probe: Optional[NotificationBindingProbe] = None
 _dispatch: Optional[Dispatcher] = None
+_history_changed: Optional[HistoryChanged] = None
 _MAX_BODY_BYTES = 16 * 1024
 _NOTIFICATION_FIELDS = frozenset((
     "notification", "notification_encrypted", "notification_ciphertext",
@@ -47,14 +49,16 @@ _NOTIFICATION_FIELDS = frozenset((
 
 def set_hooks(*, conversation_probe: ConversationProbe, dispatch: Dispatcher,
               notification_probe: Optional[data.NotificationProbe] = None,
-              notification_binding_probe: Optional[NotificationBindingProbe] = None) -> None:
+              notification_binding_probe: Optional[NotificationBindingProbe] = None,
+              history_changed: Optional[HistoryChanged] = None) -> None:
     """``conversation_probe(user, conv)`` → None if not the user's conversation,
     else whether its content (or its bound agent) is encrypted."""
-    global _probe, _dispatch, _notification_probe, _notification_binding_probe
+    global _probe, _dispatch, _notification_probe, _notification_binding_probe, _history_changed
     _probe = conversation_probe
     _notification_probe = notification_probe
     _notification_binding_probe = notification_binding_probe
     _dispatch = dispatch
+    _history_changed = history_changed
 
 
 def _schedule(events: List[str]) -> None:
@@ -163,6 +167,11 @@ async def revoke_wait(wait_id: str, user_id: str = Depends(get_current_user_id))
     except WaitError as exc:
         return _error(exc, external=False)
     _schedule(events)
+    if _history_changed is not None:
+        try:
+            await _history_changed(user_id, str(view["conversation_id"]))
+        except Exception:
+            _log.warning("external wait revocation history notification failed")
     return JSONResponse(view)
 
 

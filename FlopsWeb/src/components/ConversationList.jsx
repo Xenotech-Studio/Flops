@@ -274,6 +274,7 @@ export default function ConversationList({
   activeFlowtaskProjectId,
   activeConversationId,
   onConversationRun,
+  onConversationHistoryChanged,
   onBackgroundTasks,
 }) {
   const navigate = useNavigate();
@@ -283,6 +284,8 @@ export default function ConversationList({
   // 用 ref 持有，避免回调身份变化导致 inbox SSE effect 重订阅
   const onConversationRunRef = useRef(onConversationRun);
   onConversationRunRef.current = onConversationRun;
+  const onConversationHistoryChangedRef = useRef(onConversationHistoryChanged);
+  onConversationHistoryChangedRef.current = onConversationHistoryChanged;
   const { authenticated, getAuthHeaders, user } = useAuthContext();
   const { timeZone } = useDisplaySettings();
   const userIdForCache = user?.id ? String(user.id) : null;
@@ -654,6 +657,8 @@ export default function ConversationList({
                 } catch {
                   /* ignore */
                 }
+              } else if (msg.type === 'conversation_history_changed' && msg.conversation_id != null) {
+                onConversationHistoryChangedRef.current?.(String(msg.conversation_id));
               } else if (msg.type === 'conversation_unread' && msg.conversation_id != null) {
                 const id = String(msg.conversation_id);
                 setChatV2UnreadByConv((prev) => {

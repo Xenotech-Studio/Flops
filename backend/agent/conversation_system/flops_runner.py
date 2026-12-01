@@ -1044,6 +1044,9 @@ class FlopsRunner(Runner):
         request_id = self.request_id
         request_start_time = self.request_start_time
         conversation = self.session.meta
+        # Directly admitted background runs load messages separately from meta.
+        # Projection must validate the whole canonical history, including its receipt.
+        conversation["messages"] = self.chat_messages
 
         # 「贡献」不是 API 概念：改名帧与续写口径的 wire 占位由本轮事实自推导 ——
         # 前者取框架 Session 的 renamed 事实，后者看请求形态 + 历史尾部。

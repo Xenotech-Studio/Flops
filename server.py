@@ -4636,7 +4636,8 @@ def _external_wait_agent_binding(user_id: str, conversation_id: str) -> Optional
 
 _external_wait.set_hooks(conversation_probe=_external_wait_conversation_probe, dispatch=_external_wait_dispatch,
                          notification_probe=_external_wait_notification_protection,
-                         notification_binding_probe=_external_wait_agent_binding)
+                         notification_binding_probe=_external_wait_agent_binding,
+                         history_changed=lambda uid, cid: _inbox_sse_notify_conversation_history_changed(uid, cid))
 def _external_wait_notification_for_delivery(user_id: str, conversation_id: str,
                                              event_id: str) -> Optional[Dict[str, Any]]:
     row = _external_wait.data.outbox_get(event_id)
@@ -16824,6 +16825,15 @@ def _protected_message_history_view(user_id: str, conversation_id: str, rows: Li
     from agent.conversation_system.message_crypto import ENCRYPTED_FIELDS
     from agent.conversation_system.protected_reply import RunAuthorization, binding
 
+    receipt_ids: List[str] = []
+    for row in rows:
+        mid = cast(Dict[str, Any], row).get("_msg_id") if isinstance(row, dict) else None
+        if isinstance(mid, str) and mid.startswith("task-event-xwait:"):
+            receipt_ids.append(mid.removeprefix("task-event-"))
+    from agent.conversation_system.data import completions
+
+    failures = completions.protected_receipt_failures(user_id, conversation_id, receipt_ids)
+
     authorization = None
     checked_binding = False
     receipt_permissions: Dict[str, bool] = {}
@@ -16832,6 +16842,12 @@ def _protected_message_history_view(user_id: str, conversation_id: str, rows: Li
         msg = cast(Dict[str, Any], row) if isinstance(row, dict) else None
         marker = message_scope(msg) if msg is not None else None
         if msg is None or marker is None:
+            event = msg.get("task_event") if msg is not None else None
+            receipt_id = str(msg.get("_msg_id") or "").removeprefix("task-event-") if msg is not None else ""
+            if msg is not None and isinstance(event, dict) and receipt_id in failures:
+                row = {**msg, "task_event": {
+                    **cast(Dict[str, Any], event), "protected_run_status": failures[receipt_id],
+                }}
             output.append(row)
             continue
         if not checked_binding:
@@ -18799,7 +18815,20 @@ async def protected_wait_turn(
         if notification is None:
             raise HTTPException(403, "Receipt key unavailable")
         if scope["standard_run_id"]:
-            return {"state": "accepted", "run_id": scope["standard_run_id"]}
+            from agent.conversation_system.data import completions
+
+            standard_run_id = str(scope["standard_run_id"])
+            store = _chatv2_store
+            run_meta = await asyncio.to_thread(store.get_meta, standard_run_id) if store else None
+            status = run_meta.status if run_meta is not None else await asyncio.to_thread(
+                completions.status, user_id, conversation_id, standard_run_id,
+            )
+            state = "accepted"
+            if status in ("failed", "interrupted", "interrupted_by_reload"):
+                state = "execution_failed"
+            elif status in ("stopped", "cancelled"):
+                state = "stopped"
+            return {"state": state, "run_id": standard_run_id, "run_status": status}
         if scope["result"]:
             return {"state": "ready", "ciphertext": scope["result"]}
         if not notification:
@@ -18862,7 +18891,7 @@ async def protected_wait_turn(
         run.user_id = user_id
         run.conversation_id = conversation_id
         await run.initialize_store()
-    return {"state": "accepted", "run_id": run_id}
+    return {"state": "accepted", "run_id": run_id, "run_status": "running"}
 
 
 @app.post("/api/conversations/{conversation_id}/chat_v2")

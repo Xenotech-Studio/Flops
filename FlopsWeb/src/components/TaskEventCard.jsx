@@ -146,6 +146,11 @@ export default function TaskEventCard({
   const isWechat = kind === 'wechat_message';
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
+  const protectedRunStatus = isExternalWait && {
+    authorization_failed: 'Agent 授权已失效，请重新授权',
+    execution_failed: 'Agent 执行失败',
+    stopped: 'Agent 已停止',
+  }[ev.protected_run_status];
   const sealed = isExternalWait && !conversationLocked && conversationId &&
     ev.notification_conversation_id === conversationId && ev.notification_ciphertext;
   const decrypted = sealed ? openWaitNotification(sealed, conversationId, ev.origin, ev.phase,
@@ -407,6 +412,7 @@ export default function TaskEventCard({
       <span className="task-event-desc">{desc}</span>
       {isSubagentDone && saCloud ? <span className="tool-card-executor-icon tool-card-cloud-agent"><Cloud size={12} aria-hidden="true" /><span>云端 Agent</span></span> : null}
       <span className="task-event-status">{summary}</span>
+      {protectedRunStatus && <span className="task-event-status" role="status">{protectedRunStatus}</span>}
       {hasHeadButtons ? null : headCaret}
     </button>
   );

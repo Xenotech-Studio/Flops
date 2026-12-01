@@ -4230,10 +4230,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    */
   const handleInboxConversationRun = useCallback(
     (convId, running) => {
-      if (!running) return;
       const cid = String(convId || '').trim();
       if (!cid || cid !== conversationIdRef.current) return;
-      if (streamingRef.current) return; // 已在流（含自己发起的 run）→ 不重复
+      if (streamingRef.current) return; // 已在流，由流的收束路径补历史。
+      if (!running) {
+        // A short or protected run can finish without a locally consumed stream.
+        // Read the canonical history to reconcile the pointer and receipt outcome.
+        void refetchConversationCanonical(cid);
+        return;
+      }
       // 残留旧 run id 的处理：inbox 事件无 run_id（payload 仅 conversation_id + running），无法直接比对。
       // 但能到这一步说明已过 guard 3（本端未在流）——而 restore effect 真正实时跟随某 run 时会 setStreaming(true)，
       // 故此处若仍带 active_chat_v2_run_id，这个 id 必不是正在被跟随的 run：要么上一轮结束后没清干净的残留，
@@ -8763,6 +8768,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
           onConversationRun={handleInboxConversationRun}
+          onConversationHistoryChanged={(cid) => handleInboxConversationRun(cid, false)}
           onBackgroundTasks={setBackgroundTasksByConversation}
         />
         <AccountMenu

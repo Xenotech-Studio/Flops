@@ -422,6 +422,23 @@ def test_protected_advance_returns_while_the_chat_gate_is_held(env, monkeypatch)
                 assert env.xdata.outbox_get(f"xwait:{wid}:registered")["last_wake_at"] is None
             finally:
                 gate.release()
+            eid = f"xwait:{wid}:registered"
+            run_id = "synthetic-failed-receipt"
+            env.xdata.wait_for_protected_receipt_key(eid)
+            assert env.xdata.claim_standard_receipt(eid, run_id, env.xdata.now_ts())
+            env.server._chatv2_store.create_run(run_id, UID, cid)
+            env.server._chatv2_store.mark_finished(run_id, "failed")
+            failed = await http.post(path, headers=bearer("fixture"), json={**scope, "receipt_key_wire": wire})
+            assert failed.json() == {"state": "execution_failed", "run_id": run_id, "run_status": "failed"}
+            assert not env.r.sismember("chatv2:active_runs", run_id)
+            from agent.conversation_system.data import completions
+            completions.capture(UID, cid, run_id, "failed")
+            env.r.delete(f"chatv2:run:{run_id}:meta")
+            failed = await http.post(path, headers=bearer("fixture"), json={**scope, "receipt_key_wire": wire})
+            assert failed.json()["state"] == "execution_failed"
+            history = (await http.get(f"/api/conversations/{cid}", headers=bearer("fixture"))).json()
+            receipt = next(m for m in history["messages"] if m["_msg_id"] == f"task-event-{eid}")
+            assert receipt["task_event"]["protected_run_status"] == "execution_failed"
 
     run(scenario())
 
@@ -471,7 +488,7 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     profile.mkdir()
 
     from types import SimpleNamespace
-    from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk, ToolCallStreamChunk
+    from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChunk, TextStreamChunk, ToolCallStreamChunk
 
     tool_marker = "synthetic-protected-tool-result"
     invoked_registration_tool = False
@@ -509,12 +526,32 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
             raise AssertionError("receipt title waited for the model")
 
         async def stream():
+            yield ReasoningStreamChunk(text="synthetic-reasoning-" + marker)
+            for _ in range(200):
+                if (profile / (phase + ".allow-reply")).exists():
+                    break
+                await asyncio.sleep(.05)
+            else:
+                raise AssertionError("streaming controls did not appear")
             yield TextStreamChunk(text="synthetic-reply-" + marker)
             yield FinishStreamChunk(reason="stop")
 
         return stream()
 
     monkeypatch.setattr(env.server.runtime, "llm", SimpleNamespace(acompletion=standard_completion))
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
+    from agent.conversation_system.flops_runner import FlopsRunner
+    from flops_agent.engine import stable_compaction
+
+    prepare_context = FlopsRunner._prepare_context_for_request
+
+    async def fail_selected_receipt(runner):
+        crypto = active_agent_run_crypto.get()
+        if crypto and (crypto.site_notification or {}).get("agentText") == "synthetic-failed-receipt":
+            raise stable_compaction.ProjectionFailure("runtime_context_history_changed")
+        await prepare_context(runner)
+
+    monkeypatch.setattr(FlopsRunner, "_prepare_context_for_request", fail_selected_receipt)
     async def steward_completion(**_body):
         async def stream():
             yield TextStreamChunk(text='{"conversation":false,"day":false,"recent":false,"long":false}')
@@ -565,9 +602,34 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     from agent.conversation_system.store import append_conversation_messages
 
     append_conversation_messages(env.r, f"conversation:{UID}:{cid}", [
+        {"role": "user", "content": "synthetic summarized question"},
+        {"role": "assistant", "content": "synthetic summarized answer"},
         {"role": "user", "content": "synthetic prior question"},
         {"role": "assistant", "content": "synthetic prior answer"},
     ])
+
+    # A receipt appended after an existing, nonzero identity-verified summary
+    # must use the same canonical Session.messages as an ordinary chat turn.
+    from agent.conversation_system import context_policy
+    from agent.conversation_system.compress import context_policy_config
+    from flops_agent.seams.compaction_store import CompactionRecord
+
+    history = env.server.runtime.load_session_sync(cid, owner_id=UID)
+    assert history is not None
+    summary = CompactionRecord("synthetic-wait-summary", 2, "Earlier synthetic conversation.")
+    generation = stable_compaction.initial_state(
+        *context_policy_config(), history.messages, summary,
+        format_metadata=context_policy.format_message_metadata, identity_field=context_policy.IDENTITY_FIELD,
+    )
+    generation = stable_compaction.rebase_state(context_policy_config()[0], generation, history.messages, summary)
+    assert generation["tail_start"] == 2
+    assert context_policy.persistence.compare_and_swap(UID, cid, None, generation, summary)
+    # Runtime loads meta and messages separately. The old entry handed only
+    # meta to ensure(), despite the confirmed receipt being in Session.messages.
+    with pytest.raises(stable_compaction.ProjectionFailure, match="runtime_context_history_changed"):
+        context_policy.ensure(UID, cid, dict(history.meta), None)
+    context_policy.ensure(UID, cid, {**history.meta, "messages": history.messages}, None)
+
     ordinary_run_id = "synthetic-ordinary-run"
     env.server._chatv2_store.create_run(ordinary_run_id, UID, cid)
     active_run = env.server.runtime.active_run_async
@@ -643,9 +705,9 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
                 instance.should_exit = True
                 worker.join(timeout=10)
     conn = get_conn()
-    history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=? AND kind='task_event'", (cid,)))
+    history = list(conn.execute("SELECT msg_id, content, task_event_json FROM messages WHERE conversation_id=? AND kind='task_event' ORDER BY msg_index LIMIT 2", (cid,)))
     assert len(history) == 2 and not env.wakes
-    outbox = list(conn.execute("SELECT payload, state, last_wake_at FROM external_wait_outbox WHERE conversation_id=?", (cid,)))
+    outbox = list(conn.execute("SELECT payload, state, last_wake_at FROM external_wait_outbox WHERE conversation_id=? ORDER BY created_at LIMIT 2", (cid,)))
     assert len(outbox) == 2 and all(row["state"] == "delivered" and row["last_wake_at"] for row in outbox)
     queue = env.r.lrange(pending_task_events_key(UID, cid), 0, -1)
     redis_cache = env.r.mget([f"conversation:{UID}:{cid}", f"conv:{cid}",
@@ -681,11 +743,11 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
                     assert message.get("content") is None and message.get("content_ciphertext") is None
 
     run(rejects_invalid_scope())
-    assert sorted(publish_attempts.values()) == [1, 3]
+    assert sorted(publish_attempts[row["msg_id"].removeprefix("task-event-")] for row in history) == [1, 3]
     assert blocked_by_ordinary_run == [ordinary_run_id]
     assert tuple(calls) == (*markers, markers[-1])
     results = list(conn.execute("SELECT ciphertext, standard_run_id FROM external_wait_protected_result WHERE event_id IN "
-                                "(SELECT event_id FROM external_wait_outbox WHERE conversation_id=?)", (cid,)))
+                                "(SELECT event_id FROM external_wait_outbox WHERE conversation_id=? ORDER BY created_at LIMIT 2)", (cid,)))
     assert len(results) == 2 and all(row["standard_run_id"] and row["ciphertext"] is None for row in results)
     frame_snapshots = [env.server._chatv2_store.buffer_range(row["standard_run_id"]) for row in results]
     from agent.conversation_system.data.hybrid_store import get_conv_messages

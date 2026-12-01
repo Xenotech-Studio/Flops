@@ -52,6 +52,47 @@ def init_schema() -> None:
     get_conn().executescript(SCHEMA)
 
 
+def _has_completion_table(conn: Any) -> bool:
+    # The first terminal run creates this table. History reads are read-only.
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_run_completions'"
+    ).fetchone() is not None
+
+
+def status(uid: str, cid: str, rid: str) -> str | None:
+    """Return the durable terminal status without reading the completion payload."""
+    conn = get_conn()
+    if not _has_completion_table(conn):
+        return None
+    row = conn.execute("""
+        SELECT json_extract(payload, '$.status')
+        FROM conversation_run_completions WHERE user_id=? AND conversation_id=? AND run_id=?
+    """, (uid, cid, rid)).fetchone()
+    return row[0] if row is not None and isinstance(row[0], str) else None
+
+
+def protected_receipt_failures(user_id: str, conversation_id: str, event_ids: list[str]) -> dict[str, str]:
+    """Public outcome metadata for authenticated history, without reading message content."""
+    if not event_ids:
+        return {}
+    conn = get_conn()
+    if not _has_completion_table(conn):
+        return {}
+    rows = conn.execute("""
+        SELECT o.event_id, CASE WHEN w.notification_revoked=1 THEN 'authorization_failed'
+          WHEN json_extract(c.payload,'$.status')='cancelled' THEN 'stopped'
+          ELSE 'execution_failed' END
+        FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
+        LEFT JOIN external_wait_protected_result p ON p.event_id=o.event_id
+        LEFT JOIN conversation_run_completions c ON c.user_id=o.user_id
+          AND c.conversation_id=o.conversation_id AND c.run_id=p.standard_run_id
+        WHERE o.user_id=? AND o.conversation_id=? AND o.event_id IN (SELECT value FROM json_each(?))
+          AND w.notification_agent_id IS NOT NULL
+          AND (w.notification_revoked=1 OR json_extract(c.payload,'$.status') IN ('failed','interrupted','cancelled'))
+    """, (user_id, conversation_id, json.dumps(event_ids)))
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
 def versions(uid: str, cid: str, rid: str) -> list[list[Any]]:
     return [[row['msg_id'], row['version']] for row in get_conn().execute('''
       SELECT m.msg_id,COALESCE(v.version,0) AS version FROM messages m

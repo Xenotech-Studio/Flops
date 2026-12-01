@@ -28,7 +28,7 @@ GET /api/conversations/{id}                    读快照回上下文环，不重
 
 ## 第一站：进程启动时的装配
 
-[`runtime.agent = _FlopsAgent(memory=_FlopsMemory(runtime.llm))`](../../server.py#L12039)
+[`runtime.agent = _FlopsAgent(memory=_FlopsMemory(runtime.llm))`](../../server.py#L12040)
 
 ```python
 runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
@@ -39,7 +39,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
 
 ## 第二站：HTTP 入口
 
-[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L18868) → `chat_stream`。
+[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L18897) → `chat_stream`。
 用户常规发消息走这个入口；重启后续跑、后台任务触发、挂起后续起也直接调它并传 `http_request=None`。
 普通对话绑定加密 Agent 时，受保护的推荐回复通过 `POST /api/conversations/{conversation_id}/protected-replies` 提交。
 
@@ -51,7 +51,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
-3. **起 run**：[`context=_req,`](../../server.py#L19289) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`context=_req,`](../../server.py#L19318) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
 ## 第三站：起 run 和订阅
@@ -73,7 +73,7 @@ run.task = asyncio.create_task(_drive())
 - `create_task`：**同进程、同事件循环里的一个后台协程**，不是线程也不是进程。`start` 不等它，立刻返回 `run` 把手。
 - `start()` 内部没有 await：Run 构造、落盘、池注册在同一同步段完成，后台任务到下一个 await 点才开跑。
 
-**订阅**。端点拿到 `run` 把手后返回 SSE，内容是 [`async def _chat_v2_subscribe_stream(`](../../server.py#L11932)：对 `run.subscribe(from_cursor)` 的薄包装，三条约定：
+**订阅**。端点拿到 `run` 把手后返回 SSE，内容是 [`async def _chat_v2_subscribe_stream(`](../../server.py#L11933)：对 `run.subscribe(from_cursor)` 的薄包装，三条约定：
 
 - 回放段（来自合并后的日志）原样吐，不注入游标；
 - 实时段注入 `_replay_from` 游标，断线重连从游标续；
@@ -133,23 +133,23 @@ drive
 [`async def _assemble_run_context(`](../../backend/agent/conversation_system/flops_runner.py#L1040)，`loop` 里只跑一次：
 
 1. 解析这场对话绑定的是哪个 agent（`self.bound_agent`）。
-2. [`_sys_text = await self._build_system_prompt_content(`](../../backend/agent/conversation_system/flops_runner.py#L1074)：按本步事实**预建一份 system**，量出字符数 / token 数
+2. [`_sys_text = await self._build_system_prompt_content(`](../../backend/agent/conversation_system/flops_runner.py#L1077)：按本步事实**预建一份 system**，量出字符数 / token 数
    （`primary_cc` / `primary_tok`）交给紧随其后的压缩规划；文本连同当时的事实存进 `_prebuilt_system_prompt` 给首步复用。
 3. tools schema 估长、上下文压缩规划、入口 drain。
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../../backend/agent/conversation_system/flops_runner.py#L1272)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../../backend/flops_agent/src/flops_agent/engine/runner.py#L339) 时进入产品的 `plan_step`，第一件事就是调它）：
+[`async def _prepare_step(`](../../backend/agent/conversation_system/flops_runner.py#L1275)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../../backend/flops_agent/src/flops_agent/engine/runner.py#L339) 时进入产品的 `plan_step`，第一件事就是调它）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
-3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../../backend/agent/conversation_system/flops_runner.py#L1309)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
+3. 复用判定（[`_pre = self._prebuilt_system_prompt`](../../backend/agent/conversation_system/flops_runner.py#L1312)）：预建那份的（已开包, 技能 overlay）与本步一致就直接用，
    否则 `_build_system_prompt_content` 重建。按事实比对而不是按步数，是防"run 开始到首步之间用户在别的设备开了包"。
 4. 得到 `_sys_content` 后记进 `_step_system_content`；真正的 wire 消息到 `_build_completion_kw` 里现算。
 
 ## 第七站：建造 system（核心）
 
-[`async def _build_system_prompt_content(`](../../backend/agent/conversation_system/flops_runner.py#L1331)，run 内 system 的**唯一**建造入口。按顺序读：
+[`async def _build_system_prompt_content(`](../../backend/agent/conversation_system/flops_runner.py#L1334)，run 内 system 的**唯一**建造入口。按顺序读：
 
 | 步 | 代码 | 说明 |
 |---|---|---|
@@ -165,7 +165,7 @@ drive
 
 ## 第八站：system 怎么组织
 
-产品版 [`def build_system_prompt(`](../../backend/agent/conversation_system/flops_runner.py#L1460)，
+产品版 [`def build_system_prompt(`](../../backend/agent/conversation_system/flops_runner.py#L1463)，
 框架默认版 [`def build_system_prompt(`](../../backend/flops_agent/src/flops_agent/engine/runner.py#L1276) 的覆写。
 
 - 框架默认版：人设、记忆两段，每段 strip、空段跳过、`"\n\n"` 相连。
@@ -179,18 +179,18 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L2939) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L2942) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3110)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
+- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3113)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
   （逐对话开关默认关闭。加密会话和受保护的 Agent run 会拦截明文请求归档）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L3691)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L3694)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来
 
-`GET /api/conversations/{id}`（[`_proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))`](../../server.py#L16976)）：上下文环一律读快照，
+`GET /api/conversations/{id}`（[`_proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))`](../../server.py#L16992)）：上下文环一律读快照，
 刷新只依赖模型窗口的派生字段后返回，标 `source=snapshot`。明文、加密对话同一条路；GET 没有钥匙，本来也只能这样。
 run 进行中客户端不用等 GET：每步的 `context_projection_l1` 帧直接从 SSE 拿。
 
@@ -204,3 +204,23 @@ run 进行中客户端不用等 GET：每步的 `context_projection_l1` 帧直�
 2. **run 外拿不到加密对话的真 system**。K_agent / K_conv 只在带钥匙的请求上下文里有。所以 run 外读者读的是 run 内落库的数字，不是重建。
 3. **Admin 的对话导出想 1:1 还原当时的模型调用**，事后重跑 Runner 还原不了"当时"（记忆、工具都变了）；能还原的只有当时落盘的请求。
    正确形态是请求日志用 K_conv 加密落盘 + 用户分享诊断包离线解开。
+
+### 模型请求前的上下文拒绝分支
+
+标准后台 run 从数据库分别加载会话 meta 和 canonical 消息。投影入口要以当前
+`Session.messages` 为准。有非零摘要边界时，把仅含 meta 的对象交给投影会使
+运行期前缀校验返回 `runtime_context_history_changed`。对于实际已经入库的
+`isMeta` 用户回执，锚点身份仍参与历史校验，站点文案在持钥投影时才临时附加。
+
+| 位置 | 拒绝或跳过的条件 |
+| --- | --- |
+| 准入 | 回执未落库、忙或已有挂起请求时等待。缺少回执钥或 Agent 钥时待解锁。会话、Agent、回执锚点、绑定代次或密钥代次不匹配，回执已撤权，或钥匙无法解密时拒绝。 |
+| 持久代次 | 会话不存在或不归属当前用户、活跃摘要指针无对应记录、规范历史缺失、代次未写入或并发重试耗尽，均不可采用该代次。 |
+| 历史校验 | 身份摘要版本缺身份字段、覆盖前缀有无 ID 的行、准备前后行数不同、摘要前缀或既有尾部身份改变时拒绝未验证的视图。只有前缀已验证才允许重锚尾部，并发更改 canonical 历史须重读。 |
+| 代次与形状 | 未知投影策略或 schema、摘要 ID 与代次不一致、摘要检查点覆盖不匹配、尾部边界无效或切开工具调用与结果配对、懒加载尚未准备所需窗口时拒绝。Codex 请求还要求模型 owner 与会话用户一致，投影后的助手行能与 canonical 尾部顺序一一对应。 |
+| 加密与授权 | 加密会话缺 K_conv，受保护消息缺运行期 Agent 上下文，或回执、历史消息、摘要的授权范围已改变时拒绝使用该数据。站点文案只附加给匹配锚点且角色为 `user`、`isMeta`、类型为 `task_event` 的文本行；其他消息不会注入文案。续写空白占位只存在于 wire，只有符合续写入口与尾部条件时才加。 |
+| 压缩与最终预算 | 保留尾部挤满窗口、工具结果无配对、尾部超过发送安全预算、摘要分片超深或超调用预算、摘要为空或边界切开工具对、压缩后尾部不足、仍超安全线或既未缩小也未达到目标时，拒绝该压缩候选。最终预算如果在取消回补、尝试压缩及允许的裁剪后仍无法验证，阻止主模型请求。手动精确边界的拒绝规则不参与自动回执投影。 |
+| 运行计划 | 失效的续跑快照、已失效的 Agent 授权或没有可用模型会在模型前失败。已明确保存的工具续派、回复用户问题与子 Agent 桥接，以及用户打断可以在该步不发主模型请求，按各自的结果结束。 |
+
+回执对应的 run 失败、停止或撤权时，历史与回执接口只暴露固定状态。模型内容、
+密钥和错误原文留在原保护边界内。run 终态与站点等待账本状态分别保存。
