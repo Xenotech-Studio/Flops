@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any, cast
 
 from agent.llm_system import request_capture
@@ -48,6 +48,7 @@ TIMEOUT = 5
 TTL = 600
 MAX_TASKS = 16
 _tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+notify_ready: Callable[[str, str, bool], Coroutine[Any, Any, None]] | None = None
 # Han ideographs, compatibility forms, extensions and the ideographic zero.
 _han = re.compile(
     r"[々〇㐀-䶿一-鿿豈-﫿"
@@ -425,6 +426,8 @@ def schedule(
     def completed(finished: asyncio.Task[None]) -> None:
         if _tasks.get(slot) is finished:
             _tasks.pop(slot, None)
+            if not finished.cancelled() and notify_ready is not None:
+                asyncio.create_task(notify_ready(uid, cid, agent_binding is not None))
 
     _tasks[slot] = task
     task.add_done_callback(completed)

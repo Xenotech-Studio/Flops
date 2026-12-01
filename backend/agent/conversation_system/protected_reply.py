@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-from agent.identity_system.storage import get_agent_key_revision, is_valid_bound_agent_id
+from agent.identity_system.storage import get_agent_key_revision, get_agent_profile, is_valid_bound_agent_id
 from agent.llm_system import request_capture
 from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk
 from infra import sqlite
@@ -60,6 +60,44 @@ class RunAuthorization:
 active_run_authorization: ContextVar[RunAuthorization | None] = ContextVar(
     "protected_run_authorization", default=None,
 )
+
+
+def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> dict[str, Any]:
+    from . import reply_recommendations
+
+    revision = binding(redis, uid, cid)
+    if revision is None:
+        return {}
+    agent_id, binding_revision, key_revision = revision
+    profile = get_agent_profile(redis, uid, agent_id)
+    if profile.get("key_revision") != key_revision or not profile.get("k_agent_blob"):
+        return {}
+
+    def matches(scope: ReplyScope) -> bool:
+        return revision == (scope.agent_id, scope.binding_revision, scope.agent_key_revision)
+
+    offer = reply_recommendations.get_result(redis, uid, cid)
+    if offer:
+        scope = parse_scope(offer.get("scope"), uid, cid)
+        if scope is None or not matches(scope):
+            offer = None
+
+    def allowed(scope: ReplyScope) -> bool:
+        return matches(scope) and [scope.source_message_id, scope.source_message_version] in completions.versions(
+            uid, cid, scope.source_run_id,
+        )
+
+    history = store().history_for(uid, cid, allowed) if include_history else []
+    if binding(redis, uid, cid) != revision:
+        return {}
+    return {
+        "binding": {"id": cid, "encrypted": False, "bound_agent_id": agent_id,
+                    "agent_binding_revision": binding_revision,
+                    "agent_profile": {field: profile[field] for field in
+                                      ("agent_id", "encrypted", "k_agent_blob", "key_revision")}},
+        "offer": offer,
+        "history": history,
+    }
 
 
 def authorized(redis: Any, scope: ReplyScope, *, tail: bool = True) -> bool:

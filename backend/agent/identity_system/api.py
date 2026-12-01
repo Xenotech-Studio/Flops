@@ -245,6 +245,14 @@ async def upgrade_agent_to_encrypted(
         rec["k_agent_envelope"] = k_agent_envelope
     redis_clients.redis_client_user.set(key, _json.dumps(rec, ensure_ascii=False))
     redis_clients.redis_client_user.sadd(_user_agents_set_key(user_id), aid)
+    from subsystems.inbox_system import emitters
+
+    notify = emitters.inbox_sidebar_refresh_emitter
+    if notify is not None:
+        try:
+            await notify(user_id, "agent_keys")
+        except Exception:
+            pass
     return {"ok": True, "agent_id": aid, "encrypted": True}
 
 

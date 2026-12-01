@@ -3756,6 +3756,8 @@ def startup_event() -> None:
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
     _set_flops_runner_summary_notifier(_inbox_sse_notify_conversation_summary)
     _set_flops_runner_pending_decision_notifier(_inbox_sse_notify_pending_decision)
+    from agent.conversation_system import reply_recommendations
+    reply_recommendations.notify_ready = _inbox_sse_notify_reply_update
     # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
     # 无活跃 run 的后台任务场景；双发幂等——执行端对已结束任务的 terminate 是 no-op）
     _set_flops_runner_executor_cancel(_executor_cancel_inflight_for_conversation)
@@ -12302,6 +12304,14 @@ async def _inbox_sse_notify_conversation_history_changed(user_id: str, conversat
     await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps(payload)}\n\n")
 
 
+async def _inbox_sse_notify_reply_update(
+    user_id: str, conversation_id: str, protected: bool, *, authorization_changed: bool = False,
+) -> None:
+    payload = {"type": "reply_recommendations_changed", "conversation_id": conversation_id,
+               "authorization_changed": authorization_changed, "protected": protected}
+    await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps(payload)}\n\n")
+
+
 async def _inbox_sse_notify_conversation_run(
     user_id: str,
     conversation_id: str,
@@ -16627,7 +16637,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
             snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
             cloud_revision = str(time.time_ns())
             cloud_tasks = _cloud_background_projection(user_id)
-            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
             reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
@@ -17133,6 +17143,8 @@ async def submit_protected_reply(
                     finally:
                         if not outcome.done():
                             outcome.set_result(result)
+                        if result == "complete":
+                            await _inbox_sse_notify_reply_update(user_id, conversation_id, True)
 
                 run = cast(
                     _ChatV2Run,
@@ -17149,6 +17161,18 @@ async def submit_protected_reply(
             state = "pending"
     return JSONResponse(content={"state": "accepted" if state == "complete" else state, "turn_id": turn_id},
                         headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/conversations/{conversation_id}/protected-replies/snapshot")
+async def get_protected_reply_snapshot(
+    conversation_id: str, include_history: bool = True, user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    from agent.conversation_system import protected_reply
+
+    snapshot = await asyncio.to_thread(
+        protected_reply.read_snapshot, redis_client_user, user_id, conversation_id, include_history=include_history,
+    )
+    return JSONResponse(content=snapshot, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/conversations/{conversation_id}/meta")
@@ -17191,7 +17215,8 @@ async def get_conversation_meta(
     # 端点漏了——导致 active_chat_v2_run_id 永远读不到，跨设备 follow 的接收端拿不到 run_id
     # 而不订阅实时流（Desktop→Web inbox 不工作的直接根因）。补上同款并入，再做 sanitize。
     _meta_root_key = f"conversation:{user_id}:{conversation_id}"
-    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, _meta_root_key)  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+    if redis_client_user is not None:
+        await asyncio.to_thread(_merge_conv_meta_from_redis_meta_key, conversation, redis_client_user, _meta_root_key)
 
     # 仅修正返回 payload 的进行中状态，**不回写**（payload 无 messages，save 会
     # 用空 snapshot 覆盖 message_order）。
@@ -17199,7 +17224,7 @@ async def get_conversation_meta(
 
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
-        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+        conversation["agent_profile"] = await asyncio.to_thread(get_agent_profile, redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
@@ -17678,6 +17703,7 @@ async def post_conversation_agent(
     conv["agent_profile"] = profile
     try:
         await _inbox_sse_notify_sidebar_refresh(user_id, "conversation_agent", x_client_instance_id)
+        await _inbox_sse_notify_reply_update(user_id, conversation_id, bool(profile.get("encrypted")), authorization_changed=True)
     except Exception:
         pass
     return {"ok": True, "conversation": conv}
