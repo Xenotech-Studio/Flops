@@ -85,11 +85,42 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
 
 
 @pytest.mark.parametrize("first", ["ok", "next_steps", "what_next", "after_done_next", "show_example"])
-def test_custom_follow_up_only_displaces_a_generic_lead(first):
+def test_custom_follow_up_leads_only_when_there_is_a_handoff(first):
     custom = "重启后，我该怎么验证？"
-    choices = replies.parse_options(json.dumps({"common_ids": [first], "custom_reply": custom}), 0)
+    arguments = json.dumps({"common_ids": [first], "custom_reply": custom})
+    choices = replies.parse_options(arguments, 0, handoff=True)
     label = replies.CATALOG[first][0]
-    assert choices == ([label, custom] if first == "show_example" else [custom, label])
+    assert choices == [custom, label]
+    assert replies.parse_options(arguments, 0) == [label, custom]
+
+
+@pytest.mark.parametrize(("answer", "handoff"), [
+    ("需要你重启 yarn dev；我没有打断当前进程。", True),
+    ("Please check the export status and tell me what it says.", True),
+    ("The setting is saved. No action is needed.", False),
+    ("现在无需操作。如果以后再次断线，请你先重启。", False),
+    ("If this happens again, please restart the app.", False),
+    ("不需要你重启，我已经处理好了。", False),
+])
+def test_only_explicit_current_user_actions_prioritize_the_custom_reply(answer, handoff):
+    assert replies.has_explicit_handoff(answer) is handoff
+
+
+@pytest.mark.parametrize("draft", [
+    "已查看，状态显示失败。", "我已重启，然后呢？", "我重启了，然后呢？", "状态显示失败。", "重启完成，接下来呢？",
+    "I restarted. What's next?", "I've checked; the status shows failed.", "It failed.", "Restarted; what's next?",
+])
+def test_does_not_publish_completion_or_status_reports_as_suggestions(draft):
+    with pytest.raises(replies.InvalidRecommendation):
+        replies.parse_options(json.dumps({"common_ids": ["ok"], "custom_reply": draft}), 0)
+
+
+@pytest.mark.parametrize("draft", [
+    "如果已经重启，该怎么验证？", "重启完成后，我该怎么验证？", "状态显示什么？",
+    "How do I verify after I've restarted?", "If it failed, where should I look?",
+])
+def test_allows_conditional_and_status_questions(draft):
+    assert replies.parse_options(json.dumps({"common_ids": [], "custom_reply": draft}), 0) == [draft]
 
 
 def test_background_recommendation_checks_this_runs_pending_notifications(monkeypatch):
@@ -358,9 +389,13 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
      ["next_steps"], "重启后，我该怎么验证？", ["重启后，我该怎么验证？", "下一步怎么做？"]),
     ("responses", "Tell me when the setting has been saved.",
      "The setting is saved; no action is needed.", ["ok"], None, ["OK"]),
+    ("chat", "这个选项有什么作用？",
+     "它会重新连接。现在不必改动；以后若再次断线，可以试试重启。",
+     ["ok"], "重启后如何验证？", ["OK", "重启后如何验证？"]),
     ("proxy", "The report export fails for me.",
      "Please check the export status and tell me whether it says Pending or Failed.",
-     [], "Where can I check the export status?", ["Where can I check the export status?"]),
+     ["explain_more"], "Where can I check the export status?",
+     ["Where can I check the export status?", "Explain a bit more"]),
 ])
 def test_recommendation_through_provider_http(upstream, backend, question, answer, ids, custom, expected, monkeypatch):
     import server
@@ -404,4 +439,4 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
     assert question in json.dumps(provider_messages[-3], ensure_ascii=False)
     assert answer in json.dumps(provider_messages[-2], ensure_ascii=False)
     task = json.dumps(provider_messages[-1], ensure_ascii=False)
-    assert "make a short custom reply" in task and "unless the user already reported" in task
+    assert "make a short custom reply" in task and "Never draft a report" in task
