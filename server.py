@@ -3191,7 +3191,10 @@ class _FlopsLLMStreamClient:
         api_base = completion_kwargs.get("api_base")
         _, provider, _, base = litellm.get_llm_provider(model, api_base=api_base)
         proxy = get_llm_proxy_url() if llm_model_needs_proxy(logical_model) else None
-        async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=5.0) as http:
+        # The injected client bypasses LiteLLM's client construction. Match its
+        # chat completion timeout resolution for the scoped transport.
+        timeout = completion_kwargs.get("timeout") or completion_kwargs.get("request_timeout") or 600
+        async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=timeout) as http:
             if provider in ("openai", "custom_openai"):
                 completion_kwargs["max_retries"] = 0
                 client = AsyncOpenAI(
@@ -3200,13 +3203,11 @@ class _FlopsLLMStreamClient:
                     http_client=cast(Any, http),  # SDK also accepts legacy httpx at runtime.
                     max_retries=0,
                 )
-            elif provider in ("openrouter", "deepseek", "minimax", "anthropic", "gemini", "mistral", "xai", "dashscope"):
-                handler: Any = AsyncHTTPHandler(timeout=5.0)
+            else:
+                handler: Any = AsyncHTTPHandler(timeout=timeout)
                 await handler.close()
                 handler.client = http
                 client = handler
-            else:
-                raise ValueError("No scoped transport for this recommendation model")
             completion_kwargs["client"] = client
             source = await _FlopsLLMStreamClient._litellm_stream(**completion_kwargs)
             stream = adapt_litellm_stream(source)

@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import os
+import time
 
 import httpx
 import pytest
@@ -32,6 +33,8 @@ CUSTOM = "请给个更短的例子"
     [
         (["show_example"], None, 1),
         ([], CUSTOM, 1),
+        ([], "👍", 1),
+        ([], " ", 0),
         (["show_example", "summarize"], None, 2),
         (["show_example", "summarize", "next_steps"], None, 3),
         (["show_example", "summarize"], "例" * 20 + " " + "word " * 15, 3),
@@ -110,9 +113,10 @@ def test_only_explicit_current_user_actions_prioritize_the_custom_reply(answer, 
     "已查看，状态显示失败。", "状态显示失败。", "结果：通过。",
     "I've checked; the status shows failed.", "It failed.", "Status: pending.",
 ])
-def test_does_not_publish_invented_outcomes_as_suggestions(draft):
-    with pytest.raises(replies.InvalidRecommendation):
-        replies.parse_options(json.dumps({"common_ids": ["ok"], "custom_reply": draft}), 0)
+def test_allows_status_drafts_without_inferring_context_from_the_words(draft):
+    assert replies.parse_options(json.dumps({"common_ids": ["ok"], "custom_reply": draft}), 0) == [
+        replies.CATALOG["ok"][0], draft,
+    ]
 
 
 @pytest.mark.parametrize("draft", [
@@ -180,7 +184,8 @@ def test_keeps_wire_history_and_routes_only_recommendation_tool():
     ]
     answer = {"role": "assistant", "content": "final answer"}
     main = {"messages": messages, "model": "same", "api_key": "fixture", "flops_backend": "deepseek",
-            "tools": [{"name": "prior_tool"}], "fallbacks": ["elsewhere"]}
+            "tools": [{"name": "prior_tool"}], "fallbacks": ["elsewhere"],
+            "max_completion_tokens": 10000, "reasoning_effort": "high", "timeout": 90}
     derived = replies.build_request(main, answer, "deepseek/deepseek-flash", 1)
     assert derived["messages"][:-2] == messages
     assert derived["messages"][-2] == answer
@@ -188,6 +193,10 @@ def test_keeps_wire_history_and_routes_only_recommendation_tool():
     assert derived["api_key"] == main["api_key"] and derived["flops_backend"] == main["flops_backend"]
     assert [item["function"]["name"] for item in derived["tools"]] == [replies.TOOL_NAME]
     assert "fallbacks" not in derived
+    assert {key: derived[key] for key in ("max_completion_tokens", "reasoning_effort", "timeout")} == {
+        "max_completion_tokens": 10000, "reasoning_effort": "high", "timeout": 90,
+    }
+    assert "max_tokens" not in derived
     assert main["tools"] == [{"name": "prior_tool"}]
 
 
@@ -247,17 +256,27 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
         entered = asyncio.Event()
         recommendation_args = {"common_ids": [], "custom_reply": draft}
         provider_failure = False
+        transient_failure = False
+
+        class TemporaryProviderError(RuntimeError):
+            status_code = 503
 
         class FakeClient:
             async def acompletion(self, **kwargs):
                 calls.append(copy.deepcopy(kwargs))
 
                 async def stream():
+                    nonlocal transient_failure
                     if kwargs.get("tool_choice"):
                         entered.set()
                         await release.wait()
                         if provider_failure:
                             raise RuntimeError("must stay private")
+                        if transient_failure:
+                            transient_failure = False
+                            yield ToolCallStreamChunk(index=0, id="discarded-attempt", name=replies.TOOL_NAME,
+                                arguments_delta='{"common_ids":')
+                            raise TemporaryProviderError("must stay private")
                         yield TextStreamChunk("must stay off the UI")
                         yield ReasoningStreamChunk("must stay private")
                         yield ToolCallStreamChunk(index=0, id="reply-test", name=replies.TOOL_NAME,
@@ -308,6 +327,9 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             await asyncio.wait_for(entered.wait(), timeout=2)
             assert sum(frame.get("type") == "llm_call_end" for frame in frames) == 1
             assert (await client.get(result_path, params=params)).json() is None
+            if not encrypted and not agent_encrypted:
+                await asyncio.sleep(5.5)
+                assert (await client.get(result_path, params=params)).json() is None
             release.set()
 
             async def ready():
@@ -337,6 +359,8 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             assert card["call"]["prompt_tokens"] == 99
             assert card["call"]["total_tokens"] == 107
             assert card["call"]["finish_reason"] == "tool_calls"
+            if not encrypted and not agent_encrypted:
+                assert card["call"]["duration_ms"] >= 5500
             assert "options" not in card and "ciphertext" not in card
             cache_key = replies._key(
                 TEST_USER, cid, result["run_id"], result["assistant_msg_id"], result["message_version"],
@@ -444,13 +468,25 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             ).fetchone() is None
             assert (await client.get(result_path, params=params)).json()["run_id"] == newest["run_id"]
             if not encrypted:
+                transient_failure = True
+                attempts_before = len(calls)
+                recovered = await client.post(
+                    f"/api/conversations/{cid}/chat_v2", json=send, headers=headers,
+                )
+                recovered.raise_for_status()
+                recovery = await asyncio.wait_for(ready(), timeout=4)
+                assert recovery["options"] == newest["options"]
+                recovered_card = await asyncio.wait_for(archived({"run_id": recovery["run_id"]}), timeout=3)
+                assert recovered_card["outcome"] == "ready"
+                assert recovered_card["call"]["prompt_tokens"] == 99
+                assert len(calls) == attempts_before + 3
                 provider_failure = True
                 failed = await client.post(
                     f"/api/conversations/{cid}/chat_v2", json=send, headers=headers,
                 )
                 failed.raise_for_status()
                 latest = completions.recommendation_tail(TEST_USER, cid)
-                assert latest is not None and latest[0] != newest["run_id"]
+                assert latest is not None and latest[0] != recovery["run_id"]
                 failed_card = await asyncio.wait_for(archived({"run_id": latest[0]}), timeout=3)
                 assert failed_card["outcome"] == "request_failed"
                 assert failed_card["option_count"] == 0
@@ -465,11 +501,11 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
     asyncio.run(scenario())
 
 
-def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
+def test_obsolete_job_closes_provider_stream(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger=replies.__name__)
     anchor = ("reply-test-run", "reply-test-message", 1, False)
 
-    async def run(advance):
+    async def run():
         closed = asyncio.Event()
         finish_close = asyncio.Event()
         archived = asyncio.Event()
@@ -489,8 +525,7 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
                     nonlocal current
                     try:
                         yield TextStreamChunk("discarded")
-                        if advance:
-                            current = None
+                        current = None
                         await asyncio.Event().wait()
                     finally:
                         try:
@@ -505,7 +540,6 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
         })
         monkeypatch.setattr(replies, "_current", lambda *_: current)
         monkeypatch.setattr(replies.completions, "save_recommendation", save)
-        monkeypatch.setattr(replies, "TIMEOUT", 0.5 if advance else 0.05)
         main = {"model": "deepseek/fixture", "messages": [{"role": "user", "content": "fixture"}]}
         job = asyncio.create_task(replies._generate(
             HeldClient(), None, TEST_USER, "reply-test-conv", anchor[0], anchor[1],
@@ -515,7 +549,7 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
             await asyncio.wait_for(archived.wait(), timeout=2)
             assert not closed.is_set()
             [(metadata, count, options)] = saved
-            assert metadata["outcome"] == ("obsolete" if advance else "timeout")
+            assert metadata["outcome"] == "obsolete"
             assert metadata["call"]["model"] == "deepseek/fixture"
             assert count == 0 and options is None
         finally:
@@ -523,9 +557,7 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
             await asyncio.wait_for(job, timeout=2)
         assert closed.is_set()
 
-    asyncio.run(run(False))
-    asyncio.run(run(True))
-    assert "outcome=timeout" in caplog.text
+    asyncio.run(run())
     assert "outcome=obsolete" in caplog.text
     assert "discarded" not in caplog.text
 
@@ -563,10 +595,17 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
                 "function": {"name": replies.TOOL_NAME, "arguments": arguments}}]}, "finish_reason": None},
             {"delta": {}, "finish_reason": "tool_calls"},
         ]
-        upstream.queue.append((200, [
+        chunks = [
             {"object": "chat.completion.chunk", "id": "test-provider-stream", "model": "fixture",
              "created": 1, "choices": [{"index": 0, **delta}]} for delta in deltas
-        ]))
+        ]
+        def provider_stream():
+            yield chunks[0]
+            if backend == "proxy":
+                time.sleep(5.5)
+            yield chunks[1]
+
+        upstream.queue.append((200, provider_stream()))
         monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
         if backend == "proxy":
             logical_model = main["model"] = "openrouter/fixture"

@@ -2556,6 +2556,7 @@ class FlopsRunner(Runner):
             request, answer, self.model_for_user or "", locale,
             agent_binding=self._recommendation_agent, agent_key=keys.get("k_agent"),
             background_tasks=self._recommendation_background_tasks.copy(),
+            retry_policy=self.runtime.llm_stream_retry,
         )
 
     async def _teardown_run(self) -> None:
