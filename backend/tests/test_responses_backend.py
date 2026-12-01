@@ -226,3 +226,40 @@ def test_opaque_negative_call_id_roundtrip(monkeypatch):
     calls = [x for x in payload["input"] if x["type"] in ("function_call", "function_call_output")]
     assert len(calls) == 2
     assert all(x["call_id"] == call_id for x in calls)
+
+
+def test_llm_streams_share_one_ssl_context(monkeypatch):
+    """Each stream builds a client; the CA bundle must load once, not per call."""
+    import httpx
+    import ssl
+    from agent.llm_system import tls_context
+
+    monkeypatch.setattr(tls_context, "_context", None)
+    built = []
+    real_create = httpx.create_ssl_context
+
+    def counting_create(*args, **kwargs):
+        built.append(kwargs)
+        return real_create(*args, **kwargs)
+
+    monkeypatch.setattr(tls_context.httpx, "create_ssl_context", counting_create)
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={"content-type": "application/json"}, content=b'{"error": {"code": "x"}}',
+    ))
+    seen = []
+
+    def client(**kw):
+        seen.append(kw.get("verify"))
+        return real_client(transport=transport)
+
+    monkeypatch.setattr(core.httpx, "AsyncClient", client)
+
+    async def run():
+        return [e async for e in core.iter_responses_events({}, "fixture", deepseek)]
+
+    for _ in range(2):
+        with pytest.raises(core.ResponsesUpstreamError):
+            asyncio.run(run())
+    assert len(seen) == 2 and isinstance(seen[0], ssl.SSLContext) and seen[0] is seen[1]
+    assert built == [{"trust_env": False}]

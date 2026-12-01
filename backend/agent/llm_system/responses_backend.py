@@ -66,6 +66,7 @@ from agent.llm_system import request_capture
 from flops_agent.entities.contracts import StreamChunk
 
 from agent.llm_system.proxy_config import get_proxy_url
+from agent.llm_system.tls_context import shared_ssl_context
 from agent.llm_system.stream_chunks import openai_chunk_to_stream_chunks
 
 logger = logging.getLogger(__name__)
@@ -508,6 +509,7 @@ async def iter_responses_events(
     )
     proxy = get_proxy_url() if config.use_proxy else None
     async with httpx.AsyncClient(trust_env=False, proxy=proxy, timeout=timeout,
+                                 verify=shared_ssl_context(),
                                  **request_capture.http_options()) as client:
         async with client.stream("POST", config.endpoint, json=payload, headers=headers) as resp:
             if resp.status_code >= 400:
