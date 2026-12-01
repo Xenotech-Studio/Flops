@@ -226,24 +226,50 @@
       if (!Number.isFinite(interval) || interval <= 0) throw new Error('无效的心跳间隔');
       let leaseExpiresAt = Date.parse(wait.leaseExpiresAt);
       let nextHeartbeat = performance.now() + interval;
+      let retryDelay = 0;
+      let retryReason;
+      const terminalReasons = new Map([
+        ['not_active', '服务端报告等待任务已不再活动'],
+        ['not_found', '服务端找不到等待任务'],
+        ['cancelled', '等待任务已取消'],
+        ['already_terminal', '服务端报告等待任务已结束'],
+      ]);
       for (;;) {
         const leaseRemaining = leaseExpiresAt - Date.now();
-        if (!Number.isFinite(leaseRemaining) || leaseRemaining <= 0) throw new Error('lease_expired');
+        if (!Number.isFinite(leaseRemaining)) throw new Error('服务端未提供有效的租约截止时间。');
+        if (leaseRemaining <= 0) throw new Error('租约已到期（lease_expired）。');
         const now = performance.now();
         const remaining = deadline - now;
         if (finishEarly || remaining <= 0) return;
-        waitResult.textContent = '已登记，剩余 ' + Math.ceil(remaining / 1000) + ' 秒。';
+        const status = retryReason ? '续租重试中…（' + retryReason + '）' : '已登记，';
+        waitResult.textContent = status + '剩余 ' + Math.ceil(remaining / 1000) + ' 秒。';
         if (now >= nextHeartbeat) {
-          const renewal = await api.heartbeatTask(wait.waitId);
+          let renewal;
+          try {
+            renewal = await api.heartbeatTask(wait.waitId);
+          } catch {
+            renewal = { success: false, reason: 'unavailable' };
+          }
           if (renewal.success) {
             log('等待任务心跳', '续租成功');
             leaseExpiresAt = Date.parse(renewal.leaseExpiresAt);
             nextHeartbeat = performance.now() + interval;
-          } else if (renewal.reason === 'too_frequent' || renewal.reason === 'busy') {
-            log('等待任务心跳', '等待重试 ' + renewal.reason);
-            nextHeartbeat = performance.now() + Math.max(1000, renewal.retryAfterMs || 0);
+            retryDelay = 0;
+            retryReason = undefined;
           } else {
-            throw new Error(renewal.reason || '未知原因');
+            const reason = renewal.reason || 'unavailable';
+            if (terminalReasons.has(reason)) throw new Error(terminalReasons.get(reason) + '（' + reason + '）。');
+            const retryNow = performance.now();
+            const retryWindow = Math.min(deadline - retryNow, leaseExpiresAt - Date.now());
+            if (!finishEarly && retryWindow > 0) {
+              retryDelay = retryDelay ? Math.min(retryDelay * 2, Math.max(250, interval / 2))
+                : Math.max(250, Math.min(2000, interval / 8));
+              const serverDelay = Number.isFinite(renewal.retryAfterMs) ? renewal.retryAfterMs : 0;
+              const delay = Math.max(serverDelay, Math.min(retryDelay, Math.max(250, retryWindow / 2)));
+              nextHeartbeat = retryNow + delay;
+              retryReason = reason;
+              log('等待任务心跳', '续租重试中…（' + reason + '）');
+            }
           }
         } else {
           await new Promise(resolve => {

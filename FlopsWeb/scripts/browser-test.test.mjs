@@ -300,15 +300,121 @@ test('wait test retries busy heartbeats and reports lease expiry', async t => {
   t.mock.timers.tick(200);
   await new Promise(setImmediate);
   assert.equal(heartbeatCount, 1);
-  assert.match(f.get('event-log').children[0].textContent, /等待重试 busy/);
+  assert.match(f.get('event-log').children[0].textContent, /续租重试中…（busy）/);
   t.mock.timers.tick(1000);
   await new Promise(setImmediate);
   t.mock.timers.tick(200);
   await run;
   assert.equal(heartbeatCount, 1);
   assert.deepEqual(f.calls, []);
-  assert.match(f.get('wait-result').textContent, /续租失败 lease_expired/);
+  assert.match(f.get('wait-result').textContent, /租约已到期（lease_expired）/);
 });
+
+test('two unavailable heartbeats back off, then a successful heartbeat resumes the countdown', async t => {
+  const f = waitFixture(t);
+  f.get('wait-duration').value = '3';
+  const renew = f.flops.heartbeatTask;
+  let attempts = 0;
+  f.flops.heartbeatTask = async id => {
+    if (++attempts <= 2) return { success: false, reason: 'unavailable' };
+    return renew(id);
+  };
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  };
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  await advance(1000);
+  await advance(200);
+  assert.equal(attempts, 1);
+  assert.match(f.get('wait-result').textContent, /续租重试中…（unavailable）剩余 2 秒/);
+  await advance(249);
+  assert.equal(attempts, 1);
+  await advance(1);
+  assert.equal(attempts, 2);
+  await advance(499);
+  assert.equal(attempts, 2);
+  await advance(1);
+  assert.equal(attempts, 3);
+  assert.match(f.get('wait-result').textContent, /已登记，剩余 2 秒/);
+  assert.match(f.get('event-log').children[0].textContent, /续租成功/);
+  await advance(1000);
+  await advance(50);
+  await run;
+  assert.deepEqual(f.calls.map(([name]) => name), ['register', 'heartbeat', 'finish']);
+});
+
+test('unavailable heartbeats retry until the known lease expires', async t => {
+  const f = waitFixture(t);
+  f.flops.waitForTask = async () => ({
+    success: true, waitId: 'fixture', heartbeatIntervalMs: 1200, leaseExpiresAt: new Date(1600).toISOString(),
+  });
+  let attempts = 0;
+  f.flops.heartbeatTask = async () => {
+    attempts++;
+    throw new Error('fixture transport rejected');
+  };
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  for (const ms of [1000, 200, 250, 149]) {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  }
+  assert.equal(attempts, 2);
+  assert.match(f.get('wait-result').textContent, /续租重试中…（unavailable）/);
+  t.mock.timers.tick(1);
+  await run;
+  assert.match(f.get('wait-result').textContent, /租约已到期（lease_expired）/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('the countdown can complete during backoff while the lease is valid', async t => {
+  const f = waitFixture(t);
+  f.get('wait-duration').value = '2';
+  let attempts = 0;
+  f.flops.heartbeatTask = async () => {
+    attempts++;
+    return { success: false, reason: 'busy', retryAfterMs: 5000 };
+  };
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  for (const ms of [1000, 200]) {
+    t.mock.timers.tick(ms);
+    await new Promise(setImmediate);
+  }
+  assert.match(f.get('wait-result').textContent, /续租重试中/);
+  t.mock.timers.tick(800);
+  await run;
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.calls.map(([name]) => name), ['register', 'finish']);
+});
+
+for (const [reason, message] of [
+  ['not_active', '服务端报告等待任务已不再活动'],
+  ['not_found', '服务端找不到等待任务'],
+  ['cancelled', '等待任务已取消'],
+  ['already_terminal', '服务端报告等待任务已结束'],
+]) {
+  test(`heartbeat terminal reason ${reason} ends immediately`, async t => {
+    const f = waitFixture(t);
+    let attempts = 0;
+    f.flops.heartbeatTask = async () => {
+      attempts++;
+      return { success: false, reason };
+    };
+    const run = f.click('wait-start').handled;
+    await new Promise(setImmediate);
+    t.mock.timers.tick(1000);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(200);
+    await run;
+    assert.equal(attempts, 1);
+    assert.ok(f.get('wait-result').textContent.includes(`${message}（${reason}）`));
+    assert.deepEqual(f.calls.map(([name]) => name), ['register']);
+    assert.equal(f.get('wait-start').disabled, false);
+  });
+}
 
 // Opt-in GET checks use the existing deployment. They never start a server.
 const origin = process.env.FLOPS_BROWSER_TEST_ORIGIN;
