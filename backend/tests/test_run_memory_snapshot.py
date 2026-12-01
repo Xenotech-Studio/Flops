@@ -1,6 +1,8 @@
 """同一 run 内自动注入记忆段定格：比较真实 runner 建出的最终请求 system 里的记忆段。
 
 全部走 conftest 的临时 Redis；LLM 不被调用（只建请求 kwargs，不发）。
+条件具备（有快照且授权前提未变）逐字复用；条件不具备（续起缺快照 / 授权或绑定变了）
+不停 run，按当前权限现读一次再定格。
 """
 import asyncio
 from types import SimpleNamespace
@@ -72,7 +74,7 @@ def env(monkeypatch):
         obj.model_for_user = model
         obj.available_tools = []
         obj._memory_snapshot = None
-        obj._memory_snapshot_missing = ""
+        obj._memory_snapshot_fallback = ""
         obj._bind_memory_snapshot()
 
         async def project_messages():
@@ -128,30 +130,26 @@ def test_empty_memory_is_frozen_too(env):
     assert "后写入-GAMMA" in _step(env.runner("c1", "run2"))
 
 
-def _stopped_for_access(runner, env, n_recalls):
-    """授权前提变了：建 system 不用旧文本、不重读（recall 次数不变），建请求前明确停止。"""
-    sys_text = asyncio.run(runner._build_system_prompt_content([], [], [], []))
-    assert len(env.recalls) == n_recalls
-    runner._step_system_content = sys_text
-    with pytest.raises(flops_runner.PreflightError) as ei:
-        asyncio.run(runner._build_completion_kw())
-    assert str(ei.value) == run_memory_snapshot.ACCESS_CHANGED_MESSAGE
+def _refrozen_live(runner, env, n_recalls):
+    """授权前提变了：不用旧文本，按当前权限现读恰好一次、重新定格，请求照常能建。"""
+    sys_text = _step(runner)
+    assert len(env.recalls) == n_recalls + 1
+    assert runner._memory_snapshot_fallback == "access_changed"
     return sys_text
 
 
-def test_revocation_stops_the_run_without_old_text_or_rereading(env):
+def test_revocation_reads_live_once_and_never_reuses_old_text(env):
     env.put("撤权前-DELTA")
     a = env.runner("c1", "run1")
     assert "撤权前-DELTA" in _step(a)
     n = len(env.recalls)
     frozen = a._memory_snapshot
     env.r.delete(f"agent:{env.uid}:{env.aid}")     # agent 被删（人设读取会重建一个默认 record）
-    env.put("重建后-NEW")
-    sys_text = _stopped_for_access(a, env, n)
-    assert "撤权前-DELTA" not in sys_text and "重建后-NEW" not in sys_text
-    assert a._memory_snapshot is frozen            # 不重定格
-    with pytest.raises(flops_runner.PreflightError):  # 粘滞：之后每步都停
-        _step(a)
+    sys_text = _refrozen_live(a, env, n)
+    assert "撤权前-DELTA" not in sys_text
+    assert a._memory_snapshot is not frozen and _mem(a) == ""
+    env.put("之后写入-NEW")                         # 新定格之后照常复用，不再重读
+    assert "之后写入-NEW" not in _step(a) and len(env.recalls) == n + 1
 
 
 def test_same_worker_interaction_resume_keeps_snapshot(env):
@@ -181,19 +179,18 @@ def test_parked_snapshot_is_isolated_per_owner_conversation_run(env):
 
 
 @pytest.mark.parametrize("kind", ["reload", "interaction"])
-def test_resume_without_snapshot_fails_explicitly_instead_of_reading_latest(env, kind):
+def test_resume_without_snapshot_reads_live_once_then_reuses(env, kind):
     env.put("最新-THETA")
     if kind == "reload":
         b = env.runner("c1", "run1", internal_resume="run1")
     else:
         b = env.runner("c1", "run2", resume_interaction=True, marker_run="run1")
-    assert b._memory_snapshot_missing
-    sys_text = asyncio.run(b._build_system_prompt_content([], [], [], []))
-    assert "最新-THETA" not in sys_text                    # 预建/估算也不读新版
-    b._step_system_content = sys_text
-    with pytest.raises(flops_runner.PreflightError) as ei:
-        asyncio.run(b._build_completion_kw())
-    assert str(ei.value) == run_memory_snapshot.MISSING_SNAPSHOT_MESSAGE
+    assert b._memory_snapshot_fallback == f"{kind}_resume_snapshot_missing"
+    s1 = _step(b)                                  # 照常建出下一次模型请求
+    assert "最新-THETA" in s1 and len(env.recalls) == 1
+    env.put("再后来-IOTA2")
+    s2 = _step(b)
+    assert "再后来-IOTA2" not in s2 and "最新-THETA" in s2 and len(env.recalls) == 1
 
 
 def test_park_table_is_bounded(env):
@@ -204,7 +201,7 @@ def test_park_table_is_bounded(env):
     assert run_memory_snapshot.take("u", "c", "r0") is None
 
 
-def test_kagent_change_or_binding_change_stops_instead_of_reusing(env):
+def test_kagent_change_or_binding_change_reads_live_instead_of_reusing(env):
     import json as _json
     from agent.crypto_system.crypto_context import clear_active_kagent, set_active_kagent
 
@@ -221,17 +218,18 @@ def test_kagent_change_or_binding_change_stops_instead_of_reusing(env):
         assert _step(a) and a._memory_snapshot is first         # 同钥匙：复用
         n = len(env.recalls)
         clear_active_kagent()                                   # 钥匙不在了 = 授权前提变化
-        _stopped_for_access(a, env, n)
-        assert a._memory_snapshot is first
+        _refrozen_live(a, env, n)                               # 按当前（无钥）权限现读，不复用旧定格
+        assert a._memory_snapshot is not first and a._memory_snapshot.access.key_digest == ""
     finally:
         clear_active_kagent(tok)
-    # 绑定换 agent：不复用旧 agent 的记忆，也不读新 agent 的
+    # 绑定换 agent：不复用旧 agent 的记忆，按新绑定现读
     b = env.runner("c1", "run2")
     _step(b)
     n = len(env.recalls)
     b.session.meta["bound_agent_id"] = "other_agent"
     b.bound_agent = "other_agent"
-    assert "钥匙前-IOTA" not in _stopped_for_access(b, env, n)
+    assert "钥匙前-IOTA" not in _refrozen_live(b, env, n)
+    assert b._memory_snapshot.access.agent_id == "other_agent"
 
 
 # ── 续起顺序：预检必须早于回应消费 / 续派工具 / 压缩与入口 drain ──────────────
@@ -270,16 +268,16 @@ def test_same_worker_resume_still_applies_the_approved_answer(env):
     _suspended_run(env)
     env.put("挂起后-LAMBDA")
     b = env.runner("c1", "run2", resume_interaction=True, marker_run="run1")
-    b._memory_snapshot_preflight()                 # 同 worker、授权未变：放行
     calls = []
     _wire_plan_step(b, calls)
     asyncio.run(b.plan_step())
     assert calls == ["apply_answer"]
     assert "挂起前-KAPPA" in b._step_system_content and "挂起后-LAMBDA" not in b._step_system_content
+    assert b._memory_snapshot_fallback == ""
 
 
 @pytest.mark.parametrize("case", ["other_worker", "kagent_lost", "rebound"])
-def test_resume_preflight_stops_before_answer_or_redispatch(env, monkeypatch, case):
+def test_resume_without_usable_snapshot_proceeds_on_live_memory(env, case):
     from agent.crypto_system.crypto_context import clear_active_kagent, set_active_kagent
     import json as _json
 
@@ -293,6 +291,7 @@ def test_resume_preflight_stops_before_answer_or_redispatch(env, monkeypatch, ca
         tok = set_active_kagent(b"k" * 32)
     try:
         _suspended_run(env)
+        env.put("最新-XI")                        # 挂起后后台更新了记忆
         if case == "other_worker":
             run_memory_snapshot._parked.clear()   # 换进程 / 重启：进程内暂存为空
         elif case == "kagent_lost":
@@ -300,38 +299,45 @@ def test_resume_preflight_stops_before_answer_or_redispatch(env, monkeypatch, ca
         b = env.runner("c1", "run2", resume_interaction=True, marker_run="run1")
         if case == "rebound":
             b.session.meta["bound_agent_id"] = "other_agent"
+            b.bound_agent = "other_agent"
         n = len(env.recalls)
         calls = []
         _wire_plan_step(b, calls)
         b._bind_request_facts = lambda: None      # 请求事实已由 fixture 绑好（含 _bind_memory_snapshot）
 
         async def assemble():
-            calls.append("assemble")              # 压缩 / 入口 drain / system 预建都在这里
+            calls.append("assemble")
 
         b._assemble_run_context = assemble
-        with pytest.raises(flops_runner.PreflightError) as ei:
-            asyncio.run(b.on_loop_start())
-        expected = (run_memory_snapshot.MISSING_SNAPSHOT_MESSAGE if case == "other_worker"
-                    else run_memory_snapshot.ACCESS_CHANGED_MESSAGE)
-        assert str(ei.value) == expected
-        assert calls == [] and len(env.recalls) == n
-        # 即使有人绕过开场预检直接进 step，步顶预检也先于回应消费 / 续派
-        with pytest.raises(flops_runner.PreflightError):
-            asyncio.run(b.plan_step())
-        assert calls == [] and len(env.recalls) == n
+        b._tool_origin_device_id = lambda: None
+        try:
+            asyncio.run(b.on_loop_start())        # 开场不再因记忆定格停 run
+        except Exception as exc:                  # 开场后段（模型门槛等）与本测试无关
+            assert not isinstance(exc, flops_runner.PreflightError) or "记忆" not in str(exc)
+        assert calls[:1] == ["assemble"]
+        asyncio.run(b.plan_step())                # 回应照常消费（恰一次），步顶按当前权限现读
+        assert calls.count("apply_answer") == 1
+        assert len(env.recalls) == n + 1
+        assert "挂起前-KAPPA" not in b._step_system_content    # 旧定格不复用
+        if case == "other_worker":
+            assert "最新-XI" in b._step_system_content        # 按当前权限读到最新
+        else:
+            # 缺钥：真加密的记录现读不到明文；换绑：新 agent 没有这份记忆 —— 缓存都不能兜底
+            assert "最新-XI" not in b._step_system_content
+        kw = asyncio.run(b._build_completion_kw())   # 下一次模型请求照常建出
+        assert kw["messages"][0]["content"] == b._step_system_content
     finally:
         if tok is not None:
             clear_active_kagent(tok)
 
 
-def test_reload_resume_stops_before_redispatching_tools(env):
+def test_reload_resume_without_snapshot_redispatches_once_on_live_memory(env):
     env.put("续派-NU")
     b = env.runner("c1", "run1", internal_resume="run1")
     calls = []
     _wire_plan_step(b, calls)
-    b.query = None                                 # reload 续跑：无回应，走续派分支
-    with pytest.raises(flops_runner.PreflightError):
-        b._memory_snapshot_preflight()
-    with pytest.raises(flops_runner.PreflightError):
+    b.query = None                                 # reload 续跑：无回应，走续派分支（既有幂等路径）
+    with pytest.raises(AssertionError):            # 替身在被调用时抛出，证明已到达续派且只到一次
         asyncio.run(b.plan_step())
-    assert calls == [] and not env.recalls
+    assert calls == ["redispatch"] and len(env.recalls) == 1
+    assert "续派-NU" in b._step_system_content
