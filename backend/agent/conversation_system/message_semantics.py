@@ -133,7 +133,20 @@ def compare_stored(incoming: Dict[str, Any], existing: Dict[str, Any], key: Opti
     decrypted with ``key``; when that is impossible the records are reported as
     different (the caller then issues a new identity, which is always safe).
     """
-    new_view, old_view = _plain_view(incoming), _plain_view(existing)
+    from .agent_run_crypto import METADATA_CIPHERTEXT, open_metadata
+
+    new_meta, old_meta = _metadata(incoming), _metadata(existing)
+    new_blob, old_blob = new_meta.get(METADATA_CIPHERTEXT), old_meta.get(METADATA_CIPHERTEXT)
+    new_message, old_message = incoming, existing
+    if new_blob != old_blob:
+        if key is None:
+            return StoredComparison(False, differs="metadata")
+        try:
+            new_message = {**incoming, "metadata": open_metadata(new_meta, key)}
+            old_message = {**existing, "metadata": open_metadata(old_meta, key)}
+        except Exception:
+            return StoredComparison(False, differs="metadata")
+    new_view, old_view = _plain_view(new_message), _plain_view(old_message)
     if new_view != old_view:
         names = ("role", "tool_call_id", "isMeta", "metadata")
         return StoredComparison(False, differs=next(n for n, a, b in zip(names, new_view, old_view) if a != b))

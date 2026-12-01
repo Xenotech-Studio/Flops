@@ -105,8 +105,9 @@ _SCHEMA: Tuple[str, ...] = (
 _ADDED_COLUMNS: Dict[str, Dict[str, str]] = {
     "external_wait": {"registration_proof_hash": "TEXT", "notification_allowed": "INTEGER DEFAULT 0",
                       "registration_notification": "TEXT", "notification_agent_id": "TEXT",
-                      "notification_revoked": "INTEGER NOT NULL DEFAULT 0"},
+                      "notification_revoked": "INTEGER NOT NULL DEFAULT 0", "notification_binding_revision": "TEXT"},
     "external_wait_outbox": {"last_wake_at": "REAL"},
+    "external_wait_protected_result": {"standard_run_id": "TEXT"},
 }
 
 _schema_ready: set[str] = set()
@@ -316,6 +317,7 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
               notification: Optional[Dict[str, str]] = None,
               notification_encrypted: bool = False, notification_ciphertext: Optional[str] = None,
               notification_agent_id: Optional[str] = None,
+              notification_binding_revision: Optional[Tuple[str, str, str]] = None,
               probe: Optional[NotificationProbe] = None) -> Tuple[Dict[str, Any], bool, List[str]]:
     """Activate frontend waits atomically; issue an unclaimed code for backend waits."""
     fingerprint_parts: List[Any] = [conversation_id, mode, lease_seconds, max_duration_seconds]
@@ -373,11 +375,13 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
         conn.execute(
             """INSERT INTO external_wait(id,user_id,conversation_id,mode,origin,request_id,request_fingerprint,
                  title,description,encrypted,state,claim_hash,claim_expires_at,lease_seconds,max_duration_seconds,
-                 created_at,notification_allowed,registration_notification,notification_agent_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?,?,?,?)""",
+                 created_at,notification_allowed,registration_notification,notification_agent_id,notification_binding_revision)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?,?,?,?,?)""",
             (wait_id, user_id, conversation_id, mode, origin, request_id, fingerprint, "", "",
              int(encrypted or agent_bound), claim_hash, claim_expires_at, lease_seconds, max_duration_seconds,
-             now, notification_kind, registration_notice, notification_agent_id if agent_bound else None),
+             now, notification_kind, registration_notice, notification_agent_id if agent_bound else None,
+             json.dumps(notification_binding_revision) if (agent_bound and notification_binding_revision
+                 and notification_binding_revision[0] == notification_agent_id) else None),
         )
         row = _row(conn, wait_id)
         assert row is not None
@@ -725,7 +729,7 @@ def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, ph
     """Authoritative enrollment and delivery facts for a protected timeline card."""
     _ensure_schema()
     row = get_conn().execute(
-        """SELECT w.*, o.state AS delivery_state, p.ciphertext AS protected_result, p.retry_at AS protected_retry_at
+        """SELECT w.*, o.state AS delivery_state, p.ciphertext AS protected_result, p.retry_at AS protected_retry_at, p.standard_run_id
              FROM external_wait w
              JOIN external_wait_outbox o ON o.wait_id=w.id AND o.event_id=?
              LEFT JOIN external_wait_protected_result p ON p.event_id=o.event_id
@@ -742,7 +746,8 @@ def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, ph
         "origin": row["origin"], "agent_id": row["notification_agent_id"],
         "binding_id": row["request_id"] if phase == "registered" else wait_id,
         "result": row["protected_result"], "retry_at": row["protected_retry_at"],
-        "delivered": row["delivery_state"] == "delivered",
+        "delivered": row["delivery_state"] == "delivered", "standard_run_id": row["standard_run_id"],
+        "binding_revision": json.loads(row["notification_binding_revision"]) if row["notification_binding_revision"] else None,
     }
 
 
@@ -760,30 +765,19 @@ def wait_for_protected_receipt_key(event_id: str) -> None:
         queue_protected_receipt(conn, event_id)
 
 
-def schedule_protected_receipt(event_id: str, now: float, retry_seconds: float) -> bool:
-    """Use the stable delivery ID to claim one retry window without retaining keys."""
+def claim_standard_receipt(event_id: str, run_id: str, now: float) -> bool:
+    """Reserve one standard run per durable receipt, across workers and retries."""
     with _write() as conn:
         cursor = conn.execute(
-            """INSERT INTO external_wait_protected_result(event_id,retry_at) VALUES(?,?)
-                 ON CONFLICT(event_id) DO UPDATE SET retry_at=excluded.retry_at
-                 WHERE ciphertext IS NULL AND retry_at<=?""",
-            (event_id, now + retry_seconds, now),
+            """UPDATE external_wait_protected_result SET standard_run_id=?
+               WHERE event_id=? AND standard_run_id IS NULL AND ciphertext IS NULL
+                 AND EXISTS(SELECT 1 FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
+                   WHERE o.event_id=? AND o.state='delivered' AND w.notification_revoked=0
+                     AND w.state NOT IN ('void','revoked','authorized')
+                     AND (w.state!='active' OR MIN(w.lease_expires_at,w.max_deadline)>?))""",
+            (run_id, event_id, event_id, now),
         )
         if cursor.rowcount != 1:
             return False
         conn.execute("UPDATE external_wait_outbox SET last_wake_at=? WHERE event_id=?", (now, event_id))
         return True
-
-
-def finish_protected_receipt(event_id: str, user_id: str, conversation_id: str, ciphertext: str) -> bool:
-    with _write() as conn:
-        return conn.execute(
-            """UPDATE external_wait_protected_result SET ciphertext=?
-                WHERE event_id=? AND ciphertext IS NULL AND EXISTS(
-                   SELECT 1 FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
-                    WHERE o.event_id=? AND w.user_id=? AND w.conversation_id=?
-                      AND w.notification_revoked=0 AND w.state NOT IN ('void','revoked','authorized')
-                      AND (w.state!='active' OR MIN(w.lease_expires_at,w.max_deadline)>?)
-                )""",
-            (ciphertext, event_id, event_id, user_id, conversation_id, now_ts()),
-        ).rowcount == 1

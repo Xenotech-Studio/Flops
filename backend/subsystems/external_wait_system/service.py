@@ -231,7 +231,8 @@ def cancel_frontend_authorization(user_id: str, body: Dict[str, Any], *, now: fl
 
 
 def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float,
-              probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
+              probe: Optional[data.NotificationProbe] = None,
+              notification_binding_revision: Optional[Tuple[str, str, str]] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     mode = body.get("mode")
     if mode not in ("backend", "frontend"):
@@ -278,7 +279,7 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
             max_active_per_conversation=lim.max_active_per_conversation, max_active_per_user=lim.max_active_per_user,
             now=now, notification=notification, probe=probe,
             notification_encrypted=sealed, notification_ciphertext=agent_ciphertext or ciphertext,
-            notification_agent_id=agent_id,
+            notification_agent_id=agent_id, notification_binding_revision=notification_binding_revision,
         )
     except WaitError as exc:
         exc.extra["_events"] = settled

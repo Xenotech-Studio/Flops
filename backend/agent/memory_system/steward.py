@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 import litellm
 
+from agent.crypto_system.crypto_context import get_active_kagent, get_active_kconv
 from agent.identity_system.storage import (
     AGENTF_MEMORY_DAY_MAX_CHARS,
     AGENTF_MEMORY_MAX_CHARS,
@@ -115,7 +116,13 @@ def append_memstew_log(user_id: str, conversation_id: str, text: str) -> None:
         pass
 
 
+def steward_content_protected() -> bool:
+    return get_active_kconv() is not None or get_active_kagent() is not None
+
+
 def _memstew_log_enabled() -> bool:
+    if steward_content_protected():
+        return False
     return (os.getenv("FLOPS_MEMORY_STEWARD_LOG") or "1").strip().lower() not in (
         "0",
         "false",
@@ -506,7 +513,8 @@ def resolve_memory_steward_requested_phases_sync(
             raw_content = getattr(msg, "content", "") if msg is not None else ""
         obj = _parse_router_json_from_content(str(raw_content))
         phases = _phases_from_router_llm_json(obj)
-        note = f"llm_router raw={str(raw_content)[:200]!r} parsed={obj} -> {phases}"
+        note = (f"llm_router phases={phases}" if steward_content_protected()
+                else f"llm_router raw={str(raw_content)[:200]!r} parsed={obj} -> {phases}")
         logger.info(
             "[%s] %s 记忆 steward 阶段路由 %s",
             request_id,
@@ -519,10 +527,10 @@ def resolve_memory_steward_requested_phases_sync(
             "[%s] %s 记忆 steward 阶段路由 LLM 失败，回退 conversation+day: %s",
             request_id,
             get_time_offset(request_start_time),
-            e,
+            type(e).__name__ if steward_content_protected() else e,
             exc_info=False,
         )
-        return ["conversation", "day"], None, "", f"llm_error->{e}"
+        return ["conversation", "day"], None, "", f"llm_error->{type(e).__name__}"
 
 
 def _memory_steward_system_prompt() -> str:
@@ -1011,7 +1019,6 @@ def _execute_memory_steward_tool(
             return _load_agent_record(*a, **kw)
 
         def _kagent() -> Optional[bytes]:
-            from agent.crypto_system.crypto_context import get_active_kagent  # noqa: PLC0415
             return get_active_kagent()
 
         return encryption_refusal(r, uid, aid, load_agent_record=_load, active_kagent=_kagent)
@@ -1178,12 +1185,13 @@ def run_memory_steward_after_turn_sync(
     requested_phases: Optional[List[str]] = None,
     *,
     completion: Optional[Callable[..., Any]] = None,
+    still_authorized: Optional[Callable[[], bool]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """
     同步调用记忆管理员。返回 (usage_dict|None, applied_labels)。
     失败或跳过时 usage 可能为 None；applied_labels 为实际写入过的逻辑名列表。
     """
-    if not _memory_steward_enabled():
+    if not _memory_steward_enabled() or (still_authorized is not None and not still_authorized()):
         return None, []
 
     uid = (user_id or "").strip()
@@ -1295,6 +1303,14 @@ def run_memory_steward_after_turn_sync(
             if step_u:
                 _memstew_log_line(log_f, f"usage_step: {step_u}")
 
+        def _execute_authorized_tool(name: str, args: Dict[str, Any], phase: str) -> str:
+            if still_authorized is not None and not still_authorized():
+                raise RuntimeError("Memory steward authorization expired")
+            return _execute_memory_steward_tool(
+                name, args, r, uid, aid, today_iso, conv_id, request_id,
+                request_start_time, get_time_offset, applied_set, phase,
+            )
+
         # 机械换框架循环（memory_system.kernel_runner）：阶段机 = plan_step、
         # nudge = should_continue、工具 = execute_tool 覆写；本函数只供策略。
         run_steward_on_kernel(
@@ -1309,10 +1325,7 @@ def run_memory_steward_after_turn_sync(
                 tools_for=_tools_for_phase,
                 phase_label=_phase_log_label,
                 synth_ack=_synthetic_phase_closed,
-                exec_tool=lambda name, args, phase: _execute_memory_steward_tool(
-                    name, args, r, uid, aid, today_iso, conv_id, request_id,
-                    request_start_time, get_time_offset, applied_set, phase,
-                ),
+                exec_tool=_execute_authorized_tool,
                 parse_args=_parse_tool_arguments,
                 fmt_args=_format_tool_args_for_log,
                 fmt_result=_format_tool_result_for_log,
@@ -1345,7 +1358,7 @@ def run_memory_steward_after_turn_sync(
             "[%s] %s 记忆 steward 调用失败: %s",
             request_id,
             get_time_offset(request_start_time),
-            e,
+            type(e).__name__ if steward_content_protected() else e,
             exc_info=False,
         )
         return None, []

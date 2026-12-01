@@ -72,6 +72,18 @@ class FlopsSession(Session):
         return cut_at
 
     @override
+    def has_tool_call(self, tool_call_id: str) -> bool:
+        if super().has_tool_call(tool_call_id):
+            return True
+        for message in self.messages:
+            metadata: Dict[str, Any] = message.get("metadata") or {}
+            ids = metadata.get("protected_tool_call_ids")
+            if (message.get("tool_calls_ciphertext") and isinstance(ids, list)
+                    and tool_call_id in ids):
+                return True
+        return False
+
+    @override
     def is_user_turn(self, message: Dict[str, Any]) -> bool:
         """「独立用户回合」的产品口径——必须与前端 after_user_index 计数一致，
         否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。
@@ -103,6 +115,13 @@ class FlopsSession(Session):
         index = self.index_of(message_id)
         if self.messages[index].get("role") != "assistant":
             raise MessageNotFound("指定消息不是当前对话中的助手回复，请刷新后重试。")
+        metadata: Dict[str, Any] = self.messages[index].get("metadata") or {}
+        anchor = metadata.get("background_event_anchor")
+        if isinstance(anchor, str) and anchor:
+            anchor_index = self.index_of(anchor)
+            if anchor_index >= index or not self._is_task_event(self.messages[anchor_index]):
+                raise MessageNotFound("后台事件回合锚点已失效，请刷新后重试。")
+            return self.rewind_to_task_event(message_id=anchor, consent=consent)
         for i in range(index - 1, -1, -1):
             msg = self.messages[i]
             if self.is_user_turn(msg):

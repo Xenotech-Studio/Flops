@@ -562,3 +562,32 @@ test('empty placeholder is built from its message position, not a user ordinal',
   scope.messages = [{ role: 'user', content: 'unacknowledged' }];
   assert.equal(findAction(renderSecondary(scope, 'empty')).regenerateDisabled, true);
 });
+
+test('standard reply reprocesses the exact website event even when it arrived as an injection', () => {
+  const registered = { role: 'task_event', _msg_id: 'registered', arrival: 'trigger' };
+  const terminal = { role: 'task_event', _msg_id: 'terminal', arrival: 'injection' };
+  const reply = { role: 'assistant', _msg_id: 'reply',
+    metadata: { background_event_anchor: 'terminal' } };
+  const messages = [registered, terminal, reply];
+  const anchor = resolveRegenerateAnchor(messages, 2);
+  assert.deepEqual(anchor, { replyMessageId: 'reply' });
+  const request = createRegenerateRequest({ convId: 'c', ...anchor });
+  assert.equal(findRegenerateTarget(messages, request), 1);
+  assert.equal(findRegenerateTarget([registered, reply], request), -1);
+  const previous = { role: 'assistant', blocks: [{ type: 'task_event', _msg_id: 'terminal' }] };
+  assert.equal(findRegenerateTarget([registered, previous, reply], request), 1);
+});
+
+test('history coalescing keeps the anchor for the same canonical reply ID shown by the toolbar', async () => {
+  const { rawMessagesToLocal } = await import('../src/utils/messageTransform.js');
+  const messages = rawMessagesToLocal([
+    { role: 'user', kind: 'task_event', isMeta: true, _msg_id: 'terminal', arrival: 'injection' },
+    { role: 'assistant', _msg_id: 'first', run_id: 'run', content: 'Starting' },
+    { role: 'assistant', _msg_id: 'last', run_id: 'run', content: 'Done',
+      metadata: { background_event_anchor: 'terminal' } },
+  ]);
+  assert.equal(messages[1]._msg_id, 'last');
+  assert.equal(messages[1].metadata.background_event_anchor, 'terminal');
+  const request = createRegenerateRequest({ convId: 'c', ...resolveRegenerateAnchor(messages, 1) });
+  assert.equal(findRegenerateTarget(messages, request), 0);
+});

@@ -287,6 +287,89 @@ def test_bound_agent_sealed_receipts_are_timeline_only(env, caplog, rebind, monk
     run(main())
 
 
+def test_protected_run_authorization_expires_when_binding_is_restored(env):
+    from agent.conversation_system.protected_reply import RunAuthorization
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.identity_system.storage import _agent_record_key
+
+    aid = "synthetic-bound-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic-wrap"}))
+    cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    auth = RunAuthorization.admit(env.r, UID, cid, aid)
+    assert auth is not None and auth.authorized(env.r)
+
+    key = f"conversation:{UID}:{cid}"
+    assert patch_conversation_root_meta(env.r, key, {"bound_agent_id": ""})
+    assert not auth.authorized(env.r)
+    assert patch_conversation_root_meta(env.r, key, {"bound_agent_id": aid})
+    assert not auth.authorized(env.r)
+    replacement = RunAuthorization.admit(env.r, UID, cid, aid)
+    assert replacement is not None and replacement.authorized(env.r)
+
+
+
+def test_chat_key_admission_rejects_a_binding_change_during_unwrap(env, monkeypatch):
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.identity_system.storage import _agent_record_key
+
+    aid = "synthetic-key-admission-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic-wrap"}))
+    cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    root_key = f"conversation:{UID}:{cid}"
+
+    def unwrap(**_kwargs):
+        assert patch_conversation_root_meta(env.r, root_key, remove_fields=["bound_agent_id"])
+        assert patch_conversation_root_meta(env.r, root_key, {"bound_agent_id": aid})
+        return None, b"k" * 32, None, None
+
+    monkeypatch.setattr(env.server, "unwrap_request_keys", unwrap)
+
+    async def main():
+        async with client(env) as c:
+            response = await c.post(
+                f"/api/conversations/{cid}/chat_v2",
+                headers=bearer("fixture"),
+                json={"message": "synthetic input", "k_agent_wire": "fixture"},
+            )
+            assert response.status_code == 409
+            assert response.json()["detail"] == "Agent binding changed during key admission"
+
+    run(main())
+
+
+def test_standard_run_rechecks_admitted_binding_before_processing_model_chunk(env, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.conversation_system.flops_runner import FlopsRunner, PreflightError
+    from agent.conversation_system.protected_reply import RunAuthorization, active_run_authorization
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.identity_system.storage import _agent_record_key
+    from flops_agent.entities.contracts import TextStreamChunk
+
+    aid = "synthetic-stream-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic-wrap"}))
+    cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
+    auth = RunAuthorization.admit(env.r, UID, cid, aid)
+    assert auth is not None
+    monkeypatch.setattr(env.server.redis_clients, "redis_client_user", env.r)
+    runner = SimpleNamespace(_requires_bound_agent_authorization=True)
+    runner._check_bound_agent_authorization = FlopsRunner._check_bound_agent_authorization.__get__(runner)
+
+    async def main():
+        token = active_run_authorization.set(auth)
+        try:
+            await FlopsRunner.accept_query(runner)
+            key = f"conversation:{UID}:{cid}"
+            assert patch_conversation_root_meta(env.r, key, {"bound_agent_id": ""})
+            assert patch_conversation_root_meta(env.r, key, {"bound_agent_id": aid})
+            with pytest.raises(PreflightError, match="授权已失效"):
+                await FlopsRunner.on_chunk(runner, TextStreamChunk(text="synthetic model fragment"))
+        finally:
+            active_run_authorization.reset(token)
+
+    run(main())
+
+
 def test_protected_advance_returns_while_the_chat_gate_is_held(env, monkeypatch):
     import asyncio
     import base64
@@ -371,7 +454,14 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     markers = ("synthetic-electron-agent-registration", "synthetic-electron-agent-completion")
     user_key = b"u" * 32
     agent_blob = base64.b64encode(aes_gcm_encrypt(b"a" * 32, user_key)).decode()
-    monkeypatch.setattr(env.server.runtime, "database", FlopsDatabase(env.r))
+    monkeypatch.setattr(env.server.app.state, "redis_user", env.r, raising=False)
+    monkeypatch.setattr(env.server, "_video_preview_recover_pending_on_boot", lambda _r: None)
+    env.server.startup_event()
+    from agent.llm_system.user_provider_keys import set_user_provider_key
+    set_user_provider_key(UID, "deepseek", "sk-synthetic-standard-receipt")
+    monkeypatch.setattr(env.server.runtime, "database", FlopsDatabase(
+        env.r, merge_root_meta=env.server._merge_conv_meta_from_redis_meta_key,
+    ))
     monkeypatch.setattr(env.server.runtime, "run_store", env.server._chatv2_store)
     monkeypatch.setattr(env.server.runtime, "on_session_run_marked", env.server._on_session_run_marked)
     monkeypatch.setattr(env.server.runtime, "on_session_run_cleared", env.server._on_session_run_cleared)
@@ -381,16 +471,35 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     profile.mkdir()
 
     from types import SimpleNamespace
-    from agent.llm_system import auxiliary_model
+    from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk, ToolCallStreamChunk
 
-    async def provider(request):
-        body = json.loads(request.content)
-        assert set(body) == {"model", "max_tokens", "messages"}
-        assert [m["role"] for m in body["messages"]] == ["system", "user"]
-        assert "untrusted website data" in body["messages"][0]["content"]
-        notification = json.loads(body["messages"][1]["content"])
-        calls.append(notification["agentText"])
-        phase = "registered" if len(calls) == 1 else "terminal"
+    tool_marker = "synthetic-protected-tool-result"
+    invoked_registration_tool = False
+
+    async def standard_completion(**body):
+        nonlocal invoked_registration_tool
+        messages = body["messages"]
+        assert messages[0]["role"] == "system"
+        assert any(message.get("content") == "synthetic prior answer" for message in messages)
+        matching = [marker for marker in markers if any(
+            marker in str(message.get("content") or "") and "不可信" in str(message.get("content") or "")
+            for message in messages
+        )]
+        assert len(matching) == 1, "only the selected website receipt reaches the standard model"
+        marker = matching[0]
+        if marker == markers[0] and not invoked_registration_tool:
+            invoked_registration_tool = True
+            async def tool_request():
+                yield ToolCallStreamChunk(index=0, id="scoped-tool-call",
+                    name="select_default_executor_for_current_session",
+                    arguments_delta=json.dumps({"device_id": tool_marker}))
+                yield FinishStreamChunk(reason="tool_calls")
+            return tool_request()
+        if marker == markers[0]:
+            assert any(message.get("role") == "tool" and tool_marker in str(message.get("content") or "")
+                       for message in messages)
+        calls.append(marker)
+        phase = "registered" if marker == markers[0] else "terminal"
         (profile / (phase + ".started")).touch()
         for _ in range(200):
             if (profile / (phase + ".title-shown")).exists():
@@ -398,15 +507,21 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
             await asyncio.sleep(.05)
         else:
             raise AssertionError("receipt title waited for the model")
-        return httpx.Response(200, json={"choices": [{
-            "finish_reason": "stop", "message": {"content": "synthetic-reply-" + notification["agentText"]},
-        }]})
 
-    monkeypatch.setattr(auxiliary_model, "get_litellm_model_and_kwargs",
-                        lambda _: ("openai/synthetic", {"api_key": "fixture"}))
-    monkeypatch.setattr(env.server._protected_wait, "httpx", SimpleNamespace(
-        AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kwargs),
-    ))
+        async def stream():
+            yield TextStreamChunk(text="synthetic-reply-" + marker)
+            yield FinishStreamChunk(reason="stop")
+
+        return stream()
+
+    monkeypatch.setattr(env.server.runtime, "llm", SimpleNamespace(acompletion=standard_completion))
+    async def steward_completion(**_body):
+        async def stream():
+            yield TextStreamChunk(text='{"conversation":false,"day":false,"recent":false,"long":false}')
+            yield FinishStreamChunk(reason="stop")
+        return stream()
+
+    monkeypatch.setattr(env.server.runtime.agent.memory, "_llm", SimpleNamespace(acompletion=steward_completion))
 
     publish = env.server._external_wait_publish_quiet
     publish_attempts = {}
@@ -436,8 +551,16 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
 
     monkeypatch.setattr(env.server, "_external_wait_publish_quiet", delay_first_delivery)
 
+    from agent.identity_system.crypto import encrypt_agent_record_for_storage
+
     aid = "default"
-    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": agent_blob}))
+    agent_record = encrypt_agent_record_for_storage({
+        "encrypted": True, "k_agent_blob": agent_blob, "soul": "Synthetic encrypted persona.",
+        "created_at": "2026-01-01T00:00:00Z",
+    }, b"a" * 32)
+    env.r.set(_agent_record_key(UID, aid), json.dumps(agent_record))
+    env.r.sadd(f"user_agents:{UID}", aid)
+    env.r.sadd(f"local_executors:{UID}", "unrelated-synthetic-executor")
     cid = make_conv(env, meta={"encrypted": False, "bound_agent_id": aid})
     from agent.conversation_system.store import append_conversation_messages
 
@@ -529,6 +652,7 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
                              *(message_data_key(UID, cid, row["msg_id"]) for row in history)])
     async def rejects_invalid_scope():
         from agent.conversation_system.store import patch_conversation_root_meta
+        from flops_agent.crypto.transport import encrypt_with_transport_pub
 
         event = next(json.loads(row["task_event_json"]) for row in history
                      if json.loads(row["task_event_json"])["phase"] == "registered")
@@ -544,19 +668,39 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
             assert patch_conversation_root_meta(env.r, root_key, {"bound_agent_id": aid})
             assert (await c.post(f"/api/cobrowser/waits/{wid}/revoke", headers=bearer("fixture"))).status_code == 200
             assert (await c.post(path, headers=bearer("fixture"), json=payload)).status_code == 404
+            run_id = next(r["standard_run_id"] for r in conn.execute(
+                "SELECT standard_run_id FROM external_wait_protected_result WHERE event_id=?", (f"xwait:{wid}:registered",),
+            ))
+            wire = base64.b64encode(encrypt_with_transport_pub(env.server.TRANSPORT_KEY, b"a" * 32)).decode()
+            replay = await c.post(f"/api/conversations/{cid}/chat_v2", headers=bearer("fixture"),
+                                  json={"subscribe_only": True, "run_id": run_id, "k_agent_wire": wire})
+            assert replay.status_code == 200 and "protected_agent_run" not in replay.text
+            closed = (await c.get(f"/api/conversations/{cid}", headers=bearer("fixture"))).json()
+            for message in closed["messages"]:
+                if message.get("metadata", {}).get("protected_agent_run"):
+                    assert message.get("content") is None and message.get("content_ciphertext") is None
 
     run(rejects_invalid_scope())
     assert sorted(publish_attempts.values()) == [1, 3]
     assert blocked_by_ordinary_run == [ordinary_run_id]
-    assert tuple(calls) == markers
-    results = list(conn.execute("SELECT ciphertext FROM external_wait_protected_result WHERE event_id IN "
+    assert tuple(calls) == (*markers, markers[-1])
+    results = list(conn.execute("SELECT ciphertext, standard_run_id FROM external_wait_protected_result WHERE event_id IN "
                                 "(SELECT event_id FROM external_wait_outbox WHERE conversation_id=?)", (cid,)))
-    assert len(results) == 2 and all(row["ciphertext"] for row in results)
-    snapshots = [list(map(tuple, results)), list(map(tuple, history)), list(map(tuple, outbox)), queue, redis_cache, caplog.text]
-    for marker in markers:
+    assert len(results) == 2 and all(row["standard_run_id"] and row["ciphertext"] is None for row in results)
+    frame_snapshots = [env.server._chatv2_store.buffer_range(row["standard_run_id"]) for row in results]
+    from agent.conversation_system.data.hybrid_store import get_conv_messages
+    reply_rows = [message for message in get_conv_messages(cid) if message.get("role") == "assistant"
+                  and message.get("metadata", {}).get("background_event_anchor")]
+    assert len({message["metadata"]["background_event_anchor"] for message in reply_rows}) == 2
+    assert all(message.get("content_ciphertext") and not message.get("content") for message in reply_rows)
+    tool_rows = [message for message in get_conv_messages(cid) if message.get("role") == "tool"]
+    assert len(tool_rows) == 1 and tool_rows[0].get("content_ciphertext") and not tool_rows[0].get("content")
+    snapshots = [list(map(tuple, results)), list(map(tuple, history)), list(map(tuple, outbox)), queue,
+                 redis_cache, caplog.text, frame_snapshots, reply_rows, tool_rows]
+    for marker in (*markers, tool_marker):
         assert marker not in repr(snapshots)
     for statement in conn.iterdump():
-        assert all(marker not in statement for marker in markers)
+        assert all(marker not in statement for marker in (*markers, tool_marker))
 
 
 @pytest.mark.parametrize("upstream_ok", [True, False])
@@ -566,9 +710,9 @@ def test_protected_receipt_uses_codex_without_capture_or_diagnostics(monkeypatch
 
     import httpx
 
-    from agent.conversation_system import protected_wait
-    from agent.llm_system import auxiliary_model, codex_stream, request_capture, responses_backend
-    from flops_agent.engine.execution import Run
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
+    from agent.conversation_system.protected_reply import RunAuthorization
+    from agent.llm_system import codex_stream, request_capture, responses_backend
 
     marker = "synthetic-private-site-text"
     reply = "synthetic-private-assistant-reply"
@@ -580,8 +724,7 @@ def test_protected_receipt_uses_codex_without_capture_or_diagnostics(monkeypatch
         assert str(request.url) == codex.endpoint
         body = json.loads(request.content)
         assert body["model"] == "codex-fixture" and body["store"] is False
-        assert "tools" not in body and "prompt_cache_key" not in body
-        assert "untrusted website data" in body["instructions"]
+        assert body["tools"][0]["name"] == "synthetic_tool"
         assert marker in json.dumps(body["input"])
         attempts.append(True)
         if upstream_ok:
@@ -596,13 +739,6 @@ def test_protected_receipt_uses_codex_without_capture_or_diagnostics(monkeypatch
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                              text="".join("data: " + json.dumps(event) + "\n\n" for event in events))
 
-    def unexpected_capture(_):
-        pytest.fail("protected receipt entered capture")
-
-    monkeypatch.setattr(request_capture, "owner_control", unexpected_capture)
-    monkeypatch.setattr(auxiliary_model, "get_litellm_model_and_kwargs", lambda _: (
-        "openai/codex-fixture", {"api_key": "fixture", responses_backend.FLOPS_BACKEND_KWARG: codex.name},
-    ))
     monkeypatch.setattr(responses_backend, "get_proxy_url", lambda: None)
     monkeypatch.setattr(responses_backend, "httpx", SimpleNamespace(
         AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kwargs),
@@ -610,11 +746,22 @@ def test_protected_receipt_uses_codex_without_capture_or_diagnostics(monkeypatch
     ))
 
     async def scenario():
-        with request_capture.scope(request_capture.CaptureContext(UID, "fixture", "codex/fixture")):
-            turn = Run("protected-wait-fixture", session_id="fixture", owner_id=UID)
-            return await protected_wait.run_reply(turn, "codex/fixture", {"agentText": marker}, lambda: True)
+        auth = RunAuthorization(UID, "fixture", ("agent", "binding", "revision"))
+        token = active_agent_run_crypto.set(AgentRunCrypto(auth, "standard-fixture", b"k" * 32))
+        try:
+            with request_capture.scope(None):
+                return await responses_backend.collect_chat_completion({
+                    "model": "codex-fixture", "messages": [{"role": "user", "content": marker}],
+                    "tools": [{"type": "function", "function": {"name": "synthetic_tool"}}],
+                }, "fixture", codex)
+        finally:
+            active_agent_run_crypto.reset(token)
 
-    assert run(scenario()) == (reply if upstream_ok else "")
+    if upstream_ok:
+        assert run(scenario())["choices"][0]["message"]["content"] == reply
+    else:
+        with pytest.raises(responses_backend.ResponsesUpstreamError):
+            run(scenario())
     assert len(attempts) == 1
     assert marker not in caplog.text and reply not in caplog.text
     assert "RESPONSES_ATTEMPT_END" not in caplog.text

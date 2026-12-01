@@ -47,7 +47,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Any,
     AsyncGenerator,
@@ -563,7 +563,14 @@ async def iter_chat_chunks(
     body: Dict[str, Any], access_token: str, config: ResponsesBackendConfig
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Chat 请求体 → ``chat.completion.chunk`` 序列（最后一块带 usage，无 ``[DONE]``）。"""
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
+
+    protected = active_agent_run_crypto.get() is not None
+    if protected:
+        config = replace(config, log_diagnostics=False, store=False)
     probe = body.pop(CACHE_DIAGNOSTIC_KWARG, None)
+    if protected:
+        probe = None
     probe = probe if (config.name in ("siwc", "codex") and isinstance(probe, CacheProbe)
                       and probe.model.startswith(config.name + "/")) else None
     payload, dropped = build_responses_payload(body, config)

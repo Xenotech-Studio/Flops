@@ -143,7 +143,7 @@ async def execute_tool(
     elif function_name in ("fetch_pages_plain_text", "read_page_raw"):
         function_name = "fetch_url_rendered"
 
-    logger.info(f"执行工具: {function_name}, 参数: {arguments}, tool_domains: {tool_domains}")
+    logger.info("执行工具: %s, tool_domains: %s", function_name, tool_domains)
 
     # 确保 tools/navigation.py 使用的是当前进程的 Redis 连接。
     # 在多进程/热重载/启动时序下，模块级全局变量可能未被正确注入。

@@ -77,7 +77,7 @@ def test_title_or_encryption_change_increments_once_and_ignores_stale_revision(d
 
 
 def test_rename_endpoint_through_root_patch_and_dual_write_preserves_activity(dao):
-    from agent.conversation_system.store import _serialize_root_meta
+    from agent.conversation_system.store import _seal_pending_meta, _serialize_root_meta
 
     api, _, _ = dao
     row = {'id': 'a', 'user_id': 'u', 'title': 'Old', 'created_at': 1, 'updated_at': 2}
@@ -88,7 +88,7 @@ def test_rename_endpoint_through_root_patch_and_dual_write_preserves_activity(da
     ns = dict(globals(), app=FastAPI(), get_current_user_id=lambda: 'u',
               redis_client_user=redis, _decode_redis=lambda value: value,
               parse_conversation_key=lambda key: ('u', 'a'), _hs=api,
-              _serialize_root_meta=_serialize_root_meta,
+              _serialize_root_meta=_serialize_root_meta, _seal_pending_meta=_seal_pending_meta,
               _hs_logger=logging.getLogger(__name__),
               hybrid_store=SimpleNamespace(
                   load_conversation_meta=lambda *_: api.get_conversation('a'),

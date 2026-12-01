@@ -24,7 +24,7 @@ import os
 from flops_agent.crypto import aes_gcm_encrypt
 import secrets
 from functools import wraps
-from typing import Callable, ParamSpec, TypeVar
+from typing import Callable, Concatenate, ParamSpec, TypeVar
 from infra.sqlite import after_commit, transaction
 
 from datetime import datetime, timezone
@@ -33,6 +33,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, ca
 from agent.crypto_system.crypto_context import get_active_kconv
 from infra.time_policy import naive_clock_matches_utc, normalize_instant, parse_instant
 from agent.conversation_system.message_crypto import (
+    ENCRYPTED_FIELDS,
     decrypt_message_for_use,
     encrypt_message_for_storage,
     merge_preexisting_ciphertext,
@@ -52,12 +53,30 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
-def _atomic_messages(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+def _atomic_messages(
+    fn: Callable[Concatenate[Any, str, _P], _T],
+) -> Callable[Concatenate[Any, str, _P], _T]:
     @wraps(fn)
-    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+    def wrapped(r: Any, conv_key: str, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        from .agent_run_crypto import active_agent_run_crypto
+        from .protected_reply import active_run_authorization
+
+        run_crypto = active_agent_run_crypto.get()
+        authorization = run_crypto.authorization if run_crypto is not None else active_run_authorization.get()
+        check = run_crypto if run_crypto is not None else authorization
+        if authorization is not None and parse_conversation_key(conv_key) != (
+            authorization.account_id, authorization.conversation_id,
+        ):
+            check = None
+
         # Allocate positions and mutate canonical history under the same DB lock.
         with transaction(immediate=True):
-            return fn(*args, **kwargs)
+            if check is not None and not check.authorized(r):
+                raise PermissionError("Agent authorization expired before message persistence")
+            result = fn(r, conv_key, *args, **kwargs)
+            if check is not None and not check.authorized(r):
+                raise PermissionError("Agent authorization expired during message persistence")
+            return result
     return wrapped
 
 
@@ -102,12 +121,23 @@ def _coerce_text_for_sqlite(v: Any) -> Any:
     return json.dumps(v, ensure_ascii=False)
 
 
+def _seal_pending_meta(meta: Dict[str, Any], owner: Optional[Tuple[str, str]]) -> Dict[str, Any]:
+    from .agent_run_crypto import active_agent_run_crypto, seal_interaction
+
+    scope = active_agent_run_crypto.get()
+    pending = meta.get("pending_user_interaction")
+    if (scope is not None and owner == (scope.authorization.account_id, scope.authorization.conversation_id)
+            and isinstance(pending, dict)):
+        return {**meta, "pending_user_interaction": seal_interaction(cast(Dict[str, Any], pending), "suspend", scope)}
+    return meta
+
+
 def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any]) -> None:
     """Redis r.set(conv_key, meta) 之后调用：把 flat meta 转 hybrid_store shape 写 SQLite。"""
     try:
         promoted: Dict[str, Any] = {}
         extras: Dict[str, Any] = {}
-        for k, v in meta_flat.items():
+        for k, v in _seal_pending_meta(meta_flat, (user_id, conv_id)).items():
             if k in _CONV_DROP:
                 continue
             if k in _CONV_PROMOTED:
@@ -322,11 +352,21 @@ def _preview_text_from_message_content(content: Any) -> str:
 
 def _set_conversation_preview(meta: Dict[str, Any], messages: Iterable[Any]) -> None:
     """从新到旧查找用户可见正文；过滤必须发生在截断和加密之前。"""
+    from .agent_run_crypto import active_agent_run_crypto, message_scope
+
+    scope = active_agent_run_crypto.get()
     preview = ""
     for raw in messages:
         if not isinstance(raw, dict):
             continue
         message = cast(Dict[str, Any], raw)
+        if message_scope(message) is not None or (
+            scope is not None and scope.owns(
+                scope.authorization.account_id, scope.authorization.conversation_id,
+                {**message, "run_id": scope.run_id} if not message.get("_msg_id") and not message.get("run_id") else message,
+            )
+        ):
+            continue
         if message.get("role") not in ("user", "assistant") or message.get("tool_call_id"):
             continue
         if message.get("type") not in (None, "message"):
@@ -805,6 +845,7 @@ def _serialize_root_meta(meta: Dict[str, Any], conv_key: str) -> str:
     """Canonicalize known timestamp leaves on every root-save path."""
     evidence: Dict[str, Any] = {}
     key = parse_conversation_key(conv_key)
+    meta = _seal_pending_meta(meta, key)
     if key is not None and any(isinstance(meta.get(name), str) and
                                not str(meta[name]).endswith(("Z", "z")) and
                                not any(sign in str(meta[name])[10:] for sign in ("+", "-"))
@@ -918,8 +959,6 @@ def _persist_one_message(
         plain_metadata["timestamp"] = _preserve_or_normalize_clock(plain_metadata["timestamp"], stored.get("created_at"))
         stored["metadata"] = plain_metadata
     content_is_replacement = stored.pop("_content_is_replacement", False) is True
-    if content_is_replacement and encrypted and kconv is None:
-        raise ValueError("K_conv is required to persist an explicit content replacement")
     existing_row: Optional[Dict[str, Any]] = None
     if had_id or encrypted:
         # 覆盖写前看一眼 **SQLite（SoT）** 旧值：加密 ratchet 防丢 + 身份不变量比较。
@@ -929,10 +968,40 @@ def _persist_one_message(
         except Exception:
             # SQLite is authoritative: a failed identity read must defer the write.
             raise
-    if encrypted:
+    from .agent_run_crypto import (
+        METADATA_CIPHERTEXT, active_agent_run_crypto, message_scope, public_metadata,
+    )
+
+    run_crypto = active_agent_run_crypto.get()
+    existing_scope = message_scope(existing_row) if existing_row is not None else None
+    if (not encrypted and run_crypto is not None and existing_row is None and not stored.get("run_id")
+            and run_crypto.owns(user_id, conversation_id, {**stored, "run_id": run_crypto.run_id})):
+        stored["run_id"] = run_crypto.run_id
+        msg["run_id"] = run_crypto.run_id
+    if not encrypted and run_crypto is not None and run_crypto.owns(user_id, conversation_id, stored):
+        if not run_crypto.authorized(r):
+            raise PermissionError("Agent authorization expired before protected message persistence")
+        if existing_scope is not None and existing_scope != run_crypto.marker:
+            raise PermissionError("Cannot overwrite a protected message under another run key")
+        kconv = run_crypto.key
+        stored = run_crypto.seal(stored, existing_row)
+    elif existing_scope is not None:
+        # A keyless whole-history save can only carry forward protected metadata.
+        existing_meta = cast(Dict[str, Any], (existing_row or {}).get("metadata") or {})
+        stored["metadata"] = public_metadata(existing_meta)
+    # A sealed message can live in otherwise plaintext history. Whole-history
+    # saves and replacements must retain its protection even without its key.
+    sealed = encrypted or message_scope(stored) is not None or any(
+        stored.get(cipher) or (existing_row or {}).get(cipher)
+        for _, cipher in ENCRYPTED_FIELDS
+    )
+    if sealed:
+        key_label = "K_conv" if encrypted else "A message key"
+        if content_is_replacement and kconv is None:
+            raise ValueError(f"{key_label} is required to persist an explicit content replacement")
         if kconv is None and any(stored.get(plain) is not None and not stored.get(cipher)
-                                 for plain, cipher in VISIBLE_ENCRYPTED_FIELDS):
-            raise ValueError("K_conv is required to persist plaintext in an encrypted conversation")
+                                 for plain, cipher in ENCRYPTED_FIELDS):
+            raise ValueError(f"{key_label} is required to persist protected plaintext")
         # Ratchet 防御：密文字段被清空时从 SQLite 旧值拷回，防丢。get_message 返回的 row dict
         # 带 content_ciphertext/tool_calls_ciphertext/... 与 ENCRYPTED_FIELDS 对齐。
         old_existing = existing_row
@@ -945,7 +1014,7 @@ def _persist_one_message(
             stored = merge_preexisting_ciphertext(stored, old_existing)
     key_verified_reencode = False
     if existing_row is not None:
-        comparison = compare_stored(stored, existing_row, kconv if encrypted else None)
+        comparison = compare_stored(stored, existing_row, kconv if sealed else None)
         if comparison.same:
             # Pure re-encoding: keep the stored bytes, never plaintext over ciphertext.
             for plain_key, ct_key in VISIBLE_ENCRYPTED_FIELDS:
@@ -956,6 +1025,10 @@ def _persist_one_message(
                     stored.pop(ct_key, None)
                     stored[plain_key] = existing_row.get(plain_key)
             key_verified_reencode = bool(comparison.newly_encrypted)
+            if kconv is not None and message_scope(stored) is not None:
+                new_meta = cast(Dict[str, Any], stored.get("metadata") or {})
+                old_meta = cast(Dict[str, Any], existing_row.get("metadata") or {})
+                key_verified_reencode |= new_meta.get(METADATA_CIPHERTEXT) != old_meta.get(METADATA_CIPHERTEXT)
         else:
             if msg_id.startswith("task-event-"):
                 raise _message_data.MessageIdentityViolation("completion identity changed")
@@ -1267,6 +1340,8 @@ def _write_compactions(
                 pipe.delete(compaction_data_key(user_id, conversation_id, cid))
         pipe.delete(order_k)
 
+    from .agent_run_crypto import seal_summary
+
     for rec in summaries:
         if not isinstance(rec, dict):
             continue
@@ -1276,6 +1351,9 @@ def _write_compactions(
             continue
         if "created_at" in rec:
             rec = {**rec, "created_at": _preserve_or_normalize_clock(rec["created_at"])}
+        body = rec.get("summary_text")
+        if isinstance(body, str):
+            rec = {**rec, "summary_text": seal_summary(body, user_id, conversation_id, cid)}
         exe.set(
             compaction_data_key(user_id, conversation_id, cid),
             json.dumps(rec, ensure_ascii=False),
@@ -2630,6 +2708,8 @@ def patch_conversation_root_meta(
     if remove_fields:
         for k in remove_fields:
             if k in meta:
+                if k == "bound_agent_id":
+                    meta["agent_binding_revision"] = uuid4().hex
                 meta.pop(k, None)
                 changed = True
     if not changed:

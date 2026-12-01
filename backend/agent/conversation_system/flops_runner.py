@@ -127,6 +127,8 @@ from agent.llm_system.stream_chunks import ResponsesStateFinishChunk, ReasoningE
 from flops_agent.entities.contracts import ProviderStreamChunk
 from agent.llm_system import request_log
 from agent.conversation_system import protected_reply, reply_recommendations, run_thinking
+from agent.conversation_system.agent_run_crypto import AgentRunCrypto, active_agent_run_crypto, open_interaction, seal_interaction
+from agent.conversation_system.request_intent import ChatRequest
 from agent.llm_system.request_log import write_llm_request_log
 from agent.llm_system import request_capture
 from agent.llm_system.stream_diagnostics import EmptyLLMResponseError, UnusableLLMResponseError, MANAGED_RETRY_KWARG
@@ -391,12 +393,12 @@ def record_ask_user_question(
     redis_client_user: Any = redis_clients.redis_client_user
     redis_client_user.set(
         _get_ask_user_question_key(runner.user_id, runner.conversation_id),
-        json.dumps({
+        json.dumps(seal_interaction({
             "status": "pending",
             "questions": questions,
             "tool_index": tool_index,
             "created_at": datetime.now(timezone.utc).isoformat(),
-        }),
+        }, "questions")),
         ex=ttl_seconds,
     )
     spawn_push(apns_push_event(
@@ -484,7 +486,7 @@ async def stage_safety_review(
             "matched_rules": safety_review.get("matched_rules", []),
             "created_at": now,
         }
-        redis_client_user.set(review_key, json.dumps(review_payload),
+        redis_client_user.set(review_key, json.dumps(seal_interaction(review_payload, "review:" + review_id)),
             ex=(SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS))
 
         confirmation_event = {
@@ -645,7 +647,40 @@ class FlopsRunner(Runner):
 
         context = self.context
         if not isinstance(context, ProtectedConversationRun):
-            return await super().drive()
+            keys = self.keys or {}
+            agent_id = self.session.meta.get("bound_agent_id")
+            if keys.get("k_agent") is None or keys.get("k_conv") is not None:
+                crypto_token = active_agent_run_crypto.set(None)
+                try:
+                    return await super().drive()
+                finally:
+                    active_agent_run_crypto.reset(crypto_token)
+            self._requires_bound_agent_authorization = True
+            authorization = keys.get("bound_agent_authorization")
+            if not isinstance(authorization, protected_reply.RunAuthorization) or (
+                authorization.account_id, authorization.conversation_id, authorization.binding_revision[0]
+            ) != (self.session.owner_id, self.session.session_id, agent_id):
+                authorization = None
+            run_crypto = keys.get("agent_run_crypto")
+            if isinstance(run_crypto, AgentRunCrypto) and (
+                run_crypto.authorization != authorization or run_crypto.run_id != self.run.id
+                or run_crypto.agent_key != keys.get("k_agent")
+            ):
+                authorization = None
+                run_crypto = None
+            token = protected_reply.active_run_authorization.set(authorization)
+            from agent.crypto_system.crypto_context import clear_active_kagent, set_active_kagent
+
+            crypto = run_crypto if isinstance(run_crypto, AgentRunCrypto) else None
+            crypto_token = active_agent_run_crypto.set(crypto)
+            agent_token = set_active_kagent(crypto.agent_key) if crypto is not None else None
+            try:
+                return await super().drive()
+            finally:
+                if agent_token is not None:
+                    clear_active_kagent(agent_token)
+                active_agent_run_crypto.reset(crypto_token)
+                protected_reply.active_run_authorization.reset(token)
         status = RunStatus.DONE
         try:
             if not self.run.stop_requested:
@@ -660,6 +695,19 @@ class FlopsRunner(Runner):
             await self.run.finish(status, emit_error=False)
             await self.runtime.settle_session_markers_async(self.session, self.run.id, None)
         return status
+
+    async def _check_bound_agent_authorization(self) -> None:
+        if not getattr(self, "_requires_bound_agent_authorization", False):
+            return
+        authorization = active_agent_run_crypto.get() or protected_reply.active_run_authorization.get()
+        try:
+            authorized = authorization is not None and await asyncio.to_thread(
+                authorization.authorized, redis_clients.redis_client_user,
+            )
+        except Exception:
+            authorized = False
+        if not authorized:
+            raise PreflightError("Agent 授权已失效，请解锁并重新打开对话。")
 
     def _init_chat_state(self) -> None:
         """一轮 chat 的全部产品状态（原 97 个 scratch 字符串键，Phase B 溶为实例属性）。
@@ -864,7 +912,7 @@ class FlopsRunner(Runner):
         """no-op：贡献已由 conversation_system.contribution 在端点侧落位并持久化
         （含附件 isMeta / 首条标题 / 设备绑定的产品语义）。基类会把 query.content
         再追加一遍，绝不能走；贡献落位迁入 Runner 后恢复基类语义。"""
-        return None
+        await self._check_bound_agent_authorization()
 
     @override
     async def finalize(self, status: RunStatus) -> None:
@@ -951,6 +999,15 @@ class FlopsRunner(Runner):
                 )
             except Exception:
                 event.pending_input_count = 0
+        if isinstance(event, _ev.ToolResultDelta):
+            try:
+                await self._check_bound_agent_authorization()
+            except PreflightError:
+                # The framework still owns the in-flight tool task. Suppress
+                # its deltas and let the final-result barrier reject the call.
+                return
+        if isinstance(event, _ev.ToolResult):
+            await self._check_bound_agent_authorization()
         if isinstance(event, _ev.ToolResultDelta) and self.acc_partial is not None:
             _merge_tool_result_chunk_delta(self.acc_partial, event.delta)   # 打断时落库回看 + 完成时折叠的原始来源
         s = event if isinstance(event, str) else _event_to_wire(event)
@@ -958,9 +1015,12 @@ class FlopsRunner(Runner):
         if isinstance(event, _ev.InteractionResolved):
             identity = tool_call_identity(self.chat_messages, [event.tool_call_id])
         s = scope_sse(s, identity)
-        tap = _FRAME_TAP
-        if tap is not None:
-            tap(s)
+        run_crypto = active_agent_run_crypto.get()
+        if run_crypto is not None and run_crypto.run_id == self.run.id:
+            if s not in (": ask-keepalive\n\n", ": safety-keepalive\n\n"):
+                s = run_crypto.protect_frame(s)
+        elif _FRAME_TAP is not None:
+            _FRAME_TAP(s)
         await super().emit(s)
         await asyncio.sleep(0)
 
@@ -1084,6 +1144,19 @@ class FlopsRunner(Runner):
             )
             if drained:
                 await self._sync_messages_and_touch()
+                if (self.background_trigger and isinstance(self.context, ChatRequest)
+                        and not self.context.background_event_anchor):
+                    wait_event_ids = {
+                        "task-event-" + str(event["notification_id"])
+                        for event in drained
+                        if event.get("kind") == "external_wait" and event.get("notification_id")
+                    }
+                    # An event can already be in history as a quiet card.
+                    # Preserve its identity and arrival; attach the anchor to the reply.
+                    self.context.background_event_anchor = next((
+                        str(message["_msg_id"]) for message in reversed(self.chat_messages)
+                        if message.get("_msg_id") in wait_event_ids
+                    ), "")
 
 
 
@@ -1111,10 +1184,16 @@ class FlopsRunner(Runner):
             if _rs is not None and _re is not None and _re >= _rs:
                 d["reasoning_seconds"] = round(_re - _rs, 2)
         self._mark_reasoning_kind(d)
+        self._attach_background_event_anchor(d)
         _meta = self.last_call_meta
         if _meta:
             d.setdefault("metadata", {})["llm"] = _meta
         return d
+
+    def _attach_background_event_anchor(self, reply: Dict[str, Any]) -> None:
+        request = getattr(self, "context", None)
+        if isinstance(request, ChatRequest) and request.background_event_anchor:
+            reply.setdefault("metadata", {})["background_event_anchor"] = request.background_event_anchor
 
     @override
     async def notify_history_changed(self) -> None:
@@ -1843,9 +1922,18 @@ class FlopsRunner(Runner):
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
             f"收尾落库完成（{(time.time() - _t_finish_save) * 1000:.0f}ms，{len(final_messages)} 条）"
         )
-        # 标题 agent（后台）：触发条件见 title_agent.should_run_title_agent
-        if should_run_title_agent(final_conversation, final_messages):
-            _messages_for_title = build_title_agent_input(final_messages)
+        # The sidebar title is public in an otherwise plaintext conversation.
+        from .agent_run_crypto import message_scope
+
+        protected = active_agent_run_crypto.get()
+        title_messages = [
+            message for message in final_messages
+            if message_scope(message) is None and (
+                protected is None or not protected.owns(self.user_id, self.conversation_id, message)
+            )
+        ]
+        if should_run_title_agent(final_conversation, title_messages):
+            _messages_for_title = build_title_agent_input(title_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
             async def _k_title_bg(_msgs: List[Dict[str, Any]], _cur: str) -> None:
@@ -1900,7 +1988,8 @@ class FlopsRunner(Runner):
                 )
             except Exception as _summary_error:
                 logger.warning(
-                    f"[{self.request_id}] 智能概括后台执行失败: {_summary_error}",
+                    "[%s] 智能概括后台执行失败: %s", self.request_id,
+                    type(_summary_error).__name__ if protected is not None else _summary_error,
                     exc_info=False,
                 )
 
@@ -2278,7 +2367,7 @@ class FlopsRunner(Runner):
                     "error": "提问已取消或失效",
                     "agent_hint": "提问未得到回应（取消/失效）。不要替用户猜答案；可重新发起或改用文本询问。"}
         try:
-            _p = json.loads(_raw)
+            _p = open_interaction(json.loads(_raw), "questions")
         except Exception:
             return None
         _st = str(_p.get("status") or "pending").strip()
@@ -2520,6 +2609,7 @@ class FlopsRunner(Runner):
     @override
     async def plan_step(self) -> StepPlan:
         """step top：产品步态刷新 → 挂起重入 → 桥接/Phase-5.C resume。"""
+        await self._check_bound_agent_authorization()
         await self._prepare_step()
         # 记忆定格预检：步顶 system 刚建完、续起回应消费 / 重启续派 / 本步请求都还没发生。
         self._memory_snapshot_gate()
@@ -2565,6 +2655,8 @@ class FlopsRunner(Runner):
     async def resolve_interaction(self, pending: Dict[str, Any], query: Query) -> Any:
         """回应 → 挂起那次调用的工具结果，按 kind 分派（选择题 / 敏感确认 / 批量标题授权 /
         对话访问授权），决策未定返回 None。逻辑在 interrupt_helpers.resolve_pending_interaction。"""
+        await self._check_bound_agent_authorization()
+        pending = open_interaction(pending, "suspend")
         answers = query.content if isinstance(query.content, list) else None
         return await resolve_pending_interaction(
             pending, answers,
@@ -3014,7 +3106,8 @@ class FlopsRunner(Runner):
         # 全局开关优先：开启时全记；否则仅记录显式开启的会话。内容是解密后的明文。
         # 单会话关闭须写 False，不能删字段（运行中 meta 按合并方式刷新）。
         capture_request = request_log.FLOPS_DEBUG_LLM_LOGS or self.session.meta.get("llm_request_log") is True
-        if capture_request:
+        protected_agent_run = protected_reply.active_run_authorization.get() is not None
+        if capture_request and not protected_agent_run:
             write_llm_request_log(
                 tag=f"chat_{request_id}_step{step + 1}_stream",
                 force=True,
@@ -3062,6 +3155,8 @@ class FlopsRunner(Runner):
             **_stream_kw,
             **_thinking_kw,
         }
+        if protected_agent_run:
+            _completion_kw["no-log"] = True
         if not _rescue_drop_tools:
             _completion_kw["tools"] = available_tools
         if _rescue_overrides:
@@ -3199,6 +3294,7 @@ class FlopsRunner(Runner):
           并把标记清掉——本轮往后不管是这一步的重试、还是下一步的新调用，都要正常起。
         - 除此之外的任何情况（第 2+ 步、第 1 步的重试、on_loop_start 因故没起到——
           比如未来内部调用路径绕过它）：正常幂等起停，与之前行为一致。"""
+        await self._check_bound_agent_authorization()
         self.llm_call_identity = new_call_identity(
             self.chat_run_id, self.step + 1, getattr(self, "llm_call_identity", None),
         )
@@ -3299,7 +3395,7 @@ class FlopsRunner(Runner):
             "attempt": self._attempt_serial, "retries": self._step_retry_count,
             "outcome": outcome, "model": self.model_for_user,
             "finish_reason": self._stream_finish_reason, "usage": usage or None,
-            "response": evidence,
+            "response": evidence if active_agent_run_crypto.get() is None else {},
         }
         logger.info("[%s] LLM_ATTEMPT_END %s", self.request_id, json.dumps(record, ensure_ascii=False))
         if outcome != "completed":
@@ -3308,6 +3404,7 @@ class FlopsRunner(Runner):
 
     @override
     async def validate_stream_completion(self, acc: StreamAccumulator) -> None:
+        await self._check_bound_agent_authorization()
         await self._stop_prefill_progress()
         if self.run.stop_requested:
             return
@@ -3624,6 +3721,11 @@ class FlopsRunner(Runner):
         if isinstance(exc, PreflightError):
             self._error_message = str(exc)
             return self._error_message
+        if active_agent_run_crypto.get() is not None:
+            self._record_llm_attempt("failed", exc)
+            logger.warning("%s protected run failed (%s)", _pfx, type(exc).__name__)
+            self._error_message = "受保护的本轮未完成，请重试。"
+            return self._error_message
         from . import context_policy
         if context_policy.is_explicit_context_overflow(exc):
             self._record_llm_attempt("failed", exc)
@@ -3926,8 +4028,9 @@ class FlopsRunner(Runner):
         （同帧带正文 + 并行工具分片 + 终止信息是常态），所以本钩子一帧可能被调多次：
         这里所有打点都**按通道各自幂等**，不能再靠"一帧调一次"的假设。
         """
+        await self._check_bound_agent_authorization()
         # Only new fragments enter numeric counters. No accumulated string, history,
-        # schema, serialization, hashing, database work or task scheduling here.
+        # schema or serialization work in the counters.
         counter = self._context_usage_stream
         if counter is not None:
             try:
@@ -4316,6 +4419,7 @@ class FlopsRunner(Runner):
     @override
     async def build_tool_message(self, call: Any, result: Any) -> Optional[Dict[str, Any]]:
         """产品 tool 消息形态（ensure_ascii=False 的 JSON 序列化）。"""
+        await self._check_bound_agent_authorization()
         tcd = self.tool_calls_dict or []
         i = int((self.slot_index or 0))
         tool_call_id = tcd[i].get("id") if i < len(tcd) else getattr(call, "id", None)
@@ -4502,6 +4606,7 @@ class FlopsRunner(Runner):
             d = {"role": "assistant", "content": text or "", "run_id": chat_run_id}
             _add_reasoning(d)
         self._mark_reasoning_kind(d)
+        self._attach_background_event_anchor(d)
         if last_meta:
             d.setdefault("metadata", {})["llm"] = last_meta
         if self._responses_items:
@@ -4705,7 +4810,15 @@ class FlopsRunner(Runner):
     @override
     async def execute_tool(self, call: Any, *, stream_sink: Any = None) -> Any:
         """经产品执行器（工具名兼容 / 域解析 / 执行端路由 / 敏感扫描）执行。"""
-        return await _flops_tool_executor.execute(call, self.tool_context(call, stream_sink))
+        await self._check_bound_agent_authorization()
+        try:
+            result = await _flops_tool_executor.execute(call, self.tool_context(call, stream_sink))
+        except Exception:
+            if active_agent_run_crypto.get() is not None:
+                raise PreflightError("受保护的工具调用未完成。") from None
+            raise
+        await self._check_bound_agent_authorization()
+        return result
 
     @override
     async def on_interaction_request(self, call: Any, index: int, req: InteractionRequest) -> Any:

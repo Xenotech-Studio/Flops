@@ -16,11 +16,8 @@ type=encrypted_chunk 时，用本机 K_conv 解出 ciphertext → 还原内层 J
 content_delta、thinking_delta、tool_result、safety_confirmation_required ...），
 逐个改危险且易遗漏；包装在 generator 出口最稳。
 
-为什么不在 chat_v2 Redis buffer 写入侧加密？因为：
-- buffer 是 server 内部存储，跟落地加密对话同等级别（用 K_conv 加密合理）
-- 但 wire 侧客户端拿到 chunk 时也需要 K_conv 解 —— 跟落地端用同一把 K_conv
-- 所以无论写 buffer 还是发 wire，都是一把 K_conv 包；放在 SSE wrapper 是唯一的地方做
-- 副作用：chat_v2 Redis buffer 落的也是加密 chunk → 满足"DB 里密文"原则
+HTTP 出口包装只保护传输。需要保护 Redis 回放时，写入方必须在帧进入
+RunStore 前调用 encrypt_sse_frame；此处会透传已包裹的回放帧。
 
 无 K_conv（普通明文对话）时 wrapper 是 zero-cost pass-through。
 """
@@ -72,8 +69,17 @@ def _wrap_sse_chunk_with_kconv(chunk: str, kconv: bytes) -> str:
     return f"{_DATA_PREFIX}{wrapper}{_DATA_SUFFIX}"
 
 
-def encrypt_sse_frame(chunk: str, kconv: bytes) -> str:
+def encrypt_sse_frame(chunk: str, kconv: bytes, *, strict: bool = False) -> str:
     """Protect a product-generated JSON frame before it enters a persisted Run log."""
+    if strict:
+        if not chunk.startswith(_DATA_PREFIX):
+            raise ValueError("Expected a JSON SSE frame")
+        try:
+            body = json.loads(chunk[len(_DATA_PREFIX):])
+        except ValueError:
+            raise ValueError("Expected a JSON SSE frame") from None
+        if not isinstance(body, dict) or cast(dict[str, Any], body).get("type") == "encrypted_chunk":
+            raise ValueError("Expected an unwrapped JSON SSE frame")
     return _wrap_sse_chunk_with_kconv(chunk, kconv)
 
 

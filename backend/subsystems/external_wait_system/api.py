@@ -32,9 +32,11 @@ _log = logging.getLogger(__name__)
 
 ConversationProbe = Callable[[str, str], Optional[bool]]
 Dispatcher = Callable[[List[str]], Coroutine[Any, Any, None]]
+NotificationBindingProbe = Callable[[str, str], Optional[tuple[str, str, str]]]
 
 _probe: Optional[ConversationProbe] = None
 _notification_probe: Optional[data.NotificationProbe] = None
+_notification_binding_probe: Optional[NotificationBindingProbe] = None
 _dispatch: Optional[Dispatcher] = None
 _MAX_BODY_BYTES = 16 * 1024
 _NOTIFICATION_FIELDS = frozenset((
@@ -44,12 +46,14 @@ _NOTIFICATION_FIELDS = frozenset((
 
 
 def set_hooks(*, conversation_probe: ConversationProbe, dispatch: Dispatcher,
-              notification_probe: Optional[data.NotificationProbe] = None) -> None:
+              notification_probe: Optional[data.NotificationProbe] = None,
+              notification_binding_probe: Optional[NotificationBindingProbe] = None) -> None:
     """``conversation_probe(user, conv)`` → None if not the user's conversation,
     else whether its content (or its bound agent) is encrypted."""
-    global _probe, _dispatch, _notification_probe
+    global _probe, _dispatch, _notification_probe, _notification_binding_probe
     _probe = conversation_probe
     _notification_probe = notification_probe
+    _notification_binding_probe = notification_binding_probe
     _dispatch = dispatch
 
 
@@ -116,8 +120,11 @@ async def authorize_wait(request: Request, user_id: str = Depends(get_current_us
         encrypted = await asyncio.to_thread(_probe, user_id, cid) if cid else None
         if encrypted is None:
             raise WaitError(404, "conversation_not_found")
+        revision = None
+        if body.get("notification_agent_id") and _notification_binding_probe is not None:
+            revision = await asyncio.to_thread(_notification_binding_probe, user_id, cid)
         result, events = await asyncio.to_thread(service.authorize, user_id, body, encrypted=bool(encrypted),
-                                         now=data.now_ts(), probe=_notification_probe)
+                                         now=data.now_ts(), probe=_notification_probe, notification_binding_revision=revision)
     except WaitError as exc:
         return _error(exc, external=False)
     _schedule(events)

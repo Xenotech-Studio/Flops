@@ -1,12 +1,12 @@
 """Authorization and isolated dispatch for protected reply continuations."""
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import asdict
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-from agent.identity_system.storage import agent_record_access_facts, get_agent_profile
+from agent.identity_system.storage import get_agent_key_revision, is_valid_bound_agent_id
 from agent.llm_system import request_capture
 from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk
 from infra import sqlite
@@ -24,19 +24,42 @@ def store() -> ProtectedReplyStore:
 def binding(redis: Any, uid: str, cid: str) -> tuple[str, str, str] | None:
     if redis is None:
         return None
-    meta = json.loads(redis.get(f"conversation:{uid}:{cid}") or "{}")
+    try:
+        meta = json.loads(redis.get(f"conversation:{uid}:{cid}") or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    meta = cast(dict[str, Any], meta)
     aid = meta.get("bound_agent_id")
-    if meta.get("encrypted") or not isinstance(aid, str) or not aid:
+    if meta.get("encrypted") or not isinstance(aid, str) or not is_valid_bound_agent_id(aid):
         return None
-    attributes = agent_record_access_facts(redis, uid, aid)
-    if not attributes or not attributes[0]:
+    revision = get_agent_key_revision(redis, uid, aid)
+    if not revision:
         return None
-    profile = get_agent_profile(redis, uid, aid)
-    blob = profile.get("k_agent_blob")
-    if not blob:
-        return None
-    revision = hashlib.sha256(json.dumps([attributes[1], blob]).encode()).hexdigest()
     return aid, str(meta.get("agent_binding_revision") or "initial"), revision
+
+
+@dataclass(frozen=True, slots=True)
+class RunAuthorization:
+    account_id: str
+    conversation_id: str
+    binding_revision: tuple[str, str, str]
+
+    @classmethod
+    def admit(cls, redis: Any, uid: str, cid: str, agent_id: str) -> RunAuthorization | None:
+        revision = binding(redis, uid, cid)
+        if revision is None or revision[0] != agent_id:
+            return None
+        return cls(uid, cid, revision)
+
+    def authorized(self, redis: Any) -> bool:
+        return binding(redis, self.account_id, self.conversation_id) == self.binding_revision
+
+
+active_run_authorization: ContextVar[RunAuthorization | None] = ContextVar(
+    "protected_run_authorization", default=None,
+)
 
 
 def authorized(redis: Any, scope: ReplyScope, *, tail: bool = True) -> bool:

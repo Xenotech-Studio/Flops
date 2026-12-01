@@ -127,6 +127,29 @@ def test_conversation_impressions_write_utc_and_read_legacy_naive_as_shanghai() 
     assert '"ended_at": "2025-12-31T16:30:00.000000Z"' in stored
 
 
+def test_encrypted_agent_impression_requires_key_even_in_plain_conversation() -> None:
+    from agent.crypto_system.crypto_context import clear_active_kagent, set_active_kagent
+    from agent.identity_system.storage import _agent_record_key
+
+    database = MemoryRedis()
+    key = "conversation:synthetic-owner:conversation"
+    original = '{"encrypted": false, "bound_agent_id": "synthetic-agent"}'
+    database.set(key, original)
+    database.set(_agent_record_key("synthetic-owner", "synthetic-agent"), '{"encrypted": true}')
+    marker = "synthetic private impression"
+    args = (database, "synthetic-owner", "conversation", marker)
+    assert not apply_conversation_impression_segment(*args, calendar_day="2025-12-31")
+    assert database.values[key] == original
+
+    token = set_active_kagent(bytes(range(32)))
+    try:
+        assert apply_conversation_impression_segment(*args, calendar_day="2025-12-31")
+    finally:
+        clear_active_kagent(token)
+    assert marker not in database.values[key]
+    assert "summary_ciphertext" in database.values[key]
+
+
 def _tool_context(user_id: str, function_name: str, domain: str) -> ToolContext:
     return ToolContext(
         user_id=user_id,

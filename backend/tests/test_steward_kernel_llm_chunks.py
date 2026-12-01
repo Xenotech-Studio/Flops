@@ -121,7 +121,10 @@ def test_steward_uses_registered_chat_client_for_routing_and_updates(monkeypatch
     session = SN(
         owner_id="steward-client-test", session_id="steward-client-session",
         meta={"bound_agent_id": "default"},
-        messages=[{"role": "user", "content": "请记住我的偏好"}],
+        messages=[
+            {"role": "user", "content": "请记住我的偏好"},
+            {"role": "assistant", "content": "synthetic protected memory", "content_ciphertext": "sealed"},
+        ],
     )
     asyncio.run(server.runtime.agent.memory.remember(session))
 
@@ -129,6 +132,8 @@ def test_steward_uses_registered_chat_client_for_routing_and_updates(monkeypatch
     assert not router.get("tools")
     assert "memory_steward_done" in {tool["function"]["name"] for tool in update["tools"]}
     for request in requests:
+        assert "请记住我的偏好" in repr(request["messages"])
+        assert "synthetic protected memory" not in repr(request["messages"])
         assert request["flops_backend"] == "codex"
         assert request["model"] == "openai/gpt-6.1-terra"
         assert request["stream"] is True

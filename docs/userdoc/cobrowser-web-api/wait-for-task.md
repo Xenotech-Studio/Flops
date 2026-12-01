@@ -178,7 +178,7 @@ document.getElementById('wait').onclick = async () => {
 | `agentText` | Agent 收到的外部不可信数据 | 600 字符 |
 | `url` | 用户点击后打开的同源结果页 | 2048 字符 |
 
-仅接受纯文本，控制字符会被移除。标题和副文案独立于 Flops 显示的实际来源、阶段与状态。链接须是与发起网页同源的绝对 HTTPS URL，环回开发地址允许 HTTP。URL 不得含账号或密码，站点无需提供带秘密的 URL。Agent 文案独立于 Flops 的事件记录，只作为内容数据。保护状态无法确认，或明文对话绑定加密 Agent 时，使用最小回执。
+仅接受纯文本，控制字符会被移除。标题和副文案独立于 Flops 显示的实际来源、阶段与状态。链接须是与发起网页同源的绝对 HTTPS URL，环回开发地址允许 HTTP。URL 不得含账号或密码，站点无需提供带秘密的 URL。Agent 文案独立于 Flops 的事件记录，只作为内容数据。保护状态无法确认或可信 Desktop 缺少密钥时，使用最小回执。明文对话绑定加密 Agent 时，可信 Desktop 可以提交加密回执，持续等待到当前 Agent 解锁且会话空闲后再处理。站点端无需接触密钥。
 
 前端完成时调用 `finishTask(waitId, { completionId, outcome, notification })`。后端完成时向 `POST /api/external-waits/{wait_id}/complete` 发送 `{ completion_id, outcome, notification }`。两者的完成文案独立于登记文案。后端 `register` 只兑换凭据，登记文案已在浏览器确认时绑定。重试保持原幂等键及文案。旧的 `summary`、`result.url` 和 `result.data` 仍按旧契约丢弃。
 

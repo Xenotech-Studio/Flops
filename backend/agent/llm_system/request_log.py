@@ -81,9 +81,11 @@ def write_llm_request_log(
     if not force and not FLOPS_DEBUG_LLM_LOGS:
         return
     try:
+        from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
         from agent.crypto_system.crypto_context import get_active_kconv
-        # Summaries can quote a decrypted receipt without its original marker.
-        if get_active_kconv() is not None or contains_wait_site_data(payload):
+
+        # A provider or tool can quote a protected receipt without the input marker.
+        if active_agent_run_crypto.get() is not None or get_active_kconv() is not None or contains_wait_site_data(payload):
             return
         log_dir = _llm_logs_dir()
         if subdir:

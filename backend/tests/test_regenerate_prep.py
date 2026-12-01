@@ -152,6 +152,24 @@ def test_flops_session_user_turn_excludes_injection():
     raise AssertionError("真丢独立 user 应抛 TruncationNeedsConsent")
 
 
+
+def test_standard_reply_regenerates_from_the_exact_website_receipt():
+    from agent.conversation_system.flops_session import FlopsSession
+
+    def receipt(phase):
+        return {"role": "user", "isMeta": True, "kind": "task_event", "arrival": "injection",
+                "_msg_id": phase, "task_event": {"kind": "external_wait", "phase": phase, "task_id": "same-wait"}}
+
+    session = FlopsSession("synthetic", messages=[
+        {"role": "user", "_msg_id": "question", "content": "question"},
+        receipt("registered"), receipt("terminal"),
+        {"role": "assistant", "_msg_id": "reply", "content": "reply",
+         "metadata": {"background_event_anchor": "terminal"}},
+    ])
+    session.rewind_to_reply("reply")
+    assert [m["_msg_id"] for m in session.messages] == ["question", "registered", "terminal"]
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

@@ -144,6 +144,64 @@ def _body_bytes(rows):
 
 # ── 1. Unchanged content keeps identity and bytes ─────────────────────────────
 
+@pytest.mark.parametrize("during_write", [False, True])
+def test_revoked_agent_run_cannot_append_tool_result(env, monkeypatch, during_write):
+    from agent.conversation_system.protected_reply import RunAuthorization, active_run_authorization
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.identity_system.storage import _agent_record_key
+
+    c = Conv(env, [{"role": "user", "content": "synthetic question"}])
+    aid = "synthetic-protected-tool-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic-wrap"}))
+    assert patch_conversation_root_meta(env.r, c.key, {"bound_agent_id": aid})
+    authorization = RunAuthorization.admit(env.r, UID, c.cid, aid)
+    assert authorization is not None
+    if during_write:
+        from agent.conversation_system import store
+
+        write = store._hs_double_write_msg
+
+        def revoke_after_write(*args, **kwargs):
+            write(*args, **kwargs)
+            current = json.loads(env.r.get(c.key))
+            current.pop("bound_agent_id")
+            env.r.set(c.key, json.dumps(current))
+
+        monkeypatch.setattr(store, "_hs_double_write_msg", revoke_after_write)
+    else:
+        assert patch_conversation_root_meta(env.r, c.key, {"bound_agent_id": ""})
+    original_ids = c.ids()
+    marker = "synthetic revoked tool result"
+    token = active_run_authorization.set(authorization)
+    try:
+        with pytest.raises(PermissionError, match="authorization expired"):
+            env.db.append_messages(c.cid, [{
+                "role": "tool", "tool_call_id": "synthetic-call", "content": marker,
+            }], owner_id=UID)
+    finally:
+        active_run_authorization.reset(token)
+    assert c.ids() == original_ids
+    assert all(marker not in repr(row) for row in c.rows())
+
+
+def test_sealed_message_in_plain_conversation_cannot_be_rewritten_as_plaintext(env):
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage
+
+    secret = "synthetic protected reply"
+    sealed = encrypt_message_for_storage({"role": "assistant", "content": secret}, os.urandom(32))
+    c = Conv(env, [{"role": "user", "content": "ordinary question"}, sealed])
+    original = _body_bytes(c.rows(True))
+    c.sync(c.load())
+    assert _body_bytes(c.rows(True)) == original
+
+    with pytest.raises(ValueError, match="persist protected plaintext"):
+        replace_conversation_message(
+            env.r, c.key, 1, {"_msg_id": c.ids()[-1], "role": "assistant", "content": secret},
+        )
+    assert _body_bytes(c.rows(True)) == original
+    assert all(secret not in repr(row) for row in c.rows())
+
+
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_resaves_keep_identity_and_ciphertext_bytes(env, encrypted):
     c = Conv(env, rounds(3), encrypted=encrypted)
@@ -486,3 +544,130 @@ def test_verified_reencode_is_checked_and_rolls_back_in_sqlite(env):
         assert written[0]["content_ciphertext"]
         raise CancelWrite
     assert c.rows() == before
+
+
+def test_bound_agent_run_stores_tool_and_assistant_with_a_per_run_key(env, monkeypatch):
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
+    from agent.conversation_system.protected_reply import RunAuthorization, active_run_authorization
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.identity_system.storage import _agent_record_key
+
+    c = Conv(env, [{"role": "user", "content": "ordinary question"}])
+    aid = "synthetic-run-crypto-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic-wrap"}))
+    assert patch_conversation_root_meta(env.r, c.key, {"bound_agent_id": aid})
+    auth = RunAuthorization.admit(env.r, UID, c.cid, aid)
+    assert auth is not None
+    scope = AgentRunCrypto(auth, "synthetic-run", b"a" * 32)
+    secret = "synthetic protected content"
+    token = active_agent_run_crypto.set(scope)
+    auth_token = active_run_authorization.set(auth)
+    try:
+        env.db.append_messages(c.cid, [
+            {"role": "tool", "run_id": scope.run_id, "content": secret, "tool_call_id": "synthetic-call"},
+            {"role": "assistant", "run_id": scope.run_id, "content": secret, "reasoning_content": secret,
+             "metadata": {"responses_history": secret, "background_event_anchor": "synthetic-event"}},
+        ], owner_id=UID)
+    finally:
+        active_run_authorization.reset(auth_token)
+        active_agent_run_crypto.reset(token)
+
+    history = c.reloaded()
+    assert [m.get("content") for m in history] == ["ordinary question", None, None]
+    assert secret not in repr(c.rows())
+    assert secret not in env.r.get(c.key)
+    assert [scope.open(m, env.r)["content"] for m in history[1:]] == [secret, secret]
+    assert scope.open(history[-1], env.r)["reasoning_content"] == secret
+    assert scope.open(history[-1], env.r)["metadata"]["responses_history"] == secret
+    assert history[-1]["metadata"]["background_event_anchor"] == "synthetic-event"
+
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "FlopsDesktop"))
+    from python_core.client.srp_client import decrypt_agent_run_message_local
+
+    def open_in_core(binding):
+        return decrypt_agent_run_message_local(
+            history[-1], user_id=UID, conversation_id=c.cid, binding=binding, agent_key=scope.agent_key,
+        )
+
+    assert open_in_core(auth.binding_revision)["content"] == secret
+    assert open_in_core(auth.binding_revision)["metadata"]["responses_history"] == secret
+    assert open_in_core((aid, "revoked", auth.binding_revision[2])) == history[-1]
+
+    original_ids = c.ids()
+    token = active_agent_run_crypto.set(scope)
+    try:
+        opened = scope.open(history[-1], env.r)
+        opened["metadata"]["extra_internal_detail"] = secret
+        env.db.replace_message(c.cid, 2, opened, owner_id=UID)
+    finally:
+        active_agent_run_crypto.reset(token)
+    assert c.ids() == original_ids
+    assert all(secret not in repr(row) for row in c.rows())
+
+    from agent.conversation_system.compress import prepare_context_history_message
+
+    with pytest.raises(PermissionError, match="requires a keyed Agent run"):
+        prepare_context_history_message(history[-1])
+    followup = AgentRunCrypto(auth, "followup-run", scope.agent_key)
+    continuation_token = active_agent_run_crypto.set(followup)
+    try:
+        assert prepare_context_history_message(history[-1])["content"] == secret
+    finally:
+        active_agent_run_crypto.reset(continuation_token)
+    assert AgentRunCrypto(auth, "different-run", scope.agent_key).key != scope.key
+    with pytest.raises(PermissionError, match="scope mismatch"):
+        AgentRunCrypto(auth, "different-run", scope.agent_key).open(history[-1], env.r)
+    c.sync(c.load())
+    assert all(secret not in repr(row) for row in c.rows())
+    assert patch_conversation_root_meta(env.r, c.key, {"bound_agent_id": ""})
+    with pytest.raises(PermissionError, match="authorization expired"):
+        scope.open(history[-1], env.r)
+
+
+def test_protected_run_seals_summary_and_suspended_interaction(env):
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto, active_agent_run_crypto, open_interaction
+    from agent.conversation_system.protected_reply import RunAuthorization
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.identity_system.storage import _agent_record_key
+    from flops_agent.seams.compaction_store import CompactionRecord
+
+    c = Conv(env, [{"role": "user", "content": "ordinary question"}])
+    aid = "synthetic-summary-and-suspension-agent"
+    env.r.set(_agent_record_key(UID, aid), json.dumps({"encrypted": True, "k_agent_blob": "synthetic-wrap"}))
+    assert patch_conversation_root_meta(env.r, c.key, {"bound_agent_id": aid})
+    authorization = RunAuthorization.admit(env.r, UID, c.cid, aid)
+    assert authorization is not None
+    scope = AgentRunCrypto(authorization, "synthetic-first", b"k" * 32)
+    private = "synthetic summary and suspended question content"
+    visible = {"kind": "ask_user_question", "run_id": scope.run_id, "tool_call_id": "synthetic-call"}
+    token = active_agent_run_crypto.set(scope)
+    try:
+        c.env.db.patch_meta(c.cid, {
+            "pending_user_interaction": {**visible, "questions": [private]},
+        }, owner_id=UID)
+        assert persistence.compare_and_swap(
+            UID, c.cid, None, {"projection_id": "synthetic", "active_summary_id": "synthetic-sum", "tail_start": 1},
+            CompactionRecord(id="synthetic-sum", summary_text=private, covers_exclusive_end=1),
+        )
+        stored = json.loads(env.r.get(c.key))["pending_user_interaction"]
+        from agent.tools.general import data as visual_data
+        graphic = visual_data.create_visual(UID, private, "svg", f"<svg><text>{private}</text></svg>")
+        assert graphic["title"] == private and private in graphic["code"]
+    finally:
+        active_agent_run_crypto.reset(token)
+    assert private not in repr(stored)
+    assert all(stored[key] == value for key, value in visible.items())
+    assert private not in "\n".join(get_conn().iterdump())
+    assert visual_data.get_visual(graphic["id"], UID)["code"] == ""
+
+    later = AgentRunCrypto(authorization, "synthetic-next", scope.agent_key)
+    token = active_agent_run_crypto.set(later)
+    try:
+        assert open_interaction(stored, "suspend")["questions"] == [private]
+        assert persistence.load_record(UID, c.cid, "synthetic-sum").summary_text == private
+        assert patch_conversation_root_meta(env.r, c.key, {"bound_agent_id": ""})
+        with pytest.raises(PermissionError, match="authorization expired"):
+            open_interaction(stored, "suspend")
+    finally:
+        active_agent_run_crypto.reset(token)

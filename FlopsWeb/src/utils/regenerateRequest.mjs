@@ -56,7 +56,8 @@ export function regenerateRequestBody(request, confirm = false) {
 
 /** Resolve only the optimistic UI boundary; confirmation never calls this.
  * @param {{role: string, _msg_id?: string | null, task_event?: {task_id?: string} | null,
- *   isMeta?: boolean, arrival?: string}[]} messages
+ *   isMeta?: boolean, arrival?: string, metadata?: {background_event_anchor?: string},
+ *   blocks?: {type?: string, _msg_id?: string | null}[]}[]} messages
  * @param {RegenerateRequest} request
  * @param {number} userCountBefore
  */
@@ -66,6 +67,13 @@ export function findRegenerateTarget(messages, request, userCountBefore = 0) {
   if (userId) return messages.findIndex(m => m.role === 'user' && !m.isMeta && m.arrival !== 'injection' && m._msg_id === userId);
   if (replyId) {
     const reply = messages.findIndex(m => m.role === 'assistant' && m._msg_id === replyId);
+    const eventAnchor = messages[reply]?.metadata?.background_event_anchor;
+    if (eventAnchor) {
+      return messages.findIndex((m, i) => i < reply && (
+        (m.role === 'task_event' && m._msg_id === eventAnchor) ||
+        (m.role === 'assistant' && m.blocks?.some(block => block.type === 'task_event' && block._msg_id === eventAnchor))
+      ));
+    }
     for (let i = reply - 1; i >= 0; i -= 1) {
       const m = messages[i];
       if (m.arrival !== 'injection' && ((m.role === 'user' && !m.isMeta) || m.role === 'task_event')) return i;

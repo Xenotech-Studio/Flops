@@ -14,10 +14,11 @@ import json
 import logging
 from contextvars import copy_context
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
 
 from flops_agent import FinishStreamChunk, LLMStreamClient, StreamAccumulator
 
+from agent.llm_system import request_capture
 from agent.llm_system.model_config import MODEL_PRICE_REFERENCE
 from agent.usage_system.metering import ConversationUsageTracker, merge_usage_stats
 from agent.usage_system.aggregation import accumulate_user_usage_for_request
@@ -25,6 +26,7 @@ from agent.memory_system.steward import (
     append_memstew_log,
     resolve_memory_steward_requested_phases_sync,
     run_memory_steward_after_turn_sync,
+    steward_content_protected,
 )
 from agent.conversation_system.store import patch_conversation_root_meta
 
@@ -77,6 +79,7 @@ async def _run_memory_steward_background(
     conversation_id: str = "",
     *,
     llm: LLMStreamClient,
+    still_authorized: Optional[Callable[[], bool]] = None,
 ) -> None:
     """
     记忆 steward：在 SSE 已结束后后台执行；完成后把用量合并进对话 usage_stats、
@@ -88,6 +91,11 @@ async def _run_memory_steward_background(
     async def collect(**request: Any) -> SimpleNamespace:
         if stopping:
             raise RuntimeError("Memory steward is stopping")
+        if still_authorized is not None and not await asyncio.to_thread(still_authorized):
+            raise RuntimeError("Memory steward authorization expired")
+        if steward_content_protected():
+            with request_capture.scope(None):
+                return await _collect_steward_completion(llm, **request)
         return await _collect_steward_completion(llm, **request)
 
     def completion(**request: Any) -> SimpleNamespace:
@@ -97,6 +105,8 @@ async def _run_memory_steward_background(
 
     try:
         def _sync_memory_steward_with_phase_router():
+            if still_authorized is not None and not still_authorized():
+                return None, None, None, ""
             phases, router_usage, router_model_id, router_note = (
                 resolve_memory_steward_requested_phases_sync(
                     messages_for_steward,
@@ -123,6 +133,7 @@ async def _run_memory_steward_background(
                 or _conversation_id_from_conv_redis_key(conv_redis_key, user_id),
                 phases,
                 completion=completion,
+                still_authorized=still_authorized,
             )
             return router_usage, router_model_id, mem_usage, router_note
 
@@ -195,8 +206,9 @@ async def _run_memory_steward_background(
             )
         except Exception:
             pass
+        detail = type(e).__name__ if steward_content_protected() else str(e)
         logger.warning(
-            f"[{request_id}] {get_time_offset_fn(request_start_time)} 记忆 steward 后台任务失败: {e}",
+            f"[{request_id}] {get_time_offset_fn(request_start_time)} 记忆 steward 后台任务失败: {detail}",
             exc_info=False,
         )
 
@@ -232,6 +244,7 @@ async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUn
     conversation_id: str = "",
     *,
     llm: LLMStreamClient,
+    still_authorized: Optional[Callable[[], bool]] = None,
 ) -> None:
     """
     同一 user_id + agent_id 的记忆 steward 串行执行，避免并发写入互相覆盖。
@@ -252,4 +265,5 @@ async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUn
             get_time_offset_fn,
             conversation_id,
             llm=llm,
+            still_authorized=still_authorized,
         )

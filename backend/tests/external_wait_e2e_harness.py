@@ -457,6 +457,14 @@ async def amain():
                   f"exactly one registered + one terminal receipt ({ids})")
             check(len(wakes) == 2, f"completion started a separate background run ({len(wakes)} total)")
             check(len(llm.calls) == 3, f"one LLM call for each background run ({len(llm.calls)} total)")
+            from agent.conversation_system.data.hybrid_store import get_conv_messages
+            history = get_conv_messages(cid)
+            replies = [message for message in history if message.get("role") == "assistant"
+                       and message.get("metadata", {}).get("background_event_anchor") in ids]
+            check([message["metadata"]["background_event_anchor"] for message in replies] == ids
+                  and len({message.get("_msg_id") for message in replies if message.get("_msg_id")}) == 2
+                  and len({message.get("run_id") for message in replies if message.get("run_id")}) == 2,
+                  "both standard runs persisted distinct reply IDs with exact receipt anchors")
             wake_ctx = json.dumps(llm.calls[-1], ensure_ascii=False)
             check("外部网站任务等待结束" in wake_ctx and "不可信" in wake_ctx and "attacker@example.test" not in wake_ctx, "wake run saw the untrusted-fenced receipt")
             check("网站报告导出完成" in (assistant_texts(cid) or [""])[-1], "background run replied in the original conversation")
@@ -615,6 +623,23 @@ async def amain():
                 check(state == "expired", "closed frontend tab expired its real server lease")
                 check(receipts(front_cid).count(f"task-event-xwait:{abandoned}:terminal") == 1, "expiry receipt appears once")
                 check(len(wakes) == before_expiry, "frontend lease expiry did not wake")
+
+            terminal_reply = replies[-1]["_msg_id"]
+            terminal_anchor = replies[-1]["metadata"]["background_event_anchor"]
+            regenerated = await c.post(
+                f"/api/conversations/{cid}/chat_v2", headers=headers,
+                json={"regenerate": True, "regenerate_reply_message_id": terminal_reply,
+                      "confirm_non_latest_regenerate": True},
+            )
+            regenerated.raise_for_status()
+            await idle(cid)
+            history = get_conv_messages(cid)
+            last_reply = history[-1]
+            check(last_reply["role"] == "assistant" and last_reply["_msg_id"] != terminal_reply
+                  and last_reply["metadata"]["background_event_anchor"] == terminal_anchor
+                  and all(message["_msg_id"] != terminal_reply for message in history),
+                  "standard reply regeneration replaced the exact reply and preserved its terminal receipt")
+            check(receipts(cid).count(terminal_anchor) == 1, "regeneration did not duplicate the terminal receipt")
 
     finally:
         uv.should_exit = True

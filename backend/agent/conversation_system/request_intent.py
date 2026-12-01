@@ -197,6 +197,7 @@ class ChatRequest:
     regenerate_reply_message_id: str = ""
     confirm_truncate: bool = False
     intent: Intent = field(default=Intent.SUBSCRIBE)
+    background_event_anchor: str = ""  # Assigned from canonical history by the server.
 
     def validate(self) -> None:
         """组合合法性检查（逐条与历史端点内联版同序同文案）。"""

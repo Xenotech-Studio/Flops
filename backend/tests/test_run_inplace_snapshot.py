@@ -15,6 +15,7 @@ O(n²)：线上实测 9 分钟的 subagent run 已有 57 份 / 1.92MB 而终态�
 5. 全部降级路径（store 不支持 / 拒绝覆写 / 灰度开关关掉）都不丢快照。
 """
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -77,6 +78,59 @@ def _new_run(store=None, run_id="r1", coalescer=None):
         coalescer=coalescer if coalescer is not None else ChatV2StreamCoalescer(),
         store=store,
     )
+
+
+def test_protected_buffer_encrypts_snapshots_and_terminal_flush():
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto
+    from agent.conversation_system.protected_reply import RunAuthorization
+    from flops_agent.crypto.aes import aes_gcm_decrypt
+
+    authorization = RunAuthorization("u1", "s1", ("agent", "binding", "revision"))
+    scope = AgentRunCrypto(authorization, "r1", bytes(range(32)))
+    key = scope.stream_key
+    assert key != scope.key
+    assert key != AgentRunCrypto(authorization, "other", scope.agent_key).stream_key
+    store = InMemoryRunStore()
+    coalescer = ChatV2StreamCoalescer(
+        protect_frame=scope.protect_frame,
+    )
+    run = _new_run(store, coalescer=coalescer)
+
+    async def drive(clock):
+        await run.emit(trc(0, "synthetic private "))
+        clock.advance(3)
+        await run.emit(trc(0, "tool output"))
+        clock.advance(3)
+        await run.emit(trc(0, " and update"))
+        await run.finish()
+        replay = [delivery async for delivery in run.subscribe()]
+        assert [delivery.event for delivery in replay] == store.buffer_range("r1", 0)
+
+    _with_clock(lambda clock: asyncio.run(drive(clock)))
+    chunks = store.buffer_range("r1", 0)
+    assert len(chunks) == 1
+    assert "synthetic private" not in chunks[0]
+    frame = parse(chunks[0])
+    assert frame["type"] == "encrypted_chunk"
+    assert frame["protected_agent_run"] == scope.marker
+    decoded = json.loads(aes_gcm_decrypt(base64.b64decode(frame["ciphertext"]), key))
+    assert decoded["set"]["stdout"] == "synthetic private tool output and update"
+
+
+def test_protected_buffer_rejects_unframed_content():
+    import pytest
+
+    from agent.crypto_system.sse_crypto import encrypt_sse_frame
+
+    key = bytes(range(32))
+    store = InMemoryRunStore()
+    run = _new_run(store, coalescer=ChatV2StreamCoalescer(
+        protect_frame=lambda frame: encrypt_sse_frame(frame, key, strict=True),
+    ))
+
+    with pytest.raises(ValueError, match="Expected a JSON SSE frame"):
+        asyncio.run(run.emit("data: synthetic malformed private content\n\n"))
+    assert store.buffer_range("r1", 0) == []
 
 
 # ── 1. 一个窗口 N 份快照 → buffer 只 +1 ──────────────────────────────────────

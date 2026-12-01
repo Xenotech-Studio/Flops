@@ -33,6 +33,9 @@ from agent.memory_system.steward_tasks import (
 from agent.conversation_system.message_normalize import (
     _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
 )
+from .message_crypto import ENCRYPTED_FIELDS
+from .agent_run_crypto import active_agent_run_crypto
+from .protected_reply import active_run_authorization
 
 from .flops_runner import _time_offset  # pyright: ignore[reportPrivateUsage]
 
@@ -85,8 +88,15 @@ class FlopsMemory:
             {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
             for m in (session.messages or [])
             if m.get("role") in ("user", "assistant")
+            and not any(m.get(cipher) for _, cipher in ENCRYPTED_FIELDS)
         ]
         if r is None or not agent_id or not msgs:
+            return
+        authorization = active_run_authorization.get()
+        scope = active_agent_run_crypto.get()
+        authorization_check = scope or authorization
+        if authorization is not None and (authorization.binding_revision[0] != agent_id
+                or authorization_check is None or not authorization_check.authorized(r)):
             return
         uid = session.owner_id
         cid = session.session_id
@@ -104,6 +114,7 @@ class FlopsMemory:
             _time_offset,
             cid,
             llm=llm,
+            still_authorized=(lambda: authorization_check.authorized(r)) if authorization_check is not None else None,
         )
 
 

@@ -338,6 +338,11 @@ async def refresh_conversation_summary_after_turn(
         patch_conversation_root_meta,
     )
 
+    from .agent_run_crypto import active_agent_run_crypto, seal_summary
+
+    protected = active_agent_run_crypto.get()
+    if protected is not None and not await asyncio.to_thread(protected.authorized, redis):
+        return False
     summary_model = get_auxiliary_model_id(main_model_id, "title")
     input_metrics = _summary_input_metrics({}, messages)
     result: Optional[Dict[str, str]] = None
@@ -345,6 +350,8 @@ async def refresh_conversation_summary_after_turn(
     llm_ms: Optional[float] = None
 
     def write_event(status: str, reason: str = "") -> None:
+        if protected is not None:
+            return
         overall = (result or {}).get("summary_overall", "")
         latest = (result or {}).get("summary_latest", "")
         append_smart_summary_log(
@@ -388,9 +395,20 @@ async def refresh_conversation_summary_after_turn(
         # 超时、模型错误、非预期格式都保留旧概括：它比机械 fallback 更新，也不会因
         # 一次短暂上游故障让卡片闪回旧预览。
         if not result:
-            logger.info("[%s] smart conversation summary not refreshed: %s", request_id, reason)
+            logger.info("[%s] smart conversation summary not refreshed: %s", request_id,
+                        "protected summary unavailable" if protected is not None else reason)
             write_event("skipped" if reason == "概括素材为空" else "failed", reason)
             return False
+        if protected is not None:
+            if not await asyncio.to_thread(protected.authorized, redis):
+                return False
+            summaries = {
+                name: seal_summary(text, user_id, conversation_id, "sidebar:" + name)
+                for name, text in result.items()
+            }
+            return await asyncio.to_thread(
+                patch_conversation_root_meta, redis, conv_key, {"protected_smart_summary": summaries},
+            )
         changed = await asyncio.to_thread(
             patch_conversation_root_meta,
             redis,

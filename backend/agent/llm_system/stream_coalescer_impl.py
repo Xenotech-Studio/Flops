@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from flops_agent import LogWrite
 
@@ -247,7 +247,8 @@ class ChatV2StreamCoalescer:
     实时订阅在 server 侧另发未经合并的原始条（见 sse_inject_replay_cursor）。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, protect_frame: Optional[Callable[[str], str]] = None) -> None:
+        self._protect_frame = protect_frame
         self._pending: Optional[Dict[str, Any]] = None
         self._call_identity: Optional[Dict[str, Any]] = None
         self._kind: Optional[str] = None  # "content" | "trc" | "tcd"
@@ -329,7 +330,20 @@ class ChatV2StreamCoalescer:
             return False
         return True
 
-    def feed(self, chunk: str) -> List[Any]:
+    def feed(self, event: str) -> List[Any]:
+        return self._protect_parts(self._feed(event))
+
+    def _protect_parts(self, parts: List[Any]) -> List[Any]:
+        protect = self._protect_frame
+        if protect is None:
+            return parts
+        return [
+            LogWrite(protect(part.event), replaces_open_slot=part.replaces_open_slot)
+            if isinstance(part, LogWrite) else protect(part)
+            for part in parts
+        ]
+
+    def _feed(self, chunk: str) -> List[Any]:
         # 元素多为裸 SSE 字符串（追加语义）；trc 滚动快照是 LogWrite（覆写槽位）。
         out: List[Any] = []
         d = _parse_data_json(chunk)
@@ -403,4 +417,4 @@ class ChatV2StreamCoalescer:
         return out
 
     def flush(self) -> List[Any]:
-        return self._flush_pending()
+        return self._protect_parts(self._flush_pending())

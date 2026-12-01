@@ -14,6 +14,7 @@ API 逻辑路径：<agent_id>/SOUL.md、MEMORY.md、MEMORY_RECENT.md、memory/YY
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -297,13 +298,9 @@ def _encrypt_impression_segments_inplace(segs: List[Dict[str, Any]]) -> None:
         plain = seg.get("summary")
         if not isinstance(plain, str):
             continue
-        try:
-            blob = aes_gcm_encrypt(json.dumps(plain, ensure_ascii=False).encode("utf-8"), k_agent)
-            seg["summary_ciphertext"] = base64.b64encode(blob).decode("ascii")
-            del seg["summary"]
-        except Exception:
-            # 单段失败不阻挡其他段；明文留着，下次再试
-            continue
+        blob = aes_gcm_encrypt(json.dumps(plain, ensure_ascii=False).encode("utf-8"), k_agent)
+        seg["summary_ciphertext"] = base64.b64encode(blob).decode("ascii")
+        del seg["summary"]
 
 
 def apply_conversation_impression_segment(
@@ -341,6 +338,13 @@ def apply_conversation_impression_segment(
     if not isinstance(conv, dict):
         return False
     conv = cast(Dict[str, Any], conv)
+    from agent.crypto_system.crypto_context import get_active_kagent, get_active_kconv
+
+    if get_active_kagent() is None:
+        agent_id = str(conv.get("bound_agent_id") or "").strip()
+        facts = agent_record_access_facts(r, uid, agent_id) if agent_id else None
+        if conv.get("encrypted") or get_active_kconv() is not None or (facts and facts[0]):
+            return False
     segs = _normalize_impression_segments(conv.get("memory_impressions"))
     # `now` is injectable for tests/callers.  Normalize it as an instant so a
     # legacy naive caller has the same meaning on every host too.
@@ -981,6 +985,24 @@ def _normalize_agent_profile_field(raw: Any, max_len: int, field_label: str) -> 
     return t
 
 
+def _agent_key_revision(record: Dict[str, Any]) -> str:
+    blob = record.get("k_agent_blob")
+    if not record.get("encrypted") or not isinstance(blob, str) or not blob:
+        return ""
+    return hashlib.sha256(json.dumps([str(record.get("created_at") or ""), blob]).encode()).hexdigest()
+
+
+def get_agent_key_revision(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) -> str:
+    if r is None or not user_id or not is_valid_bound_agent_id(agent_id):
+        return ""
+    raw = r.get(_agent_record_key(user_id, agent_id))
+    try:
+        record = json.loads(_decode_redis_str(raw))
+    except ValueError:
+        return ""
+    return _agent_key_revision(cast(Dict[str, Any], record)) if isinstance(record, dict) else ""
+
+
 def get_agent_profile(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) -> Dict[str, str]:
     """读取 agent JSON 中的显示名与称呼名；无记录或缺字段时返回空串。
 
@@ -1005,6 +1027,9 @@ def get_agent_profile(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str)
         out["encrypted"] = True
         if isinstance(rec.get("k_agent_blob"), str):
             out["k_agent_blob"] = rec["k_agent_blob"]
+            revision = _agent_key_revision(rec)
+            if revision:
+                out["key_revision"] = revision
     return out
 
 

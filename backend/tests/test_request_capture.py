@@ -113,6 +113,18 @@ def rows(archive):
     return archive.rows(USER, CONV)
 
 
+def test_plain_conversation_capture_requires_compatible_run_encryption(archive):
+    from agent.conversation_system.protected_reply import RunAuthorization, active_run_authorization
+
+    archive.enable(USER, CONV)
+    assert capture.owner_control(context()) is not None
+    token = active_run_authorization.set(RunAuthorization(USER, CONV, ("agent", "binding", "key")))
+    try:
+        assert capture.owner_control(context()) is None
+    finally:
+        active_run_authorization.reset(token)
+
+
 def test_default_off_creates_no_file_or_writer(archive, monkeypatch):
     transport(monkeypatch)
     assert run(body())

@@ -62,6 +62,14 @@ class CaptureContext:
 
 
 def owner_control(context: CaptureContext) -> dict[str, Any] | None:
+    from agent.conversation_system.protected_reply import active_run_authorization
+
+    authorization = active_run_authorization.get()
+    if authorization is not None and (context.user_id, context.conversation_id) == (
+        authorization.account_id, authorization.conversation_id,
+    ):
+        # Legacy capture has only a conversation-key envelope.
+        return None
     try:
         control = CaptureStore().control(context.user_id, context.conversation_id)
         return control if CaptureStore.active(control) else None

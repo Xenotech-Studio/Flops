@@ -369,12 +369,25 @@ def _prepare_context_message(message: Dict[str, Any]) -> Dict[str, Any]:
     from agent.crypto_system.crypto_context import get_active_kconv
     from agent.conversation_system.message_crypto import ENCRYPTED_FIELDS, decrypt_message_for_use
 
-    from agent.conversation_system.task_events import project_encrypted_wait_notification
+    from agent.conversation_system.task_events import project_agent_wait_notification, project_encrypted_wait_notification
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto, message_scope
+
+    marker = message_scope(message)
+    if marker is not None:
+        from infra.redis_clients import redis_client_user
+
+        active = active_agent_run_crypto.get()
+        rid = message.get("run_id")
+        if active is None or not isinstance(rid, str):
+            raise PermissionError("Protected message requires a keyed Agent run")
+        prior = active.prior(marker, rid)
+        # Read a copy so decrypted history never replaces a canonical storage row.
+        return prior.open(message, redis_client_user)
 
     encrypted_fields = [(plain, cipher) for plain, cipher in ENCRYPTED_FIELDS if message.get(cipher)]
     key = get_active_kconv()
     if not encrypted_fields:
-        return project_encrypted_wait_notification(message, key)
+        return project_agent_wait_notification(project_encrypted_wait_notification(message, key))
     if key is None:
         raise ValueError("K_conv missing while preparing context history")
     source = {k: v for k, v in message.items() if not (k.endswith("_ciphertext") and v is None)}

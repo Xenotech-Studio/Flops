@@ -155,13 +155,39 @@ def _normalize_inputs(title: Any, mode: Any, code: Any) -> tuple[str, str, str]:
 # ── 行 → dict ─────────────────────────────────────────────────────────────
 
 
+def _seal_visual_value(text: str, owner: str, visual_id: str, rev: str, field: str) -> str:
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto, seal_summary
+
+    scope = active_agent_run_crypto.get()
+    if scope is None:
+        return text
+    if scope.authorization.account_id != owner:
+        raise VisualForbidden("Protected visual owner does not match the Agent run")
+    return seal_summary(text, owner, scope.authorization.conversation_id, f"visual:{visual_id}:{rev}:{field}")
+
+
+def _open_visual_value(text: str, visual_id: str, rev: str, field: str) -> str:
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto, is_protected_run_text, open_summary
+
+    if not is_protected_run_text(text):
+        return text
+    scope = active_agent_run_crypto.get()
+    if scope is None:
+        return ""
+    try:
+        return open_summary(text, scope.authorization.account_id, scope.authorization.conversation_id,
+                            f"visual:{visual_id}:{rev}:{field}")
+    except Exception:
+        return ""
+
+
 def _row_to_dict(row: sqlite3.Row, *, revs: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": row["id"],
         "owner_id": row["owner_id"],
-        "title": row["title"],
+        "title": _open_visual_value(row["title"], row["id"], row["rev"], "title"),
         "mode": row["mode"],
-        "code": row["code"],
+        "code": _open_visual_value(row["code"], row["id"], row["rev"], "code"),
         "rev": row["rev"],
         "created_at": float(row["created_at"]),
         "updated_at": float(row["updated_at"]),
@@ -186,7 +212,7 @@ def _list_revs(conn: sqlite3.Connection, visual_id: str) -> list[dict[str, Any]]
         {
             "rev": r["rev"],
             "mode": r["mode"],
-            "title": r["title"],
+            "title": _open_visual_value(r["title"], visual_id, r["rev"], "title"),
             "created_at": float(r["created_at"]),
         }
         for r in rows
@@ -252,6 +278,8 @@ def create_visual(
         if not visual_id:
             raise RuntimeError("visual id 生成连续冲突，放弃")
 
+        title_str = _seal_visual_value(title_str, owner, visual_id, rev, "title")
+        code_str = _seal_visual_value(code_str, owner, visual_id, rev, "code")
         conn.execute(
             """
             INSERT INTO visuals (id, owner_id, title, mode, code, rev, created_at, updated_at, last_used_at)
@@ -294,7 +322,13 @@ def update_visual(
         if row is None:
             raise VisualNotFound(f"visual {visual_id} 不存在")
         _check_owner(row, owner_id)
+        from agent.conversation_system.agent_run_crypto import is_protected_run_text
 
+        if is_protected_run_text(row["code"]) and not _open_visual_value(row["code"], visual_id, row["rev"], "code"):
+            raise VisualForbidden("Protected visual requires its authorized Agent binding")
+        owner = str(row["owner_id"])
+        title_str = _seal_visual_value(title_str, owner, visual_id, rev, "title")
+        code_str = _seal_visual_value(code_str, owner, visual_id, rev, "code")
         conn.execute(
             """
             UPDATE visuals
@@ -365,8 +399,8 @@ def get_visual(
             if hist is None:
                 raise VisualNotFound(f"visual {visual_id} 没有 rev={wanted} 这一版")
             out["mode"] = hist["mode"]
-            out["title"] = hist["title"]
-            out["code"] = hist["code"]
+            out["title"] = _open_visual_value(hist["title"], visual_id, wanted, "title")
+            out["code"] = _open_visual_value(hist["code"], visual_id, wanted, "code")
             out["rev"] = hist["rev"]
             out["is_current"] = False
         else:
@@ -392,7 +426,7 @@ def list_visuals(owner_id: str, limit: int = 50) -> list[dict[str, Any]]:
         {
             "id": r["id"],
             "owner_id": r["owner_id"],
-            "title": r["title"],
+            "title": _open_visual_value(r["title"], r["id"], r["rev"], "title"),
             "mode": r["mode"],
             "rev": r["rev"],
             "created_at": float(r["created_at"]),

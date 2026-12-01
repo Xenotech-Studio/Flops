@@ -4628,8 +4628,15 @@ async def _external_wait_reconcile_once(now: Optional[float] = None) -> None:
             await _external_wait_deliver(str(ev["event_id"]))
 
 
+def _external_wait_agent_binding(user_id: str, conversation_id: str) -> Optional[Tuple[str, str, str]]:
+    from agent.conversation_system.protected_reply import binding
+
+    return binding(redis_client_user, user_id, conversation_id)
+
+
 _external_wait.set_hooks(conversation_probe=_external_wait_conversation_probe, dispatch=_external_wait_dispatch,
-                         notification_probe=_external_wait_notification_protection)
+                         notification_probe=_external_wait_notification_protection,
+                         notification_binding_probe=_external_wait_agent_binding)
 def _external_wait_notification_for_delivery(user_id: str, conversation_id: str,
                                              event_id: str) -> Optional[Dict[str, Any]]:
     row = _external_wait.data.outbox_get(event_id)
@@ -9358,6 +9365,11 @@ def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation
             _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
             _rv: Optional[Dict[str, Any]] = json.loads(_rraw) if _rraw else None
             if isinstance(_rv, dict) and _rv.get("status") == "pending":
+                if "protected_interaction_ciphertext" in _rv:
+                    out["protected_pending_interaction"] = {"kind": kind, "record": _rv,
+                        "purpose": "review:" + _rid, "tool_call_id": _mk.get("tool_call_id"),
+                        "tool_name": _mk.get("tool_name")}
+                    return
                 out["pending_safety_review"] = {
                     "review_id": _rid,
                     "tool_call_id": str(_mk.get("tool_call_id") or ""),
@@ -9375,6 +9387,11 @@ def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation
             _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
             _av: Optional[Dict[str, Any]] = json.loads(_araw) if _araw else None
             if isinstance(_av, dict) and _av.get("status") == "pending":
+                if "protected_interaction_ciphertext" in _av:
+                    out["protected_pending_interaction"] = {"kind": kind, "record": _av,
+                        "purpose": "questions", "tool_call_id": _mk.get("tool_call_id"),
+                        "tool_name": _mk.get("tool_name")}
+                    return
                 _aq = _av.get("questions")
                 if not (isinstance(_aq, list) and _aq):
                     _aq = _mk.get("questions")
@@ -11958,6 +11975,28 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
                     return
                 except asyncio.CancelledError:
                     continue
+            frame = delivery.event
+            if isinstance(frame, str) and '"protected_agent_run":' in frame:
+                from agent.conversation_system import protected_reply
+
+                payload: Dict[str, Any] = json.loads(frame.removeprefix("data: "))
+                marker = payload.get("protected_agent_run")
+                if payload.get("type") == "encrypted_chunk" and isinstance(marker, dict):
+                    marker = cast(Dict[str, Any], marker)
+                    from agent.conversation_system.agent_run_crypto import authorized_receipt
+
+                    revision = await asyncio.to_thread(
+                        protected_reply.binding, redis_client_user, run.owner_id, run.session_id,
+                    )
+                    if revision is None or marker.get("run_id") != run.id or (
+                        marker.get("agent_id"), marker.get("binding_revision"), marker.get("agent_key_revision"),
+                    ) != revision:
+                        return
+                    event_id = marker.get("receipt_event_id")
+                    if isinstance(event_id, str) and not await asyncio.to_thread(
+                        authorized_receipt, protected_reply.RunAuthorization(run.owner_id, run.session_id, revision), event_id,
+                    ):
+                        return
             if delivery.replayed:
                 yield delivery.event
             else:
@@ -16780,6 +16819,48 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
             conversation.pop(mk, None)
 
 
+def _protected_message_history_view(user_id: str, conversation_id: str, rows: List[Any]) -> List[Any]:
+    from agent.conversation_system.agent_run_crypto import authorized_receipt, message_scope, public_metadata
+    from agent.conversation_system.message_crypto import ENCRYPTED_FIELDS
+    from agent.conversation_system.protected_reply import RunAuthorization, binding
+
+    authorization = None
+    checked_binding = False
+    receipt_permissions: Dict[str, bool] = {}
+    output: List[Any] = []
+    for row in rows:
+        msg = cast(Dict[str, Any], row) if isinstance(row, dict) else None
+        marker = message_scope(msg) if msg is not None else None
+        if msg is None or marker is None:
+            output.append(row)
+            continue
+        if not checked_binding:
+            checked_binding = True
+            revision = binding(redis_client_user, user_id, conversation_id)
+            if revision is not None:
+                authorization = RunAuthorization(user_id, conversation_id, revision)
+        allowed = authorization is not None and authorization.binding_revision == (
+            marker.get("agent_id"), marker.get("binding_revision"), marker.get("agent_key_revision"),
+        )
+        receipt = marker.get("receipt_event_id")
+        if allowed and isinstance(receipt, str) and authorization is not None:
+            if receipt not in receipt_permissions:
+                receipt_permissions[receipt] = authorized_receipt(authorization, receipt)
+            allowed = receipt_permissions[receipt]
+        if allowed:
+            output.append(msg)
+        else:
+            locked = dict(msg)
+            for plain, cipher in ENCRYPTED_FIELDS:
+                locked.pop(plain, None)
+                locked.pop(cipher, None)
+            safe = public_metadata(cast(Dict[str, Any], msg.get("metadata") or {}))
+            locked["metadata"] = {"protected_agent_run": marker,
+                                  "background_event_anchor": safe.get("background_event_anchor")}
+            output.append(locked)
+    return output
+
+
 @app.get("/api/conversations/{conversation_id}")
 async def get_conversation(
     conversation_id: str,
@@ -16872,6 +16953,11 @@ async def get_conversation(
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     _g_agentprof = time.monotonic()
     out = dict(conversation)
+    protected_rows = out.get("messages")
+    if isinstance(protected_rows, list):
+        out["messages"] = await asyncio.to_thread(
+            _protected_message_history_view, user_id, conversation_id, cast(List[Any], protected_rows),
+        )
     # has_running_tasks：本会话是否有运行中的后台任务（单次 SCARD）。与 chat_v2_running 正交——
     # 前者 agent 在跑，本字段是「agent 未跑但后台任务在跑」。Desktop 打开会话时据此种 tab ⏳。
     try:
@@ -17169,7 +17255,7 @@ async def get_conversation_messages_before(
     if not isinstance(chunk, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
         chunk = []
     return {
-        "messages": chunk,
+        "messages": await asyncio.to_thread(_protected_message_history_view, user_id, conversation_id, chunk),
         "window": {
             "total": total,
             "returned_start": start,
@@ -17867,6 +17953,30 @@ async def cancel_conversation(
     }
 
 
+def _open_protected_interaction_for_decision(
+    user_id: str, conversation_id: str, record: Dict[str, Any], purpose: str, wire: Optional[str],
+) -> Tuple[Dict[str, Any], Any]:
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto, open_interaction
+    from agent.conversation_system.protected_reply import RunAuthorization, binding
+
+    if "protected_interaction_ciphertext" not in record:
+        return record, None
+    try:
+        revision = binding(redis_client_user, user_id, conversation_id)
+        if revision is None or not wire or len(wire) > 4096:
+            raise ValueError("missing key or binding")
+        key = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(wire, validate=True))
+        if len(key) != 32:
+            raise ValueError("invalid key")
+        marker: Dict[str, Any] = record["protected_agent_run"]
+        scope = AgentRunCrypto(RunAuthorization(user_id, conversation_id, revision), "", key).prior(
+            marker, str(marker.get("run_id") or ""),
+        )
+        return open_interaction(record, purpose, scope), scope
+    except Exception:
+        raise HTTPException(403, "Protected interaction key or authorization unavailable") from None
+
+
 @app.post("/api/conversations/{conversation_id}/safety/decision")
 async def submit_sensitive_review_decision(
     conversation_id: str,
@@ -17892,6 +18002,9 @@ async def submit_sensitive_review_decision(
         raise HTTPException(status_code=404, detail="Sensitive review request not found or expired")
 
     review_payload: Dict[str, Any] = json.loads(redis_client_user.get(review_key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+    review_payload, review_crypto = _open_protected_interaction_for_decision(
+        user_id, conversation_id, review_payload, "review:" + review_id, k_agent_wire,
+    )
     status = review_payload.get("status")
     if status != "pending":
         return {
@@ -17907,7 +18020,9 @@ async def submit_sensitive_review_decision(
     review_payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
     # 挂起态记录用长 TTL（允许事后很久才回应）；老路径仍用短 TTL。
     _review_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS
-    redis_client_user.set(review_key, json.dumps(review_payload), ex=_review_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+    from agent.conversation_system.agent_run_crypto import seal_interaction
+    review_record = seal_interaction(review_payload, "review:" + review_id, review_crypto)
+    redis_client_user.set(review_key, json.dumps(review_record), ex=_review_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
 
     # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
@@ -17951,6 +18066,9 @@ async def submit_ask_user_question_answer(
         raise HTTPException(status_code=404, detail="No pending question (expired or already answered)")
 
     payload: Dict[str, Any] = json.loads(redis_client_user.get(aq_key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+    payload, question_crypto = _open_protected_interaction_for_decision(
+        user_id, conversation_id, payload, "questions", k_agent_wire,
+    )
     if payload.get("status") != "pending":
         return {"ok": True, "status": payload.get("status"), "message": "already resolved"}
 
@@ -17959,7 +18077,9 @@ async def submit_ask_user_question_answer(
     payload["resolved_at"] = datetime.now(timezone.utc).isoformat()
     payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
     _aq_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else ASK_USER_QUESTION_TTL_SECONDS
-    redis_client_user.set(aq_key, json.dumps(payload), ex=_aq_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+    from agent.conversation_system.agent_run_crypto import seal_interaction
+    question_record = seal_interaction(payload, "questions", question_crypto)
+    redis_client_user.set(aq_key, json.dumps(question_record), ex=_aq_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
 
     # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
@@ -18619,6 +18739,11 @@ async def protected_wait_turn(
         if (scope is None or (scope["origin"], scope["agent_id"], scope["binding_id"]) != (origin, aid, binding_id)
                 or _external_wait_notification_protection(user_id, conversation_id) != aid):
             return None
+        current_binding = _external_wait_agent_binding(user_id, conversation_id)
+        if scope["binding_revision"] is not None and (
+            current_binding is None or scope["binding_revision"] != list(current_binding)
+        ):
+            return None
         if not scope["delivered"]:
             return scope, ""
         mid = "task-event-" + eid
@@ -18673,6 +18798,8 @@ async def protected_wait_turn(
         notification = _protected_wait.open_receipt(blob, receipt_key, binding)
         if notification is None:
             raise HTTPException(403, "Receipt key unavailable")
+        if scope["standard_run_id"]:
+            return {"state": "accepted", "run_id": scope["standard_run_id"]}
         if scope["result"]:
             return {"state": "ready", "ciphertext": scope["result"]}
         if not notification:
@@ -18684,33 +18811,58 @@ async def protected_wait_turn(
         session = await runtime.load_session(conversation_id, owner_id=user_id, create_if_missing=False)
         if session is None:
             raise HTTPException(404, "Receipt unavailable")
-        revision = await asyncio.to_thread(protected_reply.binding, redis_client_user, user_id, conversation_id)
-        if revision is None or revision[0] != aid:
+        authorization = await asyncio.to_thread(
+            protected_reply.RunAuthorization.admit, redis_client_user, user_id, conversation_id, aid,
+        )
+        if authorization is None:
             raise HTTPException(404, "Receipt unavailable")
-        model = get_conversation_model(user_id, session.meta)
-        if not await asyncio.to_thread(xdata.schedule_protected_receipt, eid, time.time(), _protected_wait.RETRY_SECONDS):
+        from hmac import compare_digest
+        from agent.conversation_system.agent_run_crypto import AgentRunCrypto, receipt_key_for_agent
+        from agent.conversation_system.data import run_boundary
+
+        raw_agent_wire = request.get("k_agent_wire")
+        if not isinstance(raw_agent_wire, str) or not raw_agent_wire or len(raw_agent_wire) > 4096:
+            return {"state": "waiting_for_key"}
+        try:
+            agent_key = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(raw_agent_wire, validate=True))
+        except Exception:
+            raise HTTPException(403, "Agent key unavailable") from None
+        if len(agent_key) != 32 or not compare_digest(receipt_key, receipt_key_for_agent(agent_key, binding)):
+            raise HTTPException(403, "Agent key does not match the receipt")
+
+        run_id = uuid.uuid4().hex
+        run_crypto = AgentRunCrypto(authorization, run_id, agent_key, eid, notification)
+        if not await asyncio.to_thread(run_crypto.authorized, redis_client_user):
+            raise HTTPException(404, "Receipt unavailable")
+        if _protected_wait.open_receipt(blob, receipt_key, binding,
+                                        binding_revision=authorization.binding_revision) is None:
+            raise HTTPException(403, "Receipt binding is no longer current")
+        anchor = "task-event-" + eid
+        anchor_index = next((index for index, message in enumerate(session.messages)
+                             if message.get("_msg_id") == anchor), None)
+        if anchor_index is None:
+            raise HTTPException(404, "Receipt unavailable")
+        request_context = parse_chat_request(
+            {"background_trigger": True},
+            device_header=http_request.headers.get("X-Flops-Device-Id"),
+        )
+        request_context.background_event_anchor = anchor
+        if not await asyncio.to_thread(xdata.claim_standard_receipt, eid, run_id, time.time()):
             return {"state": "pending"}
-
-        def still_authorized() -> bool:
-            current = load()
-            return (current is not None and current[1] == blob and not run.stop_requested
-                    and protected_reply.binding(redis_client_user, user_id, conversation_id) == revision)
-
-        async def execute() -> None:
-            reply = await _protected_wait.run_reply(run, model, notification, still_authorized)
-            if reply and await asyncio.to_thread(still_authorized):
-                sealed = _protected_wait.seal_reply(reply, receipt_key, binding)
-                if await asyncio.to_thread(xdata.finish_protected_receipt, eid, user_id, conversation_id, sealed):
-                    await _inbox_sse_notify_conversation_history_changed(user_id, conversation_id)
-
-        run: _ChatV2Run = cast(_ChatV2Run, runtime.start(
-            session, run_id=_protected_wait.RUN_PREFIX + uuid.uuid4().hex,
-            context=_protected_wait.ProtectedWaitRun(execute),
+        run_boundary.record(
+            user_id=user_id, conversation_id=conversation_id, run_id=run_id,
+            messages=session.messages, start_exclusive_end=anchor_index, trigger_kind="background",
+        )
+        run = cast(_ChatV2Run, runtime.start(
+            session, run_id=run_id, context=request_context, keys={
+                "k_conv": None, "k_agent": agent_key, "bound_agent_authorization": authorization,
+                "agent_run_crypto": run_crypto,
+            },
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
         await run.initialize_store()
-    return {"state": "pending"}
+    return {"state": "accepted", "run_id": run_id}
 
 
 @app.post("/api/conversations/{conversation_id}/chat_v2")
@@ -18790,6 +18942,12 @@ async def _chat_stream(
         _internal_key_reuse = bool(
             _req.body.get("internal_key_reuse") and _req.intent.is_internal
         )
+        from agent.conversation_system import protected_reply
+        bound_agent_revision = None
+        if _req.body.get("k_agent_wire") or _req.internal_resume or _internal_key_reuse:
+            bound_agent_revision = await asyncio.to_thread(
+                protected_reply.binding, redis_client_user, user_id, conversation_id,
+            )
         _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
             transport_key=TRANSPORT_KEY,
             conv_raw_meta=redis_client_user.get(key),  # pyright: ignore[reportOptionalMemberAccess] —— 同上
@@ -18799,6 +18957,16 @@ async def _chat_stream(
             log=logger,
             log_prefix=f"[{request_id}] ",
         )
+
+        bound_agent_authorization = None
+        if _kconv_bytes is None and _kagent_bytes is not None:
+            if bound_agent_revision is None or bound_agent_revision != await asyncio.to_thread(
+                protected_reply.binding, redis_client_user, user_id, conversation_id,
+            ):
+                raise HTTPException(409, "Agent binding changed during key admission")
+            bound_agent_authorization = protected_reply.RunAuthorization(
+                user_id, conversation_id, bound_agent_revision,
+            )
 
         if not _req.intent.starts_execution:
             # 接流分支：不改历史、不起 run —— 找到正在跑的 run 挂上订阅流即返回。
@@ -18919,6 +19087,10 @@ async def _chat_stream(
             _kconv_bytes, _req.refs, ref_credentials,
             lambda raw: decrypt_with_transport_priv(TRANSPORT_KEY, raw),
         )
+        if bound_agent_authorization is not None and not await asyncio.to_thread(
+            bound_agent_authorization.authorized, redis_client_user,
+        ):
+            raise HTTPException(409, "Agent binding changed before chat execution")
         session.meta.update(ref_grant_patch)
         if "flops_refs" in _req.body:
             _req.body["flops_refs"] = _req.refs
@@ -18934,6 +19106,41 @@ async def _chat_stream(
         chat_run_id = _req.internal_resume_run_id if _req.internal_resume else uuid.uuid4().hex
         _run_start_exclusive_end = len(session.messages)
         _run_boundary_trigger = "resume" if _req.internal_resume else "new_run"
+        from agent.conversation_system.agent_run_crypto import AgentRunCrypto, message_scope, receipt_key_for_agent
+
+        agent_run_crypto: Optional[AgentRunCrypto] = None
+
+        async def plan_agent_run_crypto() -> Optional[AgentRunCrypto]:
+
+            if bound_agent_authorization is not None and _kagent_bytes is not None:
+                protected_history = any(message_scope(msg) is not None for msg in session.messages)
+                anchor_message = next((msg for msg in reversed(session.messages)
+                                       if msg.get("_msg_id") == _req.background_event_anchor), None)
+                event: Dict[str, Any] = anchor_message.get("task_event") or {} if anchor_message is not None else {}
+                blob = event.get("notification_agent_ciphertext")
+                if isinstance(blob, str):
+                    event_id = str(event.get("notification_id") or "")
+                    receipt_binding = {
+                        "conversationId": conversation_id, "agentId": str(event.get("notification_agent_id") or ""),
+                        "origin": str(event.get("origin") or ""), "phase": str(event.get("phase") or ""),
+                        "id": str(event.get("notification_binding_id") or ""),
+                    }
+                    notification = _protected_wait.open_receipt(
+                        blob, receipt_key_for_agent(_kagent_bytes, receipt_binding), receipt_binding,
+                        binding_revision=bound_agent_authorization.binding_revision,
+                    )
+                    if notification is None:
+                        raise HTTPException(403, "Receipt key unavailable")
+                    scope = AgentRunCrypto(
+                        bound_agent_authorization, chat_run_id, _kagent_bytes, event_id, notification,
+                    )
+                    if not await asyncio.to_thread(scope.authorized, redis_client_user):
+                        raise HTTPException(404, "Receipt unavailable")
+                    return scope
+                if protected_history:
+                    return AgentRunCrypto(bound_agent_authorization, chat_run_id, _kagent_bytes)
+            return None
+
         # ── 贡献落位：本接口对历史的六种写行为，在此分派执行 ─────────────────
         _cenv: Dict[str, Any] = dict(
             session=session,
@@ -18986,6 +19193,12 @@ async def _chat_stream(
                     f"[{request_id}] regenerate 命中截断确认闸: {_tc}"
                 )
                 raise HTTPException(status_code=409, detail=_regenerate_confirm_detail(_req, session, _tc))
+            if session.messages:
+                anchor = session.messages[-1]
+                task_event = anchor.get("task_event")
+                if isinstance(task_event, dict) and cast(Dict[str, Any], task_event).get("kind") == "external_wait":
+                    _req.background_event_anchor = str(anchor.get("_msg_id") or "")
+            agent_run_crypto = await plan_agent_run_crypto()
             _prefix_len = apply_regenerate_edit(
                 _req, session=session, meta=session.meta,
                 log=logger, log_prefix=_cenv["log_prefix"],
@@ -19010,6 +19223,12 @@ async def _chat_stream(
         elif _req.send_queue_trigger:
             pass   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
         elif _req.resume_user_interaction:
+            resume_marker: Dict[str, Any] = session.meta.get(session.suspended_field) or {}
+            marker_scope = resume_marker.get("protected_agent_run")
+            if isinstance(marker_scope, dict):
+                receipt_id = cast(Dict[str, Any], marker_scope).get("receipt_event_id")
+                if isinstance(receipt_id, str):
+                    _req.background_event_anchor = "task-event-" + receipt_id
             prepare_resume_interaction(_req, **_cenv)   # 挂起回应续跑：可续检查
             # 回应是框架的 ANSWER 贡献：不落成 user 消息，首步由 Runner.apply_answer 经产品
             # resolve_interaction 翻成挂起工具的结果。选择题的 answers 随请求带来；确认 / 授权类
@@ -19037,6 +19256,9 @@ async def _chat_stream(
                 )
             _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
 
+        if not _req.regenerate:
+            agent_run_crypto = await plan_agent_run_crypto()
+
         # （pre-loop 装配 —— 逻辑 agent 解析 / 压缩估算与 repair / 压缩调度 /
         #   入口 drain / llm_messages 投影 —— 已随 emit 翻转收进 FlopsRunner._generate_events。）
         # 本次用户发送/重新回答对应的单次 run id（与 chat_v2 的 v2_run 一致，并写入 usage_runs）
@@ -19044,7 +19266,7 @@ async def _chat_stream(
         # 加密对话：把本 run 的 K_conv/K_agent 登记进进程内存表（不进 keystash）。登记点在前奏
         # （load+解密+投影）之前，确保「还在驱动中」的 run 也能被 SIGTERM flush 拿到。续起路径
         # 已在 _chatv2_self_call_resume.take 后登记过，这里对其是同值重申（幂等）；新 run 则首次登记。
-        if _kconv_bytes is not None or _kagent_bytes is not None:
+        if agent_run_crypto is None and (_kconv_bytes is not None or _kagent_bytes is not None):
             _inflight_run_keys[chat_run_id] = (_kconv_bytes, _kagent_bytes)
             _inflight_registered_rid = chat_run_id
 
@@ -19059,7 +19281,11 @@ async def _chat_stream(
         # 框架原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
         run = cast(_ChatV2Run, runtime.start(  # runtime.run_class=_ChatV2Run（构建期装配）
             session, _query, run_id=run_id,
-            keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
+            keys={
+                "k_conv": _kconv_bytes, "k_agent": _kagent_bytes,
+                "bound_agent_authorization": bound_agent_authorization,
+                "agent_run_crypto": agent_run_crypto,
+            },
             context=_req,
         ))
         run.user_id = user_id

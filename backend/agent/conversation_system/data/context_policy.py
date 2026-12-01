@@ -31,7 +31,10 @@ def load(user_id: str, conversation_id: str) -> tuple[dict[str, Any] | None, Com
         raise ValueError("context_policy_conversation_not_owned_or_missing")
     meta = json.loads(row["meta_json"] or "{}")
     state = meta.get(STATE_KEY)
-    active = CompactionRecord(id=row["summary_id"], summary_text=row["summary_text"],
+    from ..agent_run_crypto import open_summary
+
+    active = CompactionRecord(id=row["summary_id"],
+        summary_text=open_summary(row["summary_text"], user_id, conversation_id, row["summary_id"]),
         covers_exclusive_end=row["covers_exclusive_end"], created_at=row["created_at"],
         supersedes=row["supersedes"]) if row["summary_id"] else None
     if state is not None and state.get("active_summary_id") != (active.id if active else None):
@@ -49,7 +52,10 @@ def load_record(user_id: str, conversation_id: str, summary_id: str) -> Compacti
     ).fetchone()
     if row is None:
         return None
-    return CompactionRecord(id=row["id"], summary_text=row["summary_text"],
+    from ..agent_run_crypto import open_summary
+
+    return CompactionRecord(id=row["id"],
+        summary_text=open_summary(row["summary_text"], user_id, conversation_id, row["id"]),
         covers_exclusive_end=row["covers_exclusive_end"], created_at=row["created_at"],
         supersedes=row["supersedes"])
 
@@ -102,9 +108,12 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
         if record is not None:
             if record.id != state["active_summary_id"] or record.covers_exclusive_end != state["tail_start"]:
                 raise ValueError("context_policy_record_mismatch")
+            from ..agent_run_crypto import seal_summary
+
+            summary_text = seal_summary(record.summary_text, user_id, conversation_id, record.id)
             conn.execute(
                 "INSERT INTO compactions(id, conversation_id, summary_text, covers_exclusive_end, supersedes, created_at) VALUES(?,?,?,?,?,?)",
-                (record.id, conversation_id, record.summary_text, record.covers_exclusive_end, record.supersedes, time.time()),
+                (record.id, conversation_id, summary_text, record.covers_exclusive_end, record.supersedes, time.time()),
             )
         active = state.get("active_summary_id")
         if active and not conn.execute("SELECT 1 FROM compactions WHERE conversation_id=? AND id=?",

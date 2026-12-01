@@ -406,6 +406,21 @@ def _external_wait_agent_text(event: Dict[str, Any]) -> str:
     return EXTERNAL_WAIT_SITE_DATA_PREFIX + encoded
 
 
+def project_agent_wait_notification(message: Dict[str, Any]) -> Dict[str, Any]:
+    from .agent_run_crypto import active_agent_run_crypto
+
+    scope = active_agent_run_crypto.get()
+    content = message.get("content")
+    if (scope is None or scope.site_notification is None or not isinstance(content, str)
+            or message.get("_msg_id") != "task-event-" + scope.receipt_event_id
+            or message.get("role") != "user" or not message.get("isMeta") or message.get("kind") != "task_event"
+            or EXTERNAL_WAIT_SITE_DATA_PREFIX in content):
+        return message
+    if not scope.authorized(redis_clients.redis_client_user):
+        raise PermissionError("Agent authorization expired before website notification projection")
+    return {**message, "content": content + _external_wait_agent_text({"notification": scope.site_notification})}
+
+
 def project_encrypted_wait_notification(message: Dict[str, Any], key: Optional[bytes]) -> Dict[str, Any]:
     """Open the site summary only in a keyed model projection, never in a stored message or SSE."""
     raw_event = message.get("task_event")

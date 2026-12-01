@@ -56,6 +56,20 @@ def deliver(env, parent, ref, key=None):
     return output, receipt
 
 
+def test_completion_from_mixed_history_keeps_sealed_reply_out_of_parent(env):
+    parent, child = env.create(), env.create()
+    answer = 'synthetic protected child result'
+    env.save(child, answer, CHILD_KEY)
+    ref = completions.capture(env.uid, child, 'run-one', 'done')
+
+    output, _ = deliver(env, parent, ref)
+
+    assert output[0]['task_event']['result_state'] == 'credential_required'
+    assert output[0]['task_event']['status'] == 'completed'
+    assert answer not in repr(output)
+    assert all(answer not in sql for sql in get_conn().iterdump())
+
+
 @pytest.mark.parametrize('parent_encrypted,child_encrypted',[(False,False),(True,False),(True,True),(False,True)])
 def test_matrix_first_wire_and_storage(env,parent_encrypted,child_encrypted):
     pk = PARENT_KEY if parent_encrypted else None

@@ -67,9 +67,11 @@ async def resolve_pending_interaction(
             return None
         return cast(Dict[str, Any], obj) if isinstance(obj, dict) else None
 
+    from .agent_run_crypto import open_interaction
+
     try:
         if kind == "ask_user_question":
-            record = _read_json(get_ask_user_question_key(user_id, conversation_id)) or {}
+            record = open_interaction(_read_json(get_ask_user_question_key(user_id, conversation_id)) or {}, "questions")
             if not (isinstance(answers, list) and answers):
                 answers = record.get("answers") if record.get("status") == "answered" else None
             if isinstance(answers, list) and answers:
@@ -82,7 +84,7 @@ async def resolve_pending_interaction(
                 }
         elif kind == "sensitive_review":
             review_id = str(pending.get("review_id") or "").strip()
-            review = _read_json(get_sensitive_review_key(user_id, conversation_id, review_id)) or {}
+            review = open_interaction(_read_json(get_sensitive_review_key(user_id, conversation_id, review_id)) or {}, "review:" + review_id)
             status = review.get("status")
             safety_review = pending.get("safety_review") or review
             if status == "approved":
