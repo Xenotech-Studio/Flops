@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 TOOL_NAME = "recommend_replies"
 WIRE_OBSERVER_KWARG = "_flops_wire_observer"
 RECOMMENDATION_MODEL_KWARG = "_flops_recommendation_model"
-CATALOG_VERSION = 4
+CATALOG_VERSION = 5
 PROGRESS_ID = "check_progress"
 CATALOG = {
     "explain_more": ("再解释一下", "Explain a bit more"),
@@ -38,7 +38,7 @@ CATALOG = {
     "continue": ("继续", "Continue"),
     "go_ahead": ("就这么做", "Go ahead with that"),
     "what_next": ("接下来呢？", "What comes next?"),
-    "after_done_next": ("做完后，接下来呢？", "What should I do after that?"),
+    "after_done_next": ("我做完了，然后呢？", "I've done it. What's next?"),
     "ok": ("OK", "OK"),
     "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
     "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
@@ -56,17 +56,13 @@ _han = re.compile(
     r"𠀀-𯨟𰀀-𳑿]"
 )
 _words = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
-_action_report = re.compile(
+_outcome_claim = re.compile(
     r"(?:^|[,，。；;.!?！？])\s*(?:"
-    r"(?:(?:我(?:们|这边)?|这边)\s*)?(?:已(?:经)?|刚刚|刚才)"
-    r"|我(?:们|这边)?\s*(?:把.{1,16})?(?:重启|查看|检查|验证|完成|安装|更新|执行|提交|打开|关闭)了"
-    r"|(?:重启|查看|检查|验证|安装|更新|执行|提交)(?:完毕|完成|完了|成功|失败)(?![后以前时])"
-    r"|(?:状态|结果)(?:显示|是|为)(?:成功|失败|排队|完成|通过|报错)"
-    r"|(?:(?:i|we)(?:['’]ve|\s+have)?\s+)?(?:(?:already|just|successfully)\s+)?"
-    r"(?:done|finished|completed|checked|restarted|installed|updated|ran|applied|fixed|tested"
-    r"|confirmed|verified|sent|submitted|opened|closed)\b"
-    r"|(?:it|the (?:check|status|test|export))(?:\s+now)?\s+"
-    r"(?:failed|succeeded|passed|shows?\s+(?:failed|success|pending))\b)",
+    r"(?:状态|结果)\s*(?:显示|是|为|[:：])\s*(?:成功|失败|排队|完成|通过|报错)"
+    r"(?!\s*(?:了?[吗么]|[?？]))"
+    r"|(?:it|(?:the )?(?:check|status|test|export))(?:\s+now)?"
+    r"(?:\s+(?:failed|succeeded|passed)|\s*(?:shows?\s+|:\s*)(?:failed|success|pending))"
+    r"\b(?!\s*[?？]))",
     re.IGNORECASE,
 )
 _handoff = re.compile(
@@ -170,7 +166,7 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
         words = len(_words.findall(_han.sub(" ", custom)))
         if not 1 <= han + words or han > 20 or words > 15 or custom.startswith("/"):
             raise InvalidRecommendation()
-        if _action_report.search(custom):
+        if _outcome_claim.search(custom):
             raise InvalidRecommendation()
         if custom.casefold() in {text.casefold() for text in options}:
             raise InvalidRecommendation()
@@ -221,12 +217,12 @@ def build_request(
         "If it explicitly asks the user to do a concrete, still-pending step, make a short custom reply "
         "about that specific step and the next useful check or action. Prefer that reply over generic "
         "acknowledgments; leave common_ids empty unless an alternative adds a genuinely different choice. "
-        "Phrase an unconfirmed step conditionally, for example after a request to restart the dev client: "
-        "“重启后，我该怎么验证？” or “How do I verify the fix after restarting?” "
-        "A suggestion is a possible next message, not evidence that anything happened. Never draft a report "
-        "of the user's completion or the outcome of an unperformed check. Draft a question or request instead. "
+        "Offer a draft the user can choose to send once they have done the step, such as "
+        "“我已重启，然后呢？” or “I've restarted. What's next?” A conditional question like "
+        "“重启后，我该怎么验证？” is also valid. Drafts do not establish that the user has acted. "
+        "A draft may confirm doing the step, but do not invent a specific check result or observed status. "
         "If asked to check whether an export is pending or failed, suggest asking where to check the status; "
-        "do not say that you checked or that it failed. "
+        "do not invent that the status showed Failed. "
         "Do not invent a user assignment from optional future advice or from work the assistant did itself. "
         "Use after_done_next only when a user follow-up after a step fits but the specific step cannot "
         "be named; use ok when simply acknowledging is useful and there is no concrete pending handoff. "

@@ -64,7 +64,7 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
         "continue": ("继续", "Continue"),
         "go_ahead": ("就这么做", "Go ahead with that"),
         "what_next": ("接下来呢？", "What comes next?"),
-        "after_done_next": ("做完后，接下来呢？", "What should I do after that?"),
+        "after_done_next": ("我做完了，然后呢？", "I've done it. What's next?"),
         "ok": ("OK", "OK"),
         "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
         "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
@@ -107,19 +107,21 @@ def test_only_explicit_current_user_actions_prioritize_the_custom_reply(answer, 
 
 
 @pytest.mark.parametrize("draft", [
-    "已查看，状态显示失败。", "我已重启，然后呢？", "我重启了，然后呢？", "状态显示失败。", "重启完成，接下来呢？",
-    "I restarted. What's next?", "I've checked; the status shows failed.", "It failed.", "Restarted; what's next?",
+    "已查看，状态显示失败。", "状态显示失败。", "结果：通过。",
+    "I've checked; the status shows failed.", "It failed.", "Status: pending.",
 ])
-def test_does_not_publish_completion_or_status_reports_as_suggestions(draft):
+def test_does_not_publish_invented_outcomes_as_suggestions(draft):
     with pytest.raises(replies.InvalidRecommendation):
         replies.parse_options(json.dumps({"common_ids": ["ok"], "custom_reply": draft}), 0)
 
 
 @pytest.mark.parametrize("draft", [
-    "如果已经重启，该怎么验证？", "重启完成后，我该怎么验证？", "状态显示什么？",
+    "我做好这件事了，然后呢？", "我已重启，然后呢？", "我重启了，然后呢？", "重启完成，接下来呢？",
+    "I restarted. What's next?", "I've checked. What's next?", "Restarted; what's next?",
+    "如果已经重启，该怎么验证？", "重启完成后，我该怎么验证？", "状态显示什么？", "状态显示失败吗？",
     "How do I verify after I've restarted?", "If it failed, where should I look?",
 ])
-def test_allows_conditional_and_status_questions(draft):
+def test_allows_completion_drafts_and_questions(draft):
     assert replies.parse_options(json.dumps({"common_ids": [], "custom_reply": draft}), 0) == [draft]
 
 
@@ -186,6 +188,8 @@ def test_keeps_wire_history_and_routes_only_recommendation_tool():
 
 @pytest.mark.parametrize(("encrypted", "agent_encrypted"), [(False, False), (True, False), (False, True)])
 def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, monkeypatch, caplog, tmp_path):
+    draft = "我已重启，然后呢？"
+    answer = "需要你重启开发客户端。"
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     (tmp_path / "dad2026_priv.pem").write_bytes(private.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
@@ -232,10 +236,10 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                         yield TextStreamChunk("must stay off the UI")
                         yield ReasoningStreamChunk("must stay private")
                         yield ToolCallStreamChunk(index=0, id="reply-test", name=replies.TOOL_NAME,
-                            arguments_delta=json.dumps({"common_ids": [], "custom_reply": CUSTOM}))
+                            arguments_delta=json.dumps({"common_ids": [], "custom_reply": draft}))
                         yield FinishStreamChunk("tool_calls", {"prompt_tokens": 99, "completion_tokens": 8})
                     else:
-                        yield TextStreamChunk("这是主回复。")
+                        yield TextStreamChunk(answer)
                         yield FinishStreamChunk("stop", {"prompt_tokens": 10, "completion_tokens": 3})
                 return stream()
 
@@ -292,18 +296,18 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             result = await asyncio.wait_for(ready(), timeout=3)
             assert len(calls) == 2
             assert calls[1]["messages"][:-2] == calls[0]["messages"]
-            assert calls[1]["messages"][-2] == {"role": "assistant", "content": "这是主回复。"}
+            assert calls[1]["messages"][-2] == {"role": "assistant", "content": answer}
             assert calls[1]["messages"][-1]["role"] == "user"
             assert [item["function"]["name"] for item in calls[1]["tools"]] == [replies.TOOL_NAME]
-            assert CUSTOM not in response.text and "must stay" not in response.text
+            assert draft not in response.text and "must stay" not in response.text
             if encrypted:
                 assert "options" not in result
                 sealed = json.loads(aes_gcm_decrypt(base64.b64decode(result["ciphertext"]), KEY))
-                assert sealed == {**{k: v for k, v in result.items() if k != "ciphertext"}, "options": [CUSTOM]}
+                assert sealed == {**{k: v for k, v in result.items() if k != "ciphertext"}, "options": [draft]}
                 raw = server.redis_client_user.get(replies._key(
                     TEST_USER, cid, result["run_id"], result["assistant_msg_id"], result["message_version"],
                 ))
-                assert CUSTOM.encode() not in raw
+                assert draft.encode() not in raw
             elif agent_encrypted:
                 from agent.conversation_system import protected_reply
                 from agent.conversation_system.protected_reply_envelope import open_envelope
@@ -311,8 +315,8 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 scope = protected_reply.parse_scope(result["scope"], TEST_USER, cid)
                 assert scope is not None and scope.agent_id == agent_id
                 assert "options" not in result
-                assert open_envelope(KEY, scope, "options", result["options_id"], result["ciphertext"]) == [CUSTOM]
-                assert CUSTOM.encode() not in protected_reply.store().path.read_bytes()
+                assert open_envelope(KEY, scope, "options", result["options_id"], result["ciphertext"]) == [draft]
+                assert draft.encode() not in protected_reply.store().path.read_bytes()
                 assert patch_conversation_root_meta(client_redis, f"conversation:{TEST_USER}:{cid}",
                                                     {"bound_agent_id": ""})
                 assert patch_conversation_root_meta(client_redis, f"conversation:{TEST_USER}:{cid}",
@@ -320,8 +324,8 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 assert (await client.get(result_path, params=params)).json() is None
                 return
             else:
-                assert result["options"] == [CUSTOM]
-            assert CUSTOM not in caplog.text and "must stay" not in caplog.text
+                assert result["options"] == [draft]
+            assert draft not in caplog.text and "must stay" not in caplog.text
             assert "outcome=ready" in caplog.text and "'prompt_tokens': 99" in caplog.text
             assert completions.recommendation_tail(TEST_USER, cid)[:3] == (
                 result["run_id"], result["assistant_msg_id"], result["message_version"],
@@ -386,7 +390,7 @@ def test_obsolete_or_timed_out_job_closes_provider_stream(monkeypatch, caplog):
 @pytest.mark.parametrize(("backend", "question", "answer", "ids", "custom", "expected"), [
     ("chat", "请让开发客户端用上修复。",
      "要让运行中的开发客户端用上修复，需要你重启 yarn dev；我没有打断当前进程。",
-     ["next_steps"], "重启后，我该怎么验证？", ["重启后，我该怎么验证？", "下一步怎么做？"]),
+     ["next_steps"], "我已重启，然后呢？", ["我已重启，然后呢？", "下一步怎么做？"]),
     ("responses", "Tell me when the setting has been saved.",
      "The setting is saved; no action is needed.", ["ok"], None, ["OK"]),
     ("chat", "这个选项有什么作用？",
@@ -439,4 +443,4 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
     assert question in json.dumps(provider_messages[-3], ensure_ascii=False)
     assert answer in json.dumps(provider_messages[-2], ensure_ascii=False)
     task = json.dumps(provider_messages[-1], ensure_ascii=False)
-    assert "make a short custom reply" in task and "Never draft a report" in task
+    assert "Drafts do not establish that the user has acted" in task and "do not invent a specific check result" in task
