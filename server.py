@@ -18636,6 +18636,13 @@ async def protected_wait_turn(
     found = await asyncio.to_thread(load)
     if found is None:
         raise HTTPException(404, "Receipt unavailable")
+    digest = request.get("notification_digest")
+    if digest is not None:
+        if not found[0]["delivered"]:
+            return {"state": "pending"}
+        if digest != _hashlib.sha256(found[1].encode("utf-8")).hexdigest():
+            raise HTTPException(404, "Receipt unavailable")
+        return {"state": "available"}
     if not found[0]["delivered"]:
         await _external_wait_deliver(eid)
         found = await asyncio.to_thread(load)

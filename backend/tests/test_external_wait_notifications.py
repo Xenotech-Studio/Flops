@@ -316,9 +316,20 @@ def test_protected_advance_returns_while_the_chat_gate_is_held(env, monkeypatch)
             gate = env.r.lock(f"chat-start:{UID}:{cid}", timeout=120, blocking=False)
             assert gate.acquire()
             try:
+                import hashlib
+                path = f"/api/conversations/{cid}/protected-wait/{wid}/registered"
+                scope = {"origin": ORIGIN, "agent_id": aid, "binding_id": binding_id}
+                opened = await http.post(path, headers=bearer("fixture"), json={
+                    **scope, "notification_digest": hashlib.sha256(blob.encode()).hexdigest(),
+                })
+                assert opened.json() == {"state": "available"}
+                wrong = await http.post(path, headers=bearer("fixture"), json={
+                    **scope, "notification_digest": "0" * 64,
+                })
+                assert wrong.status_code == 404
                 response = await asyncio.wait_for(
                     http.post(
-                        f"/api/conversations/{cid}/protected-wait/{wid}/registered",
+                        path,
                         headers=bearer("fixture"),
                         json={"origin": ORIGIN, "agent_id": aid, "binding_id": binding_id, "receipt_key_wire": wire},
                     ),
@@ -333,6 +344,7 @@ def test_protected_advance_returns_while_the_chat_gate_is_held(env, monkeypatch)
 
 
 def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkeypatch):
+    import asyncio
     import os
     from pathlib import Path
     import socket
@@ -361,6 +373,8 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     agent_blob = base64.b64encode(aes_gcm_encrypt(b"a" * 32, user_key)).decode()
     monkeypatch.setattr(env.server.runtime, "database", FlopsDatabase(env.r))
     monkeypatch.setattr(env.server.runtime, "run_store", env.server._chatv2_store)
+    monkeypatch.setattr(env.server.runtime, "on_session_run_marked", env.server._on_session_run_marked)
+    monkeypatch.setattr(env.server.runtime, "on_session_run_cleared", env.server._on_session_run_cleared)
     calls = []
     root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
     profile = tmp_path / "flops-probe-agent-receipt"
@@ -369,7 +383,7 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
     from types import SimpleNamespace
     from agent.llm_system import auxiliary_model
 
-    def provider(request):
+    async def provider(request):
         body = json.loads(request.content)
         assert set(body) == {"model", "max_tokens", "messages"}
         assert [m["role"] for m in body["messages"]] == ["system", "user"]
@@ -378,6 +392,12 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
         calls.append(notification["agentText"])
         phase = "registered" if len(calls) == 1 else "terminal"
         (profile / (phase + ".started")).touch()
+        for _ in range(200):
+            if (profile / (phase + ".title-shown")).exists():
+                break
+            await asyncio.sleep(.05)
+        else:
+            raise AssertionError("receipt title waited for the model")
         return httpx.Response(200, json={"choices": [{
             "finish_reason": "stop", "message": {"content": "synthetic-reply-" + notification["agentText"]},
         }]})
@@ -390,11 +410,29 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
 
     publish = env.server._external_wait_publish_quiet
     publish_attempts = {}
+    stage_times = {}
 
+    def observe_stage(event_id, stage):
+        stage_times.setdefault(event_id, {})[stage] = time.time_ns() / 1_000_000
+
+    from subsystems.external_wait_system import service
+    authorize_receipt = service.authorize
+    def observe_ledger(*args, **kwargs):
+        scope, ids = authorize_receipt(*args, **kwargs)
+        for eid in ids:
+            observe_stage(eid, "ledger")
+        return scope, ids
+
+    monkeypatch.setattr(service, "authorize", observe_ledger)
     def delay_first_delivery(user_id, conversation_id, event_id):
         attempts = publish_attempts.get(event_id, 0) + 1
         publish_attempts[event_id] = attempts
-        return attempts > 2 and publish(user_id, conversation_id, event_id)
+        if event_id.endswith(":terminal") and attempts <= 2:
+            return False
+        result = publish(user_id, conversation_id, event_id)
+        if result:
+            observe_stage(event_id, "history")
+        return result
 
     monkeypatch.setattr(env.server, "_external_wait_publish_quiet", delay_first_delivery)
 
@@ -458,10 +496,18 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
                 env={**os.environ, "FLOPS_PROBE_SERVER": base,
                      "FLOPS_PROBE_CONVERSATION": cid, "FLOPS_PROBE_ACCESS_TOKEN": "fixture",
                      "FLOPS_PROBE_MODE": "agent-receipt", "FLOPS_PROBE_REAL_CORE": "1",
-                     "FLOPS_RUNTIME_URL": core.base},
+                     "FLOPS_RUNTIME_URL": core.base,
+                     "FLOPS_PROBE_SESSION_FILE": str(Path(core.dir) / "session.json")},
             )
             assert probe.returncode == 0, probe.stdout + probe.stderr
             assert "PASS real Electron displayed" in probe.stdout
+            line = next(line for line in probe.stdout.splitlines() if line.startswith("WAIT TIMING "))
+            timing = json.loads(line.removeprefix("WAIT TIMING "))
+            timing.update(stage_times[f"xwait:{timing['waitId']}:registered"])
+            timing["serverRequestId"] = get_conn().execute(
+                "SELECT request_id FROM external_wait WHERE id=?", (timing["waitId"],),
+            ).fetchone()["request_id"]
+            print("WAIT TIMING", json.dumps(timing))
             for filename in ("core.log", "outbox.sqlite", "outbox.sqlite-wal"):
                 artifact = Path(core.dir) / filename
                 if artifact.exists():
@@ -500,7 +546,7 @@ def test_bound_agent_sealed_receipts_real_electron(env, caplog, tmp_path, monkey
             assert (await c.post(path, headers=bearer("fixture"), json=payload)).status_code == 404
 
     run(rejects_invalid_scope())
-    assert len(publish_attempts) == 2 and all(count == 3 for count in publish_attempts.values())
+    assert sorted(publish_attempts.values()) == [1, 3]
     assert blocked_by_ordinary_run == [ordinary_run_id]
     assert tuple(calls) == markers
     results = list(conn.execute("SELECT ciphertext FROM external_wait_protected_result WHERE event_id IN "
