@@ -19,7 +19,7 @@ const navigationTargets = [
 ];
 
 // Minimal DOM and dialog stubs: no browser, permissions, network or real popup.
-function fixture({ confirm = true, prompt = '测试文本', search = '' } = {}) {
+function fixture({ confirm = true, prompt = '测试文本', search = '', flops, clock = {} } = {}) {
   const nodes = new Map();
   const calls = [];
   const document = {
@@ -38,7 +38,7 @@ function fixture({ confirm = true, prompt = '测试文本', search = '' } = {}) 
       fire(name, extra = {}) {
         const event = { target: this, defaultPrevented: false,
           preventDefault() { this.defaultPrevented = true; }, ...extra };
-        handlers.get(name)?.(event);
+        event.handled = handlers.get(name)?.(event);
         return event;
       },
       focus() { document.activeElement = this; },
@@ -48,9 +48,12 @@ function fixture({ confirm = true, prompt = '测试文本', search = '' } = {}) 
       replaceChildren() { this.children = []; },
     };
   }
-  for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
+  for (const [tag, id] of html.matchAll(/<[^<>]+\bid="([^"]+)"[^<>]*>/g)) {
     assert.ok(!nodes.has(id), `Duplicate id: ${id}`);
-    nodes.set(id, element());
+    const node = element();
+    node.value = tag.match(/\bvalue="([^"]*)"/)?.[1] ?? '';
+    node.disabled = /\sdisabled(?:\s|>)/.test(tag);
+    nodes.set(id, node);
   }
   const get = id => document.getElementById(id);
   get('html-modal').hidden = true;
@@ -66,9 +69,10 @@ function fixture({ confirm = true, prompt = '测试文本', search = '' } = {}) 
     alert: () => { calls.push('alert'); },
     confirm: () => { calls.push('confirm'); return confirm; },
     prompt: () => { calls.push('prompt'); return prompt; },
-    location: { search, reload: () => calls.push('reload') },
+    flops,
+    location: { search, href: 'https://fixture.invalid' + route, reload: () => calls.push('reload') },
   };
-  vm.runInNewContext(script, { document, window, URLSearchParams });
+  vm.runInNewContext(script, { document, window, URLSearchParams, URL, ...clock });
   return { get, calls, document, click: id => get(id).fire('click') };
 }
 
@@ -114,7 +118,6 @@ test('WeChat is a bare standard link; clicks only log a request and preserve def
   assert.match(html, /本机已安装微信并注册其协议/);
   assert.match(html, /确认框由浏览器显示/);
   assert.match(html, /判定 App 是否真实打开/);
-  assert.doesNotMatch(script, /window\.flops|setTimeout|setInterval|window\.open|location\.(?:href|assign|replace)/);
   const f = fixture();
   assert.deepEqual(f.calls, []);
   assert.equal(f.get('event-log').children.length, 0);
@@ -210,6 +213,103 @@ test('form stays local, logs are bounded and clearable, query markers are harmle
   assert.equal(fixture({ search: '?visit=<script>' }).get('visit-status').textContent, '');
 });
 
+test('wait test defaults to 100 seconds and reports unsupported CoBrowser', async () => {
+  for (const flops of [undefined, { waitForTask: () => assert.fail('unsupported API called') }]) {
+    const f = fixture({ flops });
+    assert.equal(f.get('wait-duration').value, '100');
+    assert.match(f.get('wait-result').textContent, /请在支持新版回执的 CoBrowser 中打开/);
+    await f.click('wait-start').handled;
+    assert.match(f.get('event-log').children[0].textContent, /Z · 等待任务测试：请在支持新版回执的 CoBrowser 中打开/);
+  }
+});
+
+function waitFixture(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const calls = [];
+  const lease = () => new Date(Date.now() + 60000).toISOString();
+  const flops = {
+    waitNotificationVersion: 1,
+    async waitForTask(options) {
+      calls.push(['register', options]);
+      return { success: true, waitId: 'fixture', heartbeatIntervalMs: 1200, leaseExpiresAt: lease() };
+    },
+    async heartbeatTask(id) {
+      calls.push(['heartbeat', id]);
+      return { success: true, leaseExpiresAt: lease() };
+    },
+    async finishTask(id, options) {
+      calls.push(['finish', id, options]);
+      return { success: true };
+    },
+  };
+  const f = fixture({ flops, clock: { Date, performance: { now: () => Date.now() }, setTimeout, clearTimeout } });
+  return { ...f, calls, flops };
+}
+
+test('wait test follows the heartbeat interval before completing with distinct receipts', async t => {
+  const f = waitFixture(t);
+  f.get('wait-duration').value = '2';
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  assert.match(f.get('wait-result').textContent, /剩余 2 秒/);
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  assert.deepEqual(f.calls.map(([name]) => name), ['register']);
+  t.mock.timers.tick(200);
+  await new Promise(setImmediate);
+  assert.deepEqual(f.calls.map(([name]) => name), ['register', 'heartbeat']);
+  t.mock.timers.tick(800);
+  await run;
+  assert.deepEqual(f.calls.map(([name]) => name), ['register', 'heartbeat', 'finish']);
+  assert.equal(f.calls[2][1], 'fixture');
+  const registered = f.calls[0][1].notification;
+  const completed = f.calls[2][2].notification;
+  for (const field of ['title', 'subtitle', 'agentText']) assert.notEqual(registered[field], completed[field]);
+  assert.equal(completed.url, 'https://fixture.invalid' + targetRoute);
+  assert.match(f.get('wait-result').textContent, /完成回执已送达服务端/);
+});
+
+test('early finish wakes the countdown and sends only one completion', async t => {
+  const f = waitFixture(t);
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  f.click('wait-finish');
+  f.click('wait-finish');
+  await run;
+  t.mock.timers.tick(100000);
+  assert.deepEqual(f.calls.map(([name]) => name), ['register', 'finish']);
+  assert.equal(f.get('wait-finish').disabled, true);
+  assert.equal(f.get('wait-start').disabled, false);
+});
+
+test('wait test retries busy heartbeats and reports lease expiry', async t => {
+  const f = waitFixture(t);
+  f.get('wait-duration').value = '4';
+  f.flops.waitForTask = async () => ({
+    success: true, waitId: 'fixture', heartbeatIntervalMs: 1200, leaseExpiresAt: new Date(2400).toISOString(),
+  });
+  let heartbeatCount = 0;
+  f.flops.heartbeatTask = async () => {
+    heartbeatCount++;
+    return { success: false, reason: 'busy', retryAfterMs: 2000 };
+  };
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(200);
+  await new Promise(setImmediate);
+  assert.equal(heartbeatCount, 1);
+  assert.match(f.get('event-log').children[0].textContent, /等待重试 busy/);
+  t.mock.timers.tick(1000);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(200);
+  await run;
+  assert.equal(heartbeatCount, 1);
+  assert.deepEqual(f.calls, []);
+  assert.match(f.get('wait-result').textContent, /续租失败 lease_expired/);
+});
+
 // Opt-in GET checks use the existing deployment. They never start a server.
 const origin = process.env.FLOPS_BROWSER_TEST_ORIGIN;
 async function getPage(path) {
@@ -236,6 +336,11 @@ test('deployed test and destination routes return their exact standalone HTML', 
     assert.match(response.headers['content-type'], /^text\/html\b/);
     assert.equal(response.body, path.startsWith(targetRoute) ? targetHtml : html, path);
   }
+});
+
+test('retired standalone receipt route returns 404', { skip: !origin }, async () => {
+  const response = await getPage(`${route}/wait-notification.html`);
+  assert.equal(response.status, 404);
 });
 
 test('existing homepage, login and public API still serve their original content', { skip: !origin }, async () => {

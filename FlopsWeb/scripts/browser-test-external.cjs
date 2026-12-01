@@ -14,7 +14,7 @@ const { app, BrowserWindow, nativeTheme, session } = require('electron');
 assert.ok(path.basename(app.commandLine.getSwitchValue('user-data-dir')).startsWith('flops-probe-weixin.'),
   'An explicit isolated /tmp/flops-probe-weixin.* userData is required');
 const origin = process.env.FLOPS_BROWSER_TEST_ORIGIN;
-const target = origin ? new URL('/_dev/browser-test', origin).href :
+const target = origin ? new URL('/_dev/browser-test/', origin).href :
   require('node:url').pathToFileURL(path.resolve(__dirname, '../public/_dev/browser-test/index.html')).href;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(predicate) {
@@ -40,6 +40,10 @@ app.whenReady().then(async () => {
       await wc.loadURL(target);
       await wait(150);
       assert.deepEqual(requests, [], 'Loading the page must never request an external app');
+      assert.equal(await wc.executeJavaScript("document.getElementById('wait-duration').value"), '100');
+      assert.match(await wc.executeJavaScript("document.getElementById('wait-result').textContent"),
+        /请在支持新版回执的 CoBrowser 中打开/);
+      assert.equal(await wc.executeJavaScript("document.getElementById('event-log').children.length"), 0);
       assert.equal(await wc.executeJavaScript("matchMedia('(prefers-color-scheme: dark)').matches"), theme === 'dark');
       const point = await wc.executeJavaScript(`(() => {
         const link = document.getElementById('wechat-link');

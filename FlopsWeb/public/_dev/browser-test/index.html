@@ -45,6 +45,7 @@
     :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
     label { display: block; margin: 12px 0 5px; }
     input[type="text"], textarea, select { width: 100%; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px; background: var(--control); color: var(--text); }
+    #wait-duration { width: 6em; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px; background: var(--control); color: var(--text); }
     input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
     textarea { min-height: 100px; resize: vertical; }
     input[type="checkbox"] { width: 18px; height: 18px; vertical-align: middle; accent-color: var(--primary); }
@@ -149,8 +150,20 @@
       <output id="wechat-result" aria-live="polite">尚未点击</output>
     </section>
 
+    <section id="wait-test" class="panel" aria-labelledby="wait-test-title">
+      <h2 id="wait-test-title">6. 等待任务自动测试器</h2>
+      <p>请在测试对话中运行。登记后请停留在此页，倒计时结束或点击「提前结束」后会发送完成回执。</p>
+      <div class="actions">
+        <label for="wait-duration">时长（秒）</label>
+        <input id="wait-duration" type="number" min="1" max="100" step="1" value="100" autocomplete="off">
+        <button id="wait-start" type="button" class="primary">开始测试</button>
+        <button id="wait-finish" type="button" disabled>提前结束</button>
+      </div>
+      <output id="wait-result" aria-live="polite">尚未开始</output>
+    </section>
+
     <section class="panel" aria-labelledby="log-title">
-      <h2 id="log-title">6. 时间日志</h2>
+      <h2 id="log-title">7. 时间日志</h2>
       <p class="muted">时间使用 ISO 8601（UTC），最新记录在上，最多保留 100 条；仅存在本页内存中。</p>
       <button id="clear-log-button" type="button">清空本页日志</button>
       <ol id="event-log" aria-label="操作日志" aria-live="polite"></ol>
@@ -186,6 +199,116 @@
       const time = log(action, detail);
       byId(id).textContent = `${detail}\n时间：${time}`;
     }
+
+    const waitDuration = byId('wait-duration');
+    const waitStart = byId('wait-start');
+    const waitFinish = byId('wait-finish');
+    const waitResult = byId('wait-result');
+    const reportWait = detail => result('wait-result', '等待任务测试', detail);
+    const unsupportedWait = '请在支持新版回执的 CoBrowser 中打开。';
+    const supportsWait = api => api?.waitNotificationVersion === 1 &&
+      ['waitForTask', 'heartbeatTask', 'finishTask'].every(name => typeof api[name] === 'function');
+    let finishEarly = false;
+    let wakeCountdown;
+    if (!supportsWait(window.flops)) waitResult.textContent = unsupportedWait;
+
+    waitFinish.addEventListener('click', () => {
+      if (waitFinish.disabled) return;
+      waitFinish.disabled = true;
+      finishEarly = true;
+      log('等待任务测试', '已请求提前结束');
+      wakeCountdown?.();
+    });
+
+    async function waitWithHeartbeat(api, wait, seconds) {
+      const deadline = performance.now() + seconds * 1000;
+      const interval = wait.heartbeatIntervalMs;
+      if (!Number.isFinite(interval) || interval <= 0) throw new Error('无效的心跳间隔');
+      let leaseExpiresAt = Date.parse(wait.leaseExpiresAt);
+      let nextHeartbeat = performance.now() + interval;
+      for (;;) {
+        const leaseRemaining = leaseExpiresAt - Date.now();
+        if (!Number.isFinite(leaseRemaining) || leaseRemaining <= 0) throw new Error('lease_expired');
+        const now = performance.now();
+        const remaining = deadline - now;
+        if (finishEarly || remaining <= 0) return;
+        waitResult.textContent = '已登记，剩余 ' + Math.ceil(remaining / 1000) + ' 秒。';
+        if (now >= nextHeartbeat) {
+          const renewal = await api.heartbeatTask(wait.waitId);
+          if (renewal.success) {
+            log('等待任务心跳', '续租成功');
+            leaseExpiresAt = Date.parse(renewal.leaseExpiresAt);
+            nextHeartbeat = performance.now() + interval;
+          } else if (renewal.reason === 'too_frequent' || renewal.reason === 'busy') {
+            log('等待任务心跳', '等待重试 ' + renewal.reason);
+            nextHeartbeat = performance.now() + Math.max(1000, renewal.retryAfterMs || 0);
+          } else {
+            throw new Error(renewal.reason || '未知原因');
+          }
+        } else {
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, Math.min(1000, remaining, nextHeartbeat - now, leaseRemaining));
+            wakeCountdown = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+          });
+          wakeCountdown = undefined;
+        }
+      }
+    }
+
+    waitStart.addEventListener('click', async () => {
+      if (waitStart.disabled) return;
+      const api = window.flops;
+      if (!supportsWait(api)) {
+        reportWait(unsupportedWait);
+        return;
+      }
+      const seconds = Number(waitDuration.value);
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 100) {
+        reportWait('请输入 1 至 100 之间的整数秒。');
+        return;
+      }
+      waitStart.disabled = waitDuration.disabled = true;
+      finishEarly = false;
+      let phase = '登记';
+      try {
+        reportWait('等待用户确认及服务端登记…');
+        const wait = await api.waitForTask({
+          schemaVersion: 1, mode: 'frontend', title: seconds + ' 秒回执测试', leaseSeconds: 60, maxDurationSeconds: 180,
+          notification: {
+            title: '报表已进入队列',
+            subtitle: '预计 ' + seconds + ' 秒后生成演示报表',
+            agentText: '演示报表正在准备，完成时将发送第二条回执。',
+          },
+        });
+        if (!wait.success) throw new Error(wait.reason || '未知原因');
+        reportWait('已登记，开始 ' + seconds + ' 秒倒计时。');
+        waitFinish.disabled = false;
+        phase = '续租';
+        await waitWithHeartbeat(api, wait, seconds);
+        waitFinish.disabled = true;
+        phase = '完成';
+        reportWait('正在发送完成回执…');
+        const completion = await api.finishTask(wait.waitId, {
+          completionId: 'finish-demo', outcome: 'succeeded',
+          notification: {
+            title: '演示报表已生成',
+            subtitle: '可以打开同源结果页',
+            agentText: '演示数据已生成，共 3 行。此处没有真实订单。',
+            url: new URL('/_dev/browser-test/target.html', window.location.href).href,
+          },
+        });
+        if (!completion.success) throw new Error(completion.reason || '未知原因');
+        reportWait('完成回执已送达服务端。');
+      } catch (error) {
+        reportWait(phase + '失败 ' + (error?.message || String(error)));
+      } finally {
+        waitStart.disabled = waitDuration.disabled = false;
+        waitFinish.disabled = true;
+      }
+    });
 
     byId('wechat-link').addEventListener('click', () => {
       // Keep the anchor's default navigation; the browser owns confirmation.

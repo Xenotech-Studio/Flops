@@ -6,7 +6,8 @@
 源码位于 `FlopsWeb/public/_dev/browser-test/`，`index.html` 是测试页，
 `target.html` 是独立跳转目标。两页均采用内联样式，零外部依赖。Vite 的现有
 `public` 复制机制会在正常 `npm run build` 时将两页复制到 `FlopsWeb/dist/_dev/browser-test/`；
-正式 nginx 的现有静态文件规则直接提供它，不经过 Python API，也不新增服务。
+正式 nginx 直接提供这些静态文件。`/_dev/browser-test/` 下的缺失文件返回 404，
+与站点其他路径的 SPA 回退规则分开。
 在有其他 Web 改动的共享工作区，可只复制这两个文件到相同的 `dist` 子路径，
 无需构建整个工作区、修改 nginx 或重启任何服务。HTML、`.mjs` 测试和本文档
 不匹配当前 uvicorn 默认的 `*.py` reload 监控规则。
@@ -22,6 +23,11 @@
 当前标签及前台、后台新标签入口均通往同站的「跳转目标页」。前台可直接点击，
 后台可用中键或 Ctrl（macOS 为 ⌘）点击。刷新恢复初始状态，加载时不会弹窗。
 
+在测试对话中用支持新版回执的 CoBrowser 打开原页面，找到「等待任务自动测试器」。
+时长默认 100 秒，可改为 1 至 100 秒。点击「开始测试」并确认登记，留在页面观察倒计时和自动续租。
+倒计时结束或点击「提前结束」后，页面发送完成回执。登记显示「报表已进入队列」，
+完成显示「演示报表已生成」并附同源跳转目标。结果和失败原因记录在本页 UTC 时间日志中。
+
 配色通过 CSS `prefers-color-scheme` 即时跟随浏览器亮暗模式，声明
 `color-scheme: light dark` 以适配表单及原生控件。没有手动主题开关，
 不读取 Flops 偏好或浏览器存储；切换主题不重载页面，不影响输入和结果日志。
@@ -35,7 +41,7 @@ FLOPS_BROWSER_TEST_ORIGIN=https://flops.xenotech.studio node --test FlopsWeb/scr
 
 第一条检查页面内容与回调逻辑，原生 dialog 使用内存替身，不打开浏览器或弹窗。
 第二条额外对现有正式服务做只读 GET，验证隐藏路径与导航目标返回 200 和正确
-HTML，并验证首页、登录页及公开兼容性 API；它不启动测试服务器。
+HTML、已移除的独立回执页返回 404，并验证首页、登录页及公开兼容性 API；它不启动测试服务器。
 HTTP 检查要求当前 `dist` 和静态测试页源码对应同一次发布。
 
 可选的真实亮暗渲染回归使用已有 Playwright/Chromium，默认打开本地真源；设置
