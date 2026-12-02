@@ -387,4 +387,3 @@ def test_fetch_usage_summary_per_event_rounding_matches_original_merge():
         assert act["total_tokens"] == exp["total_tokens"]
         assert act["estimated_cost_usd"] == exp["estimated_cost_usd"]
         assert act["by_model"] == exp["by_model"]
-
