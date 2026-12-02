@@ -9,7 +9,7 @@ import time
 import httpx
 import pytest
 import redis
-from test_codex_backend import CALL, REASON, done, upstream  # noqa: F401
+from test_codex_backend import CALL, MSG, REASON, done, upstream  # noqa: F401
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -725,3 +725,66 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
     assert answer in json.dumps(provider_messages[-2], ensure_ascii=False)
     task = json.dumps(provider_messages[-1], ensure_ascii=False)
     assert "Drafts do not establish that the user has acted" in task and "do not invent a specific check result" in task
+
+
+def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstream):
+    import server
+    from agent.llm_system.codex_stream import session_cache_key
+    from agent.llm_system.responses_metadata import NativeHistory, fingerprint
+    from agent.llm_system.stream_chunks import ResponsesStateFinishChunk
+
+    names = ["fixture_add", "fixture_read"]
+    tools = [{"type": "function", "function": {
+        "name": name, "description": "Synthetic local schema", "parameters": {"type": "object"},
+    }} for name in names]
+    messages = [
+        {"role": "system", "content": "Synthetic stable system context. " * 180},
+        {"role": "user", "content": "Check this fixture"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "type": "function", "id": CALL["call_id"],
+            "function": {"name": CALL["name"], "arguments": CALL["arguments"]},
+        }]},
+        {"role": "tool", "tool_call_id": CALL["call_id"], "content": "Synthetic tool result"},
+    ]
+    key = session_cache_key(TEST_USER, "fixture-conversation")
+    upstream.directory()
+    upstream.queue.append((200, [done([REASON, MSG])]))
+    main_chunks = asyncio.run(upstream.call(messages, tools=tools, prompt_cache_key=key,
+                                           reasoning_effort="low", parallel_tool_calls=True))
+    output = next(chunk.output_items for chunk in main_chunks if isinstance(chunk, ResponsesStateFinishChunk))
+    answer = {"role": "assistant", "content": "OK"}
+    answer["_responses_history"] = NativeHistory(list(output), fingerprint(answer))
+    main = {"messages": messages, "model": "openai/fixture-codex", "flops_backend": "codex",
+            "api_key": upstream.cred["access_token"], "tools": tools, "prompt_cache_key": key,
+            "reasoning_effort": "low", "parallel_tool_calls": True,
+            "responses_tools": [{"type": "web_search"}]}
+    request = replies.build_request(main, answer, upstream.model, 1)
+    selected = {**CALL, "name": replies.TOOL_NAME, "arguments": '{"common_ids":["ok"],"custom_reply":null}'}
+    legacy = {**request, "tools": request["tools"][-1:], "parallel_tool_calls": False,
+              "messages": [*messages, {"role": "assistant", "content": "OK"}, request["messages"][-1]]}
+    for req, cached in ((legacy, 0), (request, 1024)):
+        upstream.queue.append((200, [done([selected], input_tokens=1800, output_tokens=10,
+                                         input_tokens_details={"cached_tokens": cached})]))
+        metrics = {}
+        assert asyncio.run(replies._collect(server._llm_stream_client, req, 1, {}, metrics)) == ["OK"]
+        assert metrics["cached_tokens"] == cached
+
+    (_, first_path, first, first_headers), (_, _, old, _), (_, next_path, follow_up, next_headers) = upstream.calls[-3:]
+    assert first_path == next_path
+    assert first["model"] == follow_up["model"]
+    assert first["prompt_cache_key"] == follow_up["prompt_cache_key"] == key
+    assert first_headers["session-id"] == next_headers["session-id"] == key
+    assert first["instructions"] == old["instructions"] == follow_up["instructions"]
+    assert first["input"] == old["input"][:len(first["input"])] == follow_up["input"][:len(first["input"])]
+    assert old["tools"][0] != first["tools"][0]
+    assert first["tools"] == follow_up["tools"][:-1]
+    assert [tool["name"] for tool in follow_up["tools"]] == [*names, replies.TOOL_NAME]
+    assert follow_up["tool_choice"] == {"type": "function", "name": replies.TOOL_NAME}
+    assert follow_up["parallel_tool_calls"] == first["parallel_tool_calls"]
+    assert [item["type"] for item in follow_up["input"][-3:]] == ["reasoning", "message", "message"]
+    assert follow_up["input"][-3]["encrypted_content"] == REASON["encrypted_content"]
+    assert follow_up["input"][-1]["role"] == "user"
+
+    upstream.queue.append((200, [done([CALL])]))
+    with pytest.raises(replies.InvalidRecommendation):
+        asyncio.run(replies._collect(server._llm_stream_client, request, 1, {}, {}))

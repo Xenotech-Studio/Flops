@@ -2548,7 +2548,18 @@ class FlopsRunner(Runner):
         content = final.get("content")
         if not isinstance(content, str) or self.runtime.llm is None:
             request = None
-        answer = {"role": "assistant", "content": content if isinstance(content, str) else ""}
+        answer: dict[str, Any] = {"role": "assistant", "content": content if isinstance(content, str) else ""}
+        if request and request.get("flops_backend") == "codex":
+            try:
+                native = await asyncio.to_thread(
+                    responses_metadata.unpack_history, final, user_id=self.user_id,
+                    model=self.model_for_user, k_conv=keys.get("k_conv"),
+                )
+                if native is not None and all(item.get("type") in {"reasoning", "message"} for item in native.items):
+                    answer["_responses_history"] = native
+            except ValueError:
+                # A changed or unreadable item falls back to canonical text.
+                pass
         # The projected history already contains the user's real last message.
         user_content = next((m.get("content") for m in reversed(request["messages"])
                              if m.get("role") == "user" and m.get("content")), "") if request else ""

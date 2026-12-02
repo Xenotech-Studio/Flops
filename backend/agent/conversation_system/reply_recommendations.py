@@ -168,8 +168,24 @@ def build_request(
     *, background_pending: bool = False,
 ) -> dict[str, Any]:
     request = dict(main)
+    # Codex's named function choice keeps the main request's local schemas
+    # available as a cache prefix. This branch never dispatches a tool, and
+    # hosted declarations are not replayed as active capabilities.
+    codex = main.get("flops_backend") == "codex"
+    prefix_tools: list[dict[str, Any]] = []
+    if codex and isinstance(main.get("tools"), list):
+        for raw_tool in cast(list[Any], main["tools"]):
+            if not isinstance(raw_tool, dict):
+                continue
+            tool = cast(dict[str, Any], raw_tool)
+            function = tool.get("function")
+            if tool.get("type") == "function" and isinstance(function, dict):
+                name = cast(dict[str, Any], function).get("name")
+                if isinstance(name, str) and name and name != TOOL_NAME:
+                    prefix_tools.append(tool)
     for key in (
         "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "web_search_options",
+        "responses_tools",
         "allowed_openai_params", "fallbacks",
         "context_window_fallback_dict", "model_group_alias", "mock_response",
         "stop", "num_retries",
@@ -179,6 +195,7 @@ def build_request(
     extra_body = dict(request.get("extra_body") or {})
     for key in (
         "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "web_search_options",
+        "responses_tools",
         "fallbacks", "stop",
     ):
         extra_body.pop(key, None)
@@ -229,7 +246,7 @@ def build_request(
         messages=messages,
         stream=True,
         n=1,
-        tools=[{
+        tools=[*prefix_tools, {
             "type": "function",
             "function": {
                 "name": TOOL_NAME,
@@ -251,9 +268,13 @@ def build_request(
             },
         }],
         tool_choice={"type": "function", "function": {"name": TOOL_NAME}},
-        parallel_tool_calls=False,
         drop_params=True,
     )
+    parallel = main.get("parallel_tool_calls")
+    if codex and isinstance(parallel, bool):
+        request["parallel_tool_calls"] = parallel
+    elif not codex:
+        request["parallel_tool_calls"] = False
     request["no-log"] = True
     request["num_retries"] = 0
     request[RECOMMENDATION_MODEL_KWARG] = model
@@ -532,7 +553,11 @@ async def _generate(
                     return None
                 storage = protected_reply.store()
                 storage.expire_offers(time.time())
-                storage.publish(scope, agent_key, rid, options, [*request["messages"][:-1]],
+                # Native Codex items are typed request-local state. Persist the
+                # canonical messages for the protected follow-up envelope.
+                history = [{k: v for k, v in message.items() if k != "_responses_history"}
+                           for message in request["messages"][:-1]]
+                storage.publish(scope, agent_key, rid, options, history,
                                 expires_at, model)
                 return storage.read_offer(scope, rid, lambda value: protected_reply.authorized(redis, value))
             protected = None
