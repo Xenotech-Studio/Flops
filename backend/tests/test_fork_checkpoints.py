@@ -567,3 +567,47 @@ def test_oversized_fork_without_checkpoint_refuses_full_summary_input(env, monke
             backfill=False, compaction_retry=False, context_prepared=True,
         ))
     assert persistence.load(UID, child_id) == before
+
+
+def test_fork_recovers_legacy_parent_protected_summary(env):
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto, _SUMMARY_PREFIX
+    from agent.conversation_system.data import run_boundary
+    from agent.conversation_system.protected_reply import RunAuthorization
+    from flops_agent.crypto.aes import AesGcmError, aes_gcm_decrypt, aes_gcm_encrypt
+
+    source = Conv(env, rounds(12))
+    assert source.compact().startswith("ok:")
+    _, active = source.state()
+    legacy, _ = _fork_fixture(env, source)
+    _, legacy_active = persistence.load(UID, legacy["id"])
+    assert legacy_active is not None
+    parent_run = "synthetic-summary-origin-run"
+    run_boundary.record(user_id=UID, conversation_id=source.cid, run_id=parent_run,
+        messages=[], start_exclusive_end=0, trigger_kind="background")
+    revision = ("default", "initial", "fixture")
+    parent_scope = AgentRunCrypto(RunAuthorization(UID, source.cid, revision), parent_run, b"a" * 32)
+    child_scope = AgentRunCrypto(RunAuthorization(UID, legacy["id"], revision), parent_run, b"a" * 32)
+    purpose = "summary:" + active.id
+    blob = aes_gcm_encrypt(active.summary_text.encode(), parent_scope.derive_key(purpose))
+    with pytest.raises(AesGcmError):
+        aes_gcm_decrypt(blob, child_scope.derive_key(purpose))
+    envelope = _SUMMARY_PREFIX + json.dumps([parent_scope.marker, base64.b64encode(blob).decode()])
+    sqlite.get_conn().executemany(
+        "UPDATE compactions SET summary_text=? WHERE conversation_id=? AND id=?",
+        [(envelope, source.cid, active.id), (envelope, legacy["id"], legacy_active.id)],
+    )
+
+    new, _ = _fork_fixture(env, source)
+    assert new["meta"].get("active_context_summary_id") is None
+    assert not hybrid_store.list_conv_compactions(new["id"])
+
+    canonical = hybrid_store.load_merged_conversation(None, UID, legacy["id"])
+    assert canonical is not None
+    messages = copy.deepcopy(canonical["messages"])
+    context_policy.ensure(UID, legacy["id"], canonical, MODEL)
+    repaired, current = persistence.load(UID, legacy["id"])
+    assert repaired["reason"] == "inherited_protected_summary"
+    assert repaired["tail_start"] == 0 and current is None
+    assert canonical["messages"] == messages
+    assert persistence.load_record(UID, legacy["id"], legacy_active.id) is None
+    assert persistence.load_record(UID, source.cid, active.id) is not None

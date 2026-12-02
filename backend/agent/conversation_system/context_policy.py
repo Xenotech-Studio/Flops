@@ -193,7 +193,30 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
     if not ENABLED:
         return
     from . import compress
-    state, active = persistence.load(user_id, conversation_id)
+    for _attempt in range(4):
+        try:
+            state, active = persistence.load(user_id, conversation_id)
+            break
+        except persistence.InheritedProtectedSummary as exc:
+            from .data import hybrid_store
+
+            history_rows = persistence.canonical_rows(conversation_id)
+            canonical = hybrid_store.load_merged_conversation(None, user_id, conversation_id)
+            if canonical is None:
+                raise stable.ProjectionFailure("context_history_missing") from exc
+            messages = _prepared(canonical)
+            config = compress.context_policy_config()
+            if exc.state is None:
+                candidate = stable.initial_state(*config, messages, None, identity_field=IDENTITY_FIELD,
+                    format_metadata=format_message_metadata)
+            else:
+                candidate = stable.rebase_state(config[0], exc.state, messages, None,
+                    reason="inherited_protected_summary")
+            expected = exc.state["projection_id"] if exc.state else None
+            persistence.compare_and_swap(user_id, conversation_id, expected, candidate,
+                                         expected_history_rows=history_rows)
+    else:
+        raise stable.ProjectionFailure("context_recovery_contended")
     if state is None:
         # An archive predating projection generations has no source digest either.
         from .data import hybrid_store

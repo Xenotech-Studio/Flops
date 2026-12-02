@@ -177,6 +177,17 @@ def is_protected_run_text(text: str) -> bool:
     return text.startswith(_SUMMARY_PREFIX)
 
 
+def protected_summary_run_id(text: str) -> str | None:
+    if not is_protected_run_text(text):
+        return None
+    try:
+        marker, _ = json.loads(text.removeprefix(_SUMMARY_PREFIX))
+    except (TypeError, ValueError):
+        return None
+    run_id = cast(dict[str, Any], marker).get("run_id") if isinstance(marker, dict) else None
+    return run_id if isinstance(run_id, str) else None
+
+
 def seal_summary(text: str, user_id: str, conversation_id: str, summary_id: str) -> str:
     scope = active_agent_run_crypto.get()
     if scope is None:

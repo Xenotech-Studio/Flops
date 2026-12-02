@@ -17,6 +17,26 @@ from .hybrid_store import invalidate_conversation_meta_cache
 from .message import canonical_identity_prefix
 
 
+class InheritedProtectedSummary(ValueError):
+    def __init__(self, state: dict[str, Any] | None) -> None:
+        super().__init__("inherited_protected_summary")
+        self.state = state
+
+
+def _inherited_protected_summary(text: str, user_id: str, conversation_id: str) -> bool:
+    from ..agent_run_crypto import protected_summary_run_id
+    from . import run_boundary
+
+    run_id = protected_summary_run_id(text)
+    if run_id is None:
+        return False
+    run_boundary.init_schema()
+    return get_conn().execute(
+        "SELECT 1 FROM conversation_run_boundaries WHERE run_id=? AND user_id=? AND conversation_id<>?",
+        (run_id, user_id, conversation_id),
+    ).fetchone() is not None
+
+
 def load(user_id: str, conversation_id: str) -> tuple[dict[str, Any] | None, CompactionRecord | None]:
     row = get_conn().execute(
         """SELECT c.meta_json, c.active_context_summary_id, s.id AS summary_id,
@@ -33,6 +53,8 @@ def load(user_id: str, conversation_id: str) -> tuple[dict[str, Any] | None, Com
     state = meta.get(STATE_KEY)
     from ..agent_run_crypto import open_summary
 
+    if row["summary_id"] and _inherited_protected_summary(row["summary_text"], user_id, conversation_id):
+        raise InheritedProtectedSummary(state)
     active = CompactionRecord(id=row["summary_id"],
         summary_text=open_summary(row["summary_text"], user_id, conversation_id, row["summary_id"]),
         covers_exclusive_end=row["covers_exclusive_end"], created_at=row["created_at"],
@@ -50,7 +72,7 @@ def load_record(user_id: str, conversation_id: str, summary_id: str) -> Compacti
            WHERE s.id=? AND s.conversation_id=? AND c.user_id=?""",
         (summary_id, conversation_id, user_id),
     ).fetchone()
-    if row is None:
+    if row is None or _inherited_protected_summary(row["summary_text"], user_id, conversation_id):
         return None
     from ..agent_run_crypto import open_summary
 
