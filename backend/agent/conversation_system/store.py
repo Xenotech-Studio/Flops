@@ -1592,6 +1592,10 @@ def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict
         raw = r.get(subagent_session_key(user_id, session_id))
     except Exception:
         return None
+    return _decode_subagent_session(raw)
+
+
+def _decode_subagent_session(raw: Any) -> Optional[Dict[str, Any]]:
     if raw is None:
         return None
     try:
@@ -1603,6 +1607,19 @@ def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict
     return cast(Dict[str, Any], d)
 
 
+def _read_subagent_session_batches(
+    r: Any, user_id: str, ids: List[str],
+) -> Iterator[Optional[Dict[str, Any]]]:
+    for start in range(0, len(ids), 256):
+        batch = ids[start:start + 256]
+        try:
+            values = r.mget([subagent_session_key(user_id, sid) for sid in batch])
+        except Exception:
+            yield from (get_subagent_session(r, user_id, sid) for sid in batch)
+        else:
+            yield from (_decode_subagent_session(raw) for raw in values)
+
+
 def list_subagent_sessions(
     r: Any,
     user_id: str,
@@ -1612,6 +1629,7 @@ def list_subagent_sessions(
     spawner_conversation_id: Optional[str] = None,
     running: Optional[bool] = None,
     limit: int = 50,
+    prune_stale: bool = True,
 ) -> List[Dict[str, Any]]:
     """列出用户的 subagent 会话记录，支持按 kind/status/spawner/是否运行中过滤。
 
@@ -1627,11 +1645,14 @@ def list_subagent_sessions(
     running_states = {"spawned", "running", "awaiting_input"}
     out: List[Dict[str, Any]] = []
     stale: List[str] = []
-    for m in sids:
-        sid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
-        if not sid:
-            continue
-        rec = get_subagent_session(r, user_id, sid)
+    ids = [m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m) for m in sids if m]
+    if prune_stale:
+        records = (get_subagent_session(r, user_id, sid) for sid in ids)
+    else:
+        # Projection may run concurrently with registry updates. Read in bounded
+        # batches and leave missing index entries alone.
+        records = _read_subagent_session_batches(r, user_id, ids)
+    for sid, rec in zip(ids, records):
         if rec is None:
             stale.append(sid)  # 记录已过期/被删，顺手清索引
             continue
@@ -1647,7 +1668,7 @@ def list_subagent_sessions(
             if bool(running) != is_running:
                 continue
         out.append(rec)
-    if stale:
+    if prune_stale and stale:
         try:
             r.srem(subagent_sessions_index_key(user_id), *stale)
         except Exception:

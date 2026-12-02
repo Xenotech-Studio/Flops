@@ -49,6 +49,7 @@ import time
 import secrets
 import os
 import asyncio
+from weakref import WeakValueDictionary
 import subprocess
 import contextvars
 import logging
@@ -63,6 +64,7 @@ from subsystems.auth_system.user_mirror import run_user_mirror_worker
 from subsystems.auth_system.peer_accounts import account_peer_router, run_peer_cleanup_worker
 from subsystems.auth_system.peer_config import configured_account_peers
 from infra.paths import logs_dir
+from infra.loop_stall import watch_loop_stalls
 from agent.crypto_system import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from flops_agent.crypto.transport import decrypt_with_transport_priv, encrypt_with_transport_pub
@@ -1203,21 +1205,27 @@ async def _subagent_task_result_with_models(user_id: str, task_id: str, result: 
 from agent.conversation_system import cloud_background
 
 
-def _cloud_background_projection(user_id: str) -> Dict[str, Dict[str, Any]]:
+def _cloud_background_projection(user_id: str, first_match_for: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
     # Projection only: preserve blocked input and prefer real execution.
     return cloud_background.waiting_projection(
-        redis_client_user, user_id,
+        redis_client_user, user_id, first_match_for=first_match_for,
         work_state=lambda cid, meta: cloud_background.input_work_state(
             _inbound.pending_counts(user_id, cid), _chat_v2_run_is_live(meta.get("active_chat_v2_run_id"))),
     )
 
 
+_cloud_background_publish_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 async def _publish_cloud_background(user_id: str) -> None:
-    # Full replacement of the cloud portion of the existing inbox task projection.
-    revision = str(time.time_ns())
-    tasks = _cloud_background_projection(user_id)
-    await _inbox_sse_broadcast_line(user_id, "data: " + json.dumps(
-        {"type": "cloud_background", "cloud_tasks": tasks, "cloud_revision": revision}, ensure_ascii=False) + "\n\n")
+    # Keep broadcasts for a user ordered even when a projection yields to a worker thread.
+    # Clients also use cloud_revision to reject a queued broadcast older than a stream snapshot.
+    lock = _cloud_background_publish_locks.setdefault(user_id, asyncio.Lock())
+    async with lock:
+        revision = str(time.time_ns())
+        tasks = await asyncio.to_thread(_cloud_background_projection, user_id)
+        await _inbox_sse_broadcast_line(user_id, "data: " + json.dumps(
+            {"type": "cloud_background", "cloud_tasks": tasks, "cloud_revision": revision}, ensure_ascii=False) + "\n\n")
 
 
 async def _execute_flops_subagent(
@@ -3803,6 +3811,13 @@ async def _startup_event_loop_lag_probe() -> None:  # pyright: ignore[reportUnus
     """临时事件循环卡顿探针（用完即删，勿 commit）：每 50ms 醒一次，测实际间隔。
     若间隔显著 > 50ms 说明事件循环被某个同步块钉住（worker 忙、无法服务新请求/SSE）。
     把 >250ms 的卡顿带时间戳打到 logs/gettime_probe.log，便于和慢 GET 时刻对齐。"""
+    try:
+        diagnostic_seconds = min(3600, int(os.getenv("FLOPS_LOOP_STALL_DIAGNOSTIC_SECONDS", "0")))
+    except ValueError:
+        diagnostic_seconds = 0
+    if diagnostic_seconds > 0:
+        asyncio.create_task(watch_loop_stalls(diagnostic_seconds, _gettime_probe_logger))
+
     async def _sampler():
         import asyncio as _a
         interval = 0.05
@@ -16645,7 +16660,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         try:
             snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
             cloud_revision = str(time.time_ns())
-            cloud_tasks = _cloud_background_projection(user_id)
+            cloud_tasks = await asyncio.to_thread(_cloud_background_projection, user_id)
             yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
@@ -16996,7 +17011,12 @@ async def get_conversation(
     # has_running_tasks：本会话是否有运行中的后台任务（单次 SCARD）。与 chat_v2_running 正交——
     # 前者 agent 在跑，本字段是「agent 未跑但后台任务在跑」。Desktop 打开会话时据此种 tab ⏳。
     try:
-        out["has_running_tasks"] = has_running_bg_tasks(redis_client_user, user_id, conversation_id) or conversation_id in _cloud_background_projection(user_id)
+        def _has_projected_running_tasks() -> bool:
+            return has_running_bg_tasks(redis_client_user, user_id, conversation_id) or bool(
+                _cloud_background_projection(user_id, first_match_for=conversation_id)
+            )
+
+        out["has_running_tasks"] = await asyncio.to_thread(_has_projected_running_tasks)
     except Exception:
         out["has_running_tasks"] = False
     # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，
@@ -17041,10 +17061,12 @@ async def get_conversation(
     )
     out.pop("context_usage_snapshot", None)  # private hashes/anchor stay in the numeric store
     _g_proj_done = time.monotonic()
-    _flops_messages_window_meta(out, messages_limit, conversation_id)
-    # 挂起/恢复：附带当前"待确认"交互（敏感审核 / ask / 批量标题授权 / 档B访问授权），供客户端刷新后
-    # 重建可点的内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出。
-    _project_pending_interaction(out, user_id, conversation_id)
+    def _project_detail_tail() -> None:
+        _flops_messages_window_meta(out, messages_limit, conversation_id)
+        # Restore pending confirmation cards from state that is independent of message history.
+        _project_pending_interaction(out, user_id, conversation_id)
+
+    await asyncio.to_thread(_project_detail_tail)
     _g_end = time.monotonic()
     _gettime_probe_logger.info(
         "[GETTIME] cid=%s n_msg=%d | load=%.3f sanitize=%.3f agentprof=%.3f proj=%.3f tail=%.3f | TOTAL=%.3f",

@@ -154,11 +154,18 @@ def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
 
 def pending_counts(user_id: str, conversation_id: str) -> dict[str, int]:
     """Read only state counts, without loading ciphertext, bodies or key errors."""
-    init_schema()
-    return {row['state']: row['count'] for row in get_conn().execute(
-        """SELECT state, COUNT(*) AS count FROM conversation_inbound
-        WHERE user_id=? AND conversation_id=? AND state IN ('pending','waiting_key')
-        GROUP BY state""", (user_id, conversation_id))}
+    try:
+        rows = get_conn().execute(
+            """SELECT state, COUNT(*) AS count FROM conversation_inbound
+            WHERE user_id=? AND conversation_id=? AND state IN ('pending','waiting_key')
+            GROUP BY state""", (user_id, conversation_id))
+        return {row['state']: row['count'] for row in rows}
+    except sqlite3.OperationalError as exc:
+        # Fresh databases have no pending rows until the first inbound write initializes the table.
+        if str(exc) == 'no such table: conversation_inbound':
+            return {}
+        raise
+
 
 
 def delivered_for_run(user_id: str, conversation_id: str, run_id: str) -> dict[str, Any] | None:

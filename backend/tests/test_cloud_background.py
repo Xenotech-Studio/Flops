@@ -287,3 +287,53 @@ def test_live_inbox_reconciles_lost_broadcast_without_reaping(product, monkeypat
         assert get_subagent_session(r, user, 'child')['notification_waits']
         assert get_subagent_session(r, user, 'other')['status'] == 'spawned'
     asyncio.run(run())
+
+
+def test_projection_keeps_stale_index_and_targets_legacy_wait(product, monkeypatch):
+    server, r, user = setup(product, monkeypatch)
+    from agent.conversation_system.store import subagent_sessions_index_key, upsert_subagent_session
+
+    index = subagent_sessions_index_key(user)
+    r.sadd(index, 'missing')
+    upsert_subagent_session(r, user, 'child', {'kind': 'flops', 'status': 'running', 'track': 'notify'})
+    r.set(f'conversation:{user}:child', json.dumps({
+        'subagent_spawner_conversation_id': 'parent', 'subagent_track': 'notify',
+    }))
+    monkeypatch.setattr(server, 'send_queue_count', lambda uid, cid: 1)
+    assert not server._cloud_background_projection(user, first_match_for='other')
+    assert server._cloud_background_projection(user, first_match_for='parent') == server._cloud_background_projection(user)
+    assert r.sismember(index, 'missing')
+
+
+def test_concurrent_publications_keep_recipient_order(product, monkeypatch):
+    from threading import Event
+
+    server, _, user = setup(product, monkeypatch)
+    entered, release = Event(), Event()
+    calls = []
+
+    def project(uid):
+        calls.append(uid)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(3)
+            return {'first': {}}
+        return {'second': {}}
+
+    monkeypatch.setattr(server, '_cloud_background_projection', project)
+
+    async def run():
+        first = asyncio.create_task(server._publish_cloud_background(user))
+        assert await asyncio.to_thread(entered.wait, 3)
+        second = asyncio.create_task(server._publish_cloud_background(user))
+        try:
+            await asyncio.sleep(0)
+            assert server._inbox_sse_broadcast_line.await_count == 0
+        finally:
+            release.set()
+        await asyncio.gather(first, second)
+        sent = [json.loads(call.args[1][6:]) for call in server._inbox_sse_broadcast_line.await_args_list]
+        assert [list(event['cloud_tasks']) for event in sent] == [['first'], ['second']]
+        assert sent[0]['cloud_revision'] < sent[1]['cloud_revision']
+
+    asyncio.run(run())

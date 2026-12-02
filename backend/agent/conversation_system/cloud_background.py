@@ -98,11 +98,15 @@ def input_work_state(counts: dict[str, int], live: bool) -> dict[str, Any]:
 
 
 def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, Any]], bool] | None = None,
-                       work_state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """Only authorized accepted waits; encrypted titles never leave storage here."""
+                       work_state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+                       first_match_for: str | None = None) -> dict[str, dict[str, Any]]:
+    """Project authorized accepted waits, or find one for the requested parent."""
     out: dict[str, dict[str, Any]] = {}
-    for rec in list_subagent_sessions(r, user, running=True, limit=100000):
+    for rec in list_subagent_sessions(r, user, running=True, limit=100000, prune_stale=False):
         if rec.get('kind') not in ('flops', 'grok'):
+            continue
+        waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}
+        if first_match_for is not None and 'notification_waits' in rec and first_match_for not in waits:
             continue
         child = str(rec['session_id'])
         meta: dict[str, Any] = json.loads(r.get(f'conversation:{user}:{child}') or '{}')
@@ -111,7 +115,6 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
         state = work_state(child, meta) if work_state else {'status': 'waiting_notification'}
         if not state:
             continue
-        waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}
         # Read-only compatibility for an in-flight native delegation created before
         # this field existed. Explicit empty waits (none/completed/cancelled) stay empty.
         if 'notification_waits' not in rec and rec.get('track') == 'notify' and meta.get('subagent_track') == 'notify':
@@ -119,6 +122,8 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
             if parent:
                 waits = {parent: {'started_at': rec.get('updated_at')}}
         for parent, wait in waits.items():
+            if first_match_for is not None and first_match_for != parent:
+                continue
             if parent == child or not r.exists(f'conversation:{user}:{parent}'):
                 continue
             native = meta.get('subagent_spawner_conversation_id') == parent and meta.get('subagent_track') == 'notify'
@@ -131,4 +136,6 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
                 'description': (str(meta.get('title') or '') if not meta.get('encrypted') else '') or ('Grok · X 研究' if rec['kind'] == 'grok' else 'Flops 对话（标题不可用）'),
                 **state, 'startedAt': wait.get('started_at'),
             }
+            if first_match_for is not None:
+                return out
     return out
