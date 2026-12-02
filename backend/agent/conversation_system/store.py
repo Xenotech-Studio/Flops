@@ -166,42 +166,62 @@ def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any])
         raise
 
 
+def _prepare_msg_for_sqlite_row(
+    user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int
+) -> Optional[Dict[str, Any]]:
+    """Normalize a stored message dict into the exact SQLite row payload used by ``save_message``."""
+    m = dict(stored)
+    m["conversation_id"] = conv_id
+    m["user_id"] = user_id
+    if not isinstance(m.get("_msg_id"), str) or not m["_msg_id"]:
+        return None
+    if "_msg_index" not in m or not isinstance(m["_msg_index"], int):
+        m["_msg_index"] = msg_index
+    if not isinstance(m.get("role"), str) or not m["role"]:
+        return None
+    _content_meta: Dict[str, Any] = dict(m.get("metadata") or {})
+    if isinstance(m.get("content"), (list, dict)):
+        _content_meta["_inbound_content_json"] = True
+    elif isinstance(m.get("content"), str):
+        _content_meta.pop("_inbound_content_json", None)
+    if _content_meta:
+        m["metadata"] = _content_meta
+    for fld in ("content", "reasoning_content"):
+        m[fld] = _coerce_text_for_sqlite(m.get(fld))
+    ca = m.get("created_at")
+    if isinstance(ca, str):
+        parsed = _parse_iso_or_pass(ca)
+        if parsed is not None:
+            m["created_at"] = parsed
+        else:
+            m.pop("created_at", None)
+    elif isinstance(ca, bool):
+        m.pop("created_at", None)
+    return m
+
+
+def prepare_bulk_msg_rows(
+    user_id: str, conv_id: str, messages: List[Dict[str, Any]]
+) -> List[Tuple[Any, ...]]:
+    """Pre-serialize messages into SQLite INSERT tuples outside the write lock."""
+    out: List[Tuple[Any, ...]] = []
+    for idx, msg in enumerate(messages):
+        msg["_msg_index"] = idx
+        prepared = _prepare_msg_for_sqlite_row(user_id, conv_id, msg, idx)
+        if prepared is not None:
+            out.append(_message_data.prepare_bulk_insert_row(prepared))
+    return out
+
+
 def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int,
                          *, reencode_key: bytes | None = None,
                          defer_head_sync: bool = False) -> None:
     """_write_messages 循环里每条 exe.set/rpush 之后调用。
     传 `stored`（已加密形态，与 Redis SET 内容一致）而非原始 msg。"""
     try:
-        m = dict(stored)
-        m["conversation_id"] = conv_id
-        m["user_id"] = user_id
-        if not isinstance(m.get("_msg_id"), str) or not m["_msg_id"]:
-            return  # 没 id 无法落 SQLite
-        if "_msg_index" not in m or not isinstance(m["_msg_index"], int):
-            m["_msg_index"] = msg_index
-        if not isinstance(m.get("role"), str) or not m["role"]:
-            return  # role NOT NULL
-        # Preserve multimodal type in SQLite, including a later sync of an inbox delivery.
-        _content_meta: Dict[str, Any] = dict(m.get("metadata") or {})
-        if isinstance(m.get("content"), (list, dict)):
-            _content_meta["_inbound_content_json"] = True
-        elif isinstance(m.get("content"), str):
-            _content_meta.pop("_inbound_content_json", None)
-        if _content_meta:
-            m["metadata"] = _content_meta
-        # content / reasoning_content 多模态扁平化
-        for fld in ("content", "reasoning_content"):
-            m[fld] = _coerce_text_for_sqlite(m.get(fld))
-        # created_at：legacy 通常没这字段；ISO 字符串解析；其他原样
-        ca = m.get("created_at")
-        if isinstance(ca, str):
-            parsed = _parse_iso_or_pass(ca)
-            if parsed is not None:
-                m["created_at"] = parsed
-            else:
-                m.pop("created_at", None)
-        elif isinstance(ca, bool):
-            m.pop("created_at", None)
+        m = _prepare_msg_for_sqlite_row(user_id, conv_id, stored, msg_index)
+        if m is None:
+            return
         _hs.save_message(m, reencode_key=reencode_key, defer_head_sync=defer_head_sync)
     except _message_data.MessageIdentityViolation:
         raise  # never swallow an identity-invariant breach like an ordinary dual-write miss

@@ -581,6 +581,104 @@ def _as_read(msg: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def prepare_bulk_insert_row(msg: dict[str, Any]) -> tuple[Any, ...]:
+    """Validate and serialize one message dict into a SQLite INSERT tuple (run outside write lock)."""
+    cid = _require_nonempty_str(msg.get("conversation_id"), "msg['conversation_id']")
+    uid = _require_nonempty_str(msg.get("user_id"), "msg['user_id']")
+    mid = _require_nonempty_str(msg.get("_msg_id"), "msg['_msg_id']")
+    role = _require_nonempty_str(msg.get("role"), "msg['role']")
+    msg_index_raw = msg.get("_msg_index")
+    if not isinstance(msg_index_raw, int) or isinstance(msg_index_raw, bool):
+        raise TypeError(f"msg['_msg_index'] must be int, got {type(msg_index_raw).__name__}")
+    tool_calls = msg.get("tool_calls")
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        raise TypeError(f"msg['tool_calls'] must be list or None, got {type(tool_calls).__name__}")
+    metadata = msg.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise TypeError(f"msg['metadata'] must be dict or None, got {type(metadata).__name__}")
+    rs_raw = msg.get("reasoning_seconds")
+    if rs_raw is None:
+        reasoning_seconds: float | None = None
+    elif _is_real_number(rs_raw):
+        reasoning_seconds = float(rs_raw)
+    else:
+        raise TypeError(f"msg['reasoning_seconds'] must be numeric or None, got {type(rs_raw).__name__}")
+    created_at_raw = msg.get("created_at")
+    created_at = float(cast(Any, created_at_raw)) if _is_real_number(created_at_raw) else _now_ts()
+    parent_id = msg.get("_parent_msg_id")
+    if parent_id is not None and not isinstance(parent_id, str):
+        raise TypeError(f"msg['_parent_msg_id'] must be str or None, got {type(parent_id).__name__}")
+
+    def _coerce_ct(v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return v if v else None
+        if isinstance(v, (bytes, bytearray)):
+            return v.decode("utf-8", errors="replace")
+        return None
+
+    is_meta_val = msg.get("isMeta")
+    is_meta_int = 1 if (is_meta_val is True or is_meta_val == 1 or is_meta_val == "true") else 0
+    kind_raw = msg.get("kind")
+    kind_val = kind_raw if (isinstance(kind_raw, str) and kind_raw) else None
+    te_raw = msg.get("task_event")
+    task_event_json_val = _dumps_or_none(te_raw) if isinstance(te_raw, dict) else None
+    is_canonical_int = 0 if msg.get("is_canonical") == 0 else 1
+    return (
+        mid, cid, uid, role,
+        msg.get("content"), msg.get("content_ciphertext"),
+        _dumps_or_none(tool_calls), _coerce_ct(msg.get("tool_calls_ciphertext")),
+        msg.get("tool_call_id"),
+        msg.get("reasoning_content"), _coerce_ct(msg.get("reasoning_content_ciphertext")),
+        reasoning_seconds, _coerce_ct(msg.get("reasoning_seconds_ciphertext")),
+        msg.get("run_id"), msg.get("arrival"), _dumps_or_none(metadata),
+        msg_index_raw, parent_id, created_at,
+        is_meta_int, kind_val, task_event_json_val,
+        msg_index_raw, is_canonical_int,
+    )
+
+
+def bulk_insert_new_conversation_messages(
+    conversation_id: str,
+    rows: Sequence[tuple[Any, ...]],
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> HistoryHead | None:
+    """Bulk-insert canonical messages into a brand-new conversation in one ``executemany`` + one head sync."""
+    if not rows:
+        return None
+    with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        pre_head = load_head_state(conversation_id, connection=conn)
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO messages (
+                msg_id, conversation_id, user_id, role,
+                content, content_ciphertext,
+                tool_calls_json, tool_calls_ciphertext, tool_call_id,
+                reasoning_content, reasoning_content_ciphertext,
+                reasoning_seconds, reasoning_seconds_ciphertext,
+                run_id, arrival, metadata_json,
+                msg_index, parent_msg_id, created_at,
+                is_meta, kind, task_event_json, seq, is_canonical
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        canonical_rows = [r for r in rows if int(r[23]) == 1]
+        if not canonical_rows or pre_head is None:
+            return pre_head
+        last_row = canonical_rows[-1]
+        return sync_head_state(
+            conn,
+            conversation_id,
+            branch_changed=False,
+            count_delta=len(canonical_rows),
+            new_leaf=(str(last_row[0]), int(last_row[16])),
+            pre_head=pre_head,
+        )
+
+
 def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None = None,
                  reencode_key: bytes | None = None,
                  defer_head_sync: bool = False) -> None:

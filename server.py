@@ -16240,15 +16240,14 @@ async def continue_conversation(
 
     # K_parent 走 contextvar 让 fork 内部解密拿到（虽然 fork 函数直接收 k_parent 字节
     # 已能完成解密，但保持跟 chat_v2 同款 lifecycle 习惯 + 兜底任何子调用读 contextvar）。
-    _kconv_token = None
-    try:
-        if k_parent_bytes is not None:
-            from agent.crypto_system.crypto_context import set_active_kconv
-            _kconv_token = set_active_kconv(k_parent_bytes)
-
-        from agent.conversation_system.fork import fork_conversation
+    def _run_fork_sync() -> Dict[str, Any]:
+        _tok = None
         try:
-            result = fork_conversation(
+            if k_parent_bytes is not None:
+                from agent.crypto_system.crypto_context import set_active_kconv
+                _tok = set_active_kconv(k_parent_bytes)
+            from agent.conversation_system.fork import fork_conversation
+            return fork_conversation(
                 redis_client_user,
                 user_id,
                 conversation_id,
@@ -16260,18 +16259,25 @@ async def continue_conversation(
                 wrapped_parent_kconv_b64=wrapped_parent_kconv_b64,
                 source_title_ciphertext=source_title_ciphertext,
             )
-        except ValueError as ve:
-            raise HTTPException(status_code=400, detail=str(ve))
-    finally:
-        if _kconv_token is not None:
-            try:
-                from agent.crypto_system.crypto_context import clear_active_kconv
-                clear_active_kconv(_kconv_token)
-            except Exception:
-                pass
+        finally:
+            if _tok is not None:
+                try:
+                    from agent.crypto_system.crypto_context import clear_active_kconv
+                    clear_active_kconv(_tok)
+                except Exception:
+                    pass
+
+    try:
+        result = await asyncio.to_thread(_run_fork_sync)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
     # 装配返回：跟 POST /api/conversations 的返回形态对齐
     new_cid = result["id"]
+    selected_model = await asyncio.to_thread(
+        lambda: get_conversation_model(user_id, result["meta"]) or str(result["meta"].get("model") or "")
+    )
+    fork_usage_public: Optional[Dict[str, Any]] = None
     # Compute using only the child's verified projection and current configuration.
     # Enrichment failure must not undo a durable fork or expose decrypted history.
     try:
@@ -16281,30 +16287,51 @@ async def continue_conversation(
             body.get("k_agent_wire"), label="K_agent",
             decrypt=lambda ciphertext: decrypt_with_transport_priv(TRANSPORT_KEY, ciphertext),
         ) if body.get("k_agent_wire") else None
-        await initialize_fork_usage(
+        result_meta = cast(Dict[str, Any], result["meta"])
+        result_plain = cast(
+            List[Dict[str, Any]],
+            result.get("plain_messages") if result.get("plain_messages") is not None else (result.get("messages") or []),
+        )
+        result_summaries = cast(List[Dict[str, Any]], result.get("context_summaries") or [])
+        preloaded_for_usage: Dict[str, Any] = {
+            **result_meta,
+            "messages": result_plain,
+            "context_summaries": result_summaries,
+        }
+        fork_usage_public = await initialize_fork_usage(
             runtime=runtime, redis=redis_client_user, user_id=user_id,
             conversation_id=new_cid, child_key=k_child_bytes, agent_key=_fork_agent_key,
-            model_id=get_conversation_model(user_id, result["meta"]) or str(result["meta"].get("model") or ""),
+            model_id=selected_model,
+            preloaded_conversation=preloaded_for_usage,
         )
     except Exception as exc:
         logger.warning("fork context usage unavailable (%s)", type(exc).__name__)
-    conversation = hybrid_store.load_merged_conversation(
-        redis_client_user, user_id, new_cid
-    )
-    if conversation is None:
-        # 理论不可能；fork_conversation 成功 = 刚写入
-        raise HTTPException(status_code=500, detail="fork succeeded but conversation reload failed")
 
-    from agent.conversation_system.context_usage import context_usage_for_api
-    conversation["context_usage"] = await asyncio.to_thread(
-        context_usage_for_api, conversation, user_id=user_id, conversation_id=new_cid,
-        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
-    )
+    # Reuse the child payload we just persisted instead of re-scanning all K rows
+    # from SQLite on the event loop.
+    result_stored_msgs = cast(List[Dict[str, Any]], result.get("messages") or [])
+    conversation: Dict[str, Any] = {
+        **cast(Dict[str, Any], result["meta"]),
+        "messages": [
+            {k: v for k, v in m.items() if k not in ("conversation_id", "user_id", "seq", "is_canonical")}
+            for m in result_stored_msgs
+        ],
+        "context_summaries": list(cast(List[Dict[str, Any]], result.get("context_summaries") or [])),
+    }
+
+    if fork_usage_public is not None:
+        conversation["context_usage"] = fork_usage_public
+    else:
+        from agent.conversation_system.context_usage import context_usage_for_api
+        conversation["context_usage"] = await asyncio.to_thread(
+            context_usage_for_api, conversation, user_id=user_id, conversation_id=new_cid,
+            selected_model_id=selected_model,
+        )
     conversation.pop("context_usage_snapshot", None)
 
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
-        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+        conversation["agent_profile"] = await asyncio.to_thread(get_agent_profile, redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 

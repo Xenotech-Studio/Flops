@@ -167,11 +167,29 @@ def fork_reference_grants(
                 targets.add(str(source["conversation_id"]))
     if not targets:
         return {}
+    # Decrypt parent credential maps ONCE outside the target loop instead of O(|targets|) times.
+    auth_keys = credential_map(meta, parent_key, "authorized_conversations")
+    raw_scopes = meta.get("authorized_conversation_scopes")
+    if raw_scopes is not None and not isinstance(raw_scopes, dict):
+        raise ValueError("Invalid credential scopes")
+    scopes_map: dict[str, Any] = cast(dict[str, Any], raw_scopes) if isinstance(raw_scopes, dict) else {}
+    children_map: dict[str, str] | None = None
     keys: dict[str, str] = {}
     for target in targets:
-        key = parent_key if target == source_id else grant_key(meta, parent_key, target)
+        key: bytes | None = None
+        if target == source_id:
+            key = parent_key
+        elif target in auth_keys:
+            allowed = scopes_map.get(target, ["read", "send"])
+            if isinstance(allowed, list) and "read" in allowed:
+                val = base64.b64decode(auth_keys[target], validate=True)
+                if len(val) != 32:
+                    raise ValueError("Invalid credential key")
+                key = val
         if key is None:
-            value = credential_map(meta, parent_key, "subagent_children").get(target)
+            if children_map is None:
+                children_map = credential_map(meta, parent_key, "subagent_children")
+            value = children_map.get(target)
             if value:
                 key = base64.b64decode(value, validate=True)
         # 原 Ref 已失效时保留指针的失效态；不猜密钥，也不携带不可解的父密文。
