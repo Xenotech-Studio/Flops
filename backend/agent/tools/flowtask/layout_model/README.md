@@ -75,7 +75,6 @@ calibration environment and commits the reviewed source record and goldens:
 cd FlopsWeb && yarn build
 cd ..
 python3 backend/tests/generate_flowtask_layout_goldens.py --refresh-sources
-python3 -m pytest backend/tests/test_flowtask_layout_model.py
 ```
 
 Never update goldens simply to silence a failure. `--refresh-sources` also refreshes

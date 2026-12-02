@@ -167,9 +167,6 @@ base64 转换只作用于 wire 图片副本，文本 URL 保持原件地址。`d
 `file:` 不具备服务端可下载 URL，维持原有视觉行为，不伪造路径/附件 handle。
 该补齐不扩大下载工具的域名、执行端路径或文档权限。
 
-回归：`backend/tests/test_user_image_attachments.py`；HTTP 到工具分发验证：
-`backend/tests/test_user_image_http.py`（真实 chat_v2、临时数据库、脚本模型、
-FlowDoc/COS 复制边界桩；不外呼真实模型或云存储）。
 
 ## Durable input delivery and recovery
 

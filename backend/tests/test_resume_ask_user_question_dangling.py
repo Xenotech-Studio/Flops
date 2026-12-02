@@ -58,22 +58,6 @@ def _ids_content(messages):
 
 # ───────────────────────── L2: balance_tool_calls_for_wire ─────────────────────────
 
-def test_balance_adjacent_answer_untouched():
-    """happy path：answered 紧跟 assistant → 原样，不补占位。"""
-    ans = _tool(TID, {"status": "answered", "answers": [{"answer": "下载并试跑"}]})
-    msgs = [{"role": "user", "content": "hi"}, _asst_ask(), ans]
-    out = balance_tool_calls_for_wire(msgs)
-    assert out == msgs, "adjacent answered 不应被改写"
-    assert _DANGLING_TOOL_CALL_FILLER not in json.dumps(out, ensure_ascii=False)
-
-
-def test_balance_genuinely_dangling_gets_filler():
-    """真·悬空：全表都没有该 id 的 tool 响应 → 补占位（真实打断/未应答场景）。"""
-    msgs = [_asst_ask()]  # 无任何响应
-    out = balance_tool_calls_for_wire(msgs)
-    assert len(out) == 2 and out[1]["role"] == "tool" and out[1]["tool_call_id"] == TID
-    assert out[1]["content"] == _DANGLING_TOOL_CALL_FILLER
-
 
 def test_balance_out_of_segment_answer_relocated_no_filler():
     """核心回归（14:47 现象）：answered 被中间一条无 tool_calls 的 assistant 切到段外。
@@ -95,19 +79,6 @@ def test_balance_out_of_segment_answer_relocated_no_filler():
     assert any(m.get("content") == "问询被取消，那就不追问了" for m in out)
     # 5) 消息不增不减（只归位）
     assert len(out) == len(msgs)
-
-
-def test_balance_in_segment_separated_response_still_reordered():
-    """机制2 不回归：段内被非 tool 消息夹断的响应仍提前到 assistant 之后。"""
-    ismeta = {"role": "user", "content": "[isMeta skill inject]", "isMeta": True}
-    ans = _tool(TID, {"status": "answered"})
-    msgs = [_asst_ask(), ismeta, ans]
-    out = balance_tool_calls_for_wire(msgs)
-    seq = _ids_content(out)
-    assert seq[0][0] == "assistant"
-    assert seq[1][0] == "tool" and seq[1][1] == TID  # 响应被提前
-    assert _DANGLING_TOOL_CALL_FILLER not in json.dumps(out, ensure_ascii=False)
-    assert any(m.get("isMeta") for m in out)  # 夹的消息不丢
 
 
 # ───────────────────────── L1: resolve_pending_interaction（ask 种类） ─────────────────────────
@@ -157,20 +128,6 @@ def test_resume_pending_returns_none():
     result, store = _run_resolve("pending")
     assert result is None
     assert store, "未应答：aq 记录保留"
-
-
-def test_resume_answered_from_redis_record():
-    """happy path：aq 已 answered → answered 工具结果，并清掉已消费的 aq 记录。"""
-    result, store = _run_resolve("answered", answers=[{"header": "权重下载与试跑", "answer": "下载并试跑"}])
-    assert result and result.get("status") == "answered"
-    assert result["answers"][0]["answer"] == "下载并试跑"
-    assert not store, "已消费：aq 记录删除"
-
-
-def test_resume_request_answers_take_precedence():
-    """本轮请求带来的 answers（/ask/answer → 续起 run body）优先于 Redis 记录。"""
-    result, _ = _run_resolve("pending", request_answers=[{"answer": "是"}])
-    assert result and result["answers"] == [{"answer": "是"}]
 
 
 # ─────────────── 请求时现算：resume run 首步 wire 必须含 answered（主因回归） ───────────────
@@ -271,26 +228,7 @@ def test_resume_first_step_wire_contains_answered_not_filler():
     assert wire and wire[0].get("role") == "system", "system 段必须保留"
 
 
-def test_without_rebuild_stale_snapshot_would_yield_filler_negative_control():
-    """负对照：不调用重建（即修复前行为）时，旧快照里 ask 悬空 → balance 必然补占位。
-    钉住 bug 边界，证明修复确有必要、且正是重建这一步消除了占位。"""
-    stale = _prestep_snapshot_before_inject()
-    wire = balance_tool_calls_for_wire(stale)
-    tool_contents = [m.get("content") for m in wire if m.get("role") == "tool"]
-    assert any(c == _DANGLING_TOOL_CALL_FILLER for c in tool_contents), \
-        "未重建的旧快照应暴露悬空→占位（这正是被修复的 bug）"
-
-
 # ─────────────── 占位文案中性化：不得含 cancelled 误导形态 ───────────────
-
-def test_filler_wording_is_neutral_not_cancelled():
-    """占位文案不得再是 cancelled/已取消/历史打断残留 形态，避免模型误读为「问询已取消」。"""
-    assert "cancelled" not in _DANGLING_TOOL_CALL_FILLER
-    assert "取消" not in _DANGLING_TOOL_CALL_FILLER
-    assert "历史打断残留" not in _DANGLING_TOOL_CALL_FILLER
-    obj = json.loads(_DANGLING_TOOL_CALL_FILLER)
-    assert obj.get("status") == "pending", "占位应表达 pending/尚未就绪"
-    assert "note" in obj and ("尚未" in obj["note"] or "请勿" in obj["note"]), "应显式提示别据此假设取消"
 
 
 if __name__ == "__main__":

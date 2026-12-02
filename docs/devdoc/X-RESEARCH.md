@@ -45,7 +45,7 @@ xAI key 使用服务传输主密钥经独立 HKDF 标签派生 AES-GCM 密钥，
 
 ## 验证与后续真实验收
 
-`backend/tests/test_x_research.py` 用 root conftest 的临时 SQLite/Redis、真实 Runtime 和本地 HTTP fixture，不连接 xAI。fixture 为下列官方结构的合成样本，不是抓取到的真实帖子或真实计费记录。覆盖 auth-only/ACL、加密 key/缺钥、用途绕过、跨用户、两种 hosted item、summary/citations/usage、完整原生续接、writer/幂等、通知、取消/断流/恢复不重发。虚拟单调时钟推进超过旧研究时限，6 次工具调用、6001 输出 tokens 正常完成；真实请求扩展验证 read=None、无输出/轮数上限。Web `scripts/x-research.test.mjs` 渲染真实 React 组件；发布后的浏览器验收拦截 API 为合成用户和配置。
+Web `scripts/x-research.test.mjs` 渲染真实 React 组件；发布后的浏览器验收拦截 API 为合成用户和配置。
 
 浏览器流程保存在 `FlopsWeb/scripts/x-research.browser.mjs`，覆盖 1280×900 与 390×844、无普通模型的专项卡片、保存失败保留弹窗、仅保存与启用。运行时需要 Playwright 和 Chrome；可通过 `FLOPS_BROWSER_TEST_PLAYWRIGHT`、`FLOPS_BROWSER_EXECUTABLE` 指定已有安装，`FLOPS_WEB_TEST_URL` 指定已部署页面，`FLOPS_BROWSER_TEST_OUTPUT` 指定截图与结果目录。测试使用独立浏览器上下文，所有 API 请求均拦截为合成数据，不使用用户凭据。
 

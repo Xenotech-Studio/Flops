@@ -21,9 +21,6 @@ seq 随提交递增，HTTP 响应和 inbox SSE `conversation_pins` 都携带完�
 删除对话走同一原子清理路径并广播；改名只刷新两端的对话元数据，不改 Pin 顺序。
 手机打开对话加入 Pin，今日页按服务端顺序展示并支持取消；桌面开关和排序转成操作队列。
 
-验证：`python3 backend/tests/test_conversation_pins.py` 会启动隔离的临时 Redis，
-覆盖并发增删、首次迁移、清空、顺序恢复、幂等操作和用户隔离，不读取服务端配置。
-
 折叠扩展保留 `conversation_ids` / `seq`，新增 `collapsed_ids`（仅包含仍存在的 Pin）。
 字段缺失表示旧数据尚未迁移；空数组表示已经有服务端折叠状态，不能再用本地覆盖。
 `set_collapsed(id, collapsed: bool)` 显式设置，重试不反转；`initialize_collapsed(collapsed_ids)`

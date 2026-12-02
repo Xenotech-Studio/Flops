@@ -36,6 +36,6 @@ Desktop 的设备级管理只经主服务 `/api/ws/port-control` 下发到已认
 
 依赖：infra（redis_types）、subsystems.user_system。中继不写专属身份键。
 
-测试：`backend/tests/test_port_relay.py`（隔离 Redis）。在 Linux 或 WSL 可运行
+测试：在 Linux 或 WSL 可运行
 `python backend/tests/portfwd_e2e_harness.py --normal-only`，以临时 Unix socket Redis、本地中继、
 两个 headless Core 和合成开发服务验证正常转发。

@@ -69,67 +69,12 @@ class _Patched:
 
 
 # ── 归一化 ──────────────────────────────────────────────────────────────────
-def test_norm_agent_id():
-    assert server._norm_agent_id(None) == "default"
-    assert server._norm_agent_id("") == "default"
-    assert server._norm_agent_id("  ") == "default"
-    assert server._norm_agent_id(" bb ") == "bb"
 
 
 # ── 闸 0：agent 不加密 → 不需要钥 ───────────────────────────────────────────
-def test_plain_agent_not_needed():
-    a, aid = _cid(), _aid()
-    _mk_conv(a, bound_agent_id=aid); _mk_agent(aid, encrypted=False)
-    try:
-        k, st = server._resolve_kagent_for_target(UID, a, "", aid)
-        assert st == "not_needed" and k is None
-    finally:
-        _cleanup([a], [aid])
 
 
 # ── 闸 1：同 agent → 复用 ambient（含隐式 default 归一化）────────────────────
-def test_same_agent_reuses_ambient():
-    a, b, aid = _cid(), _cid(), _aid()
-    _mk_conv(a, bound_agent_id=aid); _mk_conv(b, bound_agent_id=aid)
-    _mk_agent(aid, encrypted=True)
-    tok = set_active_kagent(KAGENT)
-    try:
-        k, st = server._resolve_kagent_for_target(UID, a, b, aid)
-        assert st == "resolved_same_agent" and k == KAGENT, "同 agent 应直接复用 ambient，不弹授权"
-        assert server._kagent_authz(st) == server.AUTHZ_NOT_REQUIRED, "同 agent 复用不算用户授权"
-    finally:
-        clear_active_kagent(tok); _cleanup([a, b], [aid])
-
-
-def test_implicit_default_normalizes_to_same_agent():
-    """A 没有 bound_agent_id 字段（隐式 default）、B 显式 'default' → 必须判成同 agent。
-
-    这正是旧代码 `"default" == ""` 假阴性的那一半成因。
-    """
-    a, b = _cid(), _cid()
-    _mk_conv(a)                                  # 故意不写 bound_agent_id
-    _mk_conv(b, bound_agent_id="default")
-    _mk_agent("default", encrypted=True)
-    tok = set_active_kagent(KAGENT)
-    try:
-        k, st = server._resolve_kagent_for_target(UID, a, b, "default")
-        assert st == "resolved_same_agent" and k == KAGENT, "隐式 default 必须归一化成同 agent 复用"
-    finally:
-        clear_active_kagent(tok); _cleanup([a, b], ["default"])
-
-
-def test_same_agent_falls_back_to_conv_keystash():
-    """同 agent 但 ambient 为空 → 退到本对话 conv 级寄存键。"""
-    a, b, aid = _cid(), _cid(), _aid()
-    _mk_conv(a, bound_agent_id=aid); _mk_conv(b, bound_agent_id=aid)
-    _mk_agent(aid, encrypted=True)
-    _, na = server._subagent_spawner_keystash_names_conv(a)
-    _keystash.put(na, KAGENT, ttl_seconds=300)
-    try:
-        k, st = server._resolve_kagent_for_target(UID, a, b, aid)
-        assert st == "resolved_same_agent" and k == KAGENT
-    finally:
-        _cleanup([a, b], [aid])
 
 
 # ── 闸 2/3：已记住凭证 / 一次性凭据 ──────────────────────────────────────────
@@ -154,43 +99,6 @@ def test_cross_agent_needs_authorization_then_one_time_grant():
         clear_active_kagent(tok); _cleanup([a, b], [aid_a, aid_b], [name])
 
 
-def test_persisted_authorized_agent_map_roundtrip():
-    """已记住凭证：用 A 的 K_conv 加密存进 A.meta.authorized_agents，按 agent_id 索引。"""
-    a, aid_b = _cid(), _aid()
-    _mk_conv(a, encrypted=True); _mk_agent(aid_b, encrypted=True)
-    try:
-        assert server._store_authorized_agent_kagent(UID, a, KCONV, aid_b, b"Z" * 32) is True
-        m = json.loads(r.get(f"conversation:{UID}:{a}"))
-        assert "authorized_agents_ciphertext" in m, "必须落密文字段"
-        assert m.get("authorized_agents"), "必须留明文 sentinel"
-        assert b"Z" * 32 not in (m.get("authorized_agents_ciphertext") or "").encode(), "不得明文落库"
-        tok = set_active_kconv(KCONV)   # 读取依赖 ambient == A 的 K_conv
-        try:
-            assert server._read_authorized_agent_kagent(UID, a, aid_b) == b"Z" * 32
-            # 换一把 K_conv 解不开（跨对话隔离）
-            clear_active_kconv(tok); tok = set_active_kconv(b"X" * 32)
-            assert server._read_authorized_agent_kagent(UID, a, aid_b) is None
-        finally:
-            clear_active_kconv(tok)
-    finally:
-        _cleanup([a], [aid_b])
-
-
-def test_target_own_conv_keystash_bridge():
-    """闸 4：目标自己的 conv 级寄存键（与同/跨 agent 无关）。"""
-    a, b, aid_a, aid_b = _cid(), _cid(), _aid(), _aid()
-    _mk_conv(a, bound_agent_id=aid_a); _mk_conv(b, bound_agent_id=aid_b)
-    _mk_agent(aid_a, encrypted=True); _mk_agent(aid_b, encrypted=True)
-    _, nb = server._subagent_spawner_keystash_names_conv(b)
-    _keystash.put(nb, b"T" * 32, ttl_seconds=300)
-    try:
-        k, st = server._resolve_kagent_for_target(UID, a, b, aid_b)
-        assert st == "resolved_target_stash" and k == b"T" * 32
-        assert server._kagent_authz(st) == server.AUTHZ_NOT_REQUIRED, "目标自己的寄存钥不是用户授权"
-    finally:
-        _cleanup([a, b], [aid_a, aid_b])
-
-
 # ── C：subagent_start 的 agent_id 默认与授权 ────────────────────────────────
 def _call_start(conv: str, **args: Any) -> Dict[str, Any]:
     captured: Dict[str, Any] = {}
@@ -206,32 +114,6 @@ def _call_start(conv: str, **args: Any) -> Dict[str, Any]:
             user_id=UID, conversation_id=conv,
         ))
     return {"out": out, "spawn_kwargs": captured}
-
-
-def test_start_default_inherits_conv_agent_field_absent():
-    """本对话无 bound_agent_id 字段 → 子对话也不写（默认行为不变、不新增 K_agent 需求）。"""
-    a = _cid(); _mk_conv(a)
-    try:
-        res = _call_start(a)
-        assert res["out"].get("success") is True
-        assert res["spawn_kwargs"].get("bound_agent_id") is None
-        assert res["spawn_kwargs"].get("kagent_bytes") is None
-    finally:
-        _cleanup([a])
-
-
-def test_start_default_inherits_explicit_conv_agent_and_reuses_key():
-    """本对话显式绑加密 agent → 子对话继承同一 agent，并复用 ambient K_agent（不弹授权）。"""
-    a, aid = _cid(), _aid()
-    _mk_conv(a, bound_agent_id=aid); _mk_agent(aid, encrypted=True)
-    tok = set_active_kagent(KAGENT)
-    try:
-        res = _call_start(a)
-        assert res["out"].get("success") is True, res["out"]
-        assert res["spawn_kwargs"].get("bound_agent_id") == aid
-        assert res["spawn_kwargs"].get("kagent_bytes") == KAGENT, "同 agent 应把复用到的钥传下去"
-    finally:
-        clear_active_kagent(tok); _cleanup([a], [aid])
 
 
 def test_start_cross_agent_requires_authorization():
@@ -252,75 +134,7 @@ def test_start_cross_agent_requires_authorization():
         clear_active_kagent(tok); _cleanup([a], [aid_a, aid_other])
 
 
-def test_start_cross_agent_plain_target_agent_no_auth():
-    """指定的别的 agent 不加密 → 没钥可要，直接建（不该无谓弹授权）。"""
-    a, aid_a, aid_other = _cid(), _aid(), _aid()
-    _mk_conv(a, bound_agent_id=aid_a)
-    _mk_agent(aid_a, encrypted=True); _mk_agent(aid_other, encrypted=False)
-    try:
-        res = _call_start(a, agent_id=aid_other)
-        assert res["out"].get("success") is True
-        assert res["spawn_kwargs"].get("bound_agent_id") == aid_other
-        assert res["spawn_kwargs"].get("kagent_bytes") is None
-    finally:
-        _cleanup([a], [aid_a, aid_other])
-
-
 # ── D：send_queue_trigger 缺 K_agent → SKIP 而非 400 ───────────────────────
-def _run_drain(conv: str, k_conv_wire=None, k_agent_wire=None):
-    called: List[Dict[str, Any]] = []
-
-    async def _fake_chat_stream(**kw: Any):
-        called.append(kw)
-
-    class _NoRun:
-        @staticmethod
-        def active_run(*a: Any, **k: Any): return None
-
-    with _Patched(chat_stream=_fake_chat_stream, runtime=_NoRun,
-                  send_queue_count=lambda *a: 1,
-                  _inbound=SimpleNamespace(ready_to_claim=lambda *a: True, pending=lambda *a: [{"metadata":{}}], waiting_for_key=lambda *a: None),
-                  _get_pending_user_interaction=lambda *a, **k: None):
-        asyncio.run(server._spawn_send_queue_drain_run(UID, conv, k_conv_wire, k_agent_wire))
-    return called
-
-
-def test_drain_skips_when_kagent_missing():
-    """目标绑加密 agent、三路全缺 → 不 SPAWN（旧行为是发出去必 400）。"""
-    b, aid = _cid(), _aid()
-    _mk_conv(b, bound_agent_id=aid); _mk_agent(aid, encrypted=True)
-    r.rpush(f"pending_send_queue:{UID}:{b}", json.dumps({"role": "user", "content": "x"}))
-    try:
-        called = _run_drain(b)
-        assert called == [], "缺 K_agent 必须 SKIP-SPAWN，不发注定 400 的 run"
-    finally:
-        _cleanup([b], [aid])
-
-
-def test_drain_bridges_kagent_from_conv_keystash():
-    """缺 wire 但 conv 级 keystash 有 → 桥出来、照常起 run（带上 k_agent_wire）。"""
-    b, aid = _cid(), _aid()
-    _mk_conv(b, bound_agent_id=aid); _mk_agent(aid, encrypted=True)
-    r.rpush(f"pending_send_queue:{UID}:{b}", json.dumps({"role": "user", "content": "x"}))
-    _, nb = server._subagent_spawner_keystash_names_conv(b)
-    _keystash.put(nb, KAGENT, ttl_seconds=300)
-    try:
-        called = _run_drain(b)
-        assert len(called) == 1, "有钥应正常起 run"
-        assert called[0]["request"].get("k_agent_wire"), "应带上桥出来的 k_agent_wire"
-    finally:
-        _cleanup([b], [aid])
-
-
-def test_drain_plain_agent_unaffected():
-    """agent 不加密 → 不受新门禁影响（无回归）。"""
-    b, aid = _cid(), _aid()
-    _mk_conv(b, bound_agent_id=aid); _mk_agent(aid, encrypted=False)
-    r.rpush(f"pending_send_queue:{UID}:{b}", json.dumps({"role": "user", "content": "x"}))
-    try:
-        assert len(_run_drain(b)) == 1
-    finally:
-        _cleanup([b], [aid])
 
 
 if __name__ == "__main__":

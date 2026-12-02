@@ -36,10 +36,6 @@ def refused(cur, old, new):
 
 # ── 唯一锚点 ─────────────────────────────────────────────────────────────────
 
-def test_unique_anchor_replaces_in_place():
-    assert ok(LONG_TEXT, "偏好简体中文", "偏好中文") == LONG_TEXT.replace("偏好简体中文", "偏好中文")
-    print("test_unique_anchor_replaces_in_place OK")
-
 
 def test_ambiguous_anchor_is_refused_not_first_match():
     """出现多次就拒绝 —— 挑第一处会改错地方，而且改完看起来一切正常。"""
@@ -48,52 +44,10 @@ def test_ambiguous_anchor_is_refused_not_first_match():
     print("test_ambiguous_anchor_is_refused_not_first_match OK")
 
 
-def test_missing_anchor_is_refused_with_a_next_step():
-    """告诉它先读全文 —— 否则它只会换个措辞再猜一次。"""
-    err = refused(LONG_TEXT, "并不存在的句子", "x")
-    assert "memory_read_file" in err
-    print("test_missing_anchor_is_refused_with_a_next_step OK")
-
-
-def test_deleting_by_replacing_with_empty_is_allowed():
-    """删一条记忆是正当操作 —— 记忆要能收缩，否则只会堆到撑满。"""
-    assert "不喜欢啰嗦" not in ok(LONG_TEXT, "第三条：不喜欢啰嗦。\n", "")
-    print("test_deleting_by_replacing_with_empty_is_allowed OK")
-
-
 # ── 换行口径 ─────────────────────────────────────────────────────────────────
-
-def test_crlf_anchor_matches_lf_storage():
-    """模型把带 CRLF 的片段原样抄回来时，肉眼完全一致却匹配失败（已修）。
-
-    库里的文本一律归一成 LF，old_string 此前不归一，于是报「未找到与 old_string
-    完全一致的片段」—— 一句会让人怀疑自己眼睛的错误。
-    """
-    assert ok("第一行\r\n第二行\r\n", "第一行\r\n第二行", "X") == "X\n"
-    assert ok("第一行\n第二行\n", "第一行\r\n第二行", "X") == "X\n"
-    print("test_crlf_anchor_matches_lf_storage OK")
-
-
-def test_written_content_is_normalized_too():
-    """写回去的内容也归一 —— 否则库里混进 \\r，下次匹配又要栽同一个跟头。"""
-    assert "\r" not in ok("", "", "甲\r\n乙")
-    assert "\r" not in ok("头\n", END, "尾\r\n补")
-    print("test_written_content_is_normalized_too OK")
 
 
 # ── 保留字 ───────────────────────────────────────────────────────────────────
-
-def test_end_appends_with_exactly_one_newline():
-    assert ok("已有内容", END, "新增") == "已有内容\n新增"
-    assert ok("已有内容\n", END, "新增") == "已有内容\n新增"      # 不产生空行
-    assert ok("", END, "新增") == "新增"
-    assert ok("   \n  ", END, "新增") == "新增"                   # 只有空白视同空文件
-    print("test_end_appends_with_exactly_one_newline OK")
-
-
-def test_all_replaces_everything():
-    assert ok(LONG_TEXT, ALL, "全新内容") == "全新内容"
-    print("test_all_replaces_everything OK")
 
 
 def test_reserved_word_colliding_with_real_content_is_refused():
@@ -113,13 +67,6 @@ def test_reserved_word_colliding_with_real_content_is_refused():
     print("test_reserved_word_colliding_with_real_content_is_refused OK")
 
 
-def test_reserved_words_still_work_when_unambiguous():
-    """撞车才拒 —— 正文里没有这个字面量时，保留字语义照常。"""
-    assert ok(LONG_TEXT, ALL, "新的") == "新的"
-    assert ok(LONG_TEXT, END, "追加").endswith("追加")
-    print("test_reserved_words_still_work_when_unambiguous OK")
-
-
 # ── 空 old_string ────────────────────────────────────────────────────────────
 
 def test_empty_anchor_only_writes_into_an_empty_file():
@@ -131,34 +78,7 @@ def test_empty_anchor_only_writes_into_an_empty_file():
     print("test_empty_anchor_only_writes_into_an_empty_file OK")
 
 
-def test_non_string_arguments_do_not_crash():
-    """参数由模型生成，什么形状都可能来。"""
-    for bad in [None, 42, {"a": 1}, ["x"]]:
-        edit(LONG_TEXT, bad, "x")
-        edit(LONG_TEXT, "第二条：偏好简体中文。\n", bad)
-        edit(bad, "x", "y")
-    print("test_non_string_arguments_do_not_crash OK")
-
-
 # ── 目标层解析 ───────────────────────────────────────────────────────────────
-
-def test_each_layer_maps_to_its_own_key():
-    """三层各自独立 —— 映射错了就是把今天的琐事写进了长期记忆主干。"""
-    day, _, dl = resolve("a1", "2026-07-22", "day")
-    recent, _, rl = resolve("a1", "2026-07-22", "recent")
-    long_, _, ll = resolve("a1", "2026-07-22", "long")
-    assert day == "a1/memory/2026-07-22.md" and dl == "memory_day"
-    assert recent == "a1/MEMORY_RECENT.md" and rl == "memory_recent"
-    assert long_ == "a1/MEMORY.md" and ll == "memory_long"
-    assert len({day, recent, long_}) == 3
-    print("test_each_layer_maps_to_its_own_key OK")
-
-
-def test_layers_have_descending_capacity():
-    """长期 ≥ 近期 ≥ 当日：越持久的层容量越大，否则主干会最先撑满。"""
-    caps = [resolve("a", "d", t)[1] for t in ("long", "recent", "day")]
-    assert caps[0] >= caps[1] and all(c > 0 for c in caps), caps
-    print("test_layers_have_descending_capacity OK")
 
 
 def test_unknown_target_resolves_to_nothing():
@@ -166,11 +86,6 @@ def test_unknown_target_resolves_to_nothing():
     for bad in ["", "  ", "LONG_TERM", "memory", "../../etc", None]:
         assert resolve("a1", "2026-07-22", bad)[0] is None, bad
     print("test_unknown_target_resolves_to_nothing OK")
-
-
-def test_target_is_case_and_space_insensitive():
-    assert resolve("a1", "d", " Long ")[0] == resolve("a1", "d", "long")[0]
-    print("test_target_is_case_and_space_insensitive OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

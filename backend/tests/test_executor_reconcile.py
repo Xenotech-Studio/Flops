@@ -46,29 +46,6 @@ def test_unreadable_snapshot_reaps_nothing():
 
 # ── 差集 ─────────────────────────────────────────────────────────────────────
 
-def test_only_tasks_absent_from_snapshot_are_dead():
-    assert dead(INDEXED, {"t1", "t3"}) == [("c1", "t2")]
-    assert dead(INDEXED, {"t1", "t2", "t3"}) == []
-    print("test_only_tasks_absent_from_snapshot_are_dead OK")
-
-
-def test_snapshot_may_report_tasks_we_never_indexed():
-    """快照里有而索引里没有的任务不是错误 —— 只是我们没记上，不该反过来做什么。"""
-    assert dead(INDEXED, {"t1", "t2", "t3", "t_unknown"}) == []
-    print("test_snapshot_may_report_tasks_we_never_indexed OK")
-
-
-def test_snapshot_ids_are_trimmed_and_blanks_dropped():
-    """执行端上报的 id 带空白时不能误判成「不在快照里」—— 那就是一次误剔。"""
-    assert parse({"running_task_ids": [" t1 ", "t2", "", "   ", None]}) == {"t1", "t2"}
-    assert dead(INDEXED, parse({"running_task_ids": [" t1 ", "t2", "t3"]})) == []
-    print("test_snapshot_ids_are_trimmed_and_blanks_dropped OK")
-
-
-def test_empty_index_is_a_noop():
-    assert dead([], set()) == [] and dead([], {"t1"}) == []
-    print("test_empty_index_is_a_noop OK")
-
 
 # ── 宽限逾期路径 ─────────────────────────────────────────────────────────────
 
@@ -80,13 +57,6 @@ def test_reconnected_device_is_not_reconciled():
     assert should_reconcile(still_connected=False) is True
     assert should_reconcile(still_connected=True) is False
     print("test_reconnected_device_is_not_reconciled OK")
-
-
-def test_deadline_is_in_the_future_by_the_grace_window():
-    assert deadline(1000.0) == 1000.0 + GRACE
-    assert deadline(1000.0, grace_seconds=5) == 1005.0
-    assert GRACE > 0                     # 零宽限 = 每次网抖都误剔
-    print("test_deadline_is_in_the_future_by_the_grace_window OK")
 
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

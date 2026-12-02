@@ -83,7 +83,7 @@ FlowDoc 在写入前验证所有待删根及后代，非法/空选择、不存�
 两库不是跨存储原子事务，客户端须刷新核对后再操作。传输失败在 Flops 返回 502，
 同样不能据此推断上游没有执行。Yjs 正文与快照仍按既有单删语义保留。
 
-Flops 代理回归：`backend/tests/test_flowdoc_batch_delete_proxy.py`；FlowDoc 独立仓的
+FlowDoc 独立仓的
 `test_tree_batch_delete.py`、`test_tree_flowbase_delete.py`、`test_tree_write.py`
 覆盖隔离数据下的权限、全量结果、去重、单删兼容、并发和恢复边界。
 

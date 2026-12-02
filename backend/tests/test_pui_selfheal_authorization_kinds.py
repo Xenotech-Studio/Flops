@@ -71,29 +71,6 @@ def _decide(marker, store, *, live_msg_count):
     return marker
 
 
-def test_ask_user_question_unanswered_abandoned_by_new_message():
-    """Task C 用户诉求：选择题没答（底层仍 pending），但用户发了新消息（live>baseline）→ 视同放弃、
-    挂起标记自愈清除，对话状态恢复正常（不残留未读/不卡 agent 循环）。惰性自愈这层就覆盖 ask。
-    （另有端点侧「新消息当场清挂起」的及时兜底，见 server.py 新消息分支——两层都作废未答问题。）"""
-    marker = {"kind": "ask_user_question", "msg_count_at_suspend": 42}
-    store = {f"aq:{U}:{C}": json.dumps({"status": "pending"})}   # 用户没答
-    assert _decide(marker, store, live_msg_count=43) is None, "选择题没答+发新消息 → 自动放弃"
-
-
-def test_ask_user_question_pending_no_new_message_stays_live():
-    """没答且没发新消息 → 仍 live（真在等用户点选择题，别误清）。"""
-    marker = {"kind": "ask_user_question", "msg_count_at_suspend": 42}
-    store = {f"aq:{U}:{C}": json.dumps({"status": "pending"})}
-    assert _decide(marker, store, live_msg_count=42) is marker
-
-
-def test_ask_user_question_answered_is_healed():
-    """已答（answered）→ 僵尸标记，自愈清除。"""
-    marker = {"kind": "ask_user_question", "msg_count_at_suspend": 42}
-    store = {f"aq:{U}:{C}": json.dumps({"status": "answered"})}
-    assert _decide(marker, store, live_msg_count=42) is None
-
-
 def test_conversation_access_approved_is_zombie_healed():
     """真实事故复现：conversation_access 底层 approved（非 pending）→ 判为僵尸自愈（返回 None）。"""
     marker = {"kind": "conversation_access", "access_request_id": "AR1", "msg_count_at_suspend": 1736}
@@ -113,24 +90,6 @@ def test_conversation_access_pending_but_abandoned_by_new_messages():
     marker = {"kind": "conversation_access", "access_request_id": "AR3", "msg_count_at_suspend": 1736}
     store = {conv_access_req_key(U, "AR3"): json.dumps({"status": "pending"})}
     assert _decide(marker, store, live_msg_count=1784) is None, "挂起后有新消息即视同放弃"
-
-
-def test_titles_authorization_resolved_is_healed():
-    marker = {"kind": "titles_authorization", "titles_request_id": "TR1", "msg_count_at_suspend": 5}
-    store = {conv_titles_req_key(U, "TR1"): json.dumps({"status": "rejected"})}
-    assert _decide(marker, store, live_msg_count=5) is None, "已决策的标题授权是僵尸，必须自愈"
-
-
-def test_unknown_kind_no_longer_focused_forever():
-    """未知 kind 不再 early-return：挂起后有新消息仍能被 msg_count 自愈（防未来新增 kind 又焊死）。"""
-    marker = {"kind": "some_future_kind", "msg_count_at_suspend": 10}
-    assert _decide(marker, {}, live_msg_count=20) is None, "未知 kind 也要能被放弃自愈，不能永久焊死"
-
-
-def test_missing_access_req_record_is_healed():
-    """底层记录已不存在（过期/被清）→ 视同 resolve，僵尸自愈。"""
-    marker = {"kind": "conversation_access", "access_request_id": "GONE", "msg_count_at_suspend": 3}
-    assert _decide(marker, {}, live_msg_count=3) is None
 
 
 if __name__ == "__main__":

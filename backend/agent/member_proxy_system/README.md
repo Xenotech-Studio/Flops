@@ -42,7 +42,7 @@
 
 使用 `python backend/tests/member_proxy_shared_clash_lab.py /path/to/clash /path/to/Country.mmdb`，在只含回环接口的临时命名空间运行真实 Clash。实验使用公开的 GeoIP 数据和合成目标，验证同一 7890 入口的数字地址直连、数字地址代理、域名规则、拒绝和超时。实验还复现了合成 SOCKS 最终拨号器接收已校验的公网数字地址后实际连接私网的情况。要上线共享入口模式，需先在实际最终拨号处验证地址及端口守恒和拒绝策略。
 
-隔离测试可运行 `python -m pytest backend/tests/test_member_proxy.py` 和 `python backend/tests/member_proxy_namespace_harness.py`。后者要求 Linux 允许非特权 user/network namespace，在仅有回环接口的临时命名空间里测试真实 TCP 套接字，公网上的同名地址不会收到请求。它不替代部署环境的 namespace、cgroup 与最终出口 ACL 验收。
+隔离测试可运行 `python backend/tests/member_proxy_namespace_harness.py`。它要求 Linux 允许非特权 user/network namespace，在仅有回环接口的临时命名空间里测试真实 TCP 套接字，公网上的同名地址不会收到请求。它不替代部署环境的 namespace、cgroup 与最终出口 ACL 验收。
 
 ## 7890 协议联调沙箱
 
