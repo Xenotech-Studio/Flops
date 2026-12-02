@@ -16577,8 +16577,10 @@ async def _load_conversation_list(
             # 而 Web/Desktop 的「会话信息」弹窗读的是 GET /api/conversations/{id} 那份、
             # 手机端根本不读 —— 列表里没有任何消费方，已下线。需要就走单会话接口。
             # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）。
-            # 用活性判定而非「指针非空」：陈旧/已结束的 run_id 不再误报 running。
-            "chat_v2_running": _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")),
+            # 延后到切完当页并合并 Redis 根 key 后再判活，避免在未切片行及随后会被
+            # Redis 覆盖的 SQLite 残留 run_id 上发无效 N+1 HGETALL。
+            "_sqlite_active_run_id": conv_data.get("active_chat_v2_run_id"),
+            "chat_v2_running": False,
             # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
             "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
             # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
@@ -16601,12 +16603,18 @@ async def _load_conversation_list(
                 if item is not None:
                     conversations.append(item)
         elif sql_window:
-            # 多取 1 条只为判 has_more，不进响应
-            batch = hybrid_store.list_user_conversations_slice(
-                user_id, int(cast(int, limit)) + 1, offset  # sql_window 蕴含 limit is not None
-            )
-            has_more = len(batch) > int(cast(int, limit))
-            for raw_conv in batch[: int(cast(int, limit))]:
+            # 多取 1 条只为判 has_more，不进响应；优先走窄卡片投影（不拉整份 meta_json）。
+            _win_lim = int(cast(int, limit))
+            try:
+                batch = hybrid_store.list_user_conversation_cards_slice(
+                    user_id, _win_lim + 1, offset
+                )
+            except Exception:
+                batch = hybrid_store.list_user_conversations_slice(
+                    user_id, _win_lim + 1, offset
+                )
+            has_more = len(batch) > _win_lim
+            for raw_conv in batch[:_win_lim]:
                 item = _project(raw_conv)
                 if item is not None:
                     conversations.append(item)
@@ -16620,7 +16628,9 @@ async def _load_conversation_list(
             # 而 memory_impressions / usage_runs / attachments 这些大头列表一个都不读。
             batch = None
             try:
-                batch = hybrid_store.list_user_conversation_cards(user_id)
+                batch = hybrid_store.list_user_conversation_cards(
+                    user_id, title_query=title_query or None,
+                )
             except Exception:
                 # json_extract 撞上非法 meta_json 会整条查询报错（_row_to_dict 则静默
                 # 降级成空 meta）→ 退回全量路径，宁可慢也不能少返回会话。
@@ -16693,8 +16703,10 @@ async def _load_conversation_list(
             _root_pairs = []
         _root_by_cid = {cid: cd for cid, cd in _root_pairs if isinstance(cd, dict)}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         for _c in conversations:
+            _fallback_rid = _c.pop("_sqlite_active_run_id", None)
             _rd = _root_by_cid.get(_c["id"])
             if _rd is None:
+                _c["chat_v2_running"] = _chat_v2_run_is_live(_fallback_rid)
                 continue
             _c["chat_v2_running"] = _chat_v2_run_is_live(_rd.get("active_chat_v2_run_id"))
             _c["chat_v2_unread"] = bool(_rd.get("chat_v2_unread"))
@@ -16902,7 +16914,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
     # 授权的唯一写者是 SQLite 事务；根 key 可能被旧 run 快照覆盖，不能用它扩大 scope。
     _parts = key.split(":", 2)
     if len(_parts) == 3:
-        _grants = _conversation_grants.authoritative_meta(r, _parts[1], _parts[2])
+        _grants = _conversation_grants.sqlite_grant_fields(_parts[1], _parts[2])
         for field in _conversation_grants.GRANT_FIELDS:
             if field in _grants:
                 conversation[field] = _grants[field]
@@ -17055,7 +17067,9 @@ async def get_conversation(
     # 都靠 _merge_conv_meta_from_redis_meta_key 把根 key meta 并回来，唯独本全量 GET 漏了——导致
     # active_chat_v2_run_id 读不到，跨设备 follow 改走全量 refetch 后接收端拿不到 run_id、restore
     # effect 不订阅实时流（用户消息能显示但 agent 流卡死的直接根因）。补上同款并入，再做 unread/sanitize。
-    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)  # pyright: ignore[reportArgumentType] —— 同上
+    await asyncio.to_thread(
+        _merge_conv_meta_from_redis_meta_key, conversation, redis_client_user, key,  # pyright: ignore[reportArgumentType] —— 同上
+    )
 
     # sanitize 会就地删掉 active_chat_v2_run_id；广播前先抓住它，否则 conversation_run 事件丢 run_id。
     _sanitize_run_id = str(conversation.get("active_chat_v2_run_id") or "").strip() or None
@@ -17072,42 +17086,35 @@ async def get_conversation(
         dirty = True
     if dirty:
         # meta-only write: 只 persist root meta 字段变更（unread flag / stale run id），
-        # 不重写消息列表 —— 避免全量落库 ~数千条消息只为清一个布尔 flag（save_merged 对
-        # 大会话是 O(n) 全量重写，实测 ~2900 条 ≈ 3.2s）。与 _chat_v2_clear_redis_active_run
-        # 的"只改根 meta，不用 save_merged_conversation"同款。
+        # 不重写消息列表 —— 避免全量落库 ~数千条消息只为清一个布尔 flag。
+        def _clear_root_flags_sync() -> bool:
+            raw_root = redis_client_user.get(key)  # pyright: ignore[reportOptionalMemberAccess]
+            root_obj = json.loads(raw_root) if raw_root else None
+            if not isinstance(root_obj, dict):
+                return False
+            root_d = cast(Dict[str, Any], root_obj)
+            if mark_read:
+                root_d.pop("chat_v2_unread", None)
+                if stale_run_cleared:
+                    root_d.pop("active_chat_v2_run_id", None)
+                    root_d.pop("active_chat_v2_run_started_at", None)
+                redis_client_user.set(key, json.dumps(root_d, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess]
+            return True
+
         try:
-            root: Dict[str, Any] = json.loads(redis_client_user.get(key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            if isinstance(root, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-                # mark_read=False 时 dirty 只来自 sanitize（上面已不动 unread），此处整块不落库：
-                # 既不能 pop chat_v2_unread（否则后台刷新把未读清掉），也不能 pop
-                # active_chat_v2_run_id —— 否则 worker 随后 _chat_v2_clear_redis_active_run 的
-                # "== run_id" 守卫失配，chat_v2_unread 永不落盘 / unread 广播永不发出（竞态）。
-                if mark_read:
-                    root.pop("chat_v2_unread", None)
-                    # 运行态标记只在 sanitize 确认陈旧时才一并清（sanitize 已走框架撤标入口落地，这里
-                    # 只是同一次写里顺手带上）。以前这里无条件 pop：用户点开一个「有未读、且此刻恰有新 run
-                    # 刚起跑」的会话（典型：上一轮 done 置了未读 → 服务端紧接着自起待发队列 run），会把
-                    # **活着的** run 指针从根 key 抹掉 —— 此后 GET/meta/inbox 快照都读不到它（前端以为空闲、
-                    # 一发就 409），且 run 结束时撤标守卫 `stored 为空 → return` 不再触发 on_session_run_cleared
-                    # → 不广播 running=False、不标未读，tab 永远转圈。
-                    if stale_run_cleared:
-                        root.pop("active_chat_v2_run_id", None)
-                        root.pop("active_chat_v2_run_started_at", None)
-                    redis_client_user.set(key, json.dumps(root, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            else:
-                # 退化防御：root 不是 dict（不该发生），走一次全量
+            root_ok = await asyncio.to_thread(_clear_root_flags_sync)
+            if not root_ok:
                 await asyncio.to_thread(
-                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType] —— 同上
+                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType]
                 )
         except Exception:
-            # 连 Redis 都读不了，保守走全量
             await asyncio.to_thread(
-                _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType] —— 同上
+                _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType]
             )
     _g_sanitize = time.monotonic()
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
-        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+        conversation["agent_profile"] = await asyncio.to_thread(get_agent_profile, redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     _g_agentprof = time.monotonic()
@@ -17137,6 +17144,9 @@ async def get_conversation(
     # 为读快照：system 的唯一定义在 Runner，GET 不再有第二份拼法。标 source=snapshot + as_of
     # 供客户端展示「截至…」；从未跑过 run / 快照未落地 → plaintext_available False，客户端用
     # SSE 缓存（lastGoodProjectionRef）兜底。
+    _cur_model = await asyncio.to_thread(
+        lambda: get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
+    )
     _proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))
     if isinstance(_proj_snap, dict) and (
         _proj_snap.get("total_projection_tokens") is not None
@@ -17150,7 +17160,6 @@ async def get_conversation(
         # OLLAMA_CONTEXT_LENGTH、换模型、改人工表而过期——这些量只依赖模型窗口、与正文无关，
         # 按**当前**窗口就地覆盖，让配置变更即时反映到环，无需等新 run。正文派生量保留快照原值。
         try:
-            _cur_model = get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
             _cur_window = model_max_input_tokens_for(_cur_model) if _cur_model else 0
             if _cur_window and _proj_snap.get("model_max_input_tokens") != _cur_window:
                 _proj_out["model_max_input_tokens"] = _cur_window
@@ -17166,7 +17175,7 @@ async def get_conversation(
     from agent.conversation_system.context_usage import context_usage_for_api
     out["context_usage"] = await asyncio.to_thread(
         context_usage_for_api, conversation, user_id=user_id, conversation_id=conversation_id,
-        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+        selected_model_id=_cur_model,
     )
     out.pop("context_usage_snapshot", None)  # private hashes/anchor stay in the numeric store
     _g_proj_done = time.monotonic()
@@ -17450,24 +17459,24 @@ async def get_conversation_messages_before(
     total = _total_field if isinstance(_total_field, int) and _total_field >= 0 else 0
     n = min(before_index, total)
     start = max(0, n - limit)
-    key = f"conversation:{user_id}:{conversation_id}"
-    conv = await asyncio.to_thread(
-        _redis_get_conversation_json_for_api, redis_client_user, key,  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-        msg_start=start, msg_end=n,
-    )
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    chunk = cast(List[Any], conv.get("messages"))
-    if not isinstance(chunk, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
-        chunk = []
+
+    def _load_before_page() -> Tuple[List[Any], int]:
+        raw_chunk = hybrid_store.load_conversation_messages_slice(
+            conversation_id, conv_meta, msg_start=start, msg_end=n,
+        )
+        view_chunk = _protected_message_history_view(user_id, conversation_id, raw_chunk)
+        ucb = hybrid_store.count_user_turns_before(conversation_id, start) if start > 0 else 0
+        return view_chunk, ucb
+
+    page_messages, user_count_before = await asyncio.to_thread(_load_before_page)
     return {
-        "messages": await asyncio.to_thread(_protected_message_history_view, user_id, conversation_id, chunk),
+        "messages": page_messages,
         "window": {
             "total": total,
             "returned_start": start,
             "returned_end": n - 1 if n else -1,
             "has_older": start > 0,
-            "user_count_before": hybrid_store.count_user_turns_before(conversation_id, start) if start > 0 else 0,
+            "user_count_before": user_count_before,
         },
     }
 

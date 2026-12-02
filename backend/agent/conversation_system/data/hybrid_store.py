@@ -237,12 +237,23 @@ def list_user_conversations(
     return conversation_data.list_user_conversations(user_id, page, page_size)
 
 
-def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
+def list_user_conversation_cards(
+    user_id: str,
+    *,
+    title_query: str | None = None,
+) -> list[dict[str, Any]]:
     """Same rows as :func:`list_user_conversations` (newest-first, all pages)
     but with ``meta`` narrowed to the conversation-list card fields — see
     ``conversation_data.list_user_conversation_cards``. Raises
     :class:`sqlite3.Error` on malformed ``meta_json``; callers fall back."""
-    return conversation_data.list_user_conversation_cards(user_id)
+    return conversation_data.list_user_conversation_cards(user_id, title_query=title_query)
+
+
+def list_user_conversation_cards_slice(
+    user_id: str, limit: int, offset: int = 0
+) -> list[dict[str, Any]]:
+    """Paginated narrow card projection (avoids loading full ``meta_json``)."""
+    return conversation_data.list_user_conversation_cards_slice(user_id, limit, offset)
 
 
 def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float, int]]:
@@ -809,6 +820,30 @@ def load_merged_conversation(
     out["messages"] = messages
     out["context_summaries"] = summaries
     return out
+
+
+def load_conversation_messages_slice(
+    conv_id: str,
+    conv_meta: dict[str, Any],
+    *,
+    msg_start: int,
+    msg_end: int,
+) -> list[dict[str, Any]]:
+    """Load and format only ``[msg_start, msg_end)`` using an already-fetched ``conv_meta``.
+
+    Avoids the redundant ``get_conversation`` lookup, ``list_conv_compactions``
+    query, and ``_flatten_conv_meta`` work incurred by ``load_merged_conversation``
+    for scroll-up pagination (``GET /api/conversations/{id}/messages/before``).
+    """
+    from agent.crypto_system.crypto_context import get_active_kconv
+
+    encrypted = bool(conv_meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted else None
+    raw_messages = get_conv_messages(conv_id, start=msg_start, end=msg_end)
+    return [
+        _strip_for_api(_apply_encryption_view(m, encrypted=encrypted, kconv=kconv))
+        for m in raw_messages
+    ]
 
 
 def load_conversation_meta(

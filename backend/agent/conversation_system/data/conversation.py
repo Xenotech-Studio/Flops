@@ -378,7 +378,11 @@ _CARD_META_OBJECT_FIELDS: tuple[str, ...] = ("cowriter_layout", "client_context"
 _CARD_BASE_COLUMNS = 14
 
 
-def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
+def list_user_conversation_cards(
+    user_id: str,
+    *,
+    title_query: str | None = None,
+) -> list[dict[str, Any]]:
     """:func:`list_user_conversations` 的窄投影版：newest-first 全量，但 ``meta``
     只带会话列表卡片会读的那几个字段。
 
@@ -395,7 +399,21 @@ def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
     注意：``json_extract`` 撞上非法 JSON 会让**整条查询**报错（``_row_to_dict``
     则是静默降级成空 meta）。调用方应捕获 :class:`sqlite3.Error` 退回全量路径。
     """
-    return _list_conversation_cards(user_id)
+    return _list_conversation_cards(user_id, title_query=title_query)
+
+
+def list_user_conversation_cards_slice(
+    user_id: str,
+    limit: int,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Paginated narrow card projection for ``GET /api/conversations?limit=&offset=``."""
+    _require_nonempty_str(user_id, "user_id")
+    if not isinstance(limit, int) or limit <= 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return []
+    if not isinstance(offset, int) or offset < 0:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return []
+    return _list_conversation_cards(user_id, limit=min(limit, _LIST_MAX), offset=offset)
 
 
 def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float, int]]:
@@ -416,11 +434,32 @@ def list_conversation_cards_by_ids(user_id: str, ids: list[str]) -> list[dict[st
 
 
 def _list_conversation_cards(
-    user_id: str, ids: list[str] | None = None
+    user_id: str,
+    ids: list[str] | None = None,
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+    title_query: str | None = None,
 ) -> list[dict[str, Any]]:
     _require_nonempty_str(user_id, "user_id")
-    id_filter = "" if ids is None else f" AND id IN ({','.join('?' for _ in ids)})"
-    parameters: tuple[str, ...] = (user_id, *(ids or []))
+    where_parts: list[str] = ["user_id = ?"]
+    params_list: list[Any] = [user_id]
+    if ids is not None:
+        where_parts.append(f"id IN ({','.join('?' for _ in ids)})")
+        params_list.extend(ids)
+    if title_query:
+        where_parts.append("encrypted = 0")
+        # Push substring filter into SQL before json_extract runs on meta_json.
+        # SQLite LOWER() is ASCII-only; for non-ASCII queries filter encrypted=0
+        # in SQL and let Python's .casefold() handle exact Unicode matching.
+        if title_query.isascii():
+            escaped = title_query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where_parts.append("LOWER(COALESCE(NULLIF(title, ''), '新对话')) LIKE ? ESCAPE '\\'")
+            params_list.append(f"%{escaped}%")
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT ? OFFSET ?"
+        params_list.extend([int(limit), int(offset)])
     meta_fields = _CARD_META_SCALAR_FIELDS + _CARD_META_OBJECT_FIELDS
     # 字段名全是本模块里写死的常量，不含外部输入 —— 可以安全拼进 SQL。
     extracts = ", ".join(f"json_extract(meta_json, '$.{f}')" for f in meta_fields)
@@ -431,10 +470,10 @@ def _list_conversation_cards(
                forked_from_conv_id, forked_from_msg_id, lineage_root_id,
                created_at, updated_at, {extracts}
         FROM conversations
-        WHERE user_id = ?{id_filter}
-        ORDER BY updated_at DESC
+        WHERE {' AND '.join(where_parts)}
+        ORDER BY updated_at DESC{limit_sql}
         """,
-        parameters,
+        tuple(params_list),
     ).fetchall()
 
     n_scalar = len(_CARD_META_SCALAR_FIELDS)

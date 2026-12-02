@@ -49,6 +49,32 @@ def grant_key(meta: dict[str, Any], key: bytes, target: str, scope: str = "read"
     return value
 
 
+def sqlite_grant_fields(user_id: str, conversation_id: str) -> dict[str, Any]:
+    """Read ONLY the grant fields directly from SQLite via json_extract (no full meta_json parse or Redis GET)."""
+    from infra.sqlite import get_conn
+
+    extracts = ", ".join(f"json_extract(meta_json, '$.{f}')" for f in GRANT_FIELDS)
+    row = get_conn().execute(
+        f"SELECT user_id, {extracts} FROM conversations WHERE id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if row is None or row[0] != user_id:
+        return {}
+    out: dict[str, Any] = {}
+    for idx, field in enumerate(GRANT_FIELDS):
+        val = row[1 + idx]
+        if val is None:
+            continue
+        if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
+            try:
+                out[field] = json.loads(val)
+                continue
+            except ValueError:
+                pass
+        out[field] = val
+    return out
+
+
 def authoritative_meta(r: Any, user_id: str, conversation_id: str) -> dict[str, Any]:
     """授权字段只信 SQLite；其它运行态字段仍取根 key。"""
     raw = r.get(f"conversation:{user_id}:{conversation_id}")
