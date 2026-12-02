@@ -66,11 +66,24 @@ class ConversationView:
         total = len(rounds)
         matches: dict[int, str] = {}
         indices = list(range(total))
+        effective_decrypt = decrypt
         if self.mode == "grep":
+            decrypted_cache: dict[int, dict[str, Any]] = {}
+
+            def _memo_decrypt(msg: dict[str, Any]) -> dict[str, Any]:
+                key = id(msg)
+                cached = decrypted_cache.get(key)
+                if cached is not None:
+                    return cached
+                plain = decrypt(msg)
+                decrypted_cache[key] = plain
+                return plain
+
+            effective_decrypt = _memo_decrypt
             keyword = self.keyword.casefold()
             for index, group in enumerate(rounds):
                 for message in group:
-                    match = _match_preview(decrypt(message), keyword)
+                    match = _match_preview(effective_decrypt(message), keyword)
                     if match is not None:
                         matches[index] = match
                         break
@@ -85,7 +98,7 @@ class ConversationView:
             start = min(self.offset, len(indices))
             page = indices[start:start + self.limit]
         end = start + len(page)
-        blocks = [_format_round(index, rounds[index], decrypt, outline=self.mode == "outline") for index in page]
+        blocks = [_format_round(index, rounds[index], effective_decrypt, outline=self.mode == "outline") for index in page]
         if self.mode == "grep":
             for index, block in zip(page, blocks):
                 block["matched"] = index in matches

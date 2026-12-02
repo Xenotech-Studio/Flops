@@ -1138,6 +1138,13 @@ class FlopsRunner(Runner):
         await self._await_compaction_pre_loop(conversation, main_model_for_compress)
         await self._schedule_compaction_pre_loop(conversation, main_model_for_compress)
         self.chat_messages = conversation.get("messages", self.chat_messages)
+        _prep_st = conversation.get("context_projection_state_v1")
+        _prep_proj = str(cast(Dict[str, Any], _prep_st).get("projection_id") or "") if isinstance(_prep_st, dict) else ""
+        _prep_last = str(self.chat_messages[-1].get("_msg_id") or "") if self.chat_messages else ""
+        self._context_prepared_sig: Optional[Tuple[int, str, str, str, int, int]] = (
+            len(self.chat_messages), _prep_last, _prep_proj,
+            main_model_for_compress, int(self.primary_tok or 0), int(self.tools_tok or 0),
+        )
 
         # send_queue_trigger 自起 run：入场即弹待发队首作为本轮触发消息（无活跃 run
         # 时入队的搁浅消息由此消费 —— 「等一轮工作结束再发」的"没在工作就立刻发"半边）。
@@ -1818,28 +1825,21 @@ class FlopsRunner(Runner):
     async def _sync_messages_and_touch(self) -> None:
         """本步改动限定在 ``self.chat_messages`` **数组尾部**（纯追加，或框架
         ``sync_session`` 能处理的等长换尾/截断）时的落库路径：框架细粒度 `persist`
-        （`sync_session`：追加/截断/等长换尾三态自动 diff，只写差异）+ `patch_meta`
-        只手术写 `updated_at`。
-
-        与 `_finish_run` 收尾持久化同一套原语（同样下线程避免卡事件循环），区别是
-        这里只碰 `updated_at`——中途步不像收尾那样需要回灌 usage_stats 等大片 meta。
-
-        **不适用**于对历史中段某条消息做原地改写、或把新内容插到非尾部的调用点
-        （挂起时截断某条非尾条 assistant 的 tool_calls、task_event 插队到最新用户消息
-        之前）——那些需要显式 `replace_message`/`truncate_messages`+`append_messages`
-        组合，不能走这个通用路径。
+        （`sync_session`：追加/截断/等长换尾三态自动 diff，只写差异）+ 与
+        `_publish_context_usage` 合并为单次 `patch_meta` 写入 `updated_at` 与快照。
         """
         await asyncio.to_thread(
             functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
         )
-        await asyncio.to_thread(
-            functools.partial(
-                self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-                self.conversation_id, {"updated_at": datetime.now(timezone.utc).isoformat()}, owner_id=self.user_id,
+        now_iso = datetime.now(timezone.utc).isoformat()
+        persisted = await self._publish_context_usage(persist=True, extra_meta={"updated_at": now_iso})
+        if not persisted:
+            await asyncio.to_thread(
+                functools.partial(
+                    self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+                    self.conversation_id, {"updated_at": now_iso}, owner_id=self.user_id,
+                )
             )
-        )
-
-        await self._publish_context_usage(persist=True)
 
     def _refresh_meta_from_database(self) -> None:
         """只读刷新 ``self.session.meta``：把 database 上已有的非 messages
@@ -2344,12 +2344,22 @@ class FlopsRunner(Runner):
             return
         self.main_model_for_compress = self.model_for_user or self.main_model_for_compress
         self.session.meta["messages"] = self.chat_messages
-        from . import context_policy
-        await asyncio.to_thread(context_policy.ensure, self.user_id, self.conversation_id,
-            self.session.meta, self.main_model_for_compress)
         request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self._model_tools()
         tools_json = json.dumps(request_tools, ensure_ascii=False, separators=(",", ":"))
         self.tools_cc, self.tools_tok = len(tools_json), estimate_tokens(tools_json)
+        _cur_st = self.session.meta.get("context_projection_state_v1")
+        _cur_proj = str(cast(Dict[str, Any], _cur_st).get("projection_id") or "") if isinstance(_cur_st, dict) else ""
+        _cur_last = str(self.chat_messages[-1].get("_msg_id") or "") if self.chat_messages else ""
+        _sig: Tuple[int, str, str, str, int, int] = (
+            len(self.chat_messages), _cur_last, _cur_proj,
+            self.main_model_for_compress, int(self.primary_tok or 0), int(self.tools_tok or 0),
+        )
+        if _sig == getattr(self, "_context_prepared_sig", None) and not self.reply_rescue:
+            self._context_hard_drain_failed = False
+            return
+        from . import context_policy
+        await asyncio.to_thread(context_policy.ensure, self.user_id, self.conversation_id,
+            self.session.meta, self.main_model_for_compress)
         dirty = await asyncio.to_thread(
             repair_stale_context_summary, self.session.meta,
             model_id=self.main_model_for_compress,
@@ -2363,6 +2373,12 @@ class FlopsRunner(Runner):
         self._context_hard_drain_failed = False
         await self._await_compaction_pre_loop(self.session.meta, self.main_model_for_compress)
         await self._schedule_compaction_pre_loop(self.session.meta, self.main_model_for_compress)
+        _after_st = self.session.meta.get("context_projection_state_v1")
+        _after_proj = str(cast(Dict[str, Any], _after_st).get("projection_id") or "") if isinstance(_after_st, dict) else ""
+        self._context_prepared_sig = (
+            len(self.chat_messages), _cur_last, _after_proj,
+            self.main_model_for_compress, int(self.primary_tok or 0), int(self.tools_tok or 0),
+        )
 
     async def _safety_prepare(self, call: Any, result: Any, idx: int) -> Tuple[bool, Any]:
         """敏感命令二次确认 staging（内联 16855-17045 等价）。
@@ -3123,20 +3139,23 @@ class FlopsRunner(Runner):
     async def _publish_context_usage(
         self, *, wire: Optional[List[Dict[str, Any]]] = None,
         tools: Optional[List[Any]] = None, partial: bool = False, persist: bool = False,
-        stream_complete: bool = False,
-    ) -> None:
+        stream_complete: bool = False, extra_meta: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Numeric display at request/saved-step boundaries; never per output block.
 
         Streaming publication remains disabled, including callers from older event
         hooks. End-of-stream correction uses counters only. Saved-step reconstruction
         is cached by its boundary and never runs once per result in a tool batch.
+        Returns True when ``persist=True`` actually committed ``patch_meta`` (or reused
+        an already-persisted identical snapshot).
         """
         if partial and not stream_complete:
-            return
+            return False
         if wire is None and not partial and not persist:
-            return
+            return False
         if not self.model_for_user or not getattr(self, "_step_system_content", None):
-            return
+            return False
+        did_persist = False
         try:
             if not self._context_usage_initialized:
                 self._context_usage_anchor = context_usage.saved_anchor(
@@ -3144,9 +3163,11 @@ class FlopsRunner(Runner):
                 )
                 self._context_usage_initialized = True
             observation: Dict[str, Any] = self._context_usage_request or self.session.meta.get(context_usage.SNAPSHOT_KEY) or self._context_usage_anchor or {}
+            cache_key: Any = None
+            cache_hit = False
             if partial:
                 if self._context_usage_wire_snapshot is None or self._context_usage_request is None:
-                    return
+                    return False
                 snapshot = context_usage.stream_snapshot(self._context_usage_wire_snapshot,
                     self._context_usage_request, self._context_usage_stream, self._last_stream_usage_raw)
             else:
@@ -3160,6 +3181,7 @@ class FlopsRunner(Runner):
                     self.session.meta.get("context_projection_state_v1", {}).get("projection_id"))
                 if wire is None and cache_key == self._context_usage_cache_key and self._context_usage_cache is not None:
                     snapshot = dict(self._context_usage_cache)
+                    cache_hit = True
                 else:
                     supplied_wire = wire is not None
                     projection_unverified = not supplied_wire and bool(observation.get("requires_final_wire"))
@@ -3187,22 +3209,40 @@ class FlopsRunner(Runner):
                     self._context_usage_cache = dict(snapshot)
                     if supplied_wire:
                         self._context_usage_wire_snapshot = dict(snapshot)
-            snapshot["requires_final_wire"] = bool(observation.get("requires_final_wire"))
+            req_final_wire = bool(observation.get("requires_final_wire"))
+            snapshot["requires_final_wire"] = req_final_wire
             if persist:
-                db = getattr(self.runtime, "database", None)
-                if db is not None:
-                    stored_count = await asyncio.to_thread(
-                        functools.partial(db.count_messages, self.conversation_id, owner_id=self.user_id),
-                    )
-                    if stored_count != len(self.chat_messages):
-                        # Error/finalize can run before pending messages were saved.
-                        # A numeric snapshot must not certify uncommitted history.
-                        snapshot.update(basis="unknown", current_tokens=None, estimated_added_tokens=None,
-                                        estimated=True, reason="history_changed", streaming=False)
-                    await asyncio.to_thread(functools.partial(
-                        db.patch_meta, self.conversation_id, {context_usage.SNAPSHOT_KEY: snapshot}, owner_id=self.user_id,
-                    ))
-                self.session.meta[context_usage.SNAPSHOT_KEY] = snapshot
+                persist_sig = (cache_key, req_final_wire) if cache_key is not None else None
+                already_persisted = (
+                    cache_hit
+                    and not extra_meta
+                    and persist_sig is not None
+                    and persist_sig == getattr(self, "_context_usage_persisted_sig", None)
+                )
+                if already_persisted:
+                    did_persist = True
+                else:
+                    db = getattr(self.runtime, "database", None)
+                    if db is not None:
+                        stored_count = await asyncio.to_thread(
+                            functools.partial(db.count_messages, self.conversation_id, owner_id=self.user_id),
+                        )
+                        if stored_count != len(self.chat_messages):
+                            # Error/finalize can run before pending messages were saved.
+                            # A numeric snapshot must not certify uncommitted history.
+                            snapshot.update(basis="unknown", current_tokens=None, estimated_added_tokens=None,
+                                            estimated=True, reason="history_changed", streaming=False)
+                        patch_payload: Dict[str, Any] = {context_usage.SNAPSHOT_KEY: snapshot}
+                        if extra_meta:
+                            patch_payload.update(extra_meta)
+                        await asyncio.to_thread(functools.partial(
+                            db.patch_meta, self.conversation_id, patch_payload, owner_id=self.user_id,
+                        ))
+                        did_persist = True
+                        if stored_count == len(self.chat_messages) and persist_sig is not None:
+                            self._context_usage_persisted_sig = persist_sig
+                            self._context_usage_cache = dict(snapshot)
+                    self.session.meta[context_usage.SNAPSHOT_KEY] = snapshot
             public = context_usage.context_usage_for_api(
                 self.session.meta, user_id=self.user_id, conversation_id=self.conversation_id,
                 selected_model_id=self.model_for_user, snapshot=snapshot, live=True,
@@ -3213,6 +3253,7 @@ class FlopsRunner(Runner):
             }, ensure_ascii=False))
         except Exception as exc:
             logger.debug("[%s] context usage display skipped: %s", self.request_id, type(exc).__name__)
+        return did_persist
 
     @override
     @request_capture.capture_build_request
@@ -5460,9 +5501,30 @@ async def execute_manual_compaction(
 
     # 成功提交新代际后：仅当本对话未在期间新起 run 且历史条数一致时，刷新展示快照（投影 + 上下文环）。
     try:
+        from .message_list import MessageList as _MessageList
+
+        display_messages: Any = session.messages
+        _db_for_display = getattr(runtime, "database", None)
+        if (
+            isinstance(session.messages, _MessageList)
+            and _db_for_display is not None
+            and hasattr(_db_for_display, "open_session_messages")
+        ):
+            # Re-open a windowed MessageList aligned with the newly committed tail_start
+            # so display projection hits O(1) prefix verification instead of O(K^2) per-slot
+            # prefix loads against the pre-compaction window.
+            display_messages = await asyncio.to_thread(
+                functools.partial(
+                    _db_for_display.open_session_messages,
+                    conversation_id,
+                    owner_id=user_id,
+                    keys=keys,
+                    meta=session.meta,
+                ),
+            )
         proj_l1: Dict[str, Any] = await asyncio.to_thread(
             build_context_projection_l1_for_api,
-            {**session.meta, "messages": session.messages},
+            {**session.meta, "messages": display_messages},
             primary_system_l1_chars=runner.primary_cc,
             tools_schema_l1_chars=runner.tools_cc,
             primary_system_l1_tokens=runner.primary_tok,
@@ -5481,7 +5543,7 @@ async def execute_manual_compaction(
         wire = await asyncio.to_thread(
             context_usage.project_display_wire,
             session.meta,
-            session.messages,
+            display_messages,
             model_id=main_model,
             system=_sys_text,
             tools=_tools_list,
@@ -5503,7 +5565,7 @@ async def execute_manual_compaction(
             request_id=request_id,
             step=0,
             meta=session.meta,
-            messages=session.messages,
+            messages=display_messages,
             wire=wire,
             tools=_tools_list,
             anchor=anchor,
@@ -5518,7 +5580,7 @@ async def execute_manual_compaction(
             stored_count = await asyncio.to_thread(
                 functools.partial(db.count_messages, conversation_id, owner_id=user_id),
             )
-            if stored_count == len(session.messages):
+            if stored_count == len(display_messages):
                 session.meta["context_projection_snapshot"] = proj_snap
                 session.meta[context_usage.SNAPSHOT_KEY] = usage_snap
                 await asyncio.to_thread(
@@ -5535,7 +5597,7 @@ async def execute_manual_compaction(
                 )
 
         public_usage = context_usage.context_usage_for_api(
-            {**session.meta, "messages": session.messages, "message_count": len(session.messages)},
+            {**session.meta, "messages": display_messages, "message_count": len(display_messages)},
             user_id=user_id,
             conversation_id=conversation_id,
             selected_model_id=main_model,

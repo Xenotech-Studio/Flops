@@ -188,11 +188,35 @@ def apply_client_edit(
                                         mime_type=attachment.get("mime_type"), source="user")
     new_title = None
     seen_users = 0
-    for m in reversed(messages):
-        if _is_standalone_user_turn(m):
-            seen_users += 1
-            if seen_users > 1:
-                break
+    # Avoid scanning/decrypting unloaded prefix slots on windowed MessageList:
+    # check loaded tail first, then use indexed SQLite COUNT on prefix if needed.
+    from .message_list import MessageList
+    if isinstance(messages, MessageList) and messages.is_windowed:
+        for i in range(len(messages) - 1, messages.window_start - 1, -1):
+            if _is_standalone_user_turn(messages.raw_at(i)):
+                seen_users += 1
+                if seen_users > 1:
+                    break
+        if seen_users <= 1 and messages.window_start > 0 and messages.base_head is not None and messages.conversation_id:
+            from .data import message as _message_data
+            slot = _message_data.canonical_slot_at_logical_index(
+                messages.conversation_id,
+                messages.window_start - 1,
+                owner_id=messages.owner_id,
+                canonical_count=messages.base_head.canonical_count,
+            )
+            if slot is not None:
+                seen_users += _message_data.count_user_turns_in_db(
+                    messages.conversation_id,
+                    max_storage_index=slot[1],
+                    owner_id=messages.owner_id,
+                )
+    else:
+        for m in reversed(messages):
+            if _is_standalone_user_turn(m):
+                seen_users += 1
+                if seen_users > 1:
+                    break
     if seen_users == 1:
         new_title = title_from_user_message(message)
         meta["title"] = new_title

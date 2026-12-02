@@ -102,14 +102,28 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
                        first_match_for: str | None = None) -> dict[str, dict[str, Any]]:
     """Project authorized accepted waits, or find one for the requested parent."""
     out: dict[str, dict[str, Any]] = {}
+    candidates: list[tuple[dict[str, Any], dict[str, dict[str, Any]], str]] = []
     for rec in list_subagent_sessions(r, user, running=True, limit=100000, prune_stale=False):
         if rec.get('kind') not in ('flops', 'grok'):
             continue
         waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}
-        if first_match_for is not None and 'notification_waits' in rec and first_match_for not in waits:
+        if 'notification_waits' in rec:
+            if not waits:
+                continue
+            if first_match_for is not None and first_match_for not in waits:
+                continue
+        elif rec.get('track') != 'notify':
             continue
         child = str(rec['session_id'])
-        meta: dict[str, Any] = json.loads(r.get(f'conversation:{user}:{child}') or '{}')
+        candidates.append((rec, waits, child))
+    if not candidates:
+        return out
+    child_keys = [f'conversation:{user}:{child}' for _, _, child in candidates]
+    raw_metas: list[Any] = list(r.mget(child_keys) or []) if len(child_keys) > 1 else [r.get(child_keys[0])]
+    parent_exists_cache: dict[str, bool] = {}
+    for idx, (rec, waits, child) in enumerate(candidates):
+        raw_m = raw_metas[idx] if idx < len(raw_metas) else None
+        meta: dict[str, Any] = json.loads(raw_m) if raw_m else {}
         if not meta or (is_busy is not None and not is_busy(child, meta)):
             continue
         state = work_state(child, meta) if work_state else {'status': 'waiting_notification'}
@@ -124,7 +138,13 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
         for parent, wait in waits.items():
             if first_match_for is not None and first_match_for != parent:
                 continue
-            if parent == child or not r.exists(f'conversation:{user}:{parent}'):
+            if parent == child:
+                continue
+            exists = parent_exists_cache.get(parent)
+            if exists is None:
+                exists = bool(r.exists(f'conversation:{user}:{parent}'))
+                parent_exists_cache[parent] = exists
+            if not exists:
                 continue
             native = meta.get('subagent_spawner_conversation_id') == parent and meta.get('subagent_track') == 'notify'
             if not native and not is_conversation_subscribed(r, user, parent, child):

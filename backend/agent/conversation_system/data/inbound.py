@@ -18,12 +18,14 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Generator, cast
 import sqlite3
 
+from infra import sqlite as _sqlite_mod
 from infra.sqlite import get_conn
 from infra import redis_clients
 
@@ -51,6 +53,10 @@ CREATE TABLE IF NOT EXISTS conversation_inbound (
 );
 CREATE INDEX IF NOT EXISTS inbound_ready
  ON conversation_inbound(state,lease_until,ordinal);
+CREATE INDEX IF NOT EXISTS idx_inbound_conv_state_ord
+ ON conversation_inbound(user_id,conversation_id,state,ordinal);
+CREATE INDEX IF NOT EXISTS idx_inbound_conv_id
+ ON conversation_inbound(conversation_id);
 CREATE TABLE IF NOT EXISTS conversation_delivery_lease (
     user_id TEXT NOT NULL,
     conversation_id TEXT NOT NULL,
@@ -61,20 +67,39 @@ CREATE TABLE IF NOT EXISTS conversation_delivery_lease (
 );
 """
 
+_schema_ready: set[str] = set()
+_schema_lock = threading.Lock()
+
 
 class Conflict(ValueError):
     """The same id was reused for a different message, or a claim is stale."""
 
 
+def _db_key(conn: sqlite3.Connection) -> str:
+    path = str(_sqlite_mod.DB_PATH)
+    return path if path and path != ":memory:" else f":memory:{id(conn)}"
+
+
 def init_schema() -> None:
-    get_conn().executescript(SCHEMA)
+    conn = get_conn()
+    key = _db_key(conn)
+    if key in _schema_ready:
+        return
+    with _schema_lock:
+        if key in _schema_ready:
+            return
+        conn.executescript(SCHEMA)
+        _schema_ready.add(key)
 
 
 @contextmanager
 def write() -> Generator[sqlite3.Connection]:
     init_schema()
     conn = get_conn()
-    conn.execute('PRAGMA synchronous=FULL')
+    prev_row = conn.execute('PRAGMA synchronous').fetchone()
+    prev_sync = int(prev_row[0]) if prev_row is not None else 1
+    if prev_sync != 2:
+        conn.execute('PRAGMA synchronous=FULL')
     conn.execute('BEGIN IMMEDIATE')
     try:
         yield conn
@@ -82,6 +107,12 @@ def write() -> Generator[sqlite3.Connection]:
     except BaseException:
         conn.execute('ROLLBACK')
         raise
+    finally:
+        if prev_sync != 2 and not conn.in_transaction:
+            try:
+                conn.execute(f'PRAGMA synchronous={prev_sync}')
+            except Exception:
+                pass
 
 
 def receipt(row: sqlite3.Row) -> dict[str, Any]:

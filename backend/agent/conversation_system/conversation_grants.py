@@ -49,6 +49,32 @@ def grant_key(meta: dict[str, Any], key: bytes, target: str, scope: str = "read"
     return value
 
 
+def sqlite_grant_fields(user_id: str, conversation_id: str) -> dict[str, Any]:
+    """Read ONLY the grant fields directly from SQLite via json_extract (no full meta_json parse or Redis GET)."""
+    from infra.sqlite import get_conn
+
+    extracts = ", ".join(f"json_extract(meta_json, '$.{f}')" for f in GRANT_FIELDS)
+    row = get_conn().execute(
+        f"SELECT user_id, {extracts} FROM conversations WHERE id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if row is None or row[0] != user_id:
+        return {}
+    out: dict[str, Any] = {}
+    for idx, field in enumerate(GRANT_FIELDS):
+        val = row[1 + idx]
+        if val is None:
+            continue
+        if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
+            try:
+                out[field] = json.loads(val)
+                continue
+            except ValueError:
+                pass
+        out[field] = val
+    return out
+
+
 def authoritative_meta(r: Any, user_id: str, conversation_id: str) -> dict[str, Any]:
     """授权字段只信 SQLite；其它运行态字段仍取根 key。"""
     raw = r.get(f"conversation:{user_id}:{conversation_id}")
@@ -141,11 +167,29 @@ def fork_reference_grants(
                 targets.add(str(source["conversation_id"]))
     if not targets:
         return {}
+    # Decrypt parent credential maps ONCE outside the target loop instead of O(|targets|) times.
+    auth_keys = credential_map(meta, parent_key, "authorized_conversations")
+    raw_scopes = meta.get("authorized_conversation_scopes")
+    if raw_scopes is not None and not isinstance(raw_scopes, dict):
+        raise ValueError("Invalid credential scopes")
+    scopes_map: dict[str, Any] = cast(dict[str, Any], raw_scopes) if isinstance(raw_scopes, dict) else {}
+    children_map: dict[str, str] | None = None
     keys: dict[str, str] = {}
     for target in targets:
-        key = parent_key if target == source_id else grant_key(meta, parent_key, target)
+        key: bytes | None = None
+        if target == source_id:
+            key = parent_key
+        elif target in auth_keys:
+            allowed = scopes_map.get(target, ["read", "send"])
+            if isinstance(allowed, list) and "read" in allowed:
+                val = base64.b64decode(auth_keys[target], validate=True)
+                if len(val) != 32:
+                    raise ValueError("Invalid credential key")
+                key = val
         if key is None:
-            value = credential_map(meta, parent_key, "subagent_children").get(target)
+            if children_map is None:
+                children_map = credential_map(meta, parent_key, "subagent_children")
+            value = children_map.get(target)
             if value:
                 key = base64.b64decode(value, validate=True)
         # 原 Ref 已失效时保留指针的失效态；不猜密钥，也不携带不可解的父密文。

@@ -290,7 +290,14 @@ def persist_rewound_history(
     经 ``FlopsDatabase`` 走 O(k) 增量落库（非绑定单测回落 ``store.save``）。"""
     messages = session.messages
     meta["messages"] = messages
-    if hasattr(session, "replay_opened_tool_packages"):
+    # If truncation dropped zero assistant tool-call messages and opened_tool_packages is
+    # already recorded, the opened package set is invariant — skip decrypting up to
+    # thousands of encrypted historical assistant rows.
+    if getattr(session, "_rewind_dropped_tool_calls", None) is False and isinstance(
+        meta.get("opened_tool_packages"), list
+    ):
+        pass
+    elif hasattr(session, "replay_opened_tool_packages"):
         meta["opened_tool_packages"] = session.replay_opened_tool_packages()
     else:
         meta["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)

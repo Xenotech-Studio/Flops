@@ -170,14 +170,8 @@ def save_conversation(conv: dict[str, Any]) -> None:
         if r is None:
             return
         cid = conv["id"]
-        uid = conv["user_id"]
-        updated_at = float(conv.get("updated_at") or 0.0)
         try:
-            pipe = r.pipeline(transaction=False)
-            pipe.setex(_conv_cache_key(cid), CACHE_TTL_SECONDS, _dumps(conv))
-            pipe.zadd(ALL_CONVS_KEY, {cid: updated_at})
-            pipe.zadd(_user_convs_key(uid), {cid: updated_at})
-            pipe.execute()
+            r.setex(_conv_cache_key(cid), CACHE_TTL_SECONDS, _dumps(conv))
         except Exception as e:
             logger.warning("save_conversation cache write-back failed for %s: %s", cid, e)
 
@@ -223,8 +217,10 @@ def delete_conversation(conv_id: str) -> bool:
         pipe.zrem(_user_convs_key(uid), conv_id)
         pipe.delete(_conv_msgs_key(conv_id))
         if msg_ids:
-            pipe.delete(*[_msg_cache_key(conv_id, m) for m in msg_ids])
-            pipe.zrem(ALL_MSGS_KEY, *[_all_msgs_member(conv_id, m) for m in msg_ids])
+            for i in range(0, len(msg_ids), 500):
+                chunk = msg_ids[i : i + 500]
+                pipe.delete(*[_msg_cache_key(conv_id, m) for m in chunk])
+                pipe.zrem(ALL_MSGS_KEY, *[_all_msgs_member(conv_id, m) for m in chunk])
         if comp_ids:
             pipe.delete(*[_comp_cache_key(conv_id, c) for c in comp_ids])
         pipe.execute()
@@ -241,12 +237,23 @@ def list_user_conversations(
     return conversation_data.list_user_conversations(user_id, page, page_size)
 
 
-def list_user_conversation_cards(user_id: str) -> list[dict[str, Any]]:
+def list_user_conversation_cards(
+    user_id: str,
+    *,
+    title_query: str | None = None,
+) -> list[dict[str, Any]]:
     """Same rows as :func:`list_user_conversations` (newest-first, all pages)
     but with ``meta`` narrowed to the conversation-list card fields — see
     ``conversation_data.list_user_conversation_cards``. Raises
     :class:`sqlite3.Error` on malformed ``meta_json``; callers fall back."""
-    return conversation_data.list_user_conversation_cards(user_id)
+    return conversation_data.list_user_conversation_cards(user_id, title_query=title_query)
+
+
+def list_user_conversation_cards_slice(
+    user_id: str, limit: int, offset: int = 0
+) -> list[dict[str, Any]]:
+    """Paginated narrow card projection (avoids loading full ``meta_json``)."""
+    return conversation_data.list_user_conversation_cards_slice(user_id, limit, offset)
 
 
 def list_conversation_id_updated_pairs(user_id: str) -> list[tuple[str, float, int]]:
@@ -347,33 +354,15 @@ def save_message(
     reencode_key: bytes | None = None,
     defer_head_sync: bool = False,
 ) -> None:
-    """Write-through save: SQLite first; Redis cache + ZSET indexes after.
+    """Write-through save to authoritative SQLite.
 
-    Caller is responsible for keeping ``conversation.message_count`` in sync
-    by calling ``save_conversation`` after a batch of message writes (same
-    contract as the legacy Redis store)."""
+    Per-message Redis caches (``msg:*``) and legacy ZSETs (``conv_msgs:*``,
+    ``all_msgs``) have no production readers; skipping eager post-commit writes
+    avoids K sequential Redis pipelines per batch while keeping SQLite
+    authoritative. Caller keeps ``conversation.message_count`` in sync via
+    ``save_conversation``.
+    """
     message_data.save_message(msg, reencode_key=reencode_key, defer_head_sync=defer_head_sync)
-
-    from infra.sqlite import after_commit
-
-    def publish() -> None:
-        r = _redis()
-        if r is None:
-            return
-        cid = msg["conversation_id"]
-        mid = msg["_msg_id"]
-        msg_index = int(msg["_msg_index"])
-        created_at = float(msg.get("created_at") or 0.0)
-        try:
-            pipe = r.pipeline(transaction=False)
-            pipe.setex(_msg_cache_key(cid, mid), CACHE_TTL_SECONDS, _dumps(msg))
-            pipe.zadd(_conv_msgs_key(cid), {mid: msg_index})
-            pipe.zadd(ALL_MSGS_KEY, {_all_msgs_member(cid, mid): created_at})
-            pipe.execute()
-        except Exception as e:
-            logger.warning("save_message cache write-back failed for %s/%s: %s", cid, mid, e)
-
-    after_commit(publish)
 
 
 # ── Phase 1 树迁移：影子读校验 ──────────────────────────────────────────────
@@ -831,6 +820,30 @@ def load_merged_conversation(
     out["messages"] = messages
     out["context_summaries"] = summaries
     return out
+
+
+def load_conversation_messages_slice(
+    conv_id: str,
+    conv_meta: dict[str, Any],
+    *,
+    msg_start: int,
+    msg_end: int,
+) -> list[dict[str, Any]]:
+    """Load and format only ``[msg_start, msg_end)`` using an already-fetched ``conv_meta``.
+
+    Avoids the redundant ``get_conversation`` lookup, ``list_conv_compactions``
+    query, and ``_flatten_conv_meta`` work incurred by ``load_merged_conversation``
+    for scroll-up pagination (``GET /api/conversations/{id}/messages/before``).
+    """
+    from agent.crypto_system.crypto_context import get_active_kconv
+
+    encrypted = bool(conv_meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted else None
+    raw_messages = get_conv_messages(conv_id, start=msg_start, end=msg_end)
+    return [
+        _strip_for_api(_apply_encryption_view(m, encrypted=encrypted, kconv=kconv))
+        for m in raw_messages
+    ]
 
 
 def load_conversation_meta(

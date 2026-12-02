@@ -92,6 +92,39 @@ def agent_capture_authorized(user: str, conversation: str, marker: Any, run_id: 
     return auth.authorized(redis_client_user) and (receipt is None or authorized_receipt(auth, receipt))
 
 
+_CONTROL_CACHE: dict[tuple[str, str, str], tuple[tuple[int, int, int, int], dict[str, Any] | None]] = {}
+
+
+def _capture_db_stamp(path: Any) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    wal = path.with_name(path.name + "-wal")
+    try:
+        wst = wal.stat()
+        wal_ns, wal_sz = wst.st_mtime_ns, wst.st_size
+    except OSError:
+        wal_ns, wal_sz = 0, 0
+    return (st.st_mtime_ns, st.st_size, wal_ns, wal_sz)
+
+
+def _cached_control(user_id: str, conversation_id: str) -> dict[str, Any] | None:
+    store = CaptureStore()
+    stamp = _capture_db_stamp(store.path)
+    if stamp is None:
+        return None
+    key = (str(store.path), user_id, conversation_id)
+    cached = _CONTROL_CACHE.get(key)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    control = store.control(user_id, conversation_id)
+    if len(_CONTROL_CACHE) > 2048:
+        _CONTROL_CACHE.clear()
+    _CONTROL_CACHE[key] = (stamp, control)
+    return control
+
+
 def owner_control(context: CaptureContext) -> dict[str, Any] | None:
     from agent.conversation_system.protected_reply import active_run_authorization
 
@@ -102,7 +135,7 @@ def owner_control(context: CaptureContext) -> dict[str, Any] | None:
         # Never fall through to an ordinary encoding for a protected run.
         return None
     try:
-        control = CaptureStore().control(context.user_id, context.conversation_id)
+        control = _cached_control(context.user_id, context.conversation_id)
         return control if CaptureStore.active(control) and context.allows_capture() else None
     except Exception:
         _writer.note(json.dumps([context.user_id, context.conversation_id]), "control_read_error")

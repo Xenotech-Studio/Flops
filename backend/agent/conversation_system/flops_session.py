@@ -53,6 +53,7 @@ class FlopsSession(Session):
         self._history_head: Optional[HistoryHead] = self.messages.base_head
         self._cached_has_tool_activity: Optional[bool] = None
         self._cached_has_protected_history: Optional[bool] = None
+        self._rewind_dropped_tool_calls: Optional[bool] = None
         # Only snapshot raw baseline IDs when constructed from an unbound list (tests / cold callers);
         # bound MessageList tracks history via O(1) HistoryHead + delta without scanning N items.
         self.persisted_message_ids: Optional[List[Optional[str]]] = (
@@ -236,8 +237,72 @@ class FlopsSession(Session):
         return super()._count_user_turns_from(idx)
 
     @override
+    def user_turns(self) -> List[int]:
+        """Return logical indices of standalone user turns without decrypting unloaded history."""
+        ml = self._windowed_ml()
+        if ml is None or ml.base_head is None or not self.session_id:
+            return super().user_turns()
+        prefix_limit = min(len(ml), ml.window_start)
+        indices = (
+            message_data.list_user_turn_logical_indices_in_db(
+                self.session_id,
+                max_count=prefix_limit,
+                owner_id=self.owner_id,
+            )
+            if prefix_limit > 0
+            else []
+        )
+        for i in range(ml.window_start, len(ml)):
+            if self.is_user_turn(ml.raw_at(i)):
+                indices.append(i)
+        return indices
+
+    @override
     def _truncate(self, idx: int, message_id: str, consent: bool) -> int:
+        # Check (bounded) whether any dropped message carries assistant tool calls BEFORE
+        # deleting from messages, so persist_rewound_history can skip a full-history
+        # replay_opened_tool_packages scan when no tool-calling assistant was truncated.
+        dropped_tc = False
+        total = len(self.messages)
+        if 0 <= idx < total:
+            ml = self._windowed_ml()
+            if ml is None:
+                for i in range(idx, total):
+                    m = self.messages[i]
+                    if m.get("role") == "assistant" and (
+                        m.get("tool_calls") or m.get("tool_calls_ciphertext")
+                    ):
+                        dropped_tc = True
+                        break
+            else:
+                tail_start = max(idx, ml.window_start)
+                for i in range(tail_start, total):
+                    m = ml.raw_at(i)
+                    if m.get("role") == "assistant" and (
+                        m.get("tool_calls") or m.get("tool_calls_ciphertext")
+                    ):
+                        dropped_tc = True
+                        break
+                if not dropped_tc and idx < ml.window_start:
+                    if ml.base_head is not None and self.session_id:
+                        min_pos = self._storage_index_at_logical(idx)
+                        win_pos = self._storage_index_at_logical(ml.window_start)
+                        if min_pos is not None:
+                            dropped_tc = message_data.has_assistant_tool_calls_in_range(
+                                self.session_id,
+                                min_storage_index=min_pos,
+                                max_storage_index=(win_pos - 1) if win_pos is not None else None,
+                                owner_id=self.owner_id,
+                            )
+                        else:
+                            dropped_tc = True
+                    else:
+                        dropped_tc = True
         dropped = super()._truncate(idx, message_id, consent)
+        if dropped > 0:
+            self._rewind_dropped_tool_calls = bool(self._rewind_dropped_tool_calls or dropped_tc)
+        elif self._rewind_dropped_tool_calls is None:
+            self._rewind_dropped_tool_calls = False
         # After a deep truncation reaching before the old window, warm a small tail off-loop
         # so immediate event-loop reads (session.last, ends_with_open_reply) never cache-miss.
         if (
@@ -486,6 +551,34 @@ class FlopsSession(Session):
             if anchor_index >= index or not self._is_task_event(self.messages[anchor_index]):
                 raise MessageNotFound("后台事件回合锚点已失效，请刷新后重试。")
             return self.rewind_to_task_event(message_id=anchor, consent=consent)
+        ml = self._windowed_ml()
+        if ml is not None and ml.base_head is not None and self.session_id:
+            # First scan any loaded messages in [window_start, index - 1] in memory.
+            for i in range(index - 1, ml.window_start - 1, -1):
+                msg = ml.raw_at(i)
+                if self.is_user_turn(msg):
+                    return self.truncate_after(self.message_id(msg) or "", consent=consent)
+                if self._is_task_event(msg) and msg.get("arrival") != "injection":
+                    return self.rewind_to_task_event(message_id=self.message_id(msg) or "", consent=consent)
+            # Crossed window_start: query SQLite plaintext columns directly (zero N+1 point loads / decrypts).
+            before_logical = min(index, ml.window_start)
+            if before_logical > 0:
+                before_pos = self._storage_index_at_logical(before_logical)
+                if before_pos is None:
+                    prev_pos = self._storage_index_at_logical(before_logical - 1)
+                    before_pos = (prev_pos + 1) if prev_pos is not None else None
+                if before_pos is not None:
+                    anchor_hit = message_data.find_rewind_anchor_before_in_db(
+                        self.session_id,
+                        before_storage_index=before_pos,
+                        owner_id=self.owner_id,
+                    )
+                    if anchor_hit is not None:
+                        aid, akind = anchor_hit
+                        if akind == "user":
+                            return self.truncate_after(aid, consent=consent)
+                        return self.rewind_to_task_event(message_id=aid, consent=consent)
+            raise MessageNotFound("这条回复之前没有可重答的用户消息或后台事件，无法安全定位回合。")
         for i in range(index - 1, -1, -1):
             msg = self.messages[i]
             if self.is_user_turn(msg):

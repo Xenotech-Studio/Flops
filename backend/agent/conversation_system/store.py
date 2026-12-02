@@ -166,42 +166,62 @@ def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any])
         raise
 
 
+def _prepare_msg_for_sqlite_row(
+    user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int
+) -> Optional[Dict[str, Any]]:
+    """Normalize a stored message dict into the exact SQLite row payload used by ``save_message``."""
+    m = dict(stored)
+    m["conversation_id"] = conv_id
+    m["user_id"] = user_id
+    if not isinstance(m.get("_msg_id"), str) or not m["_msg_id"]:
+        return None
+    if "_msg_index" not in m or not isinstance(m["_msg_index"], int):
+        m["_msg_index"] = msg_index
+    if not isinstance(m.get("role"), str) or not m["role"]:
+        return None
+    _content_meta: Dict[str, Any] = dict(m.get("metadata") or {})
+    if isinstance(m.get("content"), (list, dict)):
+        _content_meta["_inbound_content_json"] = True
+    elif isinstance(m.get("content"), str):
+        _content_meta.pop("_inbound_content_json", None)
+    if _content_meta:
+        m["metadata"] = _content_meta
+    for fld in ("content", "reasoning_content"):
+        m[fld] = _coerce_text_for_sqlite(m.get(fld))
+    ca = m.get("created_at")
+    if isinstance(ca, str):
+        parsed = _parse_iso_or_pass(ca)
+        if parsed is not None:
+            m["created_at"] = parsed
+        else:
+            m.pop("created_at", None)
+    elif isinstance(ca, bool):
+        m.pop("created_at", None)
+    return m
+
+
+def prepare_bulk_msg_rows(
+    user_id: str, conv_id: str, messages: List[Dict[str, Any]]
+) -> List[Tuple[Any, ...]]:
+    """Pre-serialize messages into SQLite INSERT tuples outside the write lock."""
+    out: List[Tuple[Any, ...]] = []
+    for idx, msg in enumerate(messages):
+        msg["_msg_index"] = idx
+        prepared = _prepare_msg_for_sqlite_row(user_id, conv_id, msg, idx)
+        if prepared is not None:
+            out.append(_message_data.prepare_bulk_insert_row(prepared))
+    return out
+
+
 def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int,
                          *, reencode_key: bytes | None = None,
                          defer_head_sync: bool = False) -> None:
     """_write_messages 循环里每条 exe.set/rpush 之后调用。
     传 `stored`（已加密形态，与 Redis SET 内容一致）而非原始 msg。"""
     try:
-        m = dict(stored)
-        m["conversation_id"] = conv_id
-        m["user_id"] = user_id
-        if not isinstance(m.get("_msg_id"), str) or not m["_msg_id"]:
-            return  # 没 id 无法落 SQLite
-        if "_msg_index" not in m or not isinstance(m["_msg_index"], int):
-            m["_msg_index"] = msg_index
-        if not isinstance(m.get("role"), str) or not m["role"]:
-            return  # role NOT NULL
-        # Preserve multimodal type in SQLite, including a later sync of an inbox delivery.
-        _content_meta: Dict[str, Any] = dict(m.get("metadata") or {})
-        if isinstance(m.get("content"), (list, dict)):
-            _content_meta["_inbound_content_json"] = True
-        elif isinstance(m.get("content"), str):
-            _content_meta.pop("_inbound_content_json", None)
-        if _content_meta:
-            m["metadata"] = _content_meta
-        # content / reasoning_content 多模态扁平化
-        for fld in ("content", "reasoning_content"):
-            m[fld] = _coerce_text_for_sqlite(m.get(fld))
-        # created_at：legacy 通常没这字段；ISO 字符串解析；其他原样
-        ca = m.get("created_at")
-        if isinstance(ca, str):
-            parsed = _parse_iso_or_pass(ca)
-            if parsed is not None:
-                m["created_at"] = parsed
-            else:
-                m.pop("created_at", None)
-        elif isinstance(ca, bool):
-            m.pop("created_at", None)
+        m = _prepare_msg_for_sqlite_row(user_id, conv_id, stored, msg_index)
+        if m is None:
+            return
         _hs.save_message(m, reencode_key=reencode_key, defer_head_sync=defer_head_sync)
     except _message_data.MessageIdentityViolation:
         raise  # never swallow an identity-invariant breach like an ordinary dual-write miss
@@ -1279,42 +1299,54 @@ def _write_messages(
 
 
 def delete_conversation_completely(r: Any, conv_key: str) -> int:
-    """彻底删除一个 conv：根 meta + 顺序 list + 全部 message:* / compaction:* 子键
-    （含 orphan 分支）。返回删除的 redis key 数。
+    """彻底删除一个 conv：根 meta + 顺序 list + 已知 compaction:* / 遗留 message:* 子键 + SQLite 级联删。
 
-    用于会话级删除路径。日常 regenerate / save 不应调这个——那条路径只重写 message_order，
-    orphan 子键保留，从而提供"硬找回老消息"的兜底。
+    不再做全 Redis DB ``SCAN``：单消息 Redis 键 ``message:{uid}:{cid}:*`` 已在 SQLite 化后停写，
+    按 ``compaction_order`` / 遗留 ``message_order`` 精确批量删除，避免 O(total_redis_keys) 扫描。
+    返回删除的 redis key 数。
     """
     parsed = parse_conversation_key(conv_key)
     if not parsed:
         return 0
     user_id, conversation_id = parsed
     deleted = 0
-    msg_prefix = f"message:{user_id}:{conversation_id}:"
-    comp_prefix = f"compaction:{user_id}:{conversation_id}:"
-    for k in r.scan_iter(match=f"{msg_prefix}*"):
+    msg_order_k = message_order_key(user_id, conversation_id)
+    comp_order_k = compaction_order_key(user_id, conversation_id)
+
+    keys_to_delete: List[str] = []
+    try:
+        comp_ids: List[Any] = r.lrange(comp_order_k, 0, -1) or []
+        for raw_cid in comp_ids:
+            cid_s = _decode_redis(raw_cid) or ""
+            if cid_s:
+                keys_to_delete.append(compaction_data_key(user_id, conversation_id, cid_s))
+    except Exception:
+        pass
+    try:
+        legacy_mids: List[Any] = r.lrange(msg_order_k, 0, -1) or []
+        for raw_mid in legacy_mids:
+            mid_s = _decode_redis(raw_mid) or ""
+            if mid_s:
+                keys_to_delete.append(message_data_key(user_id, conversation_id, mid_s))
+    except Exception:
+        pass
+    keys_to_delete.extend((msg_order_k, comp_order_k, conv_key))
+
+    # Batch DEL in 500-key chunks so large legacy conversations don't stall Redis.
+    for start in range(0, len(keys_to_delete), 500):
+        chunk = keys_to_delete[start : start + 500]
         try:
-            if r.delete(k):
-                deleted += 1
+            res = r.delete(*chunk)
+            if isinstance(res, int):
+                deleted += res
         except Exception:
-            pass
-    for k in r.scan_iter(match=f"{comp_prefix}*"):
-        try:
-            if r.delete(k):
-                deleted += 1
-        except Exception:
-            pass
-    for k in (
-        message_order_key(user_id, conversation_id),
-        compaction_order_key(user_id, conversation_id),
-        conv_key,
-    ):
-        try:
-            if r.delete(k):
-                deleted += 1
-        except Exception:
-            pass
-    # SQLite cascade-delete (best-effort). FK ON DELETE CASCADE removes msgs + comps.
+            for k in chunk:
+                try:
+                    if r.delete(k):
+                        deleted += 1
+                except Exception:
+                    pass
+    # SQLite cascade-delete (best-effort). FK ON DELETE CASCADE removes msgs + comps + child tables.
     _hs_double_write_delete_conv(conversation_id)
     return deleted
 
@@ -2466,16 +2498,21 @@ def append_conversation_messages(
     if not cache_aligned:
         _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
     meta["message_count"] = new_head.canonical_count if new_head is not None else n_stored + len(msgs)
-    from itertools import chain
-    _set_conversation_preview(meta, chain(
-        reversed(msgs),
-        _stored_preview_messages_recent(
-            user_id, conversation_id, encrypted,
-            max_storage_index=cur_head.leaf_storage_index if n_stored > 0 else None,
-        ) if n_stored > 0 else (),
-    ))
-    if encrypted:
-        _encrypt_conv_meta_string_field(meta, "preview")
+    has_existing_preview = bool(meta.get("preview_ciphertext") if encrypted else meta.get("preview"))
+    needs_preview_refresh = (not has_existing_preview) or any(
+        m.get("role") in ("user", "assistant") for m in msgs
+    )
+    if needs_preview_refresh:
+        from itertools import chain
+        _set_conversation_preview(meta, chain(
+            reversed(msgs),
+            _stored_preview_messages_recent(
+                user_id, conversation_id, encrypted,
+                max_storage_index=cur_head.leaf_storage_index if n_stored > 0 else None,
+            ) if n_stored > 0 else (),
+        ))
+        if encrypted:
+            _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
         meta["leaf_msg_id"] = msgs[-1].get("_msg_id")
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
@@ -2947,8 +2984,6 @@ def update_root_meta_active_summary_id(
     parsed = parse_conversation_key(conv_key)
     if not parsed:
         return False
-    if not r.exists(conv_key):
-        return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
         return False
@@ -2996,8 +3031,6 @@ def patch_conversation_root_meta(
     if not parsed:
         return False
     user_id, conversation_id = parsed
-    if not r.exists(conv_key):
-        return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
         return False
@@ -3071,8 +3104,6 @@ def append_conversation_attachment_to_root_meta(
     if not parsed:
         return False
     user_id, conversation_id = parsed
-    if not r.exists(conv_key):
-        return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
         return False
@@ -3129,8 +3160,6 @@ def append_compaction_record_and_set_active(
         return False
     cid = record.get("id")
     if not isinstance(cid, str) or not cid:
-        return False
-    if not r.exists(conv_key):
         return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:

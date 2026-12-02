@@ -16,7 +16,9 @@ from infra.sqlite import after_commit, get_conn, transaction
 from .hybrid_store import invalidate_conversation_meta_cache
 from .message import (
     canonical_identity_prefix,
+    canonical_message_slot,
     canonical_slot_at_logical_index,
+    is_prefix_intact_since,
     load_head_state,
 )
 
@@ -144,12 +146,16 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
                      expected_history_rows: tuple[int, ...] | None = None,
                      expected_prefix_ids: list[str] | None = None,
                      expected_history_rev: int | None = None,
-                     expected_prefix_epoch: int | None = None) -> bool:
+                     expected_prefix_epoch: int | None = None,
+                     expected_prefix_guard: tuple[int, int, str, int] | None = None) -> bool:
     """Commit ``state`` (and ``record``) iff the generation is still ``expected_projection_id``.
 
     ``expected_prefix_ids``: the ordered canonical ids a new summary was generated
     from. Ids change whenever model-visible content changes, so equality inside this
     transaction proves the covered prefix is unchanged; the tail may differ.
+    ``expected_prefix_guard``: O(1) tuple ``(from_prefix_epoch, expected_end, last_id,
+    last_storage_index)`` verified atomically via ``is_prefix_intact_since`` +
+    ``canonical_message_slot`` instead of scanning all ``expected_end`` rows under lock.
     ``expected_history_rev`` / ``expected_prefix_epoch``: O(1) atomic head guards
     replacing O(N) ``expected_history_rows`` scans on hot paths.
     """
@@ -184,6 +190,27 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
         if expected_prefix_epoch is not None:
             if head is None or head.prefix_epoch != expected_prefix_epoch:
                 return False
+        if expected_prefix_guard is not None:
+            guard_epoch, guard_end, guard_last_id, guard_last_pos = expected_prefix_guard
+            if head is None or head.canonical_count < guard_end:
+                return False
+            if guard_end > 0:
+                if guard_last_pos < 0 or not guard_last_id:
+                    return False
+                lo_ep = min(guard_epoch, head.prefix_epoch)
+                hi_ep = max(guard_epoch, head.prefix_epoch)
+                if not is_prefix_intact_since(
+                    conversation_id,
+                    from_prefix_epoch=lo_ep,
+                    to_prefix_epoch=hi_ep,
+                    last_storage_index=guard_last_pos,
+                    connection=conn,
+                ):
+                    return False
+                if canonical_message_slot(
+                    conversation_id, guard_last_id, owner_id=user_id, connection=conn,
+                ) != guard_last_pos:
+                    return False
         if expected_history_rows is not None and canonical_rows(conversation_id) != expected_history_rows:
             return False
         if expected_prefix_ids is not None and canonical_identity_prefix(

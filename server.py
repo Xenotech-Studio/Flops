@@ -4979,6 +4979,10 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     return _read_spawner_child_kconv(user_id, parent, ambient, child_id)
 
 
+_ORIG_READ_AUTHORIZED_CONVERSATION_KCONV = _read_authorized_conversation_kconv
+_ORIG_GET_ENCRYPTED_CHILD_KCONV = _get_encrypted_child_kconv
+
+
 # ── K_agent 的三级闸（与上面 K_conv 的 A-2/A-3/档B 同构）────────────────────────────
 # K_conv 是 per-conversation 密钥，"A 想读/写 B"天然是跨主体授权问题，故有完整三级闸。
 # K_agent 不同：它是 **per-agent 长期密钥**（k_agent_blob = AES-GCM(K_agent, K_user) 挂在 agent
@@ -5865,7 +5869,8 @@ async def _conversation_run_finalize_notify(
     elif rec.get("kind") == "flops" and not rec.get("notification_revision"):
         upsert_subagent_session(redis_client_user, user_id, conversation_id,
             {"status": "done" if ref.get("status") == "completed" else "failed", "result_summary": ""})
-    await _publish_cloud_background(user_id)
+    if revision or rec or wakes:
+        await _publish_cloud_background(user_id)
     for uid, recipient in wakes:
         await _wake_spawner_for_subagent(uid, recipient, stash_handle=conversation_id)
 
@@ -9804,46 +9809,78 @@ def _read_conversation_with_kconv(
     _is_research_view = _view_meta.get("subagent_kind") == "grok" and _view_meta.get("purpose") == "x_research"
     if _is_research_view and redis_client_user is not None:
         _view_meta.update(json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}"))
-    try:
-        raw_messages = hybrid_store.get_conv_messages(conversation_id)
-    except Exception:
-        raw_messages = []
     lim = max(1, min(int(limit or 20), 100))
     round_meta: Optional[Dict[str, Any]] = None
+    total_msg_count: int = 0
+    tail: List[Dict[str, Any]] = []
+    _use_bounded_sql = (
+        getattr(hybrid_store.get_conv_messages, "__module__", "")
+        == "agent.conversation_system.data.hybrid_store"
+    )
     if rounds_mode:
-        # 轮次语义（弹窗默认只看最近一轮 + 向前翻）：一轮 = 一条 role=user(非 meta) 消息 +
-        # 其后到下一条 user 之前的所有消息（assistant 回复链，含 tool_calls/tool 结果/思考）。
-        # role/isMeta 是明文字段（不进密文），故切分可在解密前完成，避免解密整段历史。
-        disp = [
-            m for m in raw_messages
-            if isinstance(m, dict) and not (m.get("isMeta") or m.get("is_meta"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：历史消息未必是 dict
-        ]
-        starts = [j for j, m in enumerate(disp) if str(m.get("role") or "") == "user"]
-        # 首条非 user（罕见：spawn 前的前导消息）→ 归入 round 0；去重防 starts 已含 0。
-        if not starts or starts[0] != 0:
-            starts = [0] + [s for s in starts if s != 0]
-        total_rounds = len(starts)
         lr = max(1, min(int(limit_rounds or 1), 50))
+        bri_int: Optional[int] = None
         if before_round_index is not None:
             try:
-                bri = int(before_round_index)
+                bri_int = int(before_round_index)
             except (TypeError, ValueError):
-                bri = total_rounds
-            end_round = max(0, min(bri, total_rounds))
-        else:
-            end_round = total_rounds
-        start_round = max(0, end_round - lr)
-        msg_start = starts[start_round] if start_round < total_rounds else len(disp)
-        msg_end = starts[end_round] if end_round < total_rounds else len(disp)
-        tail = disp[msg_start:msg_end]
-        round_meta = {
-            "total_rounds": total_rounds,
-            "round_start_index": start_round,          # 本次返回的最旧一轮下标（0=最早）
-            "round_end_index": max(start_round, end_round - 1),
-            "has_more": start_round > 0,               # 还有更早的轮次可翻
-        }
+                bri_int = None
+        if _use_bounded_sql:
+            try:
+                from agent.conversation_system.data import message as _msg_data
+                tail, round_meta, total_msg_count = _msg_data.load_rounds_window_raw(
+                    conversation_id,
+                    limit_rounds=lr,
+                    before_round_index=bri_int,
+                    owner_id=user_id,
+                )
+            except Exception:
+                _use_bounded_sql = False
+        if not _use_bounded_sql:
+            try:
+                raw_messages = hybrid_store.get_conv_messages(conversation_id)
+            except Exception:
+                raw_messages = []
+            total_msg_count = len(raw_messages)
+            disp = [
+                m for m in raw_messages
+                if isinstance(m, dict) and not (m.get("isMeta") or m.get("is_meta"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：历史消息未必是 dict
+            ]
+            starts = [j for j, m in enumerate(disp) if str(m.get("role") or "") == "user"]
+            if not starts or starts[0] != 0:
+                starts = [0] + [s for s in starts if s != 0]
+            total_rounds = len(starts)
+            end_round = max(0, min(bri_int, total_rounds)) if bri_int is not None else total_rounds
+            start_round = max(0, end_round - lr)
+            msg_start = starts[start_round] if start_round < total_rounds else len(disp)
+            msg_end = starts[end_round] if end_round < total_rounds else len(disp)
+            tail = disp[msg_start:msg_end]
+            round_meta = {
+                "total_rounds": total_rounds,
+                "round_start_index": start_round,
+                "round_end_index": max(start_round, end_round - 1),
+                "has_more": start_round > 0,
+            }
     else:
-        tail = raw_messages[-lim:]
+        if _use_bounded_sql:
+            try:
+                from agent.conversation_system.data import message as _msg_data
+                tail = hybrid_store.get_conv_messages(conversation_id, tail_limit=lim)
+                head = _msg_data.load_head_state(conversation_id, owner_id=user_id)
+                total_msg_count = (
+                    head.canonical_count
+                    if head is not None
+                    else _msg_data.count_canonical_messages(conversation_id, owner_id=user_id)
+                )
+            except Exception:
+                _use_bounded_sql = False
+        if not _use_bounded_sql:
+            try:
+                raw_messages = hybrid_store.get_conv_messages(conversation_id)
+            except Exception:
+                raw_messages = []
+            total_msg_count = len(raw_messages)
+            tail = raw_messages[-lim:]
     out_msgs: List[Dict[str, Any]] = []
     full_msgs: List[Dict[str, Any]] = []
     for m in tail:
@@ -9894,7 +9931,7 @@ def _read_conversation_with_kconv(
     result: Dict[str, Any] = {
         "conversation_id": conversation_id,
         "title": title,
-        "message_count": len(raw_messages),
+        "message_count": int(total_msg_count or 0),
         "returned": len(out_msgs),
         "messages": out_msgs,
     }
@@ -9940,76 +9977,153 @@ async def _flops_list_conversations_or_authorize_titles(
     enc_only = bool(encrypted_only)
     if not redis_client_user:
         return {"success": False, "error": "storage unavailable"}
-    try:
-        ids = redis_client_user.smembers(f"conversations:{user_id}") or []
-    except Exception:
-        ids = []
-    rows: List[Dict[str, Any]] = []
-    hidden_ids: List[str] = []  # 加密且现有凭证不可解的标题 → 需授权解密
-    title_authorizations: Dict[str, str] = {}
-    # 批量解密性能：把每条隐藏对话的 title_ciphertext + k_conv_blob(+父指针) 一并收好，随请求记录下发，
-    # 客户端一次性用 K_user 本地批量解全部（毫秒级），不再逐条 fetch meta（50 条 = 50~100 次往返）。
-    # 这些密文/blob 本就 at-rest 在各对话 meta 里、只有 K_user 能解，随请求下发不破坏零知识。
-    hidden_crypto: Dict[str, Dict[str, str]] = {}
-    for m in ids:
-        cid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
-        if not cid:
-            continue
+
+    def _collect_list_rows_sync() -> Tuple[List[Dict[str, Any]], Dict[str, str], Dict[str, Dict[str, str]]]:
+        assert redis_client_user is not None
         try:
-            raw = redis_client_user.get(f"conversation:{user_id}:{cid}")
-            meta: Dict[str, Any] = json.loads(raw) if raw else {}
+            raw_ids = redis_client_user.smembers(f"conversations:{user_id}") or []
         except Exception:
-            meta = {}
-        if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-            continue
-        encrypted = bool(meta.get("encrypted"))
-        if enc_only and not encrypted:
-            continue
-        title_hidden = encrypted and bool(meta.get("title_ciphertext"))
-        title_plain = None if title_hidden else meta.get("title")
-        title_source = "plain"
-        # 与读取正文使用同一凭证来源：自己的钥/父镜像无需授权，已记住的凭证是历史授权。
-        # 只有真正解出标题才算命中；失效凭证仍走原来的标题授权桥，不读取一次性正文授权。
-        if title_hidden:
-            title_authz = AUTHZ_NOT_REQUIRED
-            title_key = None
-            if cid == requester_conversation_id:
-                from agent.crypto_system.crypto_context import get_active_kconv
-                title_key = get_active_kconv()
-            if not title_key:
-                title_key = _get_encrypted_child_kconv(user_id, cid, meta)
-            if not title_key:
-                title_key = _read_authorized_conversation_kconv(user_id, requester_conversation_id, cid)
-                title_authz = AUTHZ_PRE_EXISTING
-            if title_key:
+            raw_ids = []
+        cids: List[str] = []
+        for m in raw_ids:
+            cid = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+            if cid:
+                cids.append(cid)
+
+        # Batch MGET conversation root metas instead of M serial Redis GET round-trips.
+        raw_metas: List[Any] = []
+        for start in range(0, len(cids), 500):
+            batch_keys = [f"conversation:{user_id}:{c}" for c in cids[start : start + 500]]
+            try:
+                raw_metas.extend(redis_client_user.mget(batch_keys))
+            except Exception:
+                for bk in batch_keys:
+                    try:
+                        raw_metas.append(redis_client_user.get(bk))
+                    except Exception:
+                        raw_metas.append(None)
+
+        # Decrypt requester's authorized_conversations and spawner child maps ONCE outside the M-iteration loop.
+        from agent.crypto_system.crypto_context import get_active_kconv
+        ambient_kconv = get_active_kconv()
+        req_auth_map: Dict[str, str] = {}
+        req_scopes: Dict[str, Any] = {}
+        if ambient_kconv is not None:
+            try:
+                req_meta = _conversation_grants.authoritative_meta(
+                    redis_client_user, user_id, requester_conversation_id,
+                )
+                req_auth_map = _conversation_grants.credential_map(req_meta, ambient_kconv)
+                scopes_raw = req_meta.get("authorized_conversation_scopes", {})
+                if isinstance(scopes_raw, dict):
+                    req_scopes = cast(Dict[str, Any], scopes_raw)
+            except Exception:
+                req_auth_map = {}
+                req_scopes = {}
+        spawner_children_cache: Dict[str, Dict[str, str]] = {}
+
+        def _cached_child_kconv(child_id: str, child_meta: Dict[str, Any]) -> Optional[bytes]:
+            if ambient_kconv is None:
+                return None
+            parent = str(child_meta.get("k_conv_parent") or "").strip()
+            if not parent:
+                return None
+            cmap = spawner_children_cache.get(parent)
+            if cmap is None:
                 try:
-                    decrypted_title = _dec_field_ct(meta["title_ciphertext"], title_key)
-                    if isinstance(decrypted_title, str) and decrypted_title:
-                        title_plain = decrypted_title
-                        title_hidden = False
-                        title_source = "authorized"
-                        title_authorizations[cid] = title_authz
+                    cmap = _read_spawner_children_map(user_id, parent, ambient_kconv)
                 except Exception:
-                    pass
-        if keyword:
-            if not title_plain or keyword not in str(title_plain).lower():
-                continue  # 仍是密文标题 → 匹配不到，跳过
-        rows.append({
-            "id": cid,
-            "updated_at": meta.get("updated_at"),
-            "encrypted": encrypted,
-            "title": (title_plain if title_plain else ("[加密标题·需授权解密]" if title_hidden else "")),
-            "title_source": title_source,
-            "is_own_subagent_child": (str(meta.get("subagent_spawner_conversation_id") or "") == requester_conversation_id),
-            "is_current": (cid == requester_conversation_id),
-        })
-        if title_hidden:
-            # 收好每条隐藏对话的密文/blob（keyed by cid），下面从「最终显示的 rows」里挑 hidden_ids 时取用。
-            hidden_crypto[cid] = {
-                "title_ciphertext": str(meta.get("title_ciphertext") or ""),
-                "k_conv_blob": str(meta.get("k_conv_blob") or ""),
-                "k_conv_parent": str(meta.get("k_conv_parent") or ""),
-            }
+                    cmap = {}
+                spawner_children_cache[parent] = cmap
+            b64 = cmap.get(child_id)
+            if not b64:
+                return None
+            try:
+                return base64.b64decode(b64)
+            except Exception:
+                return None
+
+        def _cached_auth_kconv(target_id: str) -> Optional[bytes]:
+            if ambient_kconv is None or target_id not in req_auth_map:
+                return None
+            allowed = req_scopes.get(target_id, ["read", "send"])
+            if not isinstance(allowed, list) or "read" not in allowed:
+                return None
+            try:
+                val = base64.b64decode(req_auth_map[target_id], validate=True)
+                return val if len(val) == 32 else None
+            except Exception:
+                return None
+
+        out_rows: List[Dict[str, Any]] = []
+        out_authz: Dict[str, str] = {}
+        out_hidden_crypto: Dict[str, Dict[str, str]] = {}
+        for cid, raw in zip(cids, raw_metas):
+            try:
+                meta: Dict[str, Any] = json.loads(raw) if raw else {}
+            except Exception:
+                meta = {}
+            if not isinstance(meta, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+                continue
+            encrypted = bool(meta.get("encrypted"))
+            if enc_only and not encrypted:
+                continue
+            title_hidden = encrypted and bool(meta.get("title_ciphertext"))
+            title_plain = None if title_hidden else meta.get("title")
+            title_source = "plain"
+            # 与读取正文使用同一凭证来源：自己的钥/父镜像无需授权，已记住的凭证是历史授权。
+            # 只有真正解出标题才算命中；失效凭证仍走原来的标题授权桥，不读取一次性正文授权。
+            if title_hidden:
+                title_authz = AUTHZ_NOT_REQUIRED
+                title_key: Optional[bytes] = None
+                if cid == requester_conversation_id:
+                    title_key = ambient_kconv
+                if not title_key:
+                    title_key = (
+                        _cached_child_kconv(cid, meta)
+                        if _get_encrypted_child_kconv is _ORIG_GET_ENCRYPTED_CHILD_KCONV
+                        else _get_encrypted_child_kconv(user_id, cid, meta)
+                    )
+                if not title_key:
+                    title_key = (
+                        _cached_auth_kconv(cid)
+                        if _read_authorized_conversation_kconv is _ORIG_READ_AUTHORIZED_CONVERSATION_KCONV
+                        else _read_authorized_conversation_kconv(user_id, requester_conversation_id, cid)
+                    )
+                    title_authz = AUTHZ_PRE_EXISTING
+                if title_key:
+                    try:
+                        decrypted_title = _dec_field_ct(meta["title_ciphertext"], title_key)
+                        if isinstance(decrypted_title, str) and decrypted_title:
+                            title_plain = decrypted_title
+                            title_hidden = False
+                            title_source = "authorized"
+                            out_authz[cid] = title_authz
+                    except Exception:
+                        pass
+            if keyword:
+                if not title_plain or keyword not in str(title_plain).lower():
+                    continue  # 仍是密文标题 → 匹配不到，跳过
+            out_rows.append({
+                "id": cid,
+                "updated_at": meta.get("updated_at"),
+                "encrypted": encrypted,
+                "title": (title_plain if title_plain else ("[加密标题·需授权解密]" if title_hidden else "")),
+                "title_source": title_source,
+                "is_own_subagent_child": (str(meta.get("subagent_spawner_conversation_id") or "") == requester_conversation_id),
+                "is_current": (cid == requester_conversation_id),
+            })
+            if title_hidden:
+                # 收好每条隐藏对话的密文/blob（keyed by cid），下面从「最终显示的 rows」里挑 hidden_ids 时取用。
+                out_hidden_crypto[cid] = {
+                    "title_ciphertext": str(meta.get("title_ciphertext") or ""),
+                    "k_conv_blob": str(meta.get("k_conv_blob") or ""),
+                    "k_conv_parent": str(meta.get("k_conv_parent") or ""),
+                }
+        return out_rows, out_authz, out_hidden_crypto
+
+    rows, title_authorizations, hidden_crypto = await asyncio.to_thread(_collect_list_rows_sync)
+    hidden_ids: List[str] = []  # 加密且现有凭证不可解的标题 → 需授权解密
     rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
     rows = rows[:limit]
     # hidden_ids 从**最终显示的 rows**（已按 updated_at 排序 + 截到 limit）里挑隐藏标题的 id —— 保证
@@ -10162,9 +10276,12 @@ async def _flops_read_conversation_or_authorize(
 
     async def read_content(key: bytes | None) -> Dict[str, Any] | None:
         if conversation_projection is None:
-            return _read_conversation_with_kconv(user_id, target, key, limit=limit,
+            return await asyncio.to_thread(
+                _read_conversation_with_kconv,
+                user_id, target, key, limit=limit,
                 include_full_messages=include_full_messages, rounds_mode=rounds_mode,
-                limit_rounds=limit_rounds, before_round_index=before_round_index)
+                limit_rounds=limit_rounds, before_round_index=before_round_index,
+            )
         ref = {"kind": "conversation_full", "source": {"conversation_id": target}}
         try:
             return await asyncio.to_thread(
@@ -16239,15 +16356,14 @@ async def continue_conversation(
 
     # K_parent 走 contextvar 让 fork 内部解密拿到（虽然 fork 函数直接收 k_parent 字节
     # 已能完成解密，但保持跟 chat_v2 同款 lifecycle 习惯 + 兜底任何子调用读 contextvar）。
-    _kconv_token = None
-    try:
-        if k_parent_bytes is not None:
-            from agent.crypto_system.crypto_context import set_active_kconv
-            _kconv_token = set_active_kconv(k_parent_bytes)
-
-        from agent.conversation_system.fork import fork_conversation
+    def _run_fork_sync() -> Dict[str, Any]:
+        _tok = None
         try:
-            result = fork_conversation(
+            if k_parent_bytes is not None:
+                from agent.crypto_system.crypto_context import set_active_kconv
+                _tok = set_active_kconv(k_parent_bytes)
+            from agent.conversation_system.fork import fork_conversation
+            return fork_conversation(
                 redis_client_user,
                 user_id,
                 conversation_id,
@@ -16259,18 +16375,25 @@ async def continue_conversation(
                 wrapped_parent_kconv_b64=wrapped_parent_kconv_b64,
                 source_title_ciphertext=source_title_ciphertext,
             )
-        except ValueError as ve:
-            raise HTTPException(status_code=400, detail=str(ve))
-    finally:
-        if _kconv_token is not None:
-            try:
-                from agent.crypto_system.crypto_context import clear_active_kconv
-                clear_active_kconv(_kconv_token)
-            except Exception:
-                pass
+        finally:
+            if _tok is not None:
+                try:
+                    from agent.crypto_system.crypto_context import clear_active_kconv
+                    clear_active_kconv(_tok)
+                except Exception:
+                    pass
+
+    try:
+        result = await asyncio.to_thread(_run_fork_sync)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
     # 装配返回：跟 POST /api/conversations 的返回形态对齐
     new_cid = result["id"]
+    selected_model = await asyncio.to_thread(
+        lambda: get_conversation_model(user_id, result["meta"]) or str(result["meta"].get("model") or "")
+    )
+    fork_usage_public: Optional[Dict[str, Any]] = None
     # Compute using only the child's verified projection and current configuration.
     # Enrichment failure must not undo a durable fork or expose decrypted history.
     try:
@@ -16280,30 +16403,51 @@ async def continue_conversation(
             body.get("k_agent_wire"), label="K_agent",
             decrypt=lambda ciphertext: decrypt_with_transport_priv(TRANSPORT_KEY, ciphertext),
         ) if body.get("k_agent_wire") else None
-        await initialize_fork_usage(
+        result_meta = cast(Dict[str, Any], result["meta"])
+        result_plain = cast(
+            List[Dict[str, Any]],
+            result.get("plain_messages") if result.get("plain_messages") is not None else (result.get("messages") or []),
+        )
+        result_summaries = cast(List[Dict[str, Any]], result.get("context_summaries") or [])
+        preloaded_for_usage: Dict[str, Any] = {
+            **result_meta,
+            "messages": result_plain,
+            "context_summaries": result_summaries,
+        }
+        fork_usage_public = await initialize_fork_usage(
             runtime=runtime, redis=redis_client_user, user_id=user_id,
             conversation_id=new_cid, child_key=k_child_bytes, agent_key=_fork_agent_key,
-            model_id=get_conversation_model(user_id, result["meta"]) or str(result["meta"].get("model") or ""),
+            model_id=selected_model,
+            preloaded_conversation=preloaded_for_usage,
         )
     except Exception as exc:
         logger.warning("fork context usage unavailable (%s)", type(exc).__name__)
-    conversation = hybrid_store.load_merged_conversation(
-        redis_client_user, user_id, new_cid
-    )
-    if conversation is None:
-        # 理论不可能；fork_conversation 成功 = 刚写入
-        raise HTTPException(status_code=500, detail="fork succeeded but conversation reload failed")
 
-    from agent.conversation_system.context_usage import context_usage_for_api
-    conversation["context_usage"] = await asyncio.to_thread(
-        context_usage_for_api, conversation, user_id=user_id, conversation_id=new_cid,
-        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
-    )
+    # Reuse the child payload we just persisted instead of re-scanning all K rows
+    # from SQLite on the event loop.
+    result_stored_msgs = cast(List[Dict[str, Any]], result.get("messages") or [])
+    conversation: Dict[str, Any] = {
+        **cast(Dict[str, Any], result["meta"]),
+        "messages": [
+            {k: v for k, v in m.items() if k not in ("conversation_id", "user_id", "seq", "is_canonical")}
+            for m in result_stored_msgs
+        ],
+        "context_summaries": list(cast(List[Dict[str, Any]], result.get("context_summaries") or [])),
+    }
+
+    if fork_usage_public is not None:
+        conversation["context_usage"] = fork_usage_public
+    else:
+        from agent.conversation_system.context_usage import context_usage_for_api
+        conversation["context_usage"] = await asyncio.to_thread(
+            context_usage_for_api, conversation, user_id=user_id, conversation_id=new_cid,
+            selected_model_id=selected_model,
+        )
     conversation.pop("context_usage_snapshot", None)
 
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
-        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+        conversation["agent_profile"] = await asyncio.to_thread(get_agent_profile, redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
@@ -16576,8 +16720,10 @@ async def _load_conversation_list(
             # 而 Web/Desktop 的「会话信息」弹窗读的是 GET /api/conversations/{id} 那份、
             # 手机端根本不读 —— 列表里没有任何消费方，已下线。需要就走单会话接口。
             # 可选：chat_v2 是否有进行中的 run（旧版客户端可忽略）。
-            # 用活性判定而非「指针非空」：陈旧/已结束的 run_id 不再误报 running。
-            "chat_v2_running": _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")),
+            # 延后到切完当页并合并 Redis 根 key 后再判活，避免在未切片行及随后会被
+            # Redis 覆盖的 SQLite 残留 run_id 上发无效 N+1 HGETALL。
+            "_sqlite_active_run_id": conv_data.get("active_chat_v2_run_id"),
+            "chat_v2_running": False,
             # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
             "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
             # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
@@ -16600,12 +16746,18 @@ async def _load_conversation_list(
                 if item is not None:
                     conversations.append(item)
         elif sql_window:
-            # 多取 1 条只为判 has_more，不进响应
-            batch = hybrid_store.list_user_conversations_slice(
-                user_id, int(cast(int, limit)) + 1, offset  # sql_window 蕴含 limit is not None
-            )
-            has_more = len(batch) > int(cast(int, limit))
-            for raw_conv in batch[: int(cast(int, limit))]:
+            # 多取 1 条只为判 has_more，不进响应；优先走窄卡片投影（不拉整份 meta_json）。
+            _win_lim = int(cast(int, limit))
+            try:
+                batch = hybrid_store.list_user_conversation_cards_slice(
+                    user_id, _win_lim + 1, offset
+                )
+            except Exception:
+                batch = hybrid_store.list_user_conversations_slice(
+                    user_id, _win_lim + 1, offset
+                )
+            has_more = len(batch) > _win_lim
+            for raw_conv in batch[:_win_lim]:
                 item = _project(raw_conv)
                 if item is not None:
                     conversations.append(item)
@@ -16619,7 +16771,9 @@ async def _load_conversation_list(
             # 而 memory_impressions / usage_runs / attachments 这些大头列表一个都不读。
             batch = None
             try:
-                batch = hybrid_store.list_user_conversation_cards(user_id)
+                batch = hybrid_store.list_user_conversation_cards(
+                    user_id, title_query=title_query or None,
+                )
             except Exception:
                 # json_extract 撞上非法 meta_json 会整条查询报错（_row_to_dict 则静默
                 # 降级成空 meta）→ 退回全量路径，宁可慢也不能少返回会话。
@@ -16692,8 +16846,10 @@ async def _load_conversation_list(
             _root_pairs = []
         _root_by_cid = {cid: cd for cid, cd in _root_pairs if isinstance(cd, dict)}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
         for _c in conversations:
+            _fallback_rid = _c.pop("_sqlite_active_run_id", None)
             _rd = _root_by_cid.get(_c["id"])
             if _rd is None:
+                _c["chat_v2_running"] = _chat_v2_run_is_live(_fallback_rid)
                 continue
             _c["chat_v2_running"] = _chat_v2_run_is_live(_rd.get("active_chat_v2_run_id"))
             _c["chat_v2_unread"] = bool(_rd.get("chat_v2_unread"))
@@ -16901,7 +17057,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
     # 授权的唯一写者是 SQLite 事务；根 key 可能被旧 run 快照覆盖，不能用它扩大 scope。
     _parts = key.split(":", 2)
     if len(_parts) == 3:
-        _grants = _conversation_grants.authoritative_meta(r, _parts[1], _parts[2])
+        _grants = _conversation_grants.sqlite_grant_fields(_parts[1], _parts[2])
         for field in _conversation_grants.GRANT_FIELDS:
             if field in _grants:
                 conversation[field] = _grants[field]
@@ -17054,7 +17210,9 @@ async def get_conversation(
     # 都靠 _merge_conv_meta_from_redis_meta_key 把根 key meta 并回来，唯独本全量 GET 漏了——导致
     # active_chat_v2_run_id 读不到，跨设备 follow 改走全量 refetch 后接收端拿不到 run_id、restore
     # effect 不订阅实时流（用户消息能显示但 agent 流卡死的直接根因）。补上同款并入，再做 unread/sanitize。
-    _merge_conv_meta_from_redis_meta_key(conversation, redis_client_user, key)  # pyright: ignore[reportArgumentType] —— 同上
+    await asyncio.to_thread(
+        _merge_conv_meta_from_redis_meta_key, conversation, redis_client_user, key,  # pyright: ignore[reportArgumentType] —— 同上
+    )
 
     # sanitize 会就地删掉 active_chat_v2_run_id；广播前先抓住它，否则 conversation_run 事件丢 run_id。
     _sanitize_run_id = str(conversation.get("active_chat_v2_run_id") or "").strip() or None
@@ -17071,42 +17229,35 @@ async def get_conversation(
         dirty = True
     if dirty:
         # meta-only write: 只 persist root meta 字段变更（unread flag / stale run id），
-        # 不重写消息列表 —— 避免全量落库 ~数千条消息只为清一个布尔 flag（save_merged 对
-        # 大会话是 O(n) 全量重写，实测 ~2900 条 ≈ 3.2s）。与 _chat_v2_clear_redis_active_run
-        # 的"只改根 meta，不用 save_merged_conversation"同款。
+        # 不重写消息列表 —— 避免全量落库 ~数千条消息只为清一个布尔 flag。
+        def _clear_root_flags_sync() -> bool:
+            raw_root = redis_client_user.get(key)  # pyright: ignore[reportOptionalMemberAccess]
+            root_obj = json.loads(raw_root) if raw_root else None
+            if not isinstance(root_obj, dict):
+                return False
+            root_d = cast(Dict[str, Any], root_obj)
+            if mark_read:
+                root_d.pop("chat_v2_unread", None)
+                if stale_run_cleared:
+                    root_d.pop("active_chat_v2_run_id", None)
+                    root_d.pop("active_chat_v2_run_started_at", None)
+                redis_client_user.set(key, json.dumps(root_d, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess]
+            return True
+
         try:
-            root: Dict[str, Any] = json.loads(redis_client_user.get(key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            if isinstance(root, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-                # mark_read=False 时 dirty 只来自 sanitize（上面已不动 unread），此处整块不落库：
-                # 既不能 pop chat_v2_unread（否则后台刷新把未读清掉），也不能 pop
-                # active_chat_v2_run_id —— 否则 worker 随后 _chat_v2_clear_redis_active_run 的
-                # "== run_id" 守卫失配，chat_v2_unread 永不落盘 / unread 广播永不发出（竞态）。
-                if mark_read:
-                    root.pop("chat_v2_unread", None)
-                    # 运行态标记只在 sanitize 确认陈旧时才一并清（sanitize 已走框架撤标入口落地，这里
-                    # 只是同一次写里顺手带上）。以前这里无条件 pop：用户点开一个「有未读、且此刻恰有新 run
-                    # 刚起跑」的会话（典型：上一轮 done 置了未读 → 服务端紧接着自起待发队列 run），会把
-                    # **活着的** run 指针从根 key 抹掉 —— 此后 GET/meta/inbox 快照都读不到它（前端以为空闲、
-                    # 一发就 409），且 run 结束时撤标守卫 `stored 为空 → return` 不再触发 on_session_run_cleared
-                    # → 不广播 running=False、不标未读，tab 永远转圈。
-                    if stale_run_cleared:
-                        root.pop("active_chat_v2_run_id", None)
-                        root.pop("active_chat_v2_run_started_at", None)
-                    redis_client_user.set(key, json.dumps(root, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            else:
-                # 退化防御：root 不是 dict（不该发生），走一次全量
+            root_ok = await asyncio.to_thread(_clear_root_flags_sync)
+            if not root_ok:
                 await asyncio.to_thread(
-                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType] —— 同上
+                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType]
                 )
         except Exception:
-            # 连 Redis 都读不了，保守走全量
             await asyncio.to_thread(
-                _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType] —— 同上
+                _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType]
             )
     _g_sanitize = time.monotonic()
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
-        conversation["agent_profile"] = get_agent_profile(redis_client_user, user_id, ba)
+        conversation["agent_profile"] = await asyncio.to_thread(get_agent_profile, redis_client_user, user_id, ba)
     else:
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
     _g_agentprof = time.monotonic()
@@ -17136,6 +17287,9 @@ async def get_conversation(
     # 为读快照：system 的唯一定义在 Runner，GET 不再有第二份拼法。标 source=snapshot + as_of
     # 供客户端展示「截至…」；从未跑过 run / 快照未落地 → plaintext_available False，客户端用
     # SSE 缓存（lastGoodProjectionRef）兜底。
+    _cur_model = await asyncio.to_thread(
+        lambda: get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
+    )
     _proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))
     if isinstance(_proj_snap, dict) and (
         _proj_snap.get("total_projection_tokens") is not None
@@ -17149,7 +17303,6 @@ async def get_conversation(
         # OLLAMA_CONTEXT_LENGTH、换模型、改人工表而过期——这些量只依赖模型窗口、与正文无关，
         # 按**当前**窗口就地覆盖，让配置变更即时反映到环，无需等新 run。正文派生量保留快照原值。
         try:
-            _cur_model = get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
             _cur_window = model_max_input_tokens_for(_cur_model) if _cur_model else 0
             if _cur_window and _proj_snap.get("model_max_input_tokens") != _cur_window:
                 _proj_out["model_max_input_tokens"] = _cur_window
@@ -17165,7 +17318,7 @@ async def get_conversation(
     from agent.conversation_system.context_usage import context_usage_for_api
     out["context_usage"] = await asyncio.to_thread(
         context_usage_for_api, conversation, user_id=user_id, conversation_id=conversation_id,
-        selected_model_id=get_conversation_model(user_id, conversation) or str(conversation.get("model") or ""),
+        selected_model_id=_cur_model,
     )
     out.pop("context_usage_snapshot", None)  # private hashes/anchor stay in the numeric store
     _g_proj_done = time.monotonic()
@@ -17449,24 +17602,24 @@ async def get_conversation_messages_before(
     total = _total_field if isinstance(_total_field, int) and _total_field >= 0 else 0
     n = min(before_index, total)
     start = max(0, n - limit)
-    key = f"conversation:{user_id}:{conversation_id}"
-    conv = await asyncio.to_thread(
-        _redis_get_conversation_json_for_api, redis_client_user, key,  # pyright: ignore[reportArgumentType] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-        msg_start=start, msg_end=n,
-    )
-    if conv is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    chunk = cast(List[Any], conv.get("messages"))
-    if not isinstance(chunk, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：会话字段未必是 list
-        chunk = []
+
+    def _load_before_page() -> Tuple[List[Any], int]:
+        raw_chunk = hybrid_store.load_conversation_messages_slice(
+            conversation_id, conv_meta, msg_start=start, msg_end=n,
+        )
+        view_chunk = _protected_message_history_view(user_id, conversation_id, raw_chunk)
+        ucb = hybrid_store.count_user_turns_before(conversation_id, start) if start > 0 else 0
+        return view_chunk, ucb
+
+    page_messages, user_count_before = await asyncio.to_thread(_load_before_page)
     return {
-        "messages": await asyncio.to_thread(_protected_message_history_view, user_id, conversation_id, chunk),
+        "messages": page_messages,
         "window": {
             "total": total,
             "returned_start": start,
             "returned_end": n - 1 if n else -1,
             "has_older": start > 0,
-            "user_count_before": hybrid_store.count_user_turns_before(conversation_id, start) if start > 0 else 0,
+            "user_count_before": user_count_before,
         },
     }
 
@@ -18457,15 +18610,18 @@ async def enqueue_send_message(
     # 无活跃 run：入队即搁浅（没有任何消费者）——自起一个 send_queue_trigger run 立刻
     # 消费（「等一轮工作结束再发」的"没在工作就立刻发"半边；2026-07-23 事故补齐）。
     # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
-    try:
-        if runtime.active_run(conversation_id, owner_id=user_id) is None:
-            _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
-            _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
-            asyncio.create_task(
-                _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
-            )
-    except Exception:
-        logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
+    # _direct_input（来自 _chat_stream NEW_MESSAGE）：调用方 acceptance_stream 紧接着
+    # 会同步 await _spawn_send_queue_drain_run，此处不再重复 create_task 抢锁。
+    if not request.get("_direct_input"):
+        try:
+            if runtime.active_run(conversation_id, owner_id=user_id) is None:
+                _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
+                _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
+                asyncio.create_task(
+                    _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
+                )
+        except Exception:
+            logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
     return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**stored, "id": item_id}}
 
 
@@ -18876,19 +19032,23 @@ async def _chat_v2_clear_stale_active_marker(
 ) -> None:
     """订阅端要找的 run 已不存在：根 meta 还挂着这个 run_id 的 active 标记就剥掉并广播。
 
-    纯 meta 操作 —— 原 save_merged_conversation 会全量重写所有消息（加密大会话约 3s+），
-    改 meta-only patch（删字段）。"""
+    纯 meta 操作 —— 仅读根 meta，不再全量加载/解密消息历史。"""
     if not run_id_from_client:
         return
     try:
-        # to_thread：全量装载解密一次只为读一个 active_run_id 字段，本身就该改成
-        # meta-only 读；先止血别让它裸同步跑在事件循环上（大会话 SQL+decrypt 偶发到秒级）。
-        conv_stale = await asyncio.to_thread(_conversation_store.load, user_id, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— startup 接线后必非 None
+        conv_stale = await asyncio.to_thread(
+            hybrid_store.load_conversation_meta,
+            redis_client_user,
+            user_id,
+            conversation_id,
+            include_summaries=False,
+        )
         if (
             conv_stale
             and str(conv_stale.get("active_chat_v2_run_id") or "").strip() == run_id_from_client
         ):
-            patch_conversation_root_meta(
+            await asyncio.to_thread(
+                patch_conversation_root_meta,
                 redis_client_user, key,
                 remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"],
             )
@@ -19875,9 +20035,20 @@ async def get_subagent_conversation_view(
         raise HTTPException(status_code=400, detail="target 必填")
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
-    if not redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"):
+    def _load_view_preflight_sync() -> Tuple[bool, Dict[str, Any], Optional[Dict[str, Any]]]:
+        assert redis_client_user is not None
+        vals = redis_client_user.mget([
+            f"conversation:{user_id}:{conversation_id}",
+            f"conversation:{user_id}:{target}",
+        ])
+        exists_src = vals[0] is not None
+        t_meta: Dict[str, Any] = json.loads(vals[1] or "{}") if exists_src else {}
+        sub_rec = get_subagent_session(redis_client_user, user_id, target) if exists_src else None
+        return exists_src, t_meta, sub_rec
+
+    _exists_src, _target_meta, rec = await asyncio.to_thread(_load_view_preflight_sync)
+    if not _exists_src:
         raise HTTPException(status_code=404, detail="发起方对话不存在或不属于你")
-    _target_meta: Dict[str, Any] = json.loads(redis_client_user.get(f"conversation:{user_id}:{target}") or "{}")
     _cloud_kind = "grok" if _target_meta.get("subagent_kind") == "grok" else "flops"
     _requested_kind = request.get("agent_type")
     if _requested_kind is not None and _requested_kind not in ("flops", "grok"):
@@ -19906,7 +20077,6 @@ async def get_subagent_conversation_view(
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"k_conv_wire 解包失败: {e}")
     try:
-        rec = get_subagent_session(redis_client_user, user_id, target)
         res: Dict[str, Any] = await _flops_read_conversation_or_authorize(
             user_id=user_id, requester_conversation_id=conversation_id,
             target=target, limit=limit,
@@ -20252,15 +20422,103 @@ async def delete_conversation(
 ):
     """删除对话"""
     key = f"conversation:{user_id}:{conversation_id}"
-    if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    # S9 删父护栏：若本对话是某些加密 flops 子对话的「密钥托管父」且这些 child 尚未升级 direct，
-    # 直接删父会让它们的 child_K_conv 永久丢失（存在父 meta 加密 map 里）。默认拦截（409 + 列表），
-    # 除非 ?cascade=true（连同这些 child 一起删）。已升级 direct 的 child 不受影响、不在此列。
-    _unupgraded = list_unupgraded_encrypted_children(redis_client_user, user_id, conversation_id)
     _cascade = str(request.query_params.get("cascade") or "").strip().lower() in ("1", "true", "yes")
-    if _unupgraded and not _cascade:
+
+    def _delete_conversation_sync() -> Tuple[str, Any]:
+        assert redis_client_user is not None
+        raw_meta = redis_client_user.get(key)
+        if not raw_meta:
+            return ("not_found", None)
+
+        # S9 删父护栏：若本对话是某些加密 flops 子对话的「密钥托管父」且这些 child 尚未升级 direct，
+        # 直接删父会让它们的 child_K_conv 永久丢失（存在父 meta 加密 map 里）。默认拦截（409 + 列表），
+        # 除非 ?cascade=true（连同这些 child 一起删）。已升级 direct 的 child 不受影响、不在此列。
+        _unupgraded = list_unupgraded_encrypted_children(redis_client_user, user_id, conversation_id)
+        if _unupgraded and not _cascade:
+            return ("conflict", _unupgraded)
+
+        from agent.conversation_system.store import delete_conversation_completely
+        if _unupgraded and _cascade:
+            for _cid in _unupgraded:
+                try:
+                    _ck = f"conversation:{user_id}:{_cid}"
+                    delete_conversation_completely(redis_client_user, _ck)
+                    redis_client_user.srem(f"conversations:{user_id}", _cid)
+                except Exception:
+                    logging.getLogger(__name__).warning("cascade delete child failed cid=%s", _cid)
+        # 清掉本对话作为父的「未升级 child」索引 key（无论是否级联）
+        try:
+            redis_client_user.delete(subagent_children_index_key(user_id, conversation_id))
+        except Exception:
+            pass
+
+        # Single parse of raw_meta for k_conv_parent + flowtask reverse-index fields.
+        prev_ftpid: Optional[str] = None
+        prev_ftfid: Optional[str] = None
+        try:
+            meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+            meta_obj: Dict[str, Any] = json.loads(meta_blob) if meta_blob else {}
+            if isinstance(meta_obj, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+                _pp = str(meta_obj.get("k_conv_parent") or "").strip()
+                if _pp:
+                    remove_encrypted_child_of_parent(redis_client_user, user_id, _pp, conversation_id)
+                v = meta_obj.get("flowtask_project_id")
+                if isinstance(v, str) and v.strip():
+                    prev_ftpid = v.strip()
+                vf = meta_obj.get("flowtask_folder_id")
+                if isinstance(vf, str) and vf.strip():
+                    prev_ftfid = vf.strip()
+        except Exception:
+            prev_ftpid = None
+            prev_ftfid = None
+
+        # 订阅网两侧痕迹一并清掉（它订的 / 订它的），否则留下悬空关系每轮 fan-out 空转
+        try:
+            purge_conversation_subscriptions(redis_client_user, user_id, conversation_id)
+        except Exception:
+            pass
+
+        # 彻底删除：根 meta + 已知子键 + SQLite FK ON DELETE CASCADE
+        delete_conversation_completely(redis_client_user, key)
+        pins_val = patch_pins(redis_client_user, user_id, [{"op": "remove", "id": conversation_id}])
+
+        # 从用户对话列表中移除
+        redis_client_user.srem(f"conversations:{user_id}", conversation_id)
+
+        # 同步清理内建浏览器窗口记录
+        try:
+            cobrowser_store.clear_conversation(redis_client_user, user_id, conversation_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("cobrowser clear_conversation on delete failed: %s", conversation_id)
+
+        # 同步清理 FlowTask 项目反向索引（若有归属）
+        if prev_ftpid:
+            try:
+                remove_conversation_from_flowtask_project(
+                    redis_client_user, user_id, prev_ftpid, conversation_id
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "remove flowtask reverse index on delete failed: uid=%s pid=%s cid=%s",
+                    user_id, prev_ftpid, conversation_id,
+                )
+        if prev_ftfid:
+            try:
+                remove_conversation_from_flowtask_folder(
+                    redis_client_user, user_id, prev_ftfid, conversation_id
+                )
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "remove flowtask folder reverse index on delete failed: uid=%s fid=%s cid=%s",
+                    user_id, prev_ftfid, conversation_id,
+                )
+        return ("ok", pins_val)
+
+    status_tag, payload = await asyncio.to_thread(_delete_conversation_sync)
+    if status_tag == "not_found":
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if status_tag == "conflict":
+        _unupgraded = cast(List[Any], payload)
         raise HTTPException(
             status_code=409,
             detail={
@@ -20272,93 +20530,8 @@ async def delete_conversation(
                 "children": _unupgraded,
             },
         )
-    if _unupgraded and _cascade:
-        from agent.conversation_system.store import delete_conversation_completely as _delc
-        for _cid in _unupgraded:
-            try:
-                _ck = f"conversation:{user_id}:{_cid}"
-                _delc(redis_client_user, _ck)
-                redis_client_user.srem(f"conversations:{user_id}", _cid)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            except Exception:
-                logging.getLogger(__name__).warning("cascade delete child failed cid=%s", _cid)
-    # 清掉本对话作为父的「未升级 child」索引 key（无论是否级联）
-    try:
-        redis_client_user.delete(subagent_children_index_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-    except Exception:
-        pass
-    # 若本对话本身是某父的加密 child，从父索引里摘掉自己
-    try:
-        _selfmeta: Dict[str, Any] = json.loads(redis_client_user.get(key) or "{}")  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-        _pp = str(_selfmeta.get("k_conv_parent") or "").strip() if isinstance(_selfmeta, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
-        if _pp:
-            remove_encrypted_child_of_parent(redis_client_user, user_id, _pp, conversation_id)
-    except Exception:
-        pass
-    # 订阅网两侧痕迹一并清掉（它订的 / 订它的），否则留下悬空关系每轮 fan-out 空转
-    try:
-        purge_conversation_subscriptions(redis_client_user, user_id, conversation_id)
-    except Exception:
-        pass
-
-    # 在删除前读出 flowtask_project_id / folder_id，便于同步清理反向索引
-    prev_ftpid: Optional[str] = None
-    prev_ftfid: Optional[str] = None
-    try:
-        raw_meta = redis_client_user.get(key)  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-        if raw_meta:
-            meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
-            meta_obj: Dict[str, Any] = json.loads(meta_blob) if meta_blob else {}
-            if isinstance(meta_obj, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-                v = meta_obj.get("flowtask_project_id")
-                if isinstance(v, str) and v.strip():
-                    prev_ftpid = v.strip()
-                vf = meta_obj.get("flowtask_folder_id")
-                if isinstance(vf, str) and vf.strip():
-                    prev_ftfid = vf.strip()
-    except Exception:
-        prev_ftpid = None
-        prev_ftfid = None
-
-    # 彻底删除：根 meta + message_order + compaction_order + 全部 message:* / compaction:* 子键
-    # （含 regenerate 截断后留下的 orphan 分支；只有这里才会真删）。
-    from agent.conversation_system.store import delete_conversation_completely
-    delete_conversation_completely(redis_client_user, key)
-    pins = await asyncio.to_thread(patch_pins, redis_client_user, user_id,
-                                  [{"op": "remove", "id": conversation_id}])
+    pins = cast(Dict[str, Any], payload)
     await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n")
-
-    # 从用户对话列表中移除
-    conversations_key = f"conversations:{user_id}"
-    redis_client_user.srem(conversations_key, conversation_id)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-
-    # 同步清理内建浏览器窗口记录：只属于本对话的窗口整条删除，被其它对话共享的只摘引用。
-    # （执行端本机分区 persist:flopsbrowser:{convId} 由主进程的 conversation.clearStorage 另行清盘。）
-    try:
-        cobrowser_store.clear_conversation(redis_client_user, user_id, conversation_id)
-    except Exception:  # noqa: BLE001
-        logger.exception("cobrowser clear_conversation on delete failed: %s", conversation_id)
-
-    # 同步清理 FlowTask 项目反向索引（若有归属）
-    if prev_ftpid:
-        try:
-            remove_conversation_from_flowtask_project(
-                redis_client_user, user_id, prev_ftpid, conversation_id
-            )
-        except Exception:
-            logging.getLogger(__name__).warning(
-                "remove flowtask reverse index on delete failed: uid=%s pid=%s cid=%s",
-                user_id, prev_ftpid, conversation_id,
-            )
-    if prev_ftfid:
-        try:
-            remove_conversation_from_flowtask_folder(
-                redis_client_user, user_id, prev_ftfid, conversation_id
-            )
-        except Exception:
-            logging.getLogger(__name__).warning(
-                "remove flowtask folder reverse index on delete failed: uid=%s fid=%s cid=%s",
-                user_id, prev_ftfid, conversation_id,
-            )
 
     try:
         await _inbox_sse_notify_sidebar_refresh(

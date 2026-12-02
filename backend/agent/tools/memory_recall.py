@@ -260,7 +260,7 @@ def _resolve_direct_memory_by_source(
         ck = f"conversation:{uid}:{cid}"
         if not redis_client.exists(ck):
             return None, "", "会话不存在或无权访问该对话"
-        merged = load_merged_conversation(redis_client, ck)
+        merged = _hybrid.load_conversation_meta(redis_client, uid, cid, include_summaries=False)
         if not isinstance(merged, dict):
             return None, "", "无法读取会话数据"
         blk = _format_conversation_impressions_block(merged, conversation_id=cid)
@@ -433,33 +433,28 @@ def _decode_redis_val(raw: Any) -> str:
     return str(raw)
 
 
-def _is_root_conversation_key(ks: str) -> bool:
-    return ks.startswith("conversation:") and ks.count(":") == 2
-
-
 def _iter_user_conversation_root_keys(
     r: Any, user_id: str, max_keys: int
 ) -> Tuple[List[str], bool]:
-    """扫描 conversation:uid:* 根键（排除 message_order 等子键）。返回 (keys, truncated)。"""
+    """列出用户对话根键（优先 SQLite 索引 + Redis conversations:{uid} 集合，不做全库 Redis SCAN）。"""
     uid = (user_id or "").strip()
     if not uid or not r:
         return [], False
-    pattern = f"conversation:{uid}:*"
-    out: List[str] = []
-    truncated = False
-    cursor = 0
-    while True:
-        cursor, keys = r.scan(cursor=cursor, match=pattern, count=200)
-        for k in keys:
-            ks = _decode_redis_val(k)
-            if not _is_root_conversation_key(ks):
-                continue
-            out.append(ks)
-            if len(out) >= max_keys:
-                truncated = True
-                return out, truncated
-        if cursor == 0:
-            break
+    cids: List[str] = []
+    try:
+        from agent.conversation_system.data import conversation as _conv_data
+        pairs = _conv_data.list_conversation_id_updated_pairs(uid)
+        cids = [cid for cid, _ts, _rev in pairs if cid]
+    except Exception:
+        cids = []
+    if not cids:
+        try:
+            raw_ids = r.smembers(f"conversations:{uid}") or ()
+            cids = [s for s in (_decode_redis_val(x) for x in raw_ids) if s]
+        except Exception:
+            cids = []
+    truncated = len(cids) > max_keys
+    out = [f"conversation:{uid}:{cid}" for cid in cids[:max_keys]]
     return out, truncated
 
 
@@ -746,7 +741,9 @@ def _recall_direct_url_sync(
     conv_key = f"conversation:{(user_id or '').strip()}:{(conversation_id or '').strip()}"
     conv_data: Dict[str, Any] = {}
     if redis_client.exists(conv_key):
-        merged = load_merged_conversation(redis_client, conv_key)
+        merged = _hybrid.load_conversation_meta(
+            redis_client, (user_id or "").strip(), (conversation_id or "").strip(), include_summaries=False
+        )
         conv_data = merged if isinstance(merged, dict) else {}
     if override_aid and is_valid_bound_agent_id(override_aid):
         agent_id = override_aid
@@ -825,7 +822,9 @@ def _recall_search_sync(
     conv_key = f"conversation:{(user_id or '').strip()}:{(conversation_id or '').strip()}"
     conv_data: Dict[str, Any] = {}
     if redis_client.exists(conv_key):
-        merged = load_merged_conversation(redis_client, conv_key)
+        merged = _hybrid.load_conversation_meta(
+            redis_client, (user_id or "").strip(), (conversation_id or "").strip(), include_summaries=False
+        )
         conv_data = merged if isinstance(merged, dict) else {}
 
     if override_aid and is_valid_bound_agent_id(override_aid):

@@ -24,12 +24,19 @@ from .store import patch_conversation_root_meta
 async def initialize_fork_usage(*, runtime: Any, redis: Any, user_id: str,
                                 conversation_id: str, model_id: str,
                                 child_key: bytes | None, agent_key: bytes | None = None,
-                                persist: bool = True) -> dict[str, Any] | None:
+                                persist: bool = True,
+                                preloaded_conversation: dict[str, Any] | None = None) -> dict[str, Any] | None:
     token = set_active_kconv(child_key) if child_key is not None else None
     agent_token = set_active_kagent(agent_key) if agent_key is not None else None
     try:
-        conversation = await asyncio.to_thread(
-            hybrid_store.load_merged_conversation, redis, user_id, conversation_id)
+        if preloaded_conversation is not None:
+            # Caller just created & encrypted the child in memory under child_key;
+            # reuse its verified plaintext messages directly instead of re-reading and
+            # re-decrypting all K rows from SQLite.
+            conversation: dict[str, Any] | None = dict(preloaded_conversation)
+        else:
+            conversation = await asyncio.to_thread(
+                hybrid_store.load_merged_conversation, redis, user_id, conversation_id)
         if conversation is None or not model_id:
             return None
         if conversation.get("encrypted") and child_key is None:
@@ -40,7 +47,7 @@ async def initialize_fork_usage(*, runtime: Any, redis: Any, user_id: str,
         # Conversation and identity encryption are independent. Validate every
         # supplied identity ciphertext: storage's display sentinel fallback is
         # useful for UI, but must never certify a smaller system prompt.
-        raw = redis.get(_agent_record_key(user_id, bound))
+        raw = await asyncio.to_thread(redis.get, _agent_record_key(user_id, bound))
         record: dict[str, Any] = json.loads(raw) if raw else {}
         soul = record.get("soul")
         if record.get("encrypted"):
@@ -56,7 +63,7 @@ async def initialize_fork_usage(*, runtime: Any, redis: Any, user_id: str,
             # Runner.persona seeds missing identities; a read-only preview must
             # not create one as a side effect.
             return None
-        if conversation.get("encrypted") and child_key is not None:
+        if preloaded_conversation is None and conversation.get("encrypted") and child_key is not None:
             # The normal reader deliberately substitutes display sentinels on a
             # bad key. Authenticate stored fields before certifying an estimate,
             # including older rows the projection may reinject as tool context.
@@ -106,7 +113,7 @@ async def initialize_fork_usage(*, runtime: Any, redis: Any, user_id: str,
         boundary = await asyncio.to_thread(context_usage_boundary.load, user_id, conversation_id)
         if current is None or boundary is None or current.get("active_chat_v2_run_id"):
             return None
-        if raw is not None and redis.get(_agent_record_key(user_id, bound)) != raw:
+        if raw is not None and await asyncio.to_thread(redis.get, _agent_record_key(user_id, bound)) != raw:
             return None
         current["message_count"] = boundary["message_count"]
         current["messages"] = [{"_msg_id": boundary["last_message_id"]}] if boundary["last_message_id"] else []

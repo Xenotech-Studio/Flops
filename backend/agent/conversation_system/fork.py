@@ -49,7 +49,6 @@ from .store import (
     _decode_redis,  # pyright: ignore[reportPrivateUsage]
     _generate_msg_id,  # pyright: ignore[reportPrivateUsage]
     _hs_double_write_conv,  # pyright: ignore[reportPrivateUsage]
-    _hs_double_write_msg,  # pyright: ignore[reportPrivateUsage]
     _meta_for_persistence,  # pyright: ignore[reportPrivateUsage]
     add_conversation_to_flowtask_folder,
     add_conversation_to_flowtask_project,
@@ -548,13 +547,12 @@ def _write_new_conv_pipeline(
         json.dumps(persist_meta, ensure_ascii=False),
     )
 
-    # 2. messages
+    # 2. messages (chunked variadic RPUSH instead of K separate commands)
     order_k = message_order_key(user_id, new_cid)
     pipe.delete(order_k)
-    for m in messages:
-        mid = m["_msg_id"]
-        # 消息体由 SQLite 持有。Redis 仍维护写路径使用的 message_order。
-        pipe.rpush(order_k, mid)
+    mids = [m["_msg_id"] for m in messages]
+    for i in range(0, len(mids), 1000):
+        pipe.rpush(order_k, *mids[i : i + 1000])
 
     # 3. user 会话集合
     pipe.sadd(f"conversations:{user_id}", new_cid)
@@ -663,10 +661,24 @@ def fork_conversation(
 
     if src_encrypted:
         from copy import deepcopy
-        trimmed_plain = deepcopy(trimmed_plain)
         from agent.llm_system.responses_metadata import rekey_history
+        # Only deep-copy metadata on messages that actually carry Responses state
+        # instead of deep-copying the entire multi-MB message list.
+        rekeyed_plain: List[Dict[str, Any]] = []
         for message in trimmed_plain:
-            rekey_history(message, user_id=user_id, old_key=k_parent or b"", new_key=k_child or b"")
+            meta_raw = message.get("metadata")
+            if isinstance(meta_raw, dict) and (
+                "responses_history" in meta_raw or "responses_display_ciphertext" in meta_raw
+            ):
+                cloned: Dict[str, Any] = {
+                    **message,
+                    "metadata": deepcopy(cast(Dict[str, Any], meta_raw)),
+                }
+                rekey_history(cloned, user_id=user_id, old_key=k_parent or b"", new_key=k_child or b"")
+                rekeyed_plain.append(cloned)
+            else:
+                rekeyed_plain.append(message)
+        trimmed_plain = rekeyed_plain
 
     # Step 3: 用 K_child 重新加密（如果 encrypted），并分配新 _msg_id 链
     child_plain_messages = _allocate_new_msg_ids(trimmed_plain)
@@ -749,21 +761,35 @@ def fork_conversation(
     ) if selected_compactions else None
 
     # Commit the canonical child and its first generation before publishing it.
+    # Pre-serialize all K SQLite rows OUTSIDE the global SQLite write lock so the
+    # transaction holds only one bulk executemany + one head sync + one O(1) CAS.
     from .data import context_policy as persistence
+    from .data import message as message_data
+    from .store import prepare_bulk_msg_rows
 
+    bulk_rows = prepare_bulk_msg_rows(user_id, child_cid, final_messages)
     child_summary_id = None
-    with transaction():
+    child_summary_dicts: List[Dict[str, Any]] = []
+    with transaction() as tx:
         _hs_double_write_conv(user_id, child_cid, _meta_for_persistence(child_meta))
-        for idx, message in enumerate(final_messages):
-            message["_msg_index"] = idx
-            _hs_double_write_msg(user_id, child_cid, message, idx)
+        message_data.bulk_insert_new_conversation_messages(child_cid, bulk_rows, connection=tx)
         if generation is not None:
             record, state = generation
-            prefix_ids = [m["_msg_id"] for m in child_plain_messages[:record.covers_exclusive_end]]
-            if not persistence.compare_and_swap(user_id, child_cid, None, state, record=record,
-                                                expected_prefix_ids=prefix_ids):
+            cov_end = int(record.covers_exclusive_end)
+            last_cov_id = str(child_plain_messages[cov_end - 1]["_msg_id"]) if cov_end > 0 else ""
+            if not persistence.compare_and_swap(
+                user_id, child_cid, None, state, record=record,
+                expected_prefix_guard=(0, cov_end, last_cov_id, cov_end - 1),
+            ):
                 raise RuntimeError("fork child context generation was concurrently initialized")
             child_summary_id = record.id
+            child_summary_dicts = [{
+                "id": record.id,
+                "summary_text": record.summary_text,
+                "covers_exclusive_end": cov_end,
+                "supersedes": record.supersedes,
+                "created_at": record.created_at,
+            }]
     _write_new_conv_pipeline(r, user_id, child_cid, child_meta, final_messages, src_cid)
     if child_summary_id is not None:
         child_meta["active_context_summary_id"] = child_summary_id
@@ -782,4 +808,11 @@ def fork_conversation(
         except Exception:
             pass
 
-    return {"id": child_cid, "meta": child_meta, "message_count": len(final_messages)}
+    return {
+        "id": child_cid,
+        "meta": child_meta,
+        "message_count": len(final_messages),
+        "messages": final_messages,
+        "plain_messages": child_plain_messages,
+        "context_summaries": child_summary_dicts,
+    }
