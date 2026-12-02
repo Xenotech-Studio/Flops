@@ -4,7 +4,6 @@ FlowDoc 文档工具：获取树、开始/停止文档录制、删除/移动文�
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -2358,7 +2357,7 @@ async def _copy_url_to_doc_attachments(
 
     fn_input = (filename or "").strip()
     if not fn_input:
-        uploaded = await asyncio.to_thread(get_upload_metadata, src)
+        uploaded = get_upload_metadata(src)
         if uploaded.get("mime_type", "").startswith("image/"):
             fn_input = uploaded.get("filename", "")
     base_name = _safe_attachment_basename(fn_input or src_key.rsplit("/", 1)[-1])
@@ -2370,8 +2369,7 @@ async def _copy_url_to_doc_attachments(
     folder_name = f"DOC_ATTACHMENTS/{did}"
 
     try:
-        cp = cast(Dict[str, Any], await asyncio.to_thread(
-            copy_object_to_cos_url,
+        cp = cast(Dict[str, Any], copy_object_to_cos_url(
             src_key,
             folder_name=folder_name,
             object_name=object_name,
@@ -2394,8 +2392,7 @@ async def _copy_url_to_doc_attachments(
     if isinstance(mime_type, str) and mime_type.lower().startswith("video/"):
         try:
             from subsystems.video_preview_system import inherit_or_enqueue_preview_for_copied_video
-            await asyncio.to_thread(
-                inherit_or_enqueue_preview_for_copied_video,
+            inherit_or_enqueue_preview_for_copied_video(
                 source_url=src,
                 new_url=new_url,
                 new_filename=base_name,
