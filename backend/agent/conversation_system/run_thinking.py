@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Mapping, cast
+from typing import Any, Mapping, Sequence, cast
 
 from agent.llm_system.thinking_config import thinking_kwargs_smart
 from agent.llm_system.vision_caps import get_model_vision_capabilities
@@ -110,7 +110,7 @@ def from_bound(raw: Any, user_id: str, conversation_id: str, run_id: str) -> Thi
 
 
 def restore(*, store: Any, user_id: str, conversation_id: str, run_id: str,
-            messages: list[dict[str, Any]], marker: Mapping[str, Any] | None = None,
+            messages: Sequence[dict[str, Any]], marker: Mapping[str, Any] | None = None,
             ) -> tuple[ThinkingSelection | None, str]:
     """Restore only evidence bound to this owner/conversation/run, never the last user.
 
@@ -142,8 +142,11 @@ def restore(*, store: Any, user_id: str, conversation_id: str, run_id: str,
             return frozen, "accepted_input"
         # The receipt is joined to a canonical message; only use LLM records
         # after that exact input (not an earlier selection in the same run).
-        anchor = next((i for i, msg in enumerate(messages) if msg.get("_msg_id") == item["message_id"]), None)
-        segment = messages[anchor + 1:] if anchor is not None else []
+        anchor = next(
+            (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("_msg_id") == item["message_id"]),
+            None,
+        )
+        segment: Sequence[dict[str, Any]] = messages[anchor + 1:] if anchor is not None else []
 
     for msg in segment:
         if msg.get("run_id") != run_id or msg.get("role") != "assistant":

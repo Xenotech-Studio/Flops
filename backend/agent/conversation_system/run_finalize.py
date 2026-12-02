@@ -20,7 +20,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, MutableSequence, Optional, cast
 
 # land_final_assistant_message 的落位结果标签（便于日志与断言）
 LANDED_NONE = "none"        # 无正文也无思考 → 什么都不做
@@ -29,7 +29,7 @@ LANDED_CONCAT = "concat"    # 续写：拼到尾条已有内容之后
 LANDED_REPLACE = "replace"  # 覆盖尾条内容
 
 
-def drop_kernel_appended_tail(messages: List[Dict[str, Any]], run_id: str) -> bool:
+def drop_kernel_appended_tail(messages: MutableSequence[Dict[str, Any]], run_id: str) -> bool:
     """摘掉框架循环替本 run 追加的那条纯文本 assistant 尾轮。
 
     框架 ``AgentLoop.run()`` 每步都会 append assistant 轮（含纯文本尾轮），而收尾
@@ -57,7 +57,7 @@ def drop_kernel_appended_tail(messages: List[Dict[str, Any]], run_id: str) -> bo
 
 
 def land_final_assistant_message(
-    messages: List[Dict[str, Any]],
+    messages: MutableSequence[Dict[str, Any]],
     *,
     text: str,
     reasoning: str,

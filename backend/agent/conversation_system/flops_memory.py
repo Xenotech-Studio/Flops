@@ -21,7 +21,7 @@ from typing_extensions import override
 import os
 import time
 import uuid
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from infra import redis_clients
 from infra.time_policy import user_local_date
@@ -78,19 +78,32 @@ class FlopsMemory:
         )
 
     async def remember(self, session: Session) -> None:
+        from .message_list import collect_recent_messages_async
+
         llm = self._llm
         if llm is None or not _steward_enabled():
             return
         r = redis_clients.redis_client_user
         meta = session.meta or {}
         agent_id = str(meta.get("bound_agent_id") or "").strip()
+        if r is None or not agent_id:
+            return
+
+        def _is_steward_msg(m: Dict[str, Any]) -> bool:
+            return (
+                m.get("role") in ("user", "assistant")
+                and not any(m.get(cipher) for _, cipher in ENCRYPTED_FIELDS)
+            )
+
+        # steward._format_dialog_for_steward only consumes messages[-14:].
+        recent = await collect_recent_messages_async(
+            session.messages or (), _is_steward_msg, limit=14,
+        )
         msgs = [
             {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
-            for m in (session.messages or [])
-            if m.get("role") in ("user", "assistant")
-            and not any(m.get(cipher) for _, cipher in ENCRYPTED_FIELDS)
+            for m in recent
         ]
-        if r is None or not agent_id or not msgs:
+        if not msgs:
             return
         authorization = active_run_authorization.get()
         scope = active_agent_run_crypto.get()

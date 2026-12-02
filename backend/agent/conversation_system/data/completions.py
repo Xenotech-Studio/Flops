@@ -127,11 +127,17 @@ def protected_receipt_failures(user_id: str, conversation_id: str, event_ids: li
 
 
 def versions(uid: str, cid: str, rid: str) -> list[list[Any]]:
+    if not rid:
+        return []
+    # Unary '+' disables idx_msg_conv_canon_idx so SQLite uses the existing
+    # idx_msg_run(run_id) index (O(log N + run_msgs)) instead of scanning all
+    # canonical messages in the conversation, while keeping every ownership,
+    # canonical, and ordering predicate identical.
     return [[row['msg_id'], row['version']] for row in get_conn().execute('''
       SELECT m.msg_id,COALESCE(v.version,0) AS version FROM messages m
       LEFT JOIN completion_message_versions v ON m.conversation_id=v.conversation_id AND m.msg_id=v.msg_id
-      WHERE m.user_id=? AND m.conversation_id=? AND m.run_id=? AND m.role='assistant' AND m.is_canonical=1
-      ORDER BY m.msg_index''', (uid,cid,rid))]
+      WHERE m.run_id=? AND +m.conversation_id=? AND +m.user_id=? AND m.role='assistant' AND +m.is_canonical=1
+      ORDER BY m.msg_index''', (rid, cid, uid))]
 
 
 def recommendation_source(uid: str, cid: str, rid: str, mid: str, version: int | None, encrypted: bool) -> bool:

@@ -83,6 +83,11 @@ _SCHEMA: tuple[str, ...] = (
         k_conv_blob                TEXT,
         model                      TEXT,
         message_count              INTEGER NOT NULL DEFAULT 0,
+        history_rev                INTEGER DEFAULT 0,
+        prefix_epoch               INTEGER NOT NULL DEFAULT 0,
+        history_count              INTEGER NOT NULL DEFAULT 0,
+        leaf_msg_id                TEXT,
+        leaf_storage_index         INTEGER NOT NULL DEFAULT -1,
         active_context_summary_id  TEXT,
         forked_from_conv_id        TEXT,
         forked_from_msg_id         TEXT,
@@ -120,8 +125,17 @@ def init_schema() -> None:
         conn = get_conn()
         for stmt in _SCHEMA:
             conn.execute(stmt)
-        # Existing databases gain a revision without changing activity timestamps.
-        _ensure_columns(conn, TABLE_NAME, {"title_rev": "INTEGER NOT NULL DEFAULT 0"})
+        # Existing databases gain revision/head columns without changing activity timestamps.
+        # Note: existing rows receive NULL history_rev so load_head_state lazily
+        # computes exact canonical count/leaf once on first read or write.
+        _ensure_columns(conn, TABLE_NAME, {
+            "title_rev": "INTEGER NOT NULL DEFAULT 0",
+            "history_rev": "INTEGER",
+            "prefix_epoch": "INTEGER NOT NULL DEFAULT 0",
+            "history_count": "INTEGER NOT NULL DEFAULT 0",
+            "leaf_msg_id": "TEXT",
+            "leaf_storage_index": "INTEGER NOT NULL DEFAULT -1",
+        })
         _schema_ready = True
 
 
@@ -192,12 +206,14 @@ def save_conversation(conv: dict[str, Any]) -> None:
         raise ValueError(f"conv['message_count'] must be int-coercible: {mc_raw!r}") from e
 
     with transaction() as conn:
-        conn.execute("UPDATE conversations SET id = id WHERE id = ?", (cid,))
+        # Acquire write lock before SELECT without touching PK `id` (which would
+        # trigger SQLite FK child-table verification over all messages rows).
+        conn.execute("UPDATE conversations SET updated_at = updated_at WHERE id = ?", (cid,))
         previous = conn.execute("SELECT meta_json FROM conversations WHERE id = ?", (cid,)).fetchone()
         if previous is not None:
             previous_meta: dict[str, Any] = json.loads(previous["meta_json"] or "{}")
             merged_meta = dict(cast(dict[str, Any], meta or {}))
-            for field in (*CONVERSATION_GRANT_FIELDS, "context_projection_state_v1"):
+            for field in (*CONVERSATION_GRANT_FIELDS, "context_projection_state_v1", "context_projection_prefix_proof_v1"):
                 if field in previous_meta:
                     merged_meta[field] = previous_meta[field]
                 else:
@@ -213,6 +229,7 @@ def save_conversation(conv: dict[str, Any]) -> None:
             # not accept another conversation's frozen identity map as authority.
             initial_meta = dict(cast(dict[str, Any], meta))
             initial_meta.pop("context_projection_state_v1", None)
+            initial_meta.pop("context_projection_prefix_proof_v1", None)
             meta_json = json.dumps(initial_meta, ensure_ascii=False)
             conv["meta"] = initial_meta
         # UPSERT (not INSERT OR REPLACE). SQLite REPLACE deletes the existing

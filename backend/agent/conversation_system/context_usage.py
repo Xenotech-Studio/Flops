@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any, Mapping, Optional, cast
+from typing import Any, Mapping, Optional, Sequence, cast
 
 from agent.conversation_system.compress import prepare_context_projection, token_estimation_parameters
 from agent.conversation_system.context_usage_stream import StreamEstimate
@@ -47,7 +47,7 @@ def _scope(user_id: str, conversation_id: str) -> str:
     return _digest([user_id, conversation_id])
 
 
-def history_boundary(meta: Mapping[str, Any], messages: list[dict[str, Any]], *, total: Optional[int] = None) -> dict[str, Any]:
+def history_boundary(meta: Mapping[str, Any], messages: Sequence[dict[str, Any]], *, total: Optional[int] = None) -> dict[str, Any]:
     tail = messages[-1] if messages else {}
     return {
         "message_count": len(messages) if total is None else total,
@@ -66,7 +66,7 @@ def input_usage_tokens(raw: Any) -> Optional[int]:
     return _number(usage.get("prompt_tokens", usage.get("input_tokens")))
 
 
-def contains_embedded_image(messages: list[dict[str, Any]]) -> bool:
+def contains_embedded_image(messages: Sequence[dict[str, Any]]) -> bool:
     # Display reconstruction deliberately does not download images. An embedded
     # image on the final wire may have been materialized from a different URL.
     for message in messages:
@@ -83,14 +83,15 @@ def contains_embedded_image(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
-def observe_wire(messages: list[dict[str, Any]], tools: list[Any], *, model_id: str,
+def observe_wire(messages: Sequence[dict[str, Any]], tools: list[Any], *, model_id: str,
                  run_id: str, request_id: str, step: int, meta: Mapping[str, Any],
                  estimate: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    wire_list = messages if isinstance(messages, list) else list(messages)
     if estimate is None:
-        estimate = build_final_wire_token_estimate(messages, tools, system_layers={}, canonical_projection_estimate=0)
+        estimate = build_final_wire_token_estimate(wire_list, tools, system_layers={}, canonical_projection_estimate=0)
     return {
         "model_id": model_id, "run_id": run_id, "request_id": request_id, "step": step,
-        "wire_fingerprint": _digest(messages), "wire_message_count": len(messages),
+        "wire_fingerprint": _digest(wire_list), "wire_message_count": len(wire_list),
         "tools_fingerprint": _digest(tools), "wire_tokens": estimate["estimate_total"],
         "summary_id": str(meta.get("active_context_summary_id") or ""),
         "history_revision": _number(meta.get("history_revision_seq")) or 0,
@@ -104,7 +105,7 @@ def anchor_with_usage(observation: Mapping[str, Any], raw_usage: Any) -> Optiona
     return {**observation, "input_tokens": tokens, "observed_at": time.time()}
 
 
-def project_display_wire(meta: dict[str, Any], messages: list[dict[str, Any]], *, model_id: str,
+def project_display_wire(meta: dict[str, Any], messages: Sequence[dict[str, Any]], *, model_id: str,
                          system: str, tools: list[Any], primary_tokens: int, tools_tokens: int,
                          backfill: bool = True, pending: bool = False, primary_chars: int = 0,
                          tools_chars: int = 0, projection_model: Optional[str] = None,
@@ -173,8 +174,8 @@ def partial_display_estimate(wire: list[dict[str, Any]], tools: list[Any]) -> di
 
 
 def build_snapshot(*, user_id: str, conversation_id: str, model_id: str, run_id: str,
-                   request_id: str, step: int, meta: dict[str, Any], messages: list[dict[str, Any]],
-                   wire: list[dict[str, Any]], tools: list[Any], anchor: Optional[dict[str, Any]],
+                   request_id: str, step: int, meta: dict[str, Any], messages: Sequence[dict[str, Any]],
+                   wire: Sequence[dict[str, Any]], tools: list[Any], anchor: Optional[dict[str, Any]],
                    streaming: bool = False, projection_unverified: bool = False,
                    observation: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     if observation is None:
@@ -262,10 +263,15 @@ def _last_input(anchor: Any) -> Optional[dict[str, Any]]:
     }
 
 
-def _legacy_input(messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+def _legacy_input(messages: Sequence[dict[str, Any]]) -> Optional[dict[str, Any]]:
     # Bounded compatibility: historical call usage is diagnostic only. No unproven
     # boundary, completion_tokens or encrypted content is turned into a current total.
-    for message in reversed(messages[-64:]):
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+    lo = max(0, len(messages) - 64)
+    if isinstance(messages, MessageList) and _is_on_running_event_loop():
+        lo = max(lo, messages.window_start)
+    for i in range(len(messages) - 1, lo - 1, -1):
+        message = messages[i]
         metadata: dict[str, Any] = message.get("metadata") or {}
         llm_raw: Any = metadata.get("llm") or {}
         llm = cast(dict[str, Any], llm_raw) if isinstance(llm_raw, dict) else {}
@@ -283,7 +289,11 @@ def context_usage_for_api(conversation: dict[str, Any], *, user_id: str, convers
                           live: bool = False) -> dict[str, Any]:
     """Allowlisted public contract. A stale, copied or foreign snapshot is never a current count."""
     rows: Any = conversation.get("messages") or []
-    messages = cast(list[dict[str, Any]], rows) if isinstance(rows, list) else []
+    messages: Sequence[dict[str, Any]] = (
+        cast(Sequence[dict[str, Any]], rows)
+        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes))
+        else []
+    )
     raw = snapshot if snapshot is not None else conversation.get(SNAPSHOT_KEY)
     state = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
     own = state.get("scope") == _scope(user_id, conversation_id)

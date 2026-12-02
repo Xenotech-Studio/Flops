@@ -37,7 +37,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple, Set, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, MutableSequence, Optional, Sequence, Tuple, Set, cast
 
 from agent.conversation_system.tool_repeat_guard import repeated_tail_tool, TOOL_REPEAT_LIMIT
 from infra import redis_clients
@@ -444,7 +444,7 @@ async def stage_safety_review(
     runner: "FlopsRunner", tool_index: int, tool_calls_dict: List[Dict[str, Any]], tool_name: str,
     parsed_tool_args: Dict[str, Any], command_text: str, cwd_text: str,
     matched_rules: Optional[List[Any]], local_decision: str, local_reason: str, local_advice: str,
-    executor_ctx: Optional[Dict[str, Any]], recent_messages: List[Dict[str, Any]],
+    executor_ctx: Optional[Dict[str, Any]], recent_messages: Sequence[Dict[str, Any]],
 ) -> None:
     """敏感命令审核 + staging（原 _FlopsAgentHooks._stage_safety_review）。
 
@@ -460,10 +460,16 @@ async def stage_safety_review(
     runner.safety_rejected = False
     runner.safety_autoapproved = False
 
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+    _rev_lo = max(0, len(recent_messages) - 32)
+    if isinstance(recent_messages, MessageList) and _is_on_running_event_loop():
+        _rev_lo = max(_rev_lo, recent_messages.window_start)
+    _review_tail = list(recent_messages[_rev_lo:])
+
     safety_review = _sr.review_sensitive_local_command(
         command_text,
         cwd_text,
-        recent_messages,
+        _review_tail,
         matched_rules=matched_rules,
         local_suggested_decision=local_decision,
         local_reason=local_reason,
@@ -552,7 +558,7 @@ async def stage_safety_review(
                 "run_id": (runner.chat_run_id or ""),
                 run_thinking.FIELD: runner._bound_thinking_selection(),  # pyright: ignore[reportPrivateUsage] -- same product module
                 "created_at": now,
-                "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+                "msg_count_at_suspend": len(runner.chat_messages),
             })
             try:
                 await runner._persist_suspend_truncation(suspend_tcid)  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
@@ -773,7 +779,7 @@ class FlopsRunner(Runner):
         self.user_id = ""
         self.conversation_id = ""
         self.conv_key = ""
-        self.chat_messages: List[Dict[str, Any]] = []      # 基类 messages 是 session 属性视图，故用别名
+        self.chat_messages: MutableSequence[Dict[str, Any]] = []      # 基类 messages 是 session 属性视图，故用别名
         self.client_ip = ""
         self.active_device_id: Any = None
         self.regenerate = False
@@ -1182,10 +1188,34 @@ class FlopsRunner(Runner):
                     }
                     # An event can already be in history as a quiet card.
                     # Preserve its identity and arrival; attach the anchor to the reply.
-                    self.context.background_event_anchor = next((
-                        str(message["_msg_id"]) for message in reversed(self.chat_messages)
-                        if message.get("_msg_id") in wait_event_ids
-                    ), "")
+                    if wait_event_ids:
+                        from .message_list import MessageList
+                        anchor_id = ""
+                        if isinstance(self.chat_messages, MessageList):
+                            hit = self.chat_messages.find_loaded_by_ids(wait_event_ids)
+                            if hit is not None:
+                                anchor_id = str(hit["_msg_id"])
+                            elif self.chat_messages.is_windowed:
+                                def _locate_latest_wait_anchor() -> str:
+                                    from flops_agent.entities.session import MessageNotFound
+                                    best_idx = -1
+                                    best_id = ""
+                                    for wid in wait_event_ids:
+                                        try:
+                                            pos = self.session.index_of(wid)
+                                        except MessageNotFound:
+                                            continue
+                                        if pos > best_idx:
+                                            best_idx = pos
+                                            best_id = wid
+                                    return best_id
+                                anchor_id = await asyncio.to_thread(_locate_latest_wait_anchor)
+                        else:
+                            anchor_id = next((
+                                str(message["_msg_id"]) for message in reversed(self.chat_messages)
+                                if message.get("_msg_id") in wait_event_ids
+                            ), "")
+                        self.context.background_event_anchor = anchor_id
 
 
 
@@ -1474,7 +1504,7 @@ class FlopsRunner(Runner):
         sys_content = await self._build_system_prompt_content(op, sk, eff, online)
         self._step_system_content = sys_content
         self.available_tools = self.visible_tools()
-        tools_list: List[Any] = self.available_tools or []
+        tools_list = self._model_tools()
         tools_json = json.dumps(tools_list, ensure_ascii=False, separators=(",", ":"))
         self.tools_cc = len(tools_json)
         self.tools_tok = estimate_tokens(tools_json)
@@ -1963,15 +1993,52 @@ class FlopsRunner(Runner):
         )
         # The sidebar title is public in an otherwise plaintext conversation.
         from .agent_run_crypto import message_scope
+        from .message_list import (
+            MessageList,
+            collect_recent_messages_async,
+            collect_recent_suffix_async,
+        )
+        from .smart_summary import is_substantive_user_message
 
         protected = active_agent_run_crypto.get()
-        title_messages = [
-            message for message in final_messages
-            if message_scope(message) is None and (
-                protected is None or not protected.owns(self.user_id, self.conversation_id, message)
+        if not final_conversation.get("title_user_set"):
+            def _is_public_title_msg(message: Dict[str, Any]) -> bool:
+                return (
+                    message.get("role") in ("user", "assistant")
+                    and message_scope(message) is None
+                    and (protected is None or not protected.owns(self.user_id, self.conversation_id, message))
+                )
+
+            title_messages = await collect_recent_messages_async(
+                final_messages, _is_public_title_msg, limit=12,
             )
-        ]
-        if should_run_title_agent(final_conversation, title_messages):
+            _title_user_count: Optional[int] = None
+            if (
+                isinstance(final_conversation.get("forked_from"), dict)
+                and isinstance(final_messages, MessageList)
+                and final_messages.is_windowed
+            ):
+                def _count_public_title_users() -> int:
+                    if protected is None and hasattr(self.session, "has_protected_history"):
+                        if not cast(Any, self.session).has_protected_history():
+                            return int(cast(Any, self.session)._count_user_turns_from(0))
+                    total = 0
+                    for batch in final_messages.iter_batches(start=0, batch_size=500):
+                        for msg in batch:
+                            if msg.get("role") == "user" and _is_public_title_msg(msg):
+                                total += 1
+                    return total
+
+                _title_user_count = await asyncio.to_thread(_count_public_title_users)
+            _should_title = (
+                should_run_title_agent(final_conversation, title_messages, user_message_count=_title_user_count)
+                if _title_user_count is not None
+                else should_run_title_agent(final_conversation, title_messages)
+            )
+        else:
+            title_messages = []
+            _should_title = False
+        if _should_title:
             _messages_for_title = build_title_agent_input(title_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
@@ -2006,7 +2073,11 @@ class FlopsRunner(Runner):
             asyncio.create_task(_k_title_bg(_messages_for_title, _cur_title))
         # 智能概括与标题同为收尾后的旁路：从已持久化的根 meta 读取最新印象，
         # 不占用 SSE / 交互收尾；调用失败时保留上一版概括（从未生成时才显示 preview）。
-        _summary_messages = [dict(m) for m in final_messages]
+        # smart_summary 只看最近 3 轮实质 user 及其末条 assistant，无需物化整段前缀。
+        _summary_tail = await collect_recent_suffix_async(
+            final_messages, is_substantive_user_message, count=3,
+        )
+        _summary_messages = [dict(m) for m in _summary_tail]
 
         async def _k_smart_summary_bg(_msgs: List[Dict[str, Any]]) -> None:
             try:
@@ -2276,7 +2347,7 @@ class FlopsRunner(Runner):
         from . import context_policy
         await asyncio.to_thread(context_policy.ensure, self.user_id, self.conversation_id,
             self.session.meta, self.main_model_for_compress)
-        request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self.available_tools or []
+        request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self._model_tools()
         tools_json = json.dumps(request_tools, ensure_ascii=False, separators=(",", ":"))
         self.tools_cc, self.tools_tok = len(tools_json), estimate_tokens(tools_json)
         dirty = await asyncio.to_thread(
@@ -2843,7 +2914,7 @@ class FlopsRunner(Runner):
         marker[run_thinking.FIELD] = self._bound_thinking_selection()
         if req.kind == "ask_user_question":
             marker["questions"] = list(req.payload.get("questions") or [])
-        marker["msg_count_at_suspend"] = len([m for m in self.chat_messages if isinstance(m, dict)])  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+        marker["msg_count_at_suspend"] = len(self.chat_messages)
         return marker
 
     @override
@@ -2884,23 +2955,23 @@ class FlopsRunner(Runner):
         DeepSeek 的 prefix 与 function call 全方位互斥（wire 历史含 tool_calls/
         tool 轮即 400），所以先自查本对话历史——有工具痕迹直接回落 system。
         查历史而非投影：压缩可能把早期工具轮折进摘要，那样查投影会漏判。"""
-        _msgs = self.chat_messages or []
-        _has_fc = any(
-            isinstance(_m, dict) and (_m.get("role") == "tool" or _m.get("tool_calls"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-            for _m in _msgs
-        )
+        _has_fc = self.session.has_any_tool_activity()
         return silent_reply_rescue_plan_for_model(
             self.model_for_user, has_function_calls=_has_fc
         )
 
     @staticmethod
-    def _recent_assistant_has_reasoning(messages: List[Dict[str, Any]]) -> bool:
+    def _recent_assistant_has_reasoning(messages: Sequence[Dict[str, Any]]) -> bool:
         """近 12 条里有带 reasoning 的 assistant 轮（合成轮据此补一段思考，与历史一致）。"""
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+        lo = max(0, len(messages) - 12)
+        if isinstance(messages, MessageList) and _is_on_running_event_loop():
+            lo = max(lo, messages.window_start)
         return any(
-            isinstance(_m, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-            and _m.get("role") == "assistant"
-            and (_m.get("reasoning_content") or "").strip()
-            for _m in messages[-12:]
+            isinstance(messages[i], dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+            and messages[i].get("role") == "assistant"
+            and (messages[i].get("reasoning_content") or "").strip()
+            for i in range(lo, len(messages))
         )
 
     async def _plan_step_bridges(self) -> StepPlan:
@@ -3003,7 +3074,11 @@ class FlopsRunner(Runner):
         每步现算，不再维护平行列表。重活（按需解密 + tool 分级 + expand/裁剪）
         丢线程池，别钉住事件循环。尾部 zwsp 占位是续写口径的 wire-only 补丁，不进历史。
         """
-        history = list(self.chat_messages)
+        history = self.chat_messages
+        # Pre-warm tool-activity flag off-loop so synchronous reply_rescue_plan on the
+        # event loop never touches SQLite on windowed sessions.
+        if getattr(self.session, "_cached_has_tool_activity", True) is None:
+            await asyncio.to_thread(self.session.has_any_tool_activity)
         projection = await asyncio.to_thread(
             prepare_context_projection,
             {**self.session.meta, "messages": history},
@@ -3075,7 +3150,7 @@ class FlopsRunner(Runner):
                 snapshot = context_usage.stream_snapshot(self._context_usage_wire_snapshot,
                     self._context_usage_request, self._context_usage_stream, self._last_stream_usage_raw)
             else:
-                active_tools = tools if tools is not None else self.available_tools or []
+                active_tools = tools if tools is not None else self._model_tools()
                 boundary = context_usage.history_boundary(self.session.meta, self.chat_messages)
                 tail = self.chat_messages[-1] if self.chat_messages else {}
                 cache_key = (boundary, self.model_for_user, self.request_id,
@@ -3158,6 +3233,9 @@ class FlopsRunner(Runner):
             mark("llm_call_await_start")
         return req
 
+    def _model_tools(self) -> List[Any]:
+        # Keep the private declaration out of visible_tools and package discovery.
+        return [*(self.available_tools or []), reply_recommendations.TOOL_SCHEMA]
 
     async def _build_completion_kw(
         self, *, backfill: bool = True, compaction_retry: bool = True, context_prepared: bool = False,
@@ -3171,7 +3249,7 @@ class FlopsRunner(Runner):
         self._context_backfill = backfill
         self._context_projection_tokens = None
         model_for_user = self.model_for_user
-        available_tools: List[Any] = self.available_tools or []
+        available_tools = self._model_tools()
         step = self.step
         request_id = self.request_id
         conversation_id = self.conversation_id
@@ -3449,7 +3527,10 @@ class FlopsRunner(Runner):
         # Runtime's retry loop includes stream opening and completion validation.
         # Keep standalone callers' seam retry, but never multiply budgets here.
         _completion_kw[MANAGED_RETRY_KWARG] = getattr(self.runtime, "llm_stream_retry", None) is not None
-        _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
+        # Prefix completion and function declarations are mutually exclusive.
+        # Keep the preceding tool-capable request as the recommendation prefix.
+        if not _rescue_drop_tools:
+            _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
         return _completion_kw
 
     def _record_recommendation_wire(self, request: Dict[str, Any]) -> None:
@@ -4391,10 +4472,19 @@ class FlopsRunner(Runner):
         return gate
 
     async def _gate_tool(self, call: Any) -> ToolGate:
-        """执行前门禁（原基类 before_tool 体）：两类 args-only skip 走既有跳执行通道。
+        """执行前门禁通过既有跳执行通道返回结果。
+        - 收尾推荐工具仅供异步推荐请求解析执行，普通循环明确拒绝
         - FlowDoc 写→读矫正（就地改 tool_calls_dict[i]，代执行出预构造 doc_read 结果）
         - 参数非法/截断 → 罐头错误结果让模型改正（防 partial-stream 卡死）
         ``runner.skip_kind`` 告诉循环走哪条日志/展示路径。"""
+        if call.function.name == reply_recommendations.TOOL_NAME:
+            self.skip_kind = "recommendation_denied"
+            return ToolGate.deny({
+                "success": False,
+                "error": "Safety restriction: this tool is reserved for post-run reply recommendations. "
+                         "Continue the conversation without calling it.",
+            })
+
         tool_name = self.tool_name
         i = self.slot_index
         tool_calls_dict = self.tool_calls_dict
@@ -4544,7 +4634,7 @@ class FlopsRunner(Runner):
                     "titles_request_id": _req_id,
                     "run_id": (self.chat_run_id or ""),
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+                    "msg_count_at_suspend": len(self.chat_messages),
                 }
                 # 授权按钮内嵌进发起工具的卡（list_conversations 或 subagent_find_sessions(scope=all)）：发
                 # run-SSE 事件，客户端据 index/tool_call_id 把该 tool block 标成 awaiting_authorization + auth_request。
@@ -4593,7 +4683,7 @@ class FlopsRunner(Runner):
                     "parsed_tool_args": (cast(Dict[str, Any], _pta) if isinstance(_pta, dict) else {}),
                     "run_id": (self.chat_run_id or ""),
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+                    "msg_count_at_suspend": len(self.chat_messages),
                 }
                 # 授权按钮内嵌进发起工具的卡（与 titles / safety 同款 run-SSE 标记）。
                 await self.emit(_ev.ProductEvent('tool_authorization_required', {
@@ -4974,9 +5064,17 @@ class FlopsRunner(Runner):
 
     def _tool_origin_device_id(self) -> str:
         from infra.device_attribution import sanitize_device_id
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
         input_id = ''
         source = ''
-        for index, message in reversed(list(enumerate(self.session.messages))):
+        msgs = self.session.messages
+        lo = (
+            msgs.window_start
+            if (isinstance(msgs, MessageList) and _is_on_running_event_loop())
+            else 0
+        )
+        for index in range(len(msgs) - 1, lo - 1, -1):
+            message = msgs[index]
             if message.get('role') == 'user' and not message.get('isMeta'):
                 metadata = cast(Dict[str, Any], message.get('metadata') or {})
                 input_id = str(message.get('_msg_id') or metadata.get('timestamp') or f'index:{index}')
@@ -5168,7 +5266,7 @@ def _estimate_chat_tools_schema_l1_sizes(
             # 与实际发 LLM 的工具列表同口径：视觉模型会摘掉 read_image，估算需一致。
             model_id=get_conversation_model(user_id, conversation),
         )
-        tools_json = json.dumps(available_tools, ensure_ascii=False)
+        tools_json = json.dumps([*available_tools, reply_recommendations.TOOL_SCHEMA], ensure_ascii=False)
         return len(tools_json), estimate_tokens(tools_json)
     except Exception as exc:
         logger.debug("context_projection_l1 tools schema size estimate failed: %s", exc)

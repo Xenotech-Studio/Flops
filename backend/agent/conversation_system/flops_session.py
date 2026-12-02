@@ -1,12 +1,17 @@
-"""Flops 的框架 Session 子类：标题推导文案、截断守卫、产品 schema 锚定位。"""
+"""Flops 的框架 Session 子类：标题推导文案、截断守卫、产品 schema 锚定位与窗口化意图查询。"""
 from __future__ import annotations
 
 from typing_extensions import override
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from flops_agent import Session
 from flops_agent.entities.session import MessageNotFound
 
+from agent.crypto_system.crypto_context import get_active_kconv
+from .agent_run_crypto import message_scope
+from .data import hybrid_store, message as message_data
+from .data.message import HistoryHead
+from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
 from .regenerate_prep import title_from_user_message
 from agent.conversation_system.message_normalize import _is_standalone_user_turn  # pyright: ignore[reportPrivateUsage]
 
@@ -24,12 +29,9 @@ class FlopsSession(Session):
     close_package_action_name = "close_tool_packages"
     #: 会话活跃 run 标记（框架在 run 生命周期点维护）映射到 Flops 遗留 wire 字段名，
     #: 前端 hydrate / 侧栏快照 / 跨设备 follow 读的就是这两个根 meta 键，零协议变化。
-    #: 产品层遗留写者（_chat_v2_write_active_run_meta / teardown cleaner）暂与框架
-    #: 并存（幂等），退役记在 kernel TODO「按会话查活跃 run 便捷面」。
     active_run_field = "active_chat_v2_run_id"
     active_run_started_field = "active_chat_v2_run_started_at"
-    #: 挂起标记同族映射：由框架维护（挂起决策点 mark / run 收束守卫清），存会话
-    #: meta。旧独立 Redis key 的过渡期回落与双清垫片已于 2026-09-07 退役。
+    #: 挂起标记同族映射：由框架维护（挂起决策点 mark / run 收束守卫清），存会话 meta。
     suspended_field = "pending_user_interaction"
     #: 技能激活临时叠加的包（invoke_skill 写、技能退出清）→ 框架"叠加包"字段。
     overlay_packages_field = "skill_tool_package_overlay"
@@ -40,25 +42,233 @@ class FlopsSession(Session):
         # TruncationNeedsConsent 翻成 409 确认流）。
         kwargs.setdefault("guard_user_message_loss", True)
         super().__init__(*args, **kwargs)
+        if isinstance(self.messages, MessageList):
+            self.messages.bind_context(self.session_id, self.owner_id)
+        else:
+            self.messages = MessageList(
+                self.messages, conversation_id=self.session_id, owner_id=self.owner_id,
+            )
         #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
         self.last_run_id: str = ""
-        self.persisted_message_ids = [self.message_id(m) for m in self.messages]
+        self._history_head: Optional[HistoryHead] = self.messages.base_head
+        self._cached_has_tool_activity: Optional[bool] = None
+        self._cached_has_protected_history: Optional[bool] = None
+        # Only snapshot raw baseline IDs when constructed from an unbound list (tests / cold callers);
+        # bound MessageList tracks history via O(1) HistoryHead + delta without scanning N items.
+        self.persisted_message_ids: Optional[List[Optional[str]]] = (
+            None
+            if self.messages.base_head is not None
+            else [self.message_id(m) for m in self.messages]
+        )
+
+    def _windowed_ml(self) -> Optional[MessageList]:
+        if isinstance(self.messages, MessageList) and self.messages.is_windowed:
+            return self.messages
+        return None
+
+    def _storage_index_at_logical(self, logical_index: int) -> Optional[int]:
+        ml = self._windowed_ml()
+        if ml is None or ml.base_head is None:
+            return None
+        slot = message_data.canonical_slot_at_logical_index(
+            self.session_id,
+            logical_index,
+            owner_id=self.owner_id,
+            canonical_count=ml.base_head.canonical_count,
+        )
+        return slot[1] if slot is not None else None
+
+    @override
+    def get_message(self, message_id: str) -> Optional[Dict[str, Any]]:
+        """Return a message by ``_msg_id`` without scanning an unloaded prefix."""
+        if not message_id:
+            return None
+        ml = self._windowed_ml()
+        if ml is None:
+            return super().get_message(message_id)
+        # 1. Search loaded active window newest-first (zero I/O).
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            msg = ml[i]
+            if self.message_id(msg) == message_id:
+                return msg
+        # 2. Search point cache (zero I/O).
+        for idx in ml.point_cache_indices:
+            msg = ml[idx]
+            if self.message_id(msg) == message_id:
+                return msg
+        # 3. Bound SQLite PK lookup + point load (off-loop).
+        if ml.base_head is None or not self.session_id:
+            return None
+        loc = message_data.canonical_logical_index_of_msg_id(
+            self.session_id, message_id, owner_id=self.owner_id,
+        )
+        if loc is None:
+            return None
+        logical_idx = loc[0]
+        if 0 <= logical_idx < min(len(ml), ml.delta().tail_cut):
+            return ml[logical_idx]
+        return None
+
+    @override
+    def contains_message(self, message_id: str) -> bool:
+        """O(1) membership test for a message id in this session."""
+        if not message_id:
+            return False
+        if isinstance(self.messages, MessageList):
+            return self.messages.contains_id(message_id)
+        return any(self.message_id(m) == message_id for m in self.messages)
+
+    @override
+    def _is_first_user_turn(self) -> bool:
+        ml = self._windowed_ml()
+        if ml is None:
+            return super()._is_first_user_turn()
+        seen = 0
+        for i in range(ml.window_start, len(ml)):
+            if self.is_user_turn(ml.raw_at(i)):
+                seen += 1
+                if seen > 1:
+                    return False
+        if seen != 1:
+            return False
+        # Summarized prefix exists: avoid event-loop sync I/O if title is already derived.
+        if self.title:
+            return False
+        if _is_on_running_event_loop():
+            return False
+        if ml.base_head is not None and self.session_id:
+            before_pos = self._storage_index_at_logical(ml.window_start)
+            prefix_turns = message_data.count_user_turns_in_db(
+                self.session_id,
+                max_storage_index=(before_pos - 1) if before_pos is not None else None,
+                owner_id=self.owner_id,
+            )
+            return prefix_turns == 0
+        return False
+
+    @override
+    def append(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        """Append a message and derive a title only on the first user turn."""
+        self.messages.append(message)
+        if self.is_user_turn(message) and self._is_first_user_turn():
+            derived = self.derive_title(message)
+            if derived:
+                self.title = derived
+        if message.get("role") == "tool" or message.get("tool_calls") or message.get("tool_calls_ciphertext"):
+            self._cached_has_tool_activity = True
+        if message_scope(message) is not None:
+            self._cached_has_protected_history = True
+        return message
 
     @override
     def index_of(self, message_id: str) -> int:
         """Client anchors may name an id that storage reissued after a model-visible
         rewrite of the same message (edit, interrupt mark, continue). Follow the
         recorded successor chain; a discarded (regenerated/truncated) id still fails."""
-        try:
-            return super().index_of(message_id)
-        except MessageNotFound:
-            if not message_id or not self.owner_id:
-                raise
-            from .data.message import current_successor
-            successor = current_successor(self.session_id, message_id, owner_id=self.owner_id)
-            if successor is None:
-                raise
-            return super().index_of(successor)
+        if not message_id:
+            raise MessageNotFound(f"message {message_id!r} not in session {self.session_id!r}")
+        ml = self._windowed_ml()
+        if ml is None:
+            try:
+                return super().index_of(message_id)
+            except MessageNotFound:
+                if not self.owner_id:
+                    raise
+                successor = message_data.current_successor(
+                    self.session_id, message_id, owner_id=self.owner_id,
+                )
+                if successor is None:
+                    raise
+                return super().index_of(successor)
+
+        # 1. Search loaded window newest-first.
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            if self.message_id(ml.raw_at(i)) == message_id:
+                return i
+        # 2. Search point cache.
+        for idx in ml.point_cache_indices:
+            if self.message_id(ml.raw_at(idx)) == message_id:
+                return idx
+        # 3. Resolve via SQLite PK + indexed count (with successor fallback).
+        if ml.base_head is not None and self.session_id:
+            tail_cut = min(len(ml), ml.delta().tail_cut)
+            loc = message_data.canonical_logical_index_of_msg_id(
+                self.session_id, message_id, owner_id=self.owner_id,
+            )
+            if loc is not None and 0 <= loc[0] < tail_cut:
+                return loc[0]
+            if self.owner_id:
+                successor = message_data.current_successor(
+                    self.session_id, message_id, owner_id=self.owner_id,
+                )
+                if successor is not None:
+                    for i in range(len(ml) - 1, ml.window_start - 1, -1):
+                        if self.message_id(ml.raw_at(i)) == successor:
+                            return i
+                    loc2 = message_data.canonical_logical_index_of_msg_id(
+                        self.session_id, successor, owner_id=self.owner_id,
+                    )
+                    if loc2 is not None and 0 <= loc2[0] < tail_cut:
+                        return loc2[0]
+        raise MessageNotFound(f"message {message_id!r} not in session {self.session_id!r}")
+
+    @override
+    def _count_user_turns_from(self, idx: int) -> int:
+        ml = self._windowed_ml()
+        if ml is None or idx >= ml.window_start:
+            return super()._count_user_turns_from(idx)
+        # Split count: [idx, window_start) via indexed SQLite COUNT, [window_start, len) in memory.
+        count = 0
+        for i in range(ml.window_start, len(ml)):
+            if self.is_user_turn(ml.raw_at(i)):
+                count += 1
+        if ml.base_head is not None and self.session_id:
+            min_pos = self._storage_index_at_logical(max(0, idx))
+            win_pos = self._storage_index_at_logical(ml.window_start)
+            if min_pos is not None:
+                count += message_data.count_user_turns_in_db(
+                    self.session_id,
+                    min_storage_index=min_pos,
+                    max_storage_index=(win_pos - 1) if win_pos is not None else None,
+                    owner_id=self.owner_id,
+                )
+            return count
+        return super()._count_user_turns_from(idx)
+
+    @override
+    def _truncate(self, idx: int, message_id: str, consent: bool) -> int:
+        dropped = super()._truncate(idx, message_id, consent)
+        # After a deep truncation reaching before the old window, warm a small tail off-loop
+        # so immediate event-loop reads (session.last, ends_with_open_reply) never cache-miss.
+        if (
+            dropped > 0
+            and isinstance(self.messages, MessageList)
+            and self.messages.is_windowed
+            and self.messages.loaded_window_len == 0
+            and len(self.messages) > 0
+            and not _is_on_running_event_loop()
+        ):
+            self.messages.expand_window_to(max(0, len(self.messages) - 16))
+        return dropped
+
+    @override
+    def last_user_turn_index(self) -> Optional[int]:
+        ml = self._windowed_ml()
+        if ml is None:
+            return super().last_user_turn_index()
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            if self.is_user_turn(ml.raw_at(i)):
+                return i
+        if ml.base_head is not None and self.session_id:
+            win_pos = self._storage_index_at_logical(ml.window_start)
+            found = message_data.find_last_user_turn_in_db(
+                self.session_id,
+                before_storage_index=win_pos,
+                owner_id=self.owner_id,
+            )
+            if found is not None and 0 <= found[0] < ml.window_start:
+                return found[0]
+        return None
 
     @override
     def truncate_tool_calls_after(self, tool_call_id: str) -> Optional[int]:
@@ -72,26 +282,180 @@ class FlopsSession(Session):
         return cut_at
 
     @override
-    def has_tool_call(self, tool_call_id: str) -> bool:
-        if super().has_tool_call(tool_call_id):
+    def find_tool_call(self, tool_call_id: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+        if not tool_call_id:
+            return None
+        ml = self._windowed_ml()
+        if ml is None:
+            return super().find_tool_call(tool_call_id)
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            msg = ml[i]
+            if self._msg_matches_tool_call_id(msg, tool_call_id):
+                return (i, msg)
+        for idx in sorted(ml.point_cache_indices, reverse=True):
+            msg = ml[idx]
+            if self._msg_matches_tool_call_id(msg, tool_call_id):
+                return (idx, msg)
+        if ml.base_head is not None and self.session_id:
+            parent = ml.find_tool_call_message(tool_call_id)
+            if parent is not None:
+                mid = self.message_id(parent)
+                if mid:
+                    try:
+                        return (self.index_of(mid), parent)
+                    except MessageNotFound:
+                        pass
+        return None
+
+    @staticmethod
+    def _msg_matches_tool_call_id(message: Dict[str, Any], tool_call_id: str) -> bool:
+        if message.get("role") != "assistant":
+            return False
+        tcs = message.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in cast(List[Any], tcs):
+                if isinstance(tc, dict) and cast(Dict[str, Any], tc).get("id") == tool_call_id:
+                    return True
+        metadata: Dict[str, Any] = message.get("metadata") or {}
+        ids = metadata.get("protected_tool_call_ids")
+        if message.get("tool_calls_ciphertext") and isinstance(ids, list) and tool_call_id in ids:
             return True
-        for message in self.messages:
-            metadata: Dict[str, Any] = message.get("metadata") or {}
-            ids = metadata.get("protected_tool_call_ids")
-            if (message.get("tool_calls_ciphertext") and isinstance(ids, list)
-                    and tool_call_id in ids):
-                return True
         return False
+
+    @override
+    def has_tool_call(self, tool_call_id: str) -> bool:
+        if not tool_call_id:
+            return False
+        ml = self._windowed_ml()
+        if ml is None:
+            if super().has_tool_call(tool_call_id):
+                return True
+            for i in range(len(self.messages) - 1, -1, -1):
+                message = self.messages[i]
+                metadata: Dict[str, Any] = message.get("metadata") or {}
+                ids = metadata.get("protected_tool_call_ids")
+                if (
+                    message.get("tool_calls_ciphertext")
+                    and isinstance(ids, list)
+                    and tool_call_id in ids
+                ):
+                    return True
+            return False
+        return self.find_tool_call(tool_call_id) is not None
+
+    @override
+    def has_tool_result(self, tool_call_id: str) -> bool:
+        if not tool_call_id:
+            return False
+        ml = self._windowed_ml()
+        if ml is None:
+            return super().has_tool_result(tool_call_id)
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            m = ml.raw_at(i)
+            if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
+                return True
+        for idx in ml.point_cache_indices:
+            m = ml.raw_at(idx)
+            if m.get("role") == "tool" and m.get("tool_call_id") == tool_call_id:
+                return True
+        if ml.base_head is not None and self.session_id:
+            return message_data.has_tool_result_in_db(
+                self.session_id, tool_call_id, owner_id=self.owner_id,
+            )
+        return False
+
+    @override
+    def has_any_tool_activity(self) -> bool:
+        if self._cached_has_tool_activity is not None:
+            return self._cached_has_tool_activity
+        ml = self._windowed_ml()
+        if ml is None:
+            found = super().has_any_tool_activity()
+            if found:
+                self._cached_has_tool_activity = True
+            return found
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            m = ml.raw_at(i)
+            if m.get("role") == "tool" or m.get("tool_calls") or m.get("tool_calls_ciphertext"):
+                self._cached_has_tool_activity = True
+                return True
+        for idx in ml.point_cache_indices:
+            m = ml.raw_at(idx)
+            if m.get("role") == "tool" or m.get("tool_calls") or m.get("tool_calls_ciphertext"):
+                self._cached_has_tool_activity = True
+                return True
+        if ml.base_head is not None and self.session_id:
+            found = message_data.has_any_tool_activity_in_db(
+                self.session_id, owner_id=self.owner_id,
+            )
+            self._cached_has_tool_activity = found
+            return found
+        return False
+
+    def has_protected_history(self) -> bool:
+        """Whether any canonical message in this session belongs to a protected agent run."""
+        if self._cached_has_protected_history is not None:
+            return self._cached_has_protected_history
+        ml = self._windowed_ml()
+        if ml is None:
+            found = any(message_scope(m) is not None for m in self.messages)
+            self._cached_has_protected_history = found
+            return found
+        for i in range(len(ml) - 1, ml.window_start - 1, -1):
+            if message_scope(ml.raw_at(i)) is not None:
+                self._cached_has_protected_history = True
+                return True
+        for idx in ml.point_cache_indices:
+            if message_scope(ml.raw_at(idx)) is not None:
+                self._cached_has_protected_history = True
+                return True
+        if ml.base_head is not None and self.session_id:
+            found = message_data.has_protected_history_in_db(
+                self.session_id, owner_id=self.owner_id,
+            )
+            self._cached_has_protected_history = found
+            return found
+        return False
+
+    def replay_opened_tool_packages(self) -> List[str]:
+        """Replay open/close tool-package calls across canonical history without loading all N."""
+        ml = self._windowed_ml()
+        if ml is None or ml.base_head is None or not self.session_id:
+            return self.opened_packages_from_history(self.messages)
+        tail_cut = min(len(ml), ml.delta().tail_cut)
+        max_pos: Optional[int] = None
+        if tail_cut > 0:
+            win_boundary = min(tail_cut, ml.window_start)
+            if win_boundary > 0:
+                slot = message_data.canonical_slot_at_logical_index(
+                    self.session_id,
+                    win_boundary - 1,
+                    owner_id=self.owner_id,
+                    canonical_count=ml.base_head.canonical_count,
+                )
+                max_pos = slot[1] if slot is not None else None
+        prefix_candidates: List[Dict[str, Any]] = []
+        if max_pos is not None:
+            kconv = get_active_kconv()
+            encrypted = bool(self.meta.get("encrypted"))
+            raw_rows = message_data.load_package_action_messages(
+                self.session_id, max_storage_index=max_pos, owner_id=self.owner_id,
+            )
+            prefix_candidates = [
+                hybrid_store.prepare_loaded_message(r, encrypted=encrypted, kconv=kconv)
+                for r in raw_rows
+            ]
+        tail_candidates = [
+            ml.raw_at(i)
+            for i in range(ml.window_start, len(ml))
+            if ml.raw_at(i).get("role") == "assistant" and ml.raw_at(i).get("tool_calls")
+        ]
+        return self.opened_packages_from_history(prefix_candidates + tail_candidates)
 
     @override
     def is_user_turn(self, message: Dict[str, Any]) -> bool:
         """「独立用户回合」的产品口径——必须与前端 after_user_index 计数一致，
-        否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。
-
-        比框架默认多排除一条：``arrival == "injection"``（待发队列/后台事件穿插进
-        某条 assistant 回合、前端不另起独立气泡，故不计入 after_user_index）。
-        isMeta（附件/引用/task_event）两边都排除。见
-        tools.message_normalize._is_standalone_user_turn（同一口径的唯一来源）。"""
+        否则 rewind_to_user_turn / 截断 consent 守卫会误判「非最新」（凭空弹确认）。"""
         return _is_standalone_user_turn(message)
 
     @override
@@ -137,6 +501,30 @@ class FlopsSession(Session):
         wanted = str(task_id or "").strip()
         if not wanted:
             return None
+        ml = self._windowed_ml()
+        if ml is not None and ml.base_head is not None and self.session_id:
+            seen: List[str] = []
+            seen_set: set[str] = set()
+            for mid in message_data.find_task_event_ids_by_task_id(
+                self.session_id, wanted, owner_id=self.owner_id,
+            ):
+                if mid not in seen_set:
+                    seen.append(mid)
+                    seen_set.add(mid)
+            for i in range(ml.window_start, len(ml)):
+                m = ml.raw_at(i)
+                if self._is_task_event(m) and str(m["task_event"].get("task_id") or "") == wanted:
+                    mid = self.message_id(m)
+                    if mid and mid not in seen_set:
+                        seen.append(mid)
+                        seen_set.add(mid)
+            if len(seen) > 1:
+                raise AmbiguousTaskEvent(
+                    "同一任务有多条后台提醒，无法确定要重新处理哪一条；"
+                    "请刷新客户端并点击具体提醒，使用消息 ID 重试。"
+                )
+            return seen[0] if seen else None
+
         matches = [m for m in self.messages if self._is_task_event(m)
                    and str(m["task_event"].get("task_id") or "") == wanted]
         if len(matches) > 1:

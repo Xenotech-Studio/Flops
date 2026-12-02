@@ -129,16 +129,22 @@ def latest_impression_summary(conversation_meta: Dict[str, Any]) -> str:
     return ""
 
 
+def is_substantive_user_message(message: Dict[str, Any]) -> bool:
+    """True when ``message`` qualifies as a substantive user turn for smart summary."""
+    if message.get("role") != "user":
+        return False
+    user_text = _clip(_message_text(message.get("content")), _USER_TEXT_LIMIT)
+    return len("".join(user_text.split())) >= _MIN_SUBSTANTIVE_USER_CHARS
+
+
 def _latest_user_turns(messages: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
     """Newest three substantive user turns plus each turn's final agent text."""
     turns: List[Tuple[str, str]] = []
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if message.get("role") != "user":
+        if not is_substantive_user_message(message):
             continue
         user_text = _clip(_message_text(message.get("content")), _USER_TEXT_LIMIT)
-        if len("".join(user_text.split())) < _MIN_SUBSTANTIVE_USER_CHARS:
-            continue
         final_agent_text = ""
         for later in messages[index + 1 :]:
             if later.get("role") == "user":

@@ -26,7 +26,7 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
 
 import litellm
 
@@ -435,7 +435,11 @@ def prepare_context_projection(
 ) -> _compaction.ContextProjection:
     """解密、选窗、构造和计量共用一个结果；摘要覆盖边界始终保持原值。"""
     raw = conversation.get("messages")
-    messages = cast(List[Dict[str, Any]], raw) if isinstance(raw, list) else []
+    messages: Sequence[Dict[str, Any]] = (
+        cast(Sequence[Dict[str, Any]], raw)
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes))
+        else []
+    )
     active = _get_active_summary(conversation)
     model = model_id or str(conversation.get("model") or "") or None
     primary = primary_system_l1_tokens if primary_system_l1_tokens is not None else _approx_tokens_from_chars(primary_system_l1_chars)
@@ -934,7 +938,7 @@ def serialize_messages_for_summary(
     return _compaction.serialize_messages_for_summary(_projection_config(), messages, start, end)
 
 
-def _build_from_scratch_transcript(messages: List[Dict[str, Any]], new_until: int) -> str:
+def _build_from_scratch_transcript(messages: Sequence[Dict[str, Any]], new_until: int) -> str:
     """
     构造从 messages[0:new_until) 的完整 transcript，作为 _FROM_SCRATCH_PROMPT 的输入。
     若超过 max_transcript_chars_for_summary()，从最早一端做硬截断（保留最近端 + 前置截断
@@ -1010,8 +1014,10 @@ def repair_stale_context_summary(
     if not isinstance(summaries, list):
         conversation["context_summaries"] = []
     msgs_raw: Any = conversation.get("messages") or []
-    msgs: List[Dict[str, Any]] = (
-        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    msgs: Sequence[Dict[str, Any]] = (
+        cast(Sequence[Dict[str, Any]], msgs_raw)
+        if isinstance(msgs_raw, Sequence) and not isinstance(msgs_raw, (str, bytes))
+        else []
     )
     active = _get_active_summary(conversation)
     active_id_raw = conversation.get("active_context_summary_id")
@@ -1182,7 +1188,11 @@ def _plan_new_compaction(
         return context_policy.plan(conversation, model_id=model_id,
             fixed_overhead_tokens=max(0, primary) + max(0, tools), force=force, preflight=preflight)
     msgs_raw = conversation.get("messages")
-    msgs: List[Dict[str, Any]] = cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    msgs: Sequence[Dict[str, Any]] = (
+        cast(Sequence[Dict[str, Any]], msgs_raw)
+        if isinstance(msgs_raw, Sequence) and not isinstance(msgs_raw, (str, bytes))
+        else []
+    )
     active = _get_active_summary(conversation)
     plan = _compaction.plan_new_compaction(
         _compaction_policy(), _projection_config(), msgs,
@@ -2108,8 +2118,10 @@ def _run_compaction_worker_sync(
         return "skip:not_needed"
 
     msgs_raw: Any = conv.get("messages") or []
-    msgs: List[Dict[str, Any]] = (
-        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    msgs: Sequence[Dict[str, Any]] = (
+        cast(Sequence[Dict[str, Any]], msgs_raw)
+        if isinstance(msgs_raw, Sequence) and not isinstance(msgs_raw, (str, bytes))
+        else []
     )
     transcript = _build_from_scratch_transcript(msgs, plan["new_until"])
     if len(transcript.strip()) < 200:
@@ -2231,8 +2243,10 @@ def maybe_compress_and_update_conversation(
     if plan is None:
         return conversation, False
     msgs_raw: Any = conversation.get("messages") or []
-    msgs: List[Dict[str, Any]] = (
-        cast(List[Dict[str, Any]], msgs_raw) if isinstance(msgs_raw, list) else []
+    msgs: Sequence[Dict[str, Any]] = (
+        cast(Sequence[Dict[str, Any]], msgs_raw)
+        if isinstance(msgs_raw, Sequence) and not isinstance(msgs_raw, (str, bytes))
+        else []
     )
 
     transcript = _build_from_scratch_transcript(msgs, plan["new_until"])

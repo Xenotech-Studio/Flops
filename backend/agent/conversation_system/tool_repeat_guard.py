@@ -7,18 +7,25 @@ non-tool message do. A tool-bearing assistant's text precedes its calls.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 TOOL_REPEAT_LIMIT = 10
 
 
-def repeated_tail_tool(messages: List[Dict[str, Any]], run_id: str) -> Optional[str]:
+def repeated_tail_tool(messages: Sequence[Dict[str, Any]], run_id: str) -> Optional[str]:
     """Return the tool name if this run's uninterrupted tail reaches the limit."""
     if not run_id:
         return None
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
     signature: Optional[Tuple[str, str]] = None
     count = 0
-    for message in reversed(messages):
+    lo = (
+        messages.window_start
+        if (isinstance(messages, MessageList) and messages.is_windowed and _is_on_running_event_loop())
+        else 0
+    )
+    for idx in range(len(messages) - 1, lo - 1, -1):
+        message = messages.raw_at(idx) if isinstance(messages, MessageList) else messages[idx]
         if message.get("run_id") != run_id:
             break
         role = message.get("role")

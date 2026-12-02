@@ -9,7 +9,7 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, cast
+from typing import Any, Callable, Sequence, cast
 from typing_extensions import override
 
 from flops_agent import Runner, RunStatus
@@ -39,7 +39,7 @@ class ResearchTurn:
     release: Callable[[], None] = field(repr=False)
 
 
-def previous_options(messages: list[dict[str, Any]], *, user_id: str, model: str,
+def previous_options(messages: Sequence[dict[str, Any]], *, user_id: str, model: str,
                      k_conv: bytes | None) -> dict[str, Any] | None:
     for message in reversed(messages):
         envelope = cast(dict[str, Any], message.get("metadata") or {}).get("x_research_options")

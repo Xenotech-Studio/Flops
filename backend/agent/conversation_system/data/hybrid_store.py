@@ -341,13 +341,18 @@ def attach_message_audio(conv_id: str, run_id: str, audio_meta: dict[str, Any]) 
     return ok
 
 
-def save_message(msg: dict[str, Any], *, reencode_key: bytes | None = None) -> None:
+def save_message(
+    msg: dict[str, Any],
+    *,
+    reencode_key: bytes | None = None,
+    defer_head_sync: bool = False,
+) -> None:
     """Write-through save: SQLite first; Redis cache + ZSET indexes after.
 
     Caller is responsible for keeping ``conversation.message_count`` in sync
     by calling ``save_conversation`` after a batch of message writes (same
     contract as the legacy Redis store)."""
-    message_data.save_message(msg, reencode_key=reencode_key)
+    message_data.save_message(msg, reencode_key=reencode_key, defer_head_sync=defer_head_sync)
 
     from infra.sqlite import after_commit
 
@@ -586,6 +591,13 @@ def list_conv_compactions(conv_id: str) -> list[dict[str, Any]]:
 
 def _strip_for_api(msg: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in msg.items() if k not in _INTERNAL_MSG_FIELDS_FOR_API}
+
+
+def prepare_loaded_message(
+    msg: dict[str, Any], *, encrypted: bool, kconv: Optional[bytes]
+) -> dict[str, Any]:
+    """Apply read-side encryption view + API field stripping to one SQLite message row."""
+    return _strip_for_api(_apply_encryption_view(msg, encrypted=encrypted, kconv=kconv))
 
 
 def _float_to_iso(v: Any) -> Any:

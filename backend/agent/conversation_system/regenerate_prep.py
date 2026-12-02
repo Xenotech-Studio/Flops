@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 from fastapi import HTTPException
 
@@ -165,7 +165,7 @@ def title_from_user_message(message: Any) -> str:
 
 
 def apply_client_edit(
-    messages: List[Dict[str, Any]],
+    messages: Sequence[Dict[str, Any]],
     message: Any,
     flops_attachment_meta: Any,
     flops_refs_meta: Any,
@@ -180,14 +180,20 @@ def apply_client_edit(
       new_title —— 若编辑后全历史只剩一条 user，标题跟着更新；否则 None
     """
     edited_idx = _apply_regenerate_user_message_replace(
-        messages, message, flops_attachment_meta, flops_refs_meta,
+        cast(List[Dict[str, Any]], messages), message, flops_attachment_meta, flops_refs_meta,
         active_device_id=active_device_id,
     )
     for attachment in cast(List[Dict[str, Any]], flops_attachment_meta or []):
         _append_conversation_attachment(meta, url=attachment["url"], filename=attachment["filename"],
                                         mime_type=attachment.get("mime_type"), source="user")
     new_title = None
-    if len(standalone_user_indices(messages)) == 1:
+    seen_users = 0
+    for m in reversed(messages):
+        if _is_standalone_user_turn(m):
+            seen_users += 1
+            if seen_users > 1:
+                break
+    if seen_users == 1:
         new_title = title_from_user_message(message)
         meta["title"] = new_title
     return edited_idx, new_title

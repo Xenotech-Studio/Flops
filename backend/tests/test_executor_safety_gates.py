@@ -365,6 +365,157 @@ def test_workspace_root_lookup_failure_is_logged_and_fails_closed():
     print("test_workspace_root_lookup_failure_is_logged_and_fails_closed OK")
 
 
+def test_recommendation_tool_is_preset_for_model_and_denied_in_ordinary_loop():
+    """推荐工具声明只附在模型 wire 上，不进 available_tools，且普通循环调到必须 deny。"""
+    from agent.conversation_system import reply_recommendations
+    from flops_agent.engine.interaction import ToolAction
+
+    runner = flops_runner.FlopsRunner.__new__(flops_runner.FlopsRunner)
+    runner._init_chat_state()
+    base_tools = [{"type": "function", "function": {"name": "get_current_time", "parameters": {"type": "object"}}}]
+    runner.available_tools = base_tools
+
+    model_tools = runner._model_tools()
+    assert model_tools == [*base_tools, reply_recommendations.TOOL_SCHEMA]
+    assert runner.available_tools is base_tools
+    assert reply_recommendations.TOOL_SCHEMA not in runner.available_tools
+
+    call = ToolCall(
+        id="rec-denied-1",
+        function=ToolFunction(
+            name=reply_recommendations.TOOL_NAME,
+            arguments='{"common_ids":["ok"],"custom_reply":null}',
+        ),
+    )
+    gate = _run(runner._gate_tool(call))
+    assert gate.action == ToolAction.DENY
+    assert runner.skip_kind == "recommendation_denied"
+    assert gate.result["success"] is False
+    assert "Safety restriction" in gate.result["error"]
+    print("test_recommendation_tool_is_preset_for_model_and_denied_in_ordinary_loop OK")
+
+
+def test_prefill_rescue_and_recommendation_request_preserve_tool_capable_prefix():
+    """drop_tools 救回不覆盖推荐前缀；build_request 保留工具缓存前缀，缺工具时不发起推荐。"""
+    from unittest.mock import patch
+
+    from agent.conversation_system import protected_reply, reply_recommendations
+
+    runner = flops_runner.FlopsRunner.__new__(flops_runner.FlopsRunner)
+    runner.scratch = {}
+    runner.request_id = "rec-prefix-req"
+    runner.step = 0
+    runner.reply_rescue = None
+    runner.reply_rescue_attempts = 0
+    runner.resuming = {}
+    runner.stream_acc = None
+    runner.runtime = SimpleNamespace(run_store=None, agent=None, llm_stream_retry=None)
+    runner.run = SimpleNamespace(id="rec-prefix-run")
+    runner._init_chat_state()
+    runner.user_id = USER
+    runner.conversation_id = CONV
+    runner.model_for_user = "deepseek/fixture"
+    runner._step_system_content = "sys"
+    runner.chat_messages = [{"role": "user", "content": "hi"}]
+    runner.session = SimpleNamespace(
+        meta={}, messages=runner.chat_messages, owner_id=USER,
+        session_id=CONV, agent=None, external_id_field="_msg_id",
+        append=runner.chat_messages.append,
+    )
+
+    with (
+        patch.multiple(
+            flops_runner,
+            maybe_apply_dashscope_context_cache=lambda msgs, m: msgs,
+            wire_assistant_messages_for_model=lambda m, msgs, **_kwargs: msgs,
+            strip_image_url_parts_for_nonvision_model=lambda msgs, m: msgs,
+            balance_tool_calls_for_wire=lambda msgs: msgs,
+            write_llm_request_log=lambda **k: None,
+            stream_extra_kwargs_for_usage=lambda m: {},
+            get_model_vision_capabilities=lambda m: {},
+            thinking_kwargs_smart=lambda m, **k: {},
+            default_thinking_strength_for_model=lambda m, measured=None: "off",
+            get_litellm_model_and_kwargs=lambda m: (m, {}),
+        ),
+        patch.object(protected_reply, "binding", lambda *_: None),
+    ):
+        initial = _run(runner._build_completion_kw())
+        observe = initial.pop(reply_recommendations.WIRE_OBSERVER_KWARG)
+        observe(initial)
+
+        runner.reply_rescue = {
+            "mode": "content_prefill",
+            "prefix_text": "Answer: ",
+            "flag": {"prefix": True},
+            "drop_tools": True,
+            "overrides": {"api_base": "https://test.invalid/beta"},
+        }
+        rescue = _run(runner._build_completion_kw())
+
+    assert rescue["messages"][-1]["prefix"] is True
+    assert "tools" not in rescue
+    assert reply_recommendations.WIRE_OBSERVER_KWARG not in rescue
+
+    answer = {"role": "assistant", "content": "Answer: OK"}
+    closing = reply_recommendations.build_request(
+        runner._recommendation_request, answer, "deepseek/fixture", 1,
+    )
+    assert closing["messages"][:-2] == initial["messages"]
+    assert closing["messages"][-2] == answer
+    assert closing["tools"] == initial["tools"] == [reply_recommendations.TOOL_SCHEMA]
+    assert closing.get("api_base") == initial.get("api_base")
+    assert "tool_choice" not in closing
+
+    preserved = reply_recommendations.build_request(
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "prior_tool"}}, reply_recommendations.TOOL_SCHEMA],
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            "fallbacks": ["elsewhere"],
+            "stop": ["DONE"],
+        },
+        answer,
+        "deepseek/fixture",
+        1,
+    )
+    assert [t["function"]["name"] for t in preserved["tools"]] == ["prior_tool", reply_recommendations.TOOL_NAME]
+    assert preserved["tool_choice"] == "auto"
+    assert preserved["parallel_tool_calls"] is True
+    assert "fallbacks" not in preserved and "stop" not in preserved
+
+    called: List[Any] = []
+    archived: List[Dict[str, Any]] = []
+
+    class _NeverCalledModel:
+        async def acompletion(self, **kwargs: Any) -> Any:
+            called.append(kwargs)
+            raise AssertionError("recommendation model should not be called without tools")
+
+    with (
+        patch.object(
+            reply_recommendations.completions,
+            "get",
+            lambda *_: {"status": "completed", "messages": [("msg-1", 1)]},
+        ),
+        patch.object(reply_recommendations.completions, "recommendation_source", lambda *_: True),
+        patch.object(
+            reply_recommendations.completions,
+            "save_recommendation",
+            lambda _u, _c, _r, _m, _v, _e, _s, details, *_rest: archived.append(details),
+        ),
+        patch.object(protected_reply, "binding", lambda *_: None),
+    ):
+        _run(reply_recommendations._generate(
+            _NeverCalledModel(), None, USER, CONV, "run-1", "msg-1",
+            False, None, {"messages": [{"role": "user", "content": "hi"}]},
+            answer, "deepseek/fixture", 1,
+        ))
+    assert called == []
+    assert archived and archived[-1]["outcome"] == "source_unavailable"
+    print("test_prefill_rescue_and_recommendation_request_preserve_tool_capable_prefix OK")
+
+
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

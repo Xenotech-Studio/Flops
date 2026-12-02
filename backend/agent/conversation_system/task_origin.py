@@ -1,5 +1,5 @@
 """Bind notification attribution to its owning task, never its execution device."""
-from typing import Any, cast
+from typing import Any, Sequence, cast
 
 from infra.device_attribution import sanitize_device_id
 
@@ -13,9 +13,16 @@ def task_origin(user_id: str, conversation_id: str, task_id: str, source: Any) -
     }
 
 
-def background_origin(messages: list[dict[str, Any]], user_id: str, conversation_id: str) -> str:
+def background_origin(messages: Sequence[dict[str, Any]], user_id: str, conversation_id: str) -> str:
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
     sources: set[str] = set()
-    for message in reversed(messages):
+    lo = (
+        messages.window_start
+        if (isinstance(messages, MessageList) and messages.is_windowed and _is_on_running_event_loop())
+        else 0
+    )
+    for idx in range(len(messages) - 1, lo - 1, -1):
+        message = messages.raw_at(idx) if isinstance(messages, MessageList) else messages[idx]
         if not (message.get('role') == 'user' and message.get('isMeta')
                 and message.get('kind') == 'task_event' and message.get('arrival') == 'trigger'):
             break

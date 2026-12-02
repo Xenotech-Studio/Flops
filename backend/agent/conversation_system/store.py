@@ -24,8 +24,8 @@ import os
 from flops_agent.crypto import aes_gcm_encrypt
 import secrets
 from functools import wraps
-from typing import Callable, Concatenate, ParamSpec, TypeVar
-from infra.sqlite import after_commit, transaction
+from typing import Callable, Concatenate, ParamSpec, Sequence, TypeVar
+from infra.sqlite import after_commit, get_conn, transaction
 
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
@@ -167,7 +167,8 @@ def _hs_double_write_conv(user_id: str, conv_id: str, meta_flat: Dict[str, Any])
 
 
 def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg_index: int,
-                         *, reencode_key: bytes | None = None) -> None:
+                         *, reencode_key: bytes | None = None,
+                         defer_head_sync: bool = False) -> None:
     """_write_messages 循环里每条 exe.set/rpush 之后调用。
     传 `stored`（已加密形态，与 Redis SET 内容一致）而非原始 msg。"""
     try:
@@ -201,7 +202,7 @@ def _hs_double_write_msg(user_id: str, conv_id: str, stored: Dict[str, Any], msg
                 m.pop("created_at", None)
         elif isinstance(ca, bool):
             m.pop("created_at", None)
-        _hs.save_message(m, reencode_key=reencode_key)
+        _hs.save_message(m, reencode_key=reencode_key, defer_head_sync=defer_head_sync)
     except _message_data.MessageIdentityViolation:
         raise  # never swallow an identity-invariant breach like an ordinary dual-write miss
     except Exception as e:
@@ -263,29 +264,7 @@ def _hs_trim_orphan_msgs(conv_id: str, canonical_msg_ids: List[str]) -> None:
     入参 messages 一定是 conv 全量）。只动当前 is_canonical=1 的行，已是 orphan 的不重写。
     """
     try:
-        from infra.sqlite import transaction
-        with transaction() as conn:
-            if not canonical_msg_ids:
-                conn.execute(
-                    "UPDATE messages SET is_canonical = 0 "
-                    "WHERE conversation_id = ? AND is_canonical = 1",
-                    (conv_id,),
-                )
-                return
-            # 避免 SQLite 表达式数上限（最多 ~999 个 ? 占位）：把 canonical 全集塞
-            # 进临时表再 NOT IN 子查询。一个大 conv 几千条 msg 都能稳。
-            conn.execute("CREATE TEMP TABLE IF NOT EXISTS _trim_canonical (msg_id TEXT PRIMARY KEY)")
-            conn.execute("DELETE FROM _trim_canonical")
-            conn.executemany(
-                "INSERT OR IGNORE INTO _trim_canonical (msg_id) VALUES (?)",
-                [(m,) for m in canonical_msg_ids],
-            )
-            conn.execute(
-                "UPDATE messages SET is_canonical = 0 WHERE conversation_id = ? "
-                "AND is_canonical = 1 "
-                "AND msg_id NOT IN (SELECT msg_id FROM _trim_canonical)",
-                (conv_id,),
-            )
+        _message_data.demote_non_canonical_except(conv_id, canonical_msg_ids)
     except Exception as e:
         _hs_logger.warning("dual-write demote orphan msgs failed cid=%s: %s", conv_id, e)
         raise
@@ -382,26 +361,65 @@ def _set_conversation_preview(meta: Dict[str, Any], messages: Iterable[Any]) -> 
         meta.pop("preview", None)
 
 
-def _stored_preview_messages(
-    r: Any, user_id: str, conversation_id: str, stored_ids: List[str], encrypted: bool,
-    replacement: Optional[Tuple[int, Dict[str, Any]]] = None,
+def _stored_preview_messages_recent(
+    user_id: str,
+    conversation_id: str,
+    encrypted: bool,
+    *,
+    max_storage_index: Optional[int] = None,
+    overrides: Optional[Dict[int, Dict[str, Any]]] = None,
+    limit: int = 20,
 ) -> Iterator[Any]:
-    """按需反向读取，找到正文即停止；替换操作覆盖尚未提交的那条消息。"""
+    """Bounded reverse preview lookup (at most ``limit`` newest canonical rows)."""
     kconv = get_active_kconv() if encrypted else None
-    for index in range(len(stored_ids) - 1, -1, -1):
-        if replacement is not None and index == replacement[0]:
-            yield replacement[1]
+    recent = _message_data.canonical_recent_messages(
+        conversation_id,
+        limit=limit,
+        max_storage_index=max_storage_index,
+        owner_id=user_id,
+    )
+    for row in recent:
+        pos = row.get("_msg_index")
+        if overrides and isinstance(pos, int) and pos in overrides:
+            yield overrides[pos]
             continue
         if encrypted and kconv is None:
             continue
-        # 从 SQLite（SoT）读既存消息体做预览——message:* body 已退役。
-        message = _message_data.get_message(conversation_id, stored_ids[index])
         try:
-            if encrypted and isinstance(message, dict) and kconv is not None:
-                message = decrypt_message_for_use(message, kconv)
-            yield message
+            if encrypted and kconv is not None:
+                row = decrypt_message_for_use(row, kconv)
+            yield row
         except (TypeError, ValueError):
             continue
+
+
+def _order_cache_matches_head(
+    r: Any, order_k: str, expected_count: int, expected_leaf: Optional[str],
+) -> bool:
+    """O(1) health check for disposable Redis ``message_order`` against SQLite head."""
+    try:
+        cached_len = int(r.llen(order_k) or 0)
+    except Exception:
+        return False
+    if cached_len != expected_count:
+        return False
+    if expected_count == 0:
+        return True
+    try:
+        tail_raw: List[Any] = r.lrange(order_k, -1, -1) or []
+    except Exception:
+        return False
+    return bool(tail_raw) and (_decode_redis(tail_raw[0]) or "") == (expected_leaf or "")
+
+
+def _queue_order_rebuild(
+    pipe: Any, order_k: str, conversation_id: str, user_id: str,
+) -> None:
+    """Self-heal disposable Redis ``message_order`` from SQLite canonical IDs on mismatch."""
+    canonical_ids = _message_data.canonical_message_ids(conversation_id, owner_id=user_id)
+    pipe.delete(order_k)
+    if canonical_ids:
+        pipe.rpush(order_k, *canonical_ids)
 
 
 def parse_conversation_key(conv_key: str) -> Optional[Tuple[str, str]]:
@@ -926,6 +944,7 @@ def _persist_one_message(
     kconv: Any,
     *,
     push_order: bool = True,
+    defer_head_sync: bool = False,
 ) -> str:
     """落一条 canonical 消息：发 _msg_id（缺则生成、回写）、定 parent、加密、ratchet 防覆盖、
     SET message:* + RPUSH order + SQLite dual-write。返回最终 msg_id。
@@ -1043,7 +1062,8 @@ def _persist_one_message(
     if push_order:
         exe.rpush(order_k, msg_id)
     _hs_double_write_msg(user_id, conversation_id, stored, idx,
-                         reencode_key=kconv if key_verified_reencode else None)
+                         reencode_key=kconv if key_verified_reencode else None,
+                         defer_head_sync=defer_head_sync)
     if isinstance(reissued_from, str):
         _relink_reissued_children(conversation_id, reissued_from, msg_id)
     return msg_id
@@ -1077,7 +1097,7 @@ def _append_messages_incremental(
     r: Any,
     user_id: str,
     conversation_id: str,
-    messages: List[Any],
+    messages: Sequence[Any],
     *,
     pipe: Any = None,
     encrypted: bool = False,
@@ -1135,7 +1155,7 @@ def _write_messages_prefix_trim(
     r: Any,
     user_id: str,
     conversation_id: str,
-    messages: List[Any],
+    messages: Sequence[Any],
     *,
     unchanged_prefix_len: int,
     pipe: Any = None,
@@ -1206,7 +1226,7 @@ def _write_messages(
     r: Any,
     user_id: str,
     conversation_id: str,
-    messages: List[Any],
+    messages: Sequence[Any],
     *,
     pipe: Any = None,
     encrypted: bool = False,
@@ -2291,7 +2311,11 @@ def save_merged_conversation(
         raise ValueError(f"invalid conversation key: {conv_key}")
     user_id, conversation_id = parsed
     _messages_raw = merged.get("messages")
-    messages: List[Any] = cast(List[Any], _messages_raw) if isinstance(_messages_raw, list) else []
+    messages: Sequence[Any] = (
+        cast(Sequence[Any], _messages_raw)
+        if isinstance(_messages_raw, Sequence) and not isinstance(_messages_raw, (str, bytes))
+        else []
+    )
     _summaries_raw = merged.get("context_summaries")
     summaries: List[Any] = cast(List[Any], _summaries_raw) if isinstance(_summaries_raw, list) else []
 
@@ -2384,7 +2408,13 @@ def _load_root_meta_strict(r: Any, conv_key: str) -> Tuple[str, str, Dict[str, A
 
 
 @_atomic_messages
-def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[str, Any]]) -> None:
+def append_conversation_messages(
+    r: Any,
+    conv_key: str,
+    new_messages: List[Dict[str, Any]],
+    *,
+    head: Optional[_message_data.HistoryHead] = None,
+) -> Optional[_message_data.HistoryHead]:
     """只追加：把 new_messages 落到既有历史之后，不读不写既有前缀。O(新增条数)。
 
     加密对话沿用 contextvar 里的 active K_conv（与 save_merged_conversation 同源）。
@@ -2393,14 +2423,14 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     """
     msgs = [m for m in new_messages if isinstance(m, dict)]  # pyright: ignore[reportUnnecessaryIsInstance] —— 公共入口防御，调用方未必遵守声明类型
     if not msgs:
-        return
+        return head
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     encrypted = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted else None
     order_k = message_order_key(user_id, conversation_id)
-    from .data.message import canonical_message_positions
-    positions = canonical_message_positions(conversation_id, owner_id=user_id)
-    stored_ids = [mid for mid, _ in positions]
+    cur_head = head or _message_data.load_head_state(conversation_id, owner_id=user_id)
+    if cur_head is None:
+        cur_head = _message_data.HistoryHead(0, 0, 0, None, -1)
     unique: List[Dict[str, Any]] = []
     event_ids: Set[str] = set()
     for message in msgs:
@@ -2412,30 +2442,37 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
         unique.append(message)
     msgs = unique
     if not msgs:
-        return
-    next_position = positions[-1][1] + 1 if positions else 0
-    # Redis is a disposable index. Never derive SQLite write positions from it.
-    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
-    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
-    if cached_ids != stored_ids:
-        rebuild = r.pipeline(transaction=True)
-        rebuild.delete(order_k)
-        if stored_ids:
-            rebuild.rpush(order_k, *stored_ids)
-        rebuild.execute()
-    n_stored = len(stored_ids)
-    prev_id: Optional[str] = stored_ids[-1] if stored_ids else None
+        return cur_head
+    n_stored = cur_head.canonical_count
+    next_position = cur_head.leaf_storage_index + 1 if n_stored > 0 else 0
+    prev_id: Optional[str] = cur_head.leaf_msg_id if n_stored > 0 else None
+    cache_aligned = _order_cache_matches_head(r, order_k, n_stored, prev_id)
     pipe = r.pipeline(transaction=True)
     for offset, msg in enumerate(msgs):
         prev_id = _persist_one_message(
             r, pipe, order_k, user_id, conversation_id,
             msg, next_position + offset, prev_id, encrypted, kconv,
+            push_order=cache_aligned,
+            defer_head_sync=True,
         )
-    meta["message_count"] = n_stored + len(msgs)
+    new_head = _message_data.sync_head_state(
+        get_conn(),
+        conversation_id,
+        branch_changed=False,
+        count_delta=len(msgs),
+        new_leaf=(prev_id, next_position + len(msgs) - 1),
+        pre_head=cur_head,
+    )
+    if not cache_aligned:
+        _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
+    meta["message_count"] = new_head.canonical_count if new_head is not None else n_stored + len(msgs)
     from itertools import chain
     _set_conversation_preview(meta, chain(
         reversed(msgs),
-        _stored_preview_messages(r, user_id, conversation_id, stored_ids, encrypted),
+        _stored_preview_messages_recent(
+            user_id, conversation_id, encrypted,
+            max_storage_index=cur_head.leaf_storage_index if n_stored > 0 else None,
+        ) if n_stored > 0 else (),
     ))
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "preview")
@@ -2444,14 +2481,20 @@ def append_conversation_messages(r: Any, conv_key: str, new_messages: List[Dict[
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     after_commit(pipe.execute)
     _hs_double_write_conv(user_id, conversation_id, meta)
+    return new_head
 
 
 @_atomic_messages
-def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
-    """只保留前 keep 条（重新生成的截断形态）。不重写任何消息体，O(1) Redis 写。
+def truncate_conversation_messages(
+    r: Any,
+    conv_key: str,
+    keep: int,
+    *,
+    head: Optional[_message_data.HistoryHead] = None,
+) -> Optional[_message_data.HistoryHead]:
+    """只保留前 keep 条（重新生成的截断形态）。不重写任何消息体，O(被截条数) 写。
 
-    被截掉的 message:* 子键保留为 orphan（与 _write_messages 同款"硬找回"兜底）；
-    SQLite 侧按剩余 canonical 反向清扫对齐。
+    被截掉的行保留为 orphan（is_canonical=0）；SQLite 侧通过范围 UPDATE 局部降级。
     """
     if (
         not isinstance(keep, int)  # pyright: ignore[reportUnnecessaryIsInstance] —— keep 是公共入口参数，运行时未必遵守声明类型
@@ -2460,42 +2503,76 @@ def truncate_conversation_messages(r: Any, conv_key: str, keep: int) -> None:
         raise ValueError(f"keep must be a non-negative int, got {keep!r}")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    from .data.message import canonical_message_ids
-    stored_ids = canonical_message_ids(conversation_id, owner_id=user_id)
-    # Redis is a disposable index. Never derive SQLite write positions from it.
-    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
-    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
-    if cached_ids != stored_ids:
-        rebuild = r.pipeline(transaction=True)
-        rebuild.delete(order_k)
-        if stored_ids:
-            rebuild.rpush(order_k, *stored_ids)
-        rebuild.execute()
-    n_keep = min(keep, len(stored_ids))
-    if n_keep == len(stored_ids) and meta.get("message_count") == n_keep:
-        return  # 没有可截的，meta 也已对齐
-    pipe = r.pipeline(transaction=True)
-    if n_keep == 0:
-        pipe.delete(order_k)
+    cur_head = head or _message_data.load_head_state(conversation_id, owner_id=user_id)
+    if cur_head is None:
+        cur_head = _message_data.HistoryHead(0, 0, 0, None, -1)
+    n_stored = cur_head.canonical_count
+    n_keep = min(keep, n_stored)
+    cache_aligned = _order_cache_matches_head(r, order_k, n_stored, cur_head.leaf_msg_id)
+    if n_keep == n_stored and meta.get("message_count") == n_keep and cache_aligned:
+        return cur_head  # 没有可截的，meta 与缓存也已对齐
+    anchor_id: Optional[str] = None
+    anchor_pos: Optional[int] = None
+    if n_keep > 0:
+        slot = _message_data.canonical_slot_at_logical_index(
+            conversation_id, n_keep - 1, owner_id=user_id, canonical_count=n_stored,
+        )
+        if slot is not None:
+            anchor_id, anchor_pos = slot
+    demoted = _message_data.demote_canonical_after(
+        conversation_id,
+        after_storage_index=anchor_pos,
+        owner_id=user_id,
+        defer_head_sync=True,
+    )
+    if demoted > 0:
+        new_head = _message_data.sync_head_state(
+            get_conn(),
+            conversation_id,
+            branch_changed=True,
+            count_delta=-demoted,
+            new_leaf=(anchor_id, anchor_pos if anchor_pos is not None else -1),
+            pre_head=cur_head,
+            mutated_from_storage_index=(anchor_pos + 1) if anchor_pos is not None else 0,
+        )
     else:
-        pipe.ltrim(order_k, 0, n_keep - 1)
-    meta["message_count"] = n_keep
-    _set_conversation_preview(meta, _stored_preview_messages(
-        r, user_id, conversation_id, stored_ids[:n_keep], bool(meta.get("encrypted")),
-    ))
+        new_head = cur_head
+    pipe = r.pipeline(transaction=True)
+    if cache_aligned:
+        if n_keep == 0:
+            pipe.delete(order_k)
+        else:
+            pipe.ltrim(order_k, 0, n_keep - 1)
+    else:
+        _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
+    meta["message_count"] = new_head.canonical_count if new_head is not None else n_keep
+    _set_conversation_preview(
+        meta,
+        _stored_preview_messages_recent(
+            user_id, conversation_id, bool(meta.get("encrypted")),
+            max_storage_index=anchor_pos,
+        ) if n_keep > 0 else (),
+    )
     if bool(meta.get("encrypted")):
         _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
-        meta["leaf_msg_id"] = stored_ids[n_keep - 1] if n_keep else None
+        meta["leaf_msg_id"] = anchor_id
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     after_commit(pipe.execute)
-    _hs_trim_orphan_msgs(conversation_id, stored_ids[:n_keep])
     _hs_double_write_conv(user_id, conversation_id, meta)
+    return new_head
 
 
 @_atomic_messages
-def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dict[str, Any]) -> None:
-    """就地改写第 index 条（续写落位 / 编辑用）。只重写这一条的消息体，不动 message_order。
+def replace_conversation_message(
+    r: Any,
+    conv_key: str,
+    index: int,
+    message: Dict[str, Any],
+    *,
+    head: Optional[_message_data.HistoryHead] = None,
+) -> Optional[_message_data.HistoryHead]:
+    """就地改写第 index 条（续写落位 / 编辑用）。只重写这一条的消息体，O(1) 定位与索引更新。
 
     身份保持：这条消息沿用存储中该位置的 _msg_id。incoming 若带着**不同的** _msg_id，
     视为调用方持有过期状态，抛错而不是静默改错人。越界同理抛 IndexError ——
@@ -2505,23 +2582,22 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
         raise TypeError("message must be a dict")
     user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
     order_k = message_order_key(user_id, conversation_id)
-    from .data.message import canonical_message_positions
-    positions = canonical_message_positions(conversation_id, owner_id=user_id)
-    stored_ids = [mid for mid, _ in positions]
-    # Redis is a disposable index. Never derive SQLite write positions from it.
-    cached_raw: List[Any] = r.lrange(order_k, 0, -1) or []
-    cached_ids = [(_decode_redis(x) or "") for x in cached_raw]
-    if cached_ids != stored_ids:
-        rebuild = r.pipeline(transaction=True)
-        rebuild.delete(order_k)
-        if stored_ids:
-            rebuild.rpush(order_k, *stored_ids)
-        rebuild.execute()
-    if not (0 <= index < len(stored_ids)):
+    cur_head = head or _message_data.load_head_state(conversation_id, owner_id=user_id)
+    if cur_head is None:
+        cur_head = _message_data.HistoryHead(0, 0, 0, None, -1)
+    n_stored = cur_head.canonical_count
+    if not (0 <= index < n_stored):
         raise IndexError(
-            f"message index {index} out of range (0..{len(stored_ids) - 1}) in {conv_key}"
+            f"message index {index} out of range (0..{n_stored - 1}) in {conv_key}"
         )
-    stored_id = stored_ids[index]
+    slot = _message_data.canonical_slot_at_logical_index(
+        conversation_id, index, owner_id=user_id, canonical_count=n_stored,
+    )
+    if slot is None:
+        raise IndexError(
+            f"message index {index} out of range (0..{n_stored - 1}) in {conv_key}"
+        )
+    stored_id, storage_pos = slot
     incoming_id = message.get("_msg_id")
     if incoming_id and incoming_id != stored_id:
         raise ValueError(
@@ -2531,29 +2607,243 @@ def replace_conversation_message(r: Any, conv_key: str, index: int, message: Dic
     message["_msg_id"] = stored_id
     encrypted = bool(meta.get("encrypted"))
     kconv = get_active_kconv() if encrypted else None
-    prev_id: Optional[str] = stored_ids[index - 1] if index > 0 else None
+    prev_slot = (
+        _message_data.canonical_predecessor_slot(conversation_id, storage_pos, owner_id=user_id)
+        if index > 0 else None
+    )
+    prev_id: Optional[str] = prev_slot[0] if prev_slot is not None else None
+    cache_aligned = _order_cache_matches_head(r, order_k, n_stored, cur_head.leaf_msg_id)
     pipe = r.pipeline(transaction=True)
     final_id = _persist_one_message(
         r, pipe, order_k, user_id, conversation_id,
-        message, positions[index][1], prev_id, encrypted, kconv, push_order=False,
+        message, storage_pos, prev_id, encrypted, kconv,
+        push_order=False,
+        defer_head_sync=True,
+    )
+    is_leaf = index == n_stored - 1
+    new_leaf: Tuple[Optional[str], int] = (
+        (final_id, storage_pos) if is_leaf else (cur_head.leaf_msg_id, cur_head.leaf_storage_index)
+    )
+    new_head = _message_data.sync_head_state(
+        get_conn(),
+        conversation_id,
+        branch_changed=True,
+        count_delta=0,
+        new_leaf=new_leaf,
+        pre_head=cur_head,
+        mutated_from_storage_index=storage_pos,
     )
     if final_id != stored_id:
-        # Model-visible content changed: the slot now holds a new identity. The order
-        # list is a disposable index; rebuild it from the canonical sequence.
-        stored_ids = list(stored_ids)
-        stored_ids[index] = final_id
-        pipe.delete(order_k)
-        pipe.rpush(order_k, *stored_ids)
+        if cache_aligned:
+            if is_leaf:
+                if index == 0:
+                    pipe.delete(order_k)
+                else:
+                    pipe.ltrim(order_k, 0, index - 1)
+                pipe.rpush(order_k, final_id)
+            elif hasattr(r, "lset"):
+                pipe.lset(order_k, index, final_id)
+            else:
+                _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
+        else:
+            _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
         if meta.get("leaf_msg_id") == stored_id:
             meta["leaf_msg_id"] = final_id
-    _set_conversation_preview(meta, _stored_preview_messages(
-        r, user_id, conversation_id, stored_ids, encrypted, (index, message),
+    elif not cache_aligned:
+        _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
+    _set_conversation_preview(meta, _stored_preview_messages_recent(
+        user_id, conversation_id, encrypted, overrides={storage_pos: message},
     ))
     if encrypted:
         _encrypt_conv_meta_string_field(meta, "preview")
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
     after_commit(pipe.execute)
     _hs_double_write_conv(user_id, conversation_id, meta)
+    return new_head
+
+
+@_atomic_messages
+def splice_conversation_tail(
+    r: Any,
+    conv_key: str,
+    *,
+    cut_logical_index: int,
+    new_tail: Sequence[Dict[str, Any]],
+    overlay_edits: Sequence[Tuple[int, Dict[str, Any]]] = (),
+    anchor_msg_id: Optional[str] = None,
+    head: Optional[_message_data.HistoryHead] = None,
+) -> Optional[_message_data.HistoryHead]:
+    """Atomic O(k) tail splice + optional prefix overlay edits in one SQLite transaction.
+
+    Handles tail insertion (e.g. ``task_event`` before a queued user turn), truncate+append,
+    and combined in-place edits + append without reading or rewriting the untouched prefix.
+    """
+    user_id, conversation_id, meta = _load_root_meta_strict(r, conv_key)
+    encrypted = bool(meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted else None
+    order_k = message_order_key(user_id, conversation_id)
+    cur_head = head or _message_data.load_head_state(conversation_id, owner_id=user_id)
+    if cur_head is None:
+        cur_head = _message_data.HistoryHead(0, 0, 0, None, -1)
+    n_stored = cur_head.canonical_count
+    if not (0 <= cut_logical_index <= n_stored):
+        raise IndexError(
+            f"splice cut {cut_logical_index} out of range (0..{n_stored}) in {conv_key}"
+        )
+    cache_aligned = _order_cache_matches_head(r, order_k, n_stored, cur_head.leaf_msg_id)
+    pipe = r.pipeline(transaction=True)
+    need_order_rebuild = not cache_aligned
+    overlay_by_pos: Dict[int, Dict[str, Any]] = {}
+    reissued_overlays: List[Tuple[int, str]] = []
+
+    # 1. Apply any in-place edits strictly before cut_logical_index.
+    for edit_idx, edit_msg in overlay_edits:
+        if not (0 <= edit_idx < cut_logical_index):
+            continue
+        incoming_id = edit_msg.get("_msg_id")
+        storage_pos: Optional[int] = None
+        stored_id: Optional[str] = None
+        if isinstance(incoming_id, str) and incoming_id:
+            slot_pos = _message_data.canonical_message_slot(
+                conversation_id, incoming_id, owner_id=user_id,
+            )
+            if slot_pos is not None:
+                stored_id, storage_pos = incoming_id, slot_pos
+        if stored_id is None or storage_pos is None:
+            resolved = _message_data.canonical_slot_at_logical_index(
+                conversation_id, edit_idx, owner_id=user_id, canonical_count=n_stored,
+            )
+            if resolved is None:
+                raise IndexError(f"overlay edit index {edit_idx} out of range in {conv_key}")
+            stored_id, storage_pos = resolved
+            if incoming_id and incoming_id != stored_id:
+                raise ValueError(
+                    f"replace at index {edit_idx}: incoming _msg_id {incoming_id!r} != stored {stored_id!r}"
+                )
+            edit_msg["_msg_id"] = stored_id
+        prev_slot = (
+            _message_data.canonical_predecessor_slot(conversation_id, storage_pos, owner_id=user_id)
+            if edit_idx > 0 else None
+        )
+        prev_id = prev_slot[0] if prev_slot is not None else None
+        final_id = _persist_one_message(
+            r, pipe, order_k, user_id, conversation_id,
+            edit_msg, storage_pos, prev_id, encrypted, kconv,
+            push_order=False,
+            defer_head_sync=True,
+        )
+        overlay_by_pos[storage_pos] = edit_msg
+        if final_id != stored_id:
+            if not need_order_rebuild and hasattr(r, "lset"):
+                reissued_overlays.append((edit_idx, final_id))
+            else:
+                need_order_rebuild = True
+
+    # 2. Resolve anchor right before cut_logical_index.
+    anchor_id: Optional[str] = None
+    anchor_pos: Optional[int] = None
+    if cut_logical_index > 0:
+        if cut_logical_index == n_stored:
+            anchor_id = cur_head.leaf_msg_id
+            anchor_pos = cur_head.leaf_storage_index
+            # If the leaf itself was reissued in overlay_edits above, refresh its id.
+            if anchor_pos in overlay_by_pos:
+                anchor_id = str(overlay_by_pos[anchor_pos].get("_msg_id") or anchor_id or "")
+        else:
+            if anchor_msg_id:
+                pos = _message_data.canonical_message_slot(
+                    conversation_id, anchor_msg_id, owner_id=user_id,
+                )
+                if pos is not None:
+                    anchor_id, anchor_pos = anchor_msg_id, pos
+            if anchor_pos is None:
+                slot = _message_data.canonical_slot_at_logical_index(
+                    conversation_id, cut_logical_index - 1,
+                    owner_id=user_id, canonical_count=n_stored,
+                )
+                if slot is not None:
+                    anchor_id, anchor_pos = slot
+    start_pos = (anchor_pos + 1) if anchor_pos is not None else 0
+
+    # 3. Demote old tail [cut_logical_index .. n_stored - 1] FIRST to clear uniq_msg_canon_pos.
+    demoted = 0
+    if cut_logical_index < n_stored:
+        demoted = _message_data.demote_canonical_after(
+            conversation_id,
+            after_storage_index=anchor_pos,
+            owner_id=user_id,
+            defer_head_sync=True,
+        )
+
+    # 4. Write new_tail sequentially from start_pos, chaining parent_msg_id from anchor_id.
+    tail_msgs = [m for m in new_tail if isinstance(m, dict)]  # pyright: ignore[reportUnnecessaryIsInstance]
+    prev_id = anchor_id
+    for offset, msg in enumerate(tail_msgs):
+        prev_id = _persist_one_message(
+            r, pipe, order_k, user_id, conversation_id,
+            msg, start_pos + offset, prev_id, encrypted, kconv,
+            push_order=False,
+            defer_head_sync=True,
+        )
+
+    # 5. Finalize authoritative head state once for the entire transaction.
+    branch_changed = (cut_logical_index < n_stored) or bool(overlay_edits)
+    cut_candidates: List[int] = []
+    if overlay_by_pos:
+        cut_candidates.append(min(overlay_by_pos))
+    if cut_logical_index < n_stored:
+        cut_candidates.append(start_pos)
+    mutated_from = min(cut_candidates) if cut_candidates else (0 if branch_changed else None)
+    new_leaf_pair: Tuple[Optional[str], int] = (
+        (prev_id, start_pos + len(tail_msgs) - 1)
+        if tail_msgs
+        else (anchor_id, anchor_pos if anchor_pos is not None else -1)
+    )
+    new_head = _message_data.sync_head_state(
+        get_conn(),
+        conversation_id,
+        branch_changed=branch_changed,
+        count_delta=len(tail_msgs) - demoted,
+        new_leaf=new_leaf_pair,
+        pre_head=cur_head,
+        mutated_from_storage_index=mutated_from,
+    )
+
+    # 6. Schedule incremental post-commit Redis index update.
+    if need_order_rebuild:
+        _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
+    else:
+        for edit_idx, new_id in reissued_overlays:
+            pipe.lset(order_k, edit_idx, new_id)
+        if cut_logical_index < n_stored:
+            if cut_logical_index == 0:
+                pipe.delete(order_k)
+            else:
+                pipe.ltrim(order_k, 0, cut_logical_index - 1)
+        if tail_msgs:
+            pipe.rpush(order_k, *(str(m["_msg_id"]) for m in tail_msgs))
+
+    # 7. Update conversation root meta + SQLite mirror.
+    meta["message_count"] = (
+        new_head.canonical_count if new_head is not None else cut_logical_index + len(tail_msgs)
+    )
+    from itertools import chain
+    _set_conversation_preview(meta, chain(
+        reversed(tail_msgs),
+        _stored_preview_messages_recent(
+            user_id, conversation_id, encrypted,
+            max_storage_index=anchor_pos,
+            overrides=overlay_by_pos or None,
+        ) if cut_logical_index > 0 else (),
+    ))
+    if encrypted:
+        _encrypt_conv_meta_string_field(meta, "preview")
+    if _incremental_msg_write_enabled(r):
+        meta["leaf_msg_id"] = new_leaf_pair[0]
+    pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
+    after_commit(pipe.execute)
+    _hs_double_write_conv(user_id, conversation_id, meta)
+    return new_head
 
 
 def encrypted_meta_sentinel(field: str) -> str:
