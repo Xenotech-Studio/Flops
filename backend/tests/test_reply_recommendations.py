@@ -76,7 +76,7 @@ def test_common_reply_catalog_labels_match_parser_and_tool():
     }
     for locale in (0, 1):
         request = replies.build_request(
-            {"messages": []}, {"role": "assistant", "content": "Done."}, "deepseek/deepseek-flash", locale,
+            {"messages": [], "tools": [replies.TOOL_SCHEMA]}, {"role": "assistant", "content": "Done."}, "deepseek/deepseek-flash", locale,
         )
         tool = request["tools"][0]["function"]
         assert tool["parameters"]["properties"]["common_ids"]["items"]["enum"] == list(expected)
@@ -183,12 +183,12 @@ def test_confirmed_background_wait_lets_model_choose(monkeypatch, live):
     })
     asyncio.run(replies._generate(
         Model(), storage, "fixture", "parent", "run", "msg", False, None,
-        {"messages": []}, {"role": "assistant", "content": "后台任务已经启动。"},
+        {"messages": [], "tools": [replies.TOOL_SCHEMA]}, {"role": "assistant", "content": "后台任务已经启动。"},
         "deepseek/deepseek-flash", 0, background_tasks={("executor", "task")},
     ))
     assert len(calls) == 1
     assert "background task started in this run is still pending" in calls[0]["messages"][-1]["content"]
-    assert calls[0]["tool_choice"]["function"]["name"] == replies.TOOL_NAME
+    assert f"Use {replies.TOOL_NAME} exactly once" in calls[0]["messages"][-1]["content"]
     assert hasattr(storage, "result") == live
     assert archived[0][-3:] == ({"outcome": "scheduled", "call": None}, 0, None)
     details, count, options = archived[-1][-3:]
@@ -221,7 +221,7 @@ def test_new_run_does_not_cancel_another_runs_recommendation(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_keeps_wire_history_and_routes_only_recommendation_tool():
+def test_keeps_wire_history_and_tool_configuration():
     messages = [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "show me"},
@@ -230,20 +230,23 @@ def test_keeps_wire_history_and_routes_only_recommendation_tool():
     ]
     answer = {"role": "assistant", "content": "final answer"}
     main = {"messages": messages, "model": "same", "api_key": "fixture", "flops_backend": "deepseek",
-            "tools": [{"name": "prior_tool"}], "fallbacks": ["elsewhere"],
+            "tools": [{"name": "prior_tool"}, replies.TOOL_SCHEMA], "fallbacks": ["elsewhere"],
+            "tool_choice": "auto", "parallel_tool_calls": True,
             "max_completion_tokens": 10000, "reasoning_effort": "high", "timeout": 90}
     derived = replies.build_request(main, answer, "deepseek/deepseek-flash", 1)
     assert derived["messages"][:-2] == messages
     assert derived["messages"][-2] == answer
     assert derived["messages"][-1]["role"] == "user"
     assert derived["api_key"] == main["api_key"] and derived["flops_backend"] == main["flops_backend"]
-    assert [item["function"]["name"] for item in derived["tools"]] == [replies.TOOL_NAME]
+    assert derived["tools"] == main["tools"]
+    assert derived["tool_choice"] == main["tool_choice"]
+    assert derived["parallel_tool_calls"] == main["parallel_tool_calls"]
     assert "fallbacks" not in derived
     assert {key: derived[key] for key in ("max_completion_tokens", "reasoning_effort", "timeout")} == {
         "max_completion_tokens": 10000, "reasoning_effort": "high", "timeout": 90,
     }
     assert "max_tokens" not in derived
-    assert main["tools"] == [{"name": "prior_tool"}]
+    assert main["tools"] == [{"name": "prior_tool"}, replies.TOOL_SCHEMA]
 
 
 def test_call_summary_keeps_safe_request_parameters_only():
@@ -324,6 +327,9 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             after_tool = FlopsRunner.after_tool
 
             async def finish_tool(runner, call, result):
+                if call.function.name == replies.TOOL_NAME:
+                    assert result["success"] is False and "Safety restriction" in result["error"]
+                    assert replies.TOOL_SCHEMA not in runner.visible_tools()
                 processed = await after_tool(runner, call, result)
                 if call.function.name == "get_current_time":
                     runner._recommendation_background_tasks.add(("executor", "background-fixture"))
@@ -334,6 +340,13 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 return processed
 
             monkeypatch.setattr(FlopsRunner, "after_tool", finish_tool)
+            execute = FlopsRunner._execute_streaming
+
+            async def execute_slot(runner, call, *args, **kwargs):
+                assert call.function.name != replies.TOOL_NAME
+                return await execute(runner, call, *args, **kwargs)
+
+            monkeypatch.setattr(FlopsRunner, "_execute_streaming", execute_slot)
 
         class TemporaryProviderError(RuntimeError):
             status_code = 503
@@ -345,7 +358,7 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
 
                 async def stream():
                     nonlocal transient_failure
-                    if kwargs.get("tool_choice"):
+                    if replies.RECOMMENDATION_MODEL_KWARG in kwargs:
                         entered.set()
                         await release.wait()
                         if provider_failure:
@@ -361,7 +374,9 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                             arguments_delta=json.dumps(recommendation_args))
                         yield FinishStreamChunk("tool_calls", {"prompt_tokens": 99, "completion_tokens": 8})
                     elif with_tool and attempt == 1:
-                        yield ToolCallStreamChunk(index=0, id="get-time", name="get_current_time", arguments_delta="{}")
+                        yield ToolCallStreamChunk(index=0, id="denied", name=replies.TOOL_NAME,
+                            arguments_delta='{"common_ids":["ok"],"custom_reply":null}')
+                        yield ToolCallStreamChunk(index=1, id="get-time", name="get_current_time", arguments_delta="{}")
                         yield FinishStreamChunk("tool_calls", {"prompt_tokens": 10, "completion_tokens": 3})
                     else:
                         yield TextStreamChunk(answer)
@@ -488,10 +503,16 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             assert calls[-1]["messages"][:-2] == calls[-2]["messages"]
             if with_tool:
                 assert any(message.get("tool_call_id") == "get-time" for message in calls[-2]["messages"])
+                denied = next(message for message in calls[-2]["messages"] if message.get("tool_call_id") == "denied")
+                assert "Safety restriction" in denied["content"]
                 assert "background task started in this run is still pending" in calls[-1]["messages"][-1]["content"]
             assert calls[-1]["messages"][-2] == {"role": "assistant", "content": answer}
             assert calls[-1]["messages"][-1]["role"] == "user"
-            assert [item["function"]["name"] for item in calls[-1]["tools"]] == [replies.TOOL_NAME]
+            assert calls[-1]["tools"] == calls[-2]["tools"]
+            for call in calls[:-1]:
+                assert call["tools"].count(replies.TOOL_SCHEMA) == 1
+                assert replies.TOOL_NAME not in call["messages"][0]["content"]
+            assert calls[-1].get("tool_choice") == calls[-2].get("tool_choice")
             assert draft not in response.text and "must stay" not in response.text
             assert draft not in caplog.text and "must stay" not in caplog.text
             if agent_encrypted:
@@ -639,7 +660,8 @@ def test_obsolete_job_closes_provider_stream(monkeypatch, caplog):
         })
         monkeypatch.setattr(replies.completions, "recommendation_source", lambda *_: current is not None)
         monkeypatch.setattr(replies.completions, "save_recommendation", save)
-        main = {"model": "deepseek/fixture", "messages": [{"role": "user", "content": "fixture"}]}
+        main = {"model": "deepseek/fixture", "messages": [{"role": "user", "content": "fixture"}],
+                "tools": [replies.TOOL_SCHEMA]}
         job = asyncio.create_task(replies._generate(
             HeldClient(), None, TEST_USER, "reply-test-conv", anchor[0], anchor[1],
             False, None, main, {"role": "assistant", "content": "answer"}, "deepseek/fixture", 1,
@@ -659,6 +681,50 @@ def test_obsolete_job_closes_provider_stream(monkeypatch, caplog):
     asyncio.run(run())
     assert "outcome=obsolete" in caplog.text
     assert "discarded" not in caplog.text
+
+
+@pytest.mark.parametrize("responses_backend", ["codex", "siwc", "deepseek", "zhipu-coding"])
+def test_responses_backend_keeps_fixed_recommendation_prefix(upstream, monkeypatch, responses_backend):
+    from dataclasses import replace
+
+    import server
+    from agent.llm_system import responses_backend as responses, siwc_stream
+
+    config = replace(responses.get_backend(responses_backend), base_url=upstream.base, use_proxy=False)
+    monkeypatch.setitem(responses._BACKENDS, responses_backend, config)
+    if responses_backend == "siwc":
+        monkeypatch.setattr(siwc_stream, "SIWC_BACKEND_CONFIG", config)
+
+    main = {
+        "model": "openai/fixture", "api_key": upstream.cred["access_token"], "stream": True,
+        "flops_backend": responses_backend, "parallel_tool_calls": True,
+        "messages": [{"role": "system", "content": "Stable fixture instructions."},
+                     {"role": "user", "content": "Is the fixture ready?"}],
+        "tools": [{"type": "function", "function": {
+            "name": "fixture_read", "parameters": {"type": "object"},
+        }}, replies.TOOL_SCHEMA],
+    }
+    selected = {**CALL, "name": replies.TOOL_NAME, "arguments": '{"common_ids":["ok"],"custom_reply":null}'}
+    upstream.queue.extend([(200, [done([MSG])]), (200, [done([selected])])])
+
+    async def run():
+        stream = await server._llm_stream_client.acompletion(**main)
+        try:
+            async for _ in stream:
+                pass
+        finally:
+            await stream.aclose()
+        request = replies.build_request(main, {"role": "assistant", "content": "OK"}, "fixture", 1)
+        assert await replies._collect(server._llm_stream_client, request, 1, {}, {}) == ["OK"]
+
+    asyncio.run(run())
+    (_, first_path, first, _), (_, follow_path, follow, _) = upstream.calls[-2:]
+    assert first_path == follow_path
+    assert first == {**follow, "input": follow["input"][:-2]}
+    assert [item["name"] for item in follow["tools"]] == ["fixture_read", replies.TOOL_NAME]
+    assert "tool_choice" not in follow
+    assert [item["role"] for item in follow["input"][-2:]] == ["assistant", "user"]
+    assert replies.TOOL_NAME in json.dumps(follow["input"][-1])
 
 
 @pytest.mark.parametrize(("backend", "question", "answer", "ids", "custom", "expected"), [
@@ -681,7 +747,9 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
 
     messages = [{"role": "user", "content": question}]
     arguments = json.dumps({"common_ids": ids, "custom_reply": custom})
-    main = {"api_key": "test-transport-key", "model": "openai/fixture", "messages": messages}
+    main = {"api_key": "test-transport-key", "model": "openai/fixture", "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "fixture_read", "parameters": {"type": "object"}}},
+                      replies.TOOL_SCHEMA], "stream": True}
     logical_model = "deepseek/fixture"
     if backend == "responses":
         logical_model = upstream.model
@@ -722,20 +790,38 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
         context = capture.CaptureContext(TEST_USER, "chat-capture-fixture", logical_model,
                                          purpose="reply_recommendation")
         request[capture.CAPTURE_KWARG] = lambda: context
+    if backend == "chat":
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        baseline = {"object": "chat.completion.chunk", "id": "test-provider-stream",
+                    "model": "fixture", "created": 1,
+                    "choices": [{"index": 0, "delta": {"content": answer}, "finish_reason": "stop"}]}
+        upstream.queue.appendleft((200, [baseline]))
+
+        async def run_main():
+            stream = await server._llm_stream_client.acompletion(**main)
+            try:
+                async for _ in stream:
+                    pass
+            finally:
+                await stream.aclose()
+
+        asyncio.run(run_main())
     assert asyncio.run(replies._collect(server._llm_stream_client, request, locale, {}, {})) == expected
     actual = upstream.calls[-1][2]
     if backend == "chat":
+        first = upstream.calls[-2][2]
+        assert first == {**actual, "messages": actual["messages"][:-2]}
         capture._writer.jobs.join()
         [record] = archive.rows(TEST_USER, "chat-capture-fixture")
         assert record["backend"] == "chat_completions" and record["terminal"] == "tool_calls"
         raw, _ = capture.read_record(record)
         assert json.loads(raw) == actual
         assert b"test-transport-key" not in raw
-    tool = actual["tools"][0]
+    tool = actual["tools"][-1]
     assert (tool.get("function") or tool)["name"] == replies.TOOL_NAME
-    choice = actual["tool_choice"]
-    assert (choice.get("function") or choice)["name"] == replies.TOOL_NAME
-    assert len(actual["tools"]) == 1
+    assert "tool_choice" not in actual
+    assert len(actual["tools"]) == 2
     provider_messages = actual.get("input", actual.get("messages"))
     assert [message["role"] for message in provider_messages[-3:]] == ["user", "assistant", "user"]
     assert question in json.dumps(provider_messages[-3], ensure_ascii=False)
@@ -753,7 +839,7 @@ def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstre
     names = ["fixture_add", "fixture_read"]
     tools = [{"type": "function", "function": {
         "name": name, "description": "Synthetic local schema", "parameters": {"type": "object"},
-    }} for name in names]
+    }} for name in names] + [replies.TOOL_SCHEMA]
     messages = [
         {"role": "system", "content": "Synthetic stable system context. " * 180},
         {"role": "user", "content": "Check this fixture"},
@@ -766,18 +852,20 @@ def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstre
     key = session_cache_key(TEST_USER, "fixture-conversation")
     upstream.directory()
     upstream.queue.append((200, [done([REASON, MSG])]))
+    hosted = [{"type": "web_search"}]
     main_chunks = asyncio.run(upstream.call(messages, tools=tools, prompt_cache_key=key,
-                                           reasoning_effort="low", parallel_tool_calls=True))
+                                           reasoning_effort="low", parallel_tool_calls=True,
+                                           responses_tools=hosted))
     output = next(chunk.output_items for chunk in main_chunks if isinstance(chunk, ResponsesStateFinishChunk))
     answer = {"role": "assistant", "content": "OK"}
     answer["_responses_history"] = NativeHistory(list(output), fingerprint(answer))
     main = {"messages": messages, "model": "openai/fixture-codex", "flops_backend": "codex",
             "api_key": upstream.cred["access_token"], "tools": tools, "prompt_cache_key": key,
             "reasoning_effort": "low", "parallel_tool_calls": True,
-            "responses_tools": [{"type": "web_search"}]}
+            "responses_tools": hosted}
     request = replies.build_request(main, answer, upstream.model, 1)
     selected = {**CALL, "name": replies.TOOL_NAME, "arguments": '{"common_ids":["ok"],"custom_reply":null}'}
-    legacy = {**request, "tools": request["tools"][-1:], "parallel_tool_calls": False,
+    legacy = {**request, "tools": [replies.TOOL_SCHEMA], "parallel_tool_calls": False,
               "messages": [*messages, {"role": "assistant", "content": "OK"}, request["messages"][-1]]}
     for req, cached in ((legacy, 0), (request, 1024)):
         upstream.queue.append((200, [done([selected], input_tokens=1800, output_tokens=10,
@@ -794,9 +882,9 @@ def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstre
     assert first["instructions"] == old["instructions"] == follow_up["instructions"]
     assert first["input"] == old["input"][:len(first["input"])] == follow_up["input"][:len(first["input"])]
     assert old["tools"][0] != first["tools"][0]
-    assert first["tools"] == follow_up["tools"][:-1]
-    assert [tool["name"] for tool in follow_up["tools"]] == [*names, replies.TOOL_NAME]
-    assert follow_up["tool_choice"] == {"type": "function", "name": replies.TOOL_NAME}
+    assert first["tools"] == follow_up["tools"]
+    assert [tool["name"] for tool in follow_up["tools"] if tool["type"] == "function"] == [*names, replies.TOOL_NAME]
+    assert "tool_choice" not in follow_up and "tool_choice" not in first
     assert follow_up["parallel_tool_calls"] == first["parallel_tool_calls"]
     assert [item["type"] for item in follow_up["input"][-3:]] == ["reasoning", "message", "message"]
     assert follow_up["input"][-3]["encrypted_content"] == REASON["encrypted_content"]
@@ -844,7 +932,7 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(
         "type": "object", "properties": {"nested": {"type": "object", "properties": {
             "authorization": {"type": "string", "description": "Credential field declaration"},
         }}}},
-    }} for index in range(32)]
+    }} for index in range(32)] + [replies.TOOL_SCHEMA]
     request = {"messages": messages, "model": "openai/fixture-codex", "flops_backend": "codex",
                "api_key": upstream.cred["access_token"], "tools": tools}
     auth = protected_reply.RunAuthorization(uid, cid, binding) if binding else None
@@ -875,7 +963,7 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(
     asyncio.run(scenario())
     capture._writer.jobs.join()
     records = archive.rows(uid, cid)
-    assert sorted(len(call[2]["tools"]) for call in upstream.calls[-2:]) == [32, 33]
+    assert upstream.calls[-2][2]["tools"] == upstream.calls[-1][2]["tools"]
     if mode.endswith("disabled"):
         assert records == []
         return
@@ -975,13 +1063,13 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(
     else:
         key = KEY if encrypted else None
     body, private = capture.read_record(recommendation, key)
-    wire = next(wire for _, _, wire, _ in upstream.calls[-2:] if "tool_choice" in wire)
+    wire = next(wire for _, _, wire, _ in upstream.calls[-2:] if len(wire["input"]) == 3)
     if contains_credential:
         assert synthetic_secret in json.dumps(wire)
     assert private["wire_encoding"] == "httpx-request-content"
-    # Requests run concurrently, so identify them by their tool choice.
+    # Requests run concurrently. The recommendation adds the answer and its task message.
     bodies = {
-        "reply_recommendation" if "tool_choice" in parsed else "main": raw
+        "reply_recommendation" if len(parsed["input"]) == 3 else "main": raw
         for parsed, raw in upstream.wire_bodies[-2:]
     }
     assert body == bodies["reply_recommendation"]

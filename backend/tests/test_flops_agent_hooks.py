@@ -199,6 +199,8 @@ def _br_stub_module(**over):
 
 
 def test_build_request_builds_completion_kw():
+    from agent.conversation_system.reply_recommendations import TOOL_SCHEMA
+
     _br_stub_module(get_litellm_model_and_kwargs=lambda m: (m, {"temperature": 0.5}))
     hooks = _mk_runner()
     marks = []
@@ -218,11 +220,41 @@ def test_build_request_builds_completion_kw():
     # 本步 wire = 步顶 system + 现算投影（不再是步顶拍的快照）
     assert kw["messages"] == [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
     assert kw["temperature"] == 0.5
-    assert kw["tools"] is tools
+    assert kw["tools"] == [*tools, TOOL_SCHEMA]
+    assert hooks.available_tools is tools
     assert hooks.call_messages == kw["messages"]
     assert hooks.request_params["model"] == "gpt-x"
     assert marks == ["completion_kw_built"]  # timing marker fired once
     print("test_build_request_builds_completion_kw OK")
+
+
+def test_prefill_rescue_retains_tool_capable_recommendation_prefix(monkeypatch):
+    from agent.conversation_system import protected_reply, reply_recommendations
+
+    _br_stub_module(get_litellm_model_and_kwargs=lambda m: (m, {}))
+    runner = _mk_runner()
+    _ctx(model_for_user="deepseek/fixture", _step_system_content="sys")
+    runner.chat_messages.append({"role": "user", "content": "hi"})
+    monkeypatch.setattr(protected_reply, "binding", lambda *_: None)
+    initial = _run(runner._build_completion_kw())
+    observe = initial.pop(reply_recommendations.WIRE_OBSERVER_KWARG)
+    observe(initial)
+
+    runner.reply_rescue = {
+        "mode": "content_prefill", "prefix_text": "Answer: ", "flag": {"prefix": True},
+        "drop_tools": True, "overrides": {"api_base": "https://test.invalid/beta"},
+    }
+    rescue = _run(runner._build_completion_kw())
+    assert rescue["messages"][-1]["prefix"] is True
+    assert "tools" not in rescue
+    assert reply_recommendations.WIRE_OBSERVER_KWARG not in rescue
+
+    answer = {"role": "assistant", "content": "Answer: OK"}
+    closing = reply_recommendations.build_request(runner._recommendation_request, answer, "deepseek/fixture", 1)
+    assert closing["messages"][:-2] == initial["messages"]
+    assert closing["messages"][-2] == answer
+    assert closing["tools"] == initial["tools"] == [reply_recommendations.TOOL_SCHEMA]
+    assert closing.get("api_base") == initial.get("api_base")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

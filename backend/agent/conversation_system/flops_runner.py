@@ -1504,7 +1504,7 @@ class FlopsRunner(Runner):
         sys_content = await self._build_system_prompt_content(op, sk, eff, online)
         self._step_system_content = sys_content
         self.available_tools = self.visible_tools()
-        tools_list: List[Any] = self.available_tools or []
+        tools_list = self._model_tools()
         tools_json = json.dumps(tools_list, ensure_ascii=False, separators=(",", ":"))
         self.tools_cc = len(tools_json)
         self.tools_tok = estimate_tokens(tools_json)
@@ -2347,7 +2347,7 @@ class FlopsRunner(Runner):
         from . import context_policy
         await asyncio.to_thread(context_policy.ensure, self.user_id, self.conversation_id,
             self.session.meta, self.main_model_for_compress)
-        request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self.available_tools or []
+        request_tools: List[Any] = [] if self.reply_rescue and self.reply_rescue.get("drop_tools") else self._model_tools()
         tools_json = json.dumps(request_tools, ensure_ascii=False, separators=(",", ":"))
         self.tools_cc, self.tools_tok = len(tools_json), estimate_tokens(tools_json)
         dirty = await asyncio.to_thread(
@@ -3150,7 +3150,7 @@ class FlopsRunner(Runner):
                 snapshot = context_usage.stream_snapshot(self._context_usage_wire_snapshot,
                     self._context_usage_request, self._context_usage_stream, self._last_stream_usage_raw)
             else:
-                active_tools = tools if tools is not None else self.available_tools or []
+                active_tools = tools if tools is not None else self._model_tools()
                 boundary = context_usage.history_boundary(self.session.meta, self.chat_messages)
                 tail = self.chat_messages[-1] if self.chat_messages else {}
                 cache_key = (boundary, self.model_for_user, self.request_id,
@@ -3233,6 +3233,9 @@ class FlopsRunner(Runner):
             mark("llm_call_await_start")
         return req
 
+    def _model_tools(self) -> List[Any]:
+        # Keep the private declaration out of visible_tools and package discovery.
+        return [*(self.available_tools or []), reply_recommendations.TOOL_SCHEMA]
 
     async def _build_completion_kw(
         self, *, backfill: bool = True, compaction_retry: bool = True, context_prepared: bool = False,
@@ -3246,7 +3249,7 @@ class FlopsRunner(Runner):
         self._context_backfill = backfill
         self._context_projection_tokens = None
         model_for_user = self.model_for_user
-        available_tools: List[Any] = self.available_tools or []
+        available_tools = self._model_tools()
         step = self.step
         request_id = self.request_id
         conversation_id = self.conversation_id
@@ -3524,7 +3527,10 @@ class FlopsRunner(Runner):
         # Runtime's retry loop includes stream opening and completion validation.
         # Keep standalone callers' seam retry, but never multiply budgets here.
         _completion_kw[MANAGED_RETRY_KWARG] = getattr(self.runtime, "llm_stream_retry", None) is not None
-        _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
+        # Prefix completion and function declarations are mutually exclusive.
+        # Keep the preceding tool-capable request as the recommendation prefix.
+        if not _rescue_drop_tools:
+            _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
         return _completion_kw
 
     def _record_recommendation_wire(self, request: Dict[str, Any]) -> None:
@@ -4466,10 +4472,19 @@ class FlopsRunner(Runner):
         return gate
 
     async def _gate_tool(self, call: Any) -> ToolGate:
-        """执行前门禁（原基类 before_tool 体）：两类 args-only skip 走既有跳执行通道。
+        """执行前门禁通过既有跳执行通道返回结果。
+        - 收尾推荐工具仅供异步推荐请求解析执行，普通循环明确拒绝
         - FlowDoc 写→读矫正（就地改 tool_calls_dict[i]，代执行出预构造 doc_read 结果）
         - 参数非法/截断 → 罐头错误结果让模型改正（防 partial-stream 卡死）
         ``runner.skip_kind`` 告诉循环走哪条日志/展示路径。"""
+        if call.function.name == reply_recommendations.TOOL_NAME:
+            self.skip_kind = "recommendation_denied"
+            return ToolGate.deny({
+                "success": False,
+                "error": "Safety restriction: this tool is reserved for post-run reply recommendations. "
+                         "Continue the conversation without calling it.",
+            })
+
         tool_name = self.tool_name
         i = self.slot_index
         tool_calls_dict = self.tool_calls_dict
@@ -5251,7 +5266,7 @@ def _estimate_chat_tools_schema_l1_sizes(
             # 与实际发 LLM 的工具列表同口径：视觉模型会摘掉 read_image，估算需一致。
             model_id=get_conversation_model(user_id, conversation),
         )
-        tools_json = json.dumps(available_tools, ensure_ascii=False)
+        tools_json = json.dumps([*available_tools, reply_recommendations.TOOL_SCHEMA], ensure_ascii=False)
         return len(tools_json), estimate_tokens(tools_json)
     except Exception as exc:
         logger.debug("context_projection_l1 tools schema size estimate failed: %s", exc)

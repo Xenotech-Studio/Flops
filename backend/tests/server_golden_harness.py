@@ -553,6 +553,12 @@ async def _amain(args):
 
 
 def main():
+    from agent.conversation_system import reply_recommendations
+
+    # Keep scripted model responses for the main SSE stream. Recommendations
+    # have their own coverage in test_reply_recommendations.py.
+    reply_recommendations.schedule = lambda *args, **kwargs: None
+
     p = argparse.ArgumentParser()
     p.add_argument("--scenario", help="只跑一个场景")
     p.add_argument("--check", action="store_true",

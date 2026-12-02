@@ -30,7 +30,7 @@ def test_protected_snapshot_and_inbox_from_real_run_submit_and_revocation(monkey
     class SyntheticModel:
         async def acompletion(self, **request):
             async def stream():
-                if request.get("tool_choice"):
+                if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request and request.get("tools"):
                     yield ToolCallStreamChunk(index=0, id="suggest", name=reply_recommendations.TOOL_NAME,
                                               arguments_delta='{"common_ids":["continue"],"custom_reply":null}')
                     yield FinishStreamChunk("tool_calls", {})

@@ -165,43 +165,43 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
     return options
 
 
+# Model-facing declaration only. The ordinary tool registry never advertises it.
+TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": TOOL_NAME,
+        "description": "Return possible replies for the user to review.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "common_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(CATALOG)},
+                    "minItems": 0,
+                    "maxItems": 3,
+                },
+                "custom_reply": {"type": ["string", "null"]},
+            },
+            "required": ["common_ids", "custom_reply"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 def build_request(
     main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
     *, background_pending: bool = False,
 ) -> dict[str, Any]:
     request = dict(main)
-    # Codex's named function choice keeps the main request's local schemas
-    # available as a cache prefix. This branch never dispatches a tool, and
-    # hosted declarations are not replayed as active capabilities.
-    codex = main.get("flops_backend") == "codex"
-    prefix_tools: list[dict[str, Any]] = []
-    if codex and isinstance(main.get("tools"), list):
-        for raw_tool in cast(list[Any], main["tools"]):
-            if not isinstance(raw_tool, dict):
-                continue
-            tool = cast(dict[str, Any], raw_tool)
-            function = tool.get("function")
-            if tool.get("type") == "function" and isinstance(function, dict):
-                name = cast(dict[str, Any], function).get("name")
-                if isinstance(name, str) and name and name != TOOL_NAME:
-                    prefix_tools.append(tool)
     for key in (
-        "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "web_search_options",
-        "responses_tools",
-        "allowed_openai_params", "fallbacks",
-        "context_window_fallback_dict", "model_group_alias", "mock_response",
-        "stop", "num_retries",
-        CACHE_DIAGNOSTIC_KWARG, request_capture.CAPTURE_KWARG,
+        "fallbacks", "context_window_fallback_dict", "model_group_alias", "mock_response",
+        "stop", "num_retries", CACHE_DIAGNOSTIC_KWARG, request_capture.CAPTURE_KWARG,
     ):
         request.pop(key, None)
     extra_body = dict(request.get("extra_body") or {})
-    for key in (
-        "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "web_search_options",
-        "responses_tools",
-        "fallbacks", "stop",
-    ):
+    for key in ("fallbacks", "stop"):
         extra_body.pop(key, None)
-
     if extra_body:
         request["extra_body"] = extra_body
     else:
@@ -240,43 +240,7 @@ def build_request(
             " At least one background task started in this run is still pending. "
             f"You may offer {PROGRESS_ID} if it is useful; choose the replies that fit the conversation."
         )
-    history = list(main["messages"])
-    if history and (history[-1].get("prefix") or history[-1].get("partial")):
-        history[-1] = {k: v for k, v in history[-1].items() if k not in {"prefix", "partial"}}
-    messages = [*history, answer, {"role": "user", "content": task}]
-    request.update(
-        messages=messages,
-        stream=True,
-        n=1,
-        tools=[*prefix_tools, {
-            "type": "function",
-            "function": {
-                "name": TOOL_NAME,
-                "description": "Return possible replies for the user to review.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "common_ids": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": list(CATALOG)},
-                            "minItems": 0,
-                            "maxItems": 3,
-                        },
-                        "custom_reply": {"type": ["string", "null"]},
-                    },
-                    "required": ["common_ids", "custom_reply"],
-                    "additionalProperties": False,
-                },
-            },
-        }],
-        tool_choice={"type": "function", "function": {"name": TOOL_NAME}},
-        drop_params=True,
-    )
-    parallel = main.get("parallel_tool_calls")
-    if codex and isinstance(parallel, bool):
-        request["parallel_tool_calls"] = parallel
-    elif not codex:
-        request["parallel_tool_calls"] = False
+    request["messages"] = [*main["messages"], answer, {"role": "user", "content": task}]
     request["no-log"] = True
     request["num_retries"] = 0
     request[RECOMMENDATION_MODEL_KWARG] = model
@@ -513,7 +477,7 @@ async def _generate(
             return
         if not await asyncio.to_thread(source_authorized):
             return
-        if main is None:
+        if main is None or not main.get("tools"):
             outcome = "source_unavailable"
             return
         try:
