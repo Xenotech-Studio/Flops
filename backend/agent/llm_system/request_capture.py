@@ -142,6 +142,29 @@ def owner_control(context: CaptureContext) -> dict[str, Any] | None:
         return None
 
 
+def auxiliary_origin(user: str, conversation: str, run: str, request: str,
+                     key_envelope: str | None = None, *, encrypted: bool = False) -> CaptureContext | None:
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
+    from agent.conversation_system.protected_reply import active_run_authorization
+
+    if not (user and conversation and run):
+        return None
+    crypto = active_agent_run_crypto.get()
+    auth = active_run_authorization.get()
+    marker = None
+    if crypto is not None and (crypto.authorization.account_id, crypto.authorization.conversation_id,
+                               crypto.run_id) == (user, conversation, run):
+        marker = crypto.marker
+    # Incomplete protected scope must never fall through to plaintext capture.
+    if (auth is not None or crypto is not None) and marker is None:
+        return None
+    return CaptureContext(
+        user, conversation, "", run_id=run, request_id=request,
+        key_envelope=key_envelope, agent_scope=marker,
+        force_encrypted=encrypted or get_active_kconv() is not None,
+    )
+
+
 @contextmanager
 def scope(context: CaptureContext | None) -> Generator[None, None, None]:
     token = _scope.set(context)
@@ -526,7 +549,7 @@ def _plaintext_body_authorized(raw: bytes) -> bool:
     return not contains_wait_site_data(json.loads(raw, object_pairs_hook=_unique_object))
 
 
-def _safe_usage(value: Any) -> dict[str, Any]:
+def safe_usage(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     allowed = {"input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens", "cached_tokens",
@@ -538,7 +561,7 @@ def _safe_usage(value: Any) -> dict[str, Any]:
         if key in allowed and isinstance(item, int) and not isinstance(item, bool) and item >= 0:
             result[key] = item
         elif key in nested and isinstance(item, dict):
-            result[key] = _safe_usage(item)
+            result[key] = safe_usage(item)
     return result
 
 
@@ -612,7 +635,7 @@ class _Writer:
                                   "usage_json": None, "input_tokens": None, "cached_tokens": None,
                                   "output_tokens": None}
                     store.finish(value, result, require_active=(
-                        context.purpose == "reply_recommendation" or context.agent_scope is not None
+                        context.purpose == "reply_recommendation" or context.agent_scope is not None or context.purpose == "title" or context.purpose.startswith("memory_")
                     ))
             except Exception:
                 self.note(capture_id, "storage_error")
@@ -643,10 +666,10 @@ class Attempt:
         self.usage: dict[str, Any] = {}
         self.result: dict[str, Any] = {"outcome": "stream_closed", "terminal": None, "first_event_ms": None, "http_status": None}
 
-    async def request(self, request: httpx.Request) -> None:
+    async def request(self, request: httpx.Request, *, observed_at: float | None = None) -> None:
         try:
             self.started = time.monotonic()
-            self.observed_at = time.time()
+            self.observed_at = observed_at if observed_at is not None else time.time()
             control = self.control
             # Writer rechecks disable/generation/limits atomically before insert.
             if not CaptureStore.active(control):
@@ -747,7 +770,8 @@ class Attempt:
             _writer.skip(str(self.control["capture_id"]), "capture_error")
         finally:
             self.sent = time.monotonic()
-            self.result["send_ready_at"] = time.time()
+            if observed_at is None:
+                self.result["send_ready_at"] = time.time()
             self.result["capture_overhead_ms"] = (self.sent - self.started) * 1000
 
     async def response(self, response: httpx.Response) -> None:
@@ -760,7 +784,7 @@ class Attempt:
         kind = event.get("type")
         response = event.get("response")
         if isinstance(response, dict):
-            usage = _safe_usage(cast(dict[str, Any], response).get("usage"))
+            usage = safe_usage(cast(dict[str, Any], response).get("usage"))
             if usage:
                 self.usage = usage
         if kind in ("response.completed", "response.incomplete", "response.failed"):
@@ -797,7 +821,7 @@ async def capture_recommendation_chat() -> AsyncGenerator[Callable[[StreamChunk]
         if attempt.result["first_event_ms"] is None:
             attempt.result["first_event_ms"] = (time.monotonic() - attempt.sent) * 1000
         if isinstance(chunk, FinishStreamChunk):
-            usage = _safe_usage(chunk.usage)
+            usage = safe_usage(chunk.usage)
             if usage:
                 attempt.usage = usage
             if chunk.reason:

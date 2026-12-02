@@ -34,7 +34,8 @@ def _status(store: CaptureStore, user: str, conversation: str) -> dict[str, Any]
     result = store.status(user, conversation)
     result["process_counters"] = counters(str(result.get("capture_id") or ""), user, conversation)
     result["coverage"] = ("registered Responses transports: main, context_summary, reply_recommendation; "
-                          "scoped Chat Completions: reply_recommendation only")
+                          "scoped Chat Completions: reply_recommendation; "
+                          "auxiliary title and memory: observed HTTPX model responses")
     if _has_agent_binding(user, conversation):
         result.update(storage_encoding=AGENT_ENCODING, requires_conversation_key=False,
                       requires_agent_key=True, encryption="AES-256-GCM/Agent run")
@@ -118,3 +119,25 @@ def records(conversation_id: str, after: int = Query(0, ge=0), limit: int = Quer
         return {"records": visible, "next_after": rows[-1]["seq"] if rows else after}
     except Exception:
         raise HTTPException(503, "Capture archive unavailable") from None
+
+
+@router.get("/auxiliary-requests")
+def auxiliary_requests(conversation_id: str, after: int = Query(0, ge=0),
+                       limit: int = Query(50, ge=1, le=100),
+                       user_id: str = Depends(get_current_user_id)) -> dict[str, Any]:
+    _owner(user_id, conversation_id)
+    try:
+        rows = CaptureStore().auxiliary_rows(user_id, conversation_id, after=after, limit=limit)
+        visible: list[dict[str, Any]] = []
+        for row in rows:
+            marker = row.pop("agent_scope")
+            if marker is not None and not agent_capture_authorized(
+                user_id, conversation_id, json.loads(marker), row["run_id"],
+            ):
+                continue
+            row.pop("capture_attempt_id")
+            row["capture_requested"] = bool(row["capture_requested"])
+            visible.append(row)
+        return {"records": visible, "next_after": rows[-1]["seq"] if rows else after}
+    except Exception:
+        raise HTTPException(503, "Auxiliary metadata unavailable") from None

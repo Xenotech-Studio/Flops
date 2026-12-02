@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 from infra import redis_clients
 from infra.time_policy import user_local_date
 from flops_agent import Agent, LLMStreamClient, Query, Session
+from agent.llm_system.request_capture import auxiliary_origin
 from agent.llm_system.model_config import get_conversation_model
 from agent.memory_system.steward_tasks import (
     _run_memory_steward_background_serialized,  # pyright: ignore[reportPrivateUsage]
@@ -95,6 +96,14 @@ class FlopsMemory:
                 and not any(m.get(cipher) for _, cipher in ENCRYPTED_FIELDS)
             )
 
+        uid = session.owner_id
+        cid = session.session_id
+        run_id = str(getattr(session, "last_run_id", "") or "")
+        request_id = uuid.uuid4().hex[:8]
+        origin = auxiliary_origin(
+            uid, cid, run_id, request_id, meta.get("k_conv_blob"), encrypted=bool(meta.get("encrypted")),
+        )
+
         # steward._format_dialog_for_steward only consumes messages[-14:].
         recent = await collect_recent_messages_async(
             session.messages or (), _is_steward_msg, limit=14,
@@ -111,22 +120,21 @@ class FlopsMemory:
         if authorization is not None and (authorization.binding_revision[0] != agent_id
                 or authorization_check is None or not authorization_check.authorized(r)):
             return
-        uid = session.owner_id
-        cid = session.session_id
         await _run_memory_steward_background_serialized(
             r,
             uid,
             f"conversation:{uid}:{cid}",
-            str(getattr(session, "last_run_id", "") or ""),
+            run_id,
             agent_id,
             msgs,
             get_conversation_model(uid, meta) or "",
-            uuid.uuid4().hex[:8],
+            request_id,
             time.time(),
             user_local_date(r, uid).isoformat(),
             _time_offset,
             cid,
             llm=llm,
+            origin=origin,
             still_authorized=(lambda: authorization_check.authorized(r)) if authorization_check is not None else None,
         )
 

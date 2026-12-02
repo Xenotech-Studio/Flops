@@ -79,6 +79,7 @@ async def _run_memory_steward_background(
     conversation_id: str = "",
     *,
     llm: LLMStreamClient,
+    origin: request_capture.CaptureContext | None = None,
     still_authorized: Optional[Callable[[], bool]] = None,
 ) -> None:
     """
@@ -115,6 +116,7 @@ async def _run_memory_steward_background(
                     request_start_time,
                     get_time_offset_fn,
                     completion=completion,
+                    origin=origin,
                 )
             )
             if not phases:
@@ -134,6 +136,7 @@ async def _run_memory_steward_background(
                 phases,
                 completion=completion,
                 still_authorized=still_authorized,
+                origin=origin,
             )
             return router_usage, router_model_id, mem_usage, router_note
 
@@ -193,8 +196,6 @@ async def _run_memory_steward_background(
                 exc_info=False,
             )
     except Exception as e:
-        import traceback
-
         _cid = (conversation_id or "").strip() or _conversation_id_from_conv_redis_key(
             conv_redis_key, user_id
         )
@@ -202,11 +203,11 @@ async def _run_memory_steward_background(
             append_memstew_log(
                 user_id,
                 _cid,
-                f"[{request_id}] memory_steward 后台任务外层异常: {e}\n{traceback.format_exc()}",
+                f"[{request_id}] memory_steward 后台任务外层异常: {type(e).__name__}",
             )
         except Exception:
             pass
-        detail = type(e).__name__ if steward_content_protected() else str(e)
+        detail = type(e).__name__
         logger.warning(
             f"[{request_id}] {get_time_offset_fn(request_start_time)} 记忆 steward 后台任务失败: {detail}",
             exc_info=False,
@@ -244,6 +245,7 @@ async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUn
     conversation_id: str = "",
     *,
     llm: LLMStreamClient,
+    origin: request_capture.CaptureContext | None = None,
     still_authorized: Optional[Callable[[], bool]] = None,
 ) -> None:
     """
@@ -265,5 +267,6 @@ async def _run_memory_steward_background_serialized(  # pyright: ignore[reportUn
             get_time_offset_fn,
             conversation_id,
             llm=llm,
+            origin=origin,
             still_authorized=still_authorized,
         )

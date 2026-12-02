@@ -25,6 +25,7 @@ from agent.llm_system.auxiliary_model import (
     get_auxiliary_model_id as _get_auxiliary_model_id,
 )
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
+from agent.llm_system import auxiliary_observation, request_capture
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
 
 from agent.tools.tool_defs import TITLE_AGENT_TOOLS
@@ -86,6 +87,7 @@ def _suggest_conversation_title_sync(
     request_id: str,
     request_start_time: float,
     main_model_id: str,
+    origin: request_capture.CaptureContext | None = None,
 ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
     """
     同步调用：把完整对话历史交给 mini-agent，通过 function call 返回
@@ -169,44 +171,52 @@ def _suggest_conversation_title_sync(
         title_usage: Optional[Dict[str, int]] = None
         parsed: Optional[Dict[str, Any]] = None
         for _attempt in range(3):
-            response = cast(
-                "ModelResponse",
-                litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                    model=_lm_model,
-                    messages=_title_msgs,
-                    tools=TITLE_AGENT_TOOLS,
-                    tool_choice="auto",
-                    **temperature_kwargs(_lm_model, 0),
-                    **_lm_kw,
-                ),
-            )
-            title_usage = parse_usage_from_chunk_or_response(response)
-            if not (hasattr(response, "choices") and response.choices):
-                break
-            ch0 = cast("Choices", response.choices[0])
-            message = getattr(ch0, "message", None)
-            tool_calls = getattr(message, "tool_calls", None)
-            if tool_calls and len(tool_calls) > 0:
-                call = tool_calls[0]
-                if hasattr(call, "function") and hasattr(call.function, "arguments"):
-                    raw_args = call.function.arguments
-                    if isinstance(raw_args, str):
-                        try:
-                            parsed_raw = json.loads(raw_args)
-                        except Exception:
-                            parsed_raw = _parse_first_json_object(raw_args)
-                        parsed = cast(Dict[str, Any], parsed_raw) if isinstance(parsed_raw, dict) else None
-                    elif isinstance(raw_args, dict):
-                        parsed = cast(Dict[str, Any], raw_args)
-            if not isinstance(parsed, dict) and getattr(message, "content", None):
-                parsed_raw = _parse_first_json_object(str(getattr(message, "content", "")))
-                parsed = cast(Dict[str, Any], parsed_raw) if isinstance(parsed_raw, dict) else None
-            if isinstance(parsed, dict):
-                break
-            _title_msgs = _title_msgs + [
-                {"role": "user", "content": "你必须调用 suggest_conversation_title 工具返回判断，不要只输出普通文本，现在就调用它。"}
-            ]
-            parsed = None
+            with auxiliary_observation.observe(
+                origin, stage="title", model=_bundle.logical_model_id,
+                step=1, attempt=_attempt + 1,
+            ) as observation:
+                response = cast(
+                    "ModelResponse",
+                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                        model=_lm_model,
+                        messages=_title_msgs,
+                        tools=TITLE_AGENT_TOOLS,
+                        tool_choice="auto",
+                        **temperature_kwargs(_lm_model, 0),
+                        **_lm_kw,
+                    ),
+                )
+                title_usage = parse_usage_from_chunk_or_response(response)
+                if not (hasattr(response, "choices") and response.choices):
+                    if observation is not None:
+                        observation.outcome = "missing_choices"
+                    break
+                ch0 = cast("Choices", response.choices[0])
+                message = getattr(ch0, "message", None)
+                tool_calls = getattr(message, "tool_calls", None)
+                if tool_calls and len(tool_calls) > 0:
+                    call = tool_calls[0]
+                    if hasattr(call, "function") and hasattr(call.function, "arguments"):
+                        raw_args = call.function.arguments
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_raw = json.loads(raw_args)
+                            except Exception:
+                                parsed_raw = _parse_first_json_object(raw_args)
+                            parsed = cast(Dict[str, Any], parsed_raw) if isinstance(parsed_raw, dict) else None
+                        elif isinstance(raw_args, dict):
+                            parsed = cast(Dict[str, Any], raw_args)
+                if not isinstance(parsed, dict) and getattr(message, "content", None):
+                    parsed_raw = _parse_first_json_object(str(getattr(message, "content", "")))
+                    parsed = cast(Dict[str, Any], parsed_raw) if isinstance(parsed_raw, dict) else None
+                if isinstance(parsed, dict):
+                    break
+                if observation is not None:
+                    observation.outcome = "missing_decision"
+                _title_msgs = _title_msgs + [
+                    {"role": "user", "content": "你必须调用 suggest_conversation_title 工具返回判断，不要只输出普通文本，现在就调用它。"}
+                ]
+                parsed = None
         if not isinstance(parsed, dict):
             return (False, None, title_usage)
         need_update = bool(parsed.get("need_update") is True)
@@ -221,7 +231,7 @@ def _suggest_conversation_title_sync(
         # 不再只留一句笼统的"调用失败"。
         logger.warning(
             f"[{request_id}] {cast(Callable[[float], str], get_time_offset)(request_start_time)} "
-            f"标题 agent 调用失败: {type(e).__name__}: {e}",
+            f"标题 agent 调用失败: {type(e).__name__}",
             exc_info=False,
         )
         return (False, None, None)

@@ -39,7 +39,7 @@ class CompletionAsKernelLLM:
     到达是合法形态）。
     """
 
-    def __init__(self, call_fn: Callable[[List[Dict[str, Any]], Any], Any]):
+    def __init__(self, call_fn: Callable[[List[Dict[str, Any]], Any, str, int], Any]):
         self._call_fn = call_fn
         self.last_response: Any = None
         self.no_choices: bool = False
@@ -47,7 +47,7 @@ class CompletionAsKernelLLM:
     async def acompletion(self, **request: Any) -> AsyncIterator[StreamChunk]:
         messages: List[Dict[str, Any]] = request.get("messages") or []
         tools = request.get("tools")
-        resp = await asyncio.to_thread(self._call_fn, messages, tools)
+        resp = await asyncio.to_thread(self._call_fn, messages, tools, request["phase"], request["step"])
         self.last_response = resp
         choices = getattr(resp, "choices", None)
         self.no_choices = not choices
@@ -88,9 +88,6 @@ class StewardPolicy:
     synth_ack: Callable[[str], str]
     exec_tool: Callable[[str, Dict[str, Any], str], str]
     parse_args: Callable[[Any], Dict[str, Any]]
-    fmt_args: Callable[[str, Dict[str, Any]], str]
-    fmt_result: Callable[[str], str]
-    trunc: Callable[[str, int], str]
     log: Callable[[str], None]
     on_usage: Callable[[Any], None]            # 每次 LLM 响应后（收 last_response）
 
@@ -150,7 +147,8 @@ class StewardRunner(Runner):
 
     @override
     async def build_request(self) -> Dict[str, Any]:
-        return {"messages": self.session.messages, "tools": self.p.tools_for(self._phase())}
+        return {"messages": self.session.messages, "tools": self.p.tools_for(self._phase()),
+                "phase": self._phase(), "step": self._turns}
 
     @override
     async def on_stream_end(self) -> None:
@@ -162,8 +160,6 @@ class StewardRunner(Runner):
 
     @override
     async def build_reply(self) -> Optional[Dict[str, Any]]:
-        if self.assistant_text:
-            self.p.log("assistant_text: " + self.p.trunc(str(self.assistant_text), 1500))
         if not self.tool_calls:
             return None   # 原实现：无工具调用的轮不落 assistant（nudge 语义）
         from flops_agent.tools import tool_call_to_openai
@@ -178,9 +174,9 @@ class StewardRunner(Runner):
         name = getattr(call.function, "name", "") or ""
         args = self.p.parse_args(getattr(call.function, "arguments", None))
         tid = getattr(call, "id", None) or ""
-        self.p.log(f"tool_call {name} id={tid} args={self.p.fmt_args(name, args)}")
+        self.p.log(f"tool_call {name} id={tid}")
         result = self.p.exec_tool(name, args, self._phase())
-        self.p.log(f"tool_result {name}: {self.p.fmt_result(result)}")
+        self.p.log(f"tool_result {name}")
         if name == self.p.done_name:
             self._saw_done_in_batch = True
         return result
@@ -219,7 +215,7 @@ class StewardRunner(Runner):
         return None
 
 
-def run_steward_on_kernel(*, call_llm: Callable[[List[Dict[str, Any]], Any], Any],
+def run_steward_on_kernel(*, call_llm: Callable[[List[Dict[str, Any]], Any, str, int], Any],
                           msg_list: List[Dict[str, Any]], policy: StewardPolicy) -> None:
     """同步入口（steward 本就跑在 to_thread 工作线程里）：框架 drive 一轮到底。"""
     runtime = Runtime(llm=CompletionAsKernelLLM(call_llm))

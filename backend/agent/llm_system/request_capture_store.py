@@ -306,3 +306,45 @@ class CaptureStore:
             return [dict(row) for row in conn.execute(
                 "SELECT * FROM attempts WHERE user_id=? AND conversation_id=? AND seq>? ORDER BY seq LIMIT ?",
                 (user, conversation, after, min(max(1, limit), 5)))]
+
+
+    def add_auxiliary(self, rows: list[tuple[Any, ...]]) -> None:
+        if not self.path.exists():
+            try:
+                self.initialize()
+            except (OSError, sqlite3.Error, ValueError):
+                # Another worker may still be creating the schema.
+                if not self.path.exists():
+                    raise
+        with self.connect(write=True) as conn:
+            conn.execute("PRAGMA busy_timeout=250")
+            conn.execute("""CREATE TABLE IF NOT EXISTS auxiliary_requests (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL,
+                request_id TEXT, batch_id TEXT NOT NULL, stage TEXT NOT NULL, step INTEGER, attempt INTEGER,
+                http_attempt INTEGER, operation_id TEXT NOT NULL, capture_attempt_id TEXT,
+                capture_requested INTEGER NOT NULL,
+                model TEXT NOT NULL, backend TEXT, observed_at REAL NOT NULL, finished_at REAL NOT NULL,
+                http_status INTEGER, outcome TEXT NOT NULL, operation_outcome TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, agent_scope TEXT
+            )""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS auxiliary_requests_owner
+                ON auxiliary_requests(user_id, conversation_id, seq)""")
+            conn.executemany("""INSERT INTO auxiliary_requests (
+                user_id, conversation_id, run_id, request_id, batch_id, stage, step, attempt, http_attempt,
+                operation_id, capture_attempt_id, capture_requested, model, backend, observed_at, finished_at, http_status,
+                outcome, operation_outcome, input_tokens, output_tokens, cached_tokens, agent_scope
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+
+    def auxiliary_rows(self, user: str, conversation: str, *, after: int, limit: int) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        with self.connect() as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='auxiliary_requests'").fetchone() is None:
+                return []
+            return [dict(row) for row in conn.execute(
+                """SELECT aux.*, raw.attempt_id AS archived_attempt_id FROM auxiliary_requests aux
+                   LEFT JOIN attempts raw ON raw.attempt_id=aux.capture_attempt_id
+                     AND raw.user_id=aux.user_id AND raw.conversation_id=aux.conversation_id
+                   WHERE aux.user_id=? AND aux.conversation_id=? AND aux.seq>? ORDER BY aux.seq LIMIT ?""",
+                (user, conversation, after, min(max(1, limit), 100)))]

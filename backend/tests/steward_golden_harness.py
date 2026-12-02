@@ -3,7 +3,7 @@
 steward 跑在回合后的后台，chat 双点 golden 覆盖不到；本 harness 单独立基准：
 - 脚本化 litellm.completion（逐调用回放固定响应；耗尽即抛，防旁路真调用）；
 - 独立临时 Redis（db=7 测试用户/agent，运行结束清理）；
-- 行为轨迹 = memstew 日志（本就逐 turn 记录 phase/tool_call/args/result）归一化
+- 行为轨迹 = memstew 日志（逐 turn 记录 phase/tool_call/tool_result）归一化
   + agent 记录终态 JSON（掩时间戳）。
 
 用法：

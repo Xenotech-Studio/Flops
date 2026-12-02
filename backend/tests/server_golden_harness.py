@@ -377,7 +377,13 @@ async def _amain(args):
     _upk.set_user_provider_key(TEST_USER, "deepseek", "sk-golden-harness-fake")
 
     # 1) 零真实 LLM：标题 agent 打桩（返回"不更新"三元组）
-    server._suggest_conversation_title_sync = lambda *a, **k: (False, "", None)
+    import agent.conversation_system.flops_runner as _flops_runner_mod
+    _flops_runner_mod._suggest_conversation_title_sync = lambda *a, **k: (False, "", None)
+
+    async def ignore_smart_summary(*args, **kwargs):
+        return False
+
+    _flops_runner_mod.refresh_conversation_summary_after_turn = ignore_smart_summary
 
     # 2) 鉴权注入测试用户（依赖对象是 server 里工厂造的那个，不是 user_apis 的原函数）
     server.app.dependency_overrides[server.get_current_user_id] = lambda: TEST_USER
@@ -386,7 +392,6 @@ async def _amain(args):
     #    钩子（每条落入 run 的 SSE 字符串）。取代旧的 server._sse_serialize tee。
     record: list = []
     system_records: list = []
-    import agent.conversation_system.flops_runner as _flops_runner_mod
     _flops_runner_mod._FRAME_TAP = record.append
     _flops_runner_mod._SYSTEM_TAP = system_records.append
 

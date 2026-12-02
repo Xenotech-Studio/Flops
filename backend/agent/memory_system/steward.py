@@ -21,7 +21,6 @@ import json
 import logging
 import os
 import re
-import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
@@ -50,6 +49,7 @@ from agent.llm_system.auxiliary_model import (
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
 )
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
+from agent.llm_system import auxiliary_observation, request_capture
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.usage_system.metering import parse_usage_from_chunk_or_response, stream_extra_kwargs_for_usage
 
@@ -76,11 +76,6 @@ _MEMORY_TARGET_ENUM = ["day", "recent", "long"]
 # memory_apply_edit 专用保留 old_string（整串相等才触发，勿与普通片段混淆）
 _MEMSTEW_OLD_APPEND_END = "END"
 _MEMSTEW_OLD_REPLACE_ALL = "ALL"
-
-# 工具结果写入日志时，单字段（如 memory_read 的 content）最大长度
-_MEMSTEW_LOG_MAX_FIELD = 4000
-_MEMSTEW_LOG_MAX_ARG = 1200
-
 
 def _sanitize_log_path(s: str) -> str:
     """与 server._sanitize_log_path 一致：文件名/目录名安全字符。"""
@@ -152,39 +147,6 @@ def _memstew_log_line(log_file: Optional[Any], msg: str) -> None:
         pass
 
 
-def _format_tool_args_for_log(fn_name: str, args: Dict[str, Any]) -> str:
-    if not args:
-        return "{}"
-    a = dict(args)
-    if fn_name == "memory_apply_edit":
-        for k in ("old_string", "new_string"):
-            v = a.get(k)
-            if isinstance(v, str) and len(v) > _MEMSTEW_LOG_MAX_ARG:
-                a[k] = v[:_MEMSTEW_LOG_MAX_ARG] + f"…（共 {len(v)} 字符）"
-    try:
-        return json.dumps(a, ensure_ascii=False)
-    except Exception:
-        return str(a)[:2000]
-
-
-def _format_tool_result_for_log(result_str: str) -> str:
-    raw = result_str or ""
-    try:
-        o_raw = json.loads(raw)
-        if isinstance(o_raw, dict):
-            o = cast(Dict[str, Any], o_raw)
-            if isinstance(o.get("content"), str):
-                c = cast(str, o["content"])
-                if len(c) > _MEMSTEW_LOG_MAX_FIELD:
-                    o["content"] = (
-                        c[:_MEMSTEW_LOG_MAX_FIELD] + f"\n…（日志截断，全文 {len(c)} 字符）"
-                    )
-                return json.dumps(o, ensure_ascii=False)
-    except Exception:
-        pass
-    if len(raw) > 8000:
-        return raw[:8000] + "…（截断）"
-    return raw
 
 MEMORY_STEWARD_TOOLS: List[Dict[str, Any]] = [
     {
@@ -448,22 +410,30 @@ def _complete_steward(
     messages: List[Mapping[str, Any]] | List[Dict[str, Any]],
     *,
     completion: Optional[Callable[..., Any]],
+    origin: request_capture.CaptureContext | None = None,
+    stage: str = "memory_router",
+    step: int = 1,
     **kwargs: Any,
 ) -> "ModelResponse":
-    model, route = get_litellm_model_and_kwargs(logical_model)
-    with llm_proxy_env_for_model(logical_model):
-        if completion is not None:
-            return cast("ModelResponse", completion(
-                model=model, messages=messages,
-                **temperature_kwargs(model, 0), **route, **kwargs,
-                **stream_extra_kwargs_for_usage(logical_model),
-            ))
-        # Standalone synchronous callers supply their own LiteLLM transport.
-        route.pop(FLOPS_BACKEND_KWARG, None)
-        return cast("ModelResponse", litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-            model=model, messages=messages,
-            **temperature_kwargs(model, 0), **route, **kwargs,
-        ))
+    with auxiliary_observation.observe(
+        origin, stage=stage,
+        model=logical_model, step=step,
+    ):
+        model, route = get_litellm_model_and_kwargs(logical_model)
+        with llm_proxy_env_for_model(logical_model):
+            if completion is not None:
+                response = cast("ModelResponse", completion(
+                    model=model, messages=messages,
+                    **temperature_kwargs(model, 0), **route, **kwargs,
+                    **stream_extra_kwargs_for_usage(logical_model),
+                ))
+            else:
+                route.pop(FLOPS_BACKEND_KWARG, None)
+                response = cast("ModelResponse", litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    model=model, messages=messages,
+                    **temperature_kwargs(model, 0), **route, **kwargs,
+                ))
+            return response
 
 
 def resolve_memory_steward_requested_phases_sync(
@@ -474,6 +444,7 @@ def resolve_memory_steward_requested_phases_sync(
     get_time_offset: Callable[[float], str],
     *,
     completion: Optional[Callable[..., Any]] = None,
+    origin: request_capture.CaptureContext | None = None,
 ) -> Tuple[List[str], Optional[Dict[str, Any]], str, str]:
     """
     在 run_memory_steward_after_turn_sync 之前决定执行哪些阶段。
@@ -503,7 +474,7 @@ def resolve_memory_steward_requested_phases_sync(
                 {"role": "system", "content": sys_msg},
                 {"role": "user", "content": _memory_steward_phase_router_user_message(dialog_text)},
             ],
-            completion=completion,
+            completion=completion, origin=origin,
         )
         usage = parse_usage_from_chunk_or_response(response)
         raw_content = ""
@@ -513,8 +484,7 @@ def resolve_memory_steward_requested_phases_sync(
             raw_content = getattr(msg, "content", "") if msg is not None else ""
         obj = _parse_router_json_from_content(str(raw_content))
         phases = _phases_from_router_llm_json(obj)
-        note = (f"llm_router phases={phases}" if steward_content_protected()
-                else f"llm_router raw={str(raw_content)[:200]!r} parsed={obj} -> {phases}")
+        note = f"llm_router phases={phases}"
         logger.info(
             "[%s] %s 记忆 steward 阶段路由 %s",
             request_id,
@@ -527,7 +497,7 @@ def resolve_memory_steward_requested_phases_sync(
             "[%s] %s 记忆 steward 阶段路由 LLM 失败，回退 conversation+day: %s",
             request_id,
             get_time_offset(request_start_time),
-            type(e).__name__ if steward_content_protected() else e,
+            type(e).__name__,
             exc_info=False,
         )
         return ["conversation", "day"], None, "", f"llm_error->{type(e).__name__}"
@@ -1185,6 +1155,7 @@ def run_memory_steward_after_turn_sync(
     requested_phases: Optional[List[str]] = None,
     *,
     completion: Optional[Callable[..., Any]] = None,
+    origin: request_capture.CaptureContext | None = None,
     still_authorized: Optional[Callable[[], bool]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """
@@ -1288,12 +1259,13 @@ def run_memory_steward_after_turn_sync(
                 )
             return phase_user
 
-        def _call_llm(messages: List[Dict[str, Any]], tools: Any) -> "ModelResponse":
+        def _call_llm(messages: List[Dict[str, Any]], tools: Any, phase: str, step: int) -> "ModelResponse":
             wire_messages = maybe_apply_dashscope_context_cache(
                 cast(List[Mapping[str, Any]], messages), logical_model,
             )
             return _complete_steward(
-                logical_model, wire_messages, completion=completion, tools=tools, tool_choice="auto",
+                logical_model, wire_messages, completion=completion, origin=origin,
+                stage=f"memory_{phase}", step=step, tools=tools, tool_choice="auto",
             )
 
         def _on_usage(resp: Any) -> None:
@@ -1327,9 +1299,6 @@ def run_memory_steward_after_turn_sync(
                 synth_ack=_synthetic_phase_closed,
                 exec_tool=_execute_authorized_tool,
                 parse_args=_parse_tool_arguments,
-                fmt_args=_format_tool_args_for_log,
-                fmt_result=_format_tool_result_for_log,
-                trunc=_truncate,
                 log=lambda line: _memstew_log_line(log_f, line),
                 on_usage=_on_usage,
             ),
@@ -1352,13 +1321,13 @@ def run_memory_steward_after_turn_sync(
     except Exception as e:
         _memstew_log_line(
             log_f,
-            f"EXCEPTION request_id={request_id}: {e}\n{traceback.format_exc()}",
+            f"EXCEPTION request_id={request_id}: {type(e).__name__}",
         )
         logger.warning(
             "[%s] %s 记忆 steward 调用失败: %s",
             request_id,
             get_time_offset(request_start_time),
-            type(e).__name__ if steward_content_protected() else e,
+            type(e).__name__,
             exc_info=False,
         )
         return None, []

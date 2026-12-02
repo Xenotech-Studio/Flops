@@ -2042,11 +2042,16 @@ class FlopsRunner(Runner):
             _messages_for_title = build_title_agent_input(title_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
+            title_origin = request_capture.auxiliary_origin(
+                self.user_id, self.conversation_id, self.chat_run_id, self.request_id,
+                final_conversation.get("k_conv_blob"), encrypted=bool(final_conversation.get("encrypted")),
+            )
+
             async def _k_title_bg(_msgs: List[Dict[str, Any]], _cur: str) -> None:
                 try:
                     _nu, _nt, _tu = await asyncio.to_thread(
                         _suggest_conversation_title_sync, _cur, _msgs,
-                        self.request_id, self.request_start_time, self.model_for_user or self.model_for_user,
+                        self.request_id, self.request_start_time, self.model_for_user or self.model_for_user, title_origin,
                     )
                     if _nu and _nt:
                         # Explicit rename can arrive while automatic naming awaits its model.
@@ -2068,7 +2073,7 @@ class FlopsRunner(Runner):
                         patch_conversation_root_meta(redis_clients.redis_client_user, self.conv_key, _tp, encrypt_fields=["title"])
                         await _sidebar_refresh_notifier(self.user_id, reason="title")
                 except Exception as _te2:
-                    logger.warning(f"[{self.request_id}] 标题 agent 后台执行失败: {_te2}", exc_info=False)
+                    logger.warning(f"[{self.request_id}] 标题 agent 后台执行失败: {type(_te2).__name__}", exc_info=False)
 
             asyncio.create_task(_k_title_bg(_messages_for_title, _cur_title))
         # 智能概括与标题同为收尾后的旁路：从已持久化的根 meta 读取最新印象，

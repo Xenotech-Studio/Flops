@@ -521,7 +521,7 @@ def test_long_windowed_finish_run_title_summary_and_remember_on_event_loop(isola
         captured_summary_inputs: list[list[dict[str, Any]]] = []
         captured_steward_inputs: list[list[dict[str, Any]]] = []
 
-        def fake_title_sync(cur_title, msgs, req_id, start_ts, model_id):
+        def fake_title_sync(cur_title, msgs, req_id, start_ts, model_id, origin=None):
             captured_title_inputs.append(list(msgs))
             return (False, None, None)
 

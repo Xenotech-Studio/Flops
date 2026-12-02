@@ -3112,6 +3112,7 @@ _conversation_store: Optional[SessionStore] = None
 _kernel_database: Optional[FlopsDatabase] = None
 
 
+from agent.llm_system.auxiliary_observation import install_httpx_observer, is_observing
 from agent.llm_system.request_capture import capture_completion, note_unsupported
 from agent.llm_system.request_capture import capture_recommendation_chat, http_options as _capture_http_options
 from agent.conversation_system.reply_recommendations import RECOMMENDATION_MODEL_KWARG, wire_observer
@@ -3310,12 +3311,16 @@ class _FlopsLLMStreamClient:
                         "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs backend=%s type=%s status=%r cause=%r err=%r",
                         _attempt, self._MAX_ATTEMPTS, _bo, _backend.name if _backend is not None else "litellm",
                         type(_err).__name__,
-                        getattr(_err, "status_code", None), _err.__cause__, str(_err)[:200],
+                        getattr(_err, "status_code", None),
+                        None if is_observing() else _err.__cause__,
+                        None if is_observing() else str(_err)[:200],
                     )
                     await asyncio.sleep(_bo)
                     continue
                 raise
 
+
+install_httpx_observer()
 
 # LLM 流式补全 seam（chat_v2 每步经它调 LLM；无 redis 依赖，import 期即可实例化）。
 _llm_stream_client: LLMStreamClient = _FlopsLLMStreamClient()

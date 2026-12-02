@@ -1,20 +1,20 @@
 <T> === memory_steward start (phased) request_id=REQID model=deepseek:deepseek-chat agent_id=stewgold_agent conversation_id=stewgold_guard_refusals today=2026-01-01 max_turns_per_phase=8
 === phase conversation (第1步·对话印象)
 --- turn 1/8 [conversation]
-tool_call memory_read_file id=tc_1 args={"target": "day"}
-tool_result memory_read_file: {"ok": false, "error": "本步（对话印象）不允许读取文件类记忆，请用 update_conversation_impression 或 memory_steward_done"}
+tool_call memory_read_file id=tc_1
+tool_result memory_read_file
 --- turn 2/8 [conversation]
-tool_call update_conversation_impression id=tc_2 args={"conversation_impression_markdown": "- 印象"}
-tool_result update_conversation_impression: {"ok": false, "error": "未能写入（会话 Redis 记录不存在、日历日无效或内容为空）"}
-tool_call memory_steward_done id=tc_3 args={}
-tool_result memory_steward_done: {"ok": true, "message": "已结束"}
+tool_call update_conversation_impression id=tc_2
+tool_result update_conversation_impression
+tool_call memory_steward_done id=tc_3
+tool_result memory_steward_done
 (memory_steward_done, next phase)
 === phase day (第2步·今日)
 --- turn 1/8 [day]
-tool_call memory_apply_edit id=tc_4 args={"target": "long", "old_string": "", "new_string": "越权写"}
-tool_result memory_apply_edit: {"ok": false, "error": "本步仅允许 target∈['day']，当前为 'long'"}
+tool_call memory_apply_edit id=tc_4
+tool_result memory_apply_edit
 --- turn 2/8 [day]
-tool_call memory_steward_done id=tc_5 args={}
-tool_result memory_steward_done: {"ok": true, "message": "已结束"}
+tool_call memory_steward_done id=tc_5
+tool_result memory_steward_done
 (memory_steward_done, next phase)
 === memory_steward end request_id=REQID applied=[] usage_total=None
