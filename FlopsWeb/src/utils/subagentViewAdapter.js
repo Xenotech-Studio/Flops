@@ -4,7 +4,33 @@ import { resolveSubagentThinkingClosed } from '../flops-chat-ui/utils/thinkingBl
 
 const NATIVE_TYPES = new Set(['codex', 'claude', 'cursor', 'agy']);
 const TOOL_STATUS = { completed: 'completed', done: 'completed', in_progress: 'running', searching: 'running', interpreting: 'running', failed: 'failed', incomplete: 'incomplete', cancelled: 'cancelled' };
+const TERMINAL_STATUSES = new Set(['completed', 'done', 'failed', 'incomplete', 'cancelled']);
+const ALIAS_KEYS = ['id', 'item_id', 'call_id'];
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
+
+function findRoot(parent, idx) {
+  let root = idx;
+  while (parent[root] !== root) root = parent[root];
+  while (parent[idx] !== root) {
+    const next = parent[idx];
+    parent[idx] = root;
+    idx = next;
+  }
+  return root;
+}
+
+function mergeActivityRecords(previous, next) {
+  return {
+    ...previous,
+    ...next,
+    arguments: { ...safeHostedArguments(previous.arguments), ...safeHostedArguments(next.arguments) },
+    result: { ...safeHostedResult(previous.result), ...safeHostedResult(next.result) },
+    status:
+      TERMINAL_STATUSES.has(previous.status) && !TERMINAL_STATUSES.has(next.status)
+        ? previous.status
+        : next.status ?? previous.status,
+  };
+}
 
 // Display data only. Never inspect native Responses history, opaque reasoning, or tool_calls.
 export function researchUsageDisplay(usage, searchPerformed) {
@@ -30,26 +56,45 @@ function safeSources(values) {
 
 export function researchActivityBlocks(display) {
   const records = [];
+  const parent = [];
   const identities = new Map();
   for (const event of Array.isArray(display) ? display : []) {
-    if (!event || !['hosted_tool', 'citations'].includes(event.event)) continue;
+    if (!event || (event.event !== 'hosted_tool' && event.event !== 'citations')) continue;
     // A local list key is not a provider call ID. Anonymous events are not merged by guesswork.
-    const aliases = ['id', 'item_id', 'call_id'].filter(key => event[key] != null).map(key => `${event.event}:id:${event[key]}`);
-    if (Number.isInteger(event.output_index)) aliases.push(`${event.event}:output:${event.output_index}`, `${event.event}:id:${event.output_index}`);
-    const matches = [...new Set(aliases.map(key => identities.get(key)).filter(value => value !== undefined))].sort((a, b) => a - b);
-    const index = matches[0];
-    for (const alias of aliases) identities.set(alias, index ?? records.length);
-    if (index !== undefined) {
-      records[index] = [...matches.map(n => records[n]), event].reduce((previous, next) => ({ ...previous, ...next,
-        arguments: { ...safeHostedArguments(previous.arguments), ...safeHostedArguments(next.arguments) },
-        result: { ...safeHostedResult(previous.result), ...safeHostedResult(next.result) },
-        status: ['completed', 'done', 'failed', 'incomplete', 'cancelled'].includes(previous.status) && !['completed', 'done', 'failed', 'incomplete', 'cancelled'].includes(next.status) ? previous.status : next.status ?? previous.status,
-      }), {});
-      for (const [alias, target] of identities) if (matches.includes(target)) identities.set(alias, index);
-      for (const other of matches.slice(1)) records[other] = null;
+    const aliases = [];
+    for (let k = 0; k < ALIAS_KEYS.length; k++) {
+      const key = ALIAS_KEYS[k];
+      if (event[key] != null) aliases.push(`${event.event}:id:${event[key]}`);
     }
-    else {
+    if (Number.isInteger(event.output_index)) {
+      aliases.push(`${event.event}:output:${event.output_index}`, `${event.event}:id:${event.output_index}`);
+    }
+    const matches = [];
+    for (let a = 0; a < aliases.length; a++) {
+      const rawTarget = identities.get(aliases[a]);
+      if (rawTarget === undefined) continue;
+      const root = findRoot(parent, rawTarget);
+      if (!matches.includes(root)) matches.push(root);
+    }
+    if (matches.length > 1) matches.sort((a, b) => a - b);
+    const index = matches[0];
+    if (index !== undefined) {
+      let merged = {};
+      for (let m = 0; m < matches.length; m++) {
+        merged = mergeActivityRecords(merged, records[matches[m]]);
+      }
+      records[index] = mergeActivityRecords(merged, event);
+      for (let m = 1; m < matches.length; m++) {
+        const other = matches[m];
+        parent[other] = index;
+        records[other] = null;
+      }
+      for (let a = 0; a < aliases.length; a++) identities.set(aliases[a], index);
+    } else {
+      const newIdx = records.length;
+      parent.push(newIdx);
       records.push({ ...event });
+      for (let a = 0; a < aliases.length; a++) identities.set(aliases[a], newIdx);
     }
   }
   return records.filter(Boolean).flatMap(event => {
