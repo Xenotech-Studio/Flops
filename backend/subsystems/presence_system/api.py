@@ -61,8 +61,9 @@ router = APIRouter()
 _PRESENCE_KEY_PREFIX = "flops:presence:"
 
 # 列目录用 SCAN match=flops:presence:{user_id}:* 游标遍历；count 给大点减少往返（SCAN 的 count 只是
-# 每次迭代的提示量，非阻塞，安全）。
+# 每次迭代的提示量，非阻塞，安全）。读正文按批 MGET，避免逐键 N+1 往返。
 _SCAN_COUNT = 500
+_MGET_BATCH_SIZE = 500
 
 # 客户端每 30s 心跳一次，留 2.5 拍容差：state=online 但 last_seen 超过此阈值即判「半僵尸」→ offline
 # （心跳停了但没干净 leave，如进程被挂起/强杀）。漏一两拍（网络抖动 / 后台 tab 定时器被节流）不掉线。
@@ -306,23 +307,49 @@ def clear_apns_token(r: "Optional[SyncRedisLike]", user_id: str, apns_token: str
     return 0
 
 
+def _mget_device_values(r: "SyncRedisLike", keys: List[Any]) -> List[Any]:
+    """按批 MGET 读取设备记录正文；客户端未实现 mget 或单批失败时回退逐键 GET。"""
+    if not keys:
+        return []
+    out: List[Any] = []
+    has_mget = hasattr(r, "mget")
+    for offset in range(0, len(keys), _MGET_BATCH_SIZE):
+        batch = keys[offset : offset + _MGET_BATCH_SIZE]
+        if has_mget:
+            try:
+                raw_batch = r.mget(batch)
+                if raw_batch is not None:
+                    out.extend(cast(List[Any], list(raw_batch)))
+                    continue
+            except Exception:
+                pass
+        for key in batch:
+            try:
+                out.append(r.get(key))
+            except Exception:
+                out.append(None)
+    return out
+
+
 def _list_devices(
     r: "Optional[SyncRedisLike]", user_id: str, platforms: Optional[Set[str]], online_only: bool
 ) -> List[Dict[str, Any]]:
-    """SCAN 该用户所有 presence key 逐个 GET → 解码 + 惰性剔除超期 key + 按 platform / 在线态过滤，
+    """SCAN 该用户所有 presence key 后按批 MGET → 解码 + 惰性剔除超期/坏 key + 按 platform / 在线态过滤，
     按最近活跃降序。
 
-    惰性剔除（prune-on-read）：最近活动早于 _STALE_PRUNE_MS 的记录（含解码失败的坏 key）直接 DEL
-    并跳过（best-effort，失败不影响返回）。online_only=True 时只留在线（:func:`is_online`）。"""
+    惰性剔除（prune-on-read）：最近活动早于 _STALE_PRUNE_MS 的记录（含解码失败的非空坏 key）直接 DEL
+    并跳过（best-effort，失败不影响返回）；SCAN 与 MGET 间已自然过期消失的缺失键直接跳过。
+    online_only=True 时只留在线（:func:`is_online`）。"""
     if r is None or not user_id:
+        return []
+    keys = list(dict.fromkeys(_scan_device_keys(r, user_id)))
+    if not keys:
         return []
     now_ms = int(time.time() * 1000)
     out: List[Dict[str, Any]] = []
     stale_keys: List[Any] = []
-    for key in _scan_device_keys(r, user_id):
-        try:
-            raw = r.get(key)
-        except Exception:
+    for key, raw in zip(keys, _mget_device_values(r, keys)):
+        if raw is None:
             continue
         rec = _decode(raw)
         if not rec:

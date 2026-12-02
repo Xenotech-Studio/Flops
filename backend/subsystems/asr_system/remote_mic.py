@@ -30,6 +30,7 @@ disconnected（电脑断开）/ 自然过期。
 remote_mic:session:{id}。与 inbox SSE 同为单实例假设 —— 多副本部署时 stop 需接
 Redis pubsub 转发（server.py _inbox_sse_subscribers 的备注是同一议题）。
 """
+import asyncio
 import hashlib
 import json
 import logging
@@ -272,12 +273,15 @@ async def remote_mic_phones(user_id: str = Depends(get_current_user_id)):
     兜旧桌面端（老构建仍按 token_hash 选设备与寻址）。同机 dev/prod 两 install 按 identifierForVendor
     去重，只留最近活跃那条（list_known_devices 已按 last_seen 降序，先到者最新）。"""
     r = _redis()
+    devices = await asyncio.to_thread(
+        beacon.list_known_devices, r, user_id, {"ios", "android"}
+    )
     now_ms = int(time.time() * 1000)
 
     by_key: Dict[str, Dict[str, Any]] = {}
     seen_vendors: Set[str] = set()
 
-    for rec in beacon.list_known_devices(r, user_id, platforms={"ios", "android"}):  # 已按 last_seen 降序
+    for rec in devices:  # 已按 last_seen 降序
         did = (rec.get("device_id") or "").strip()
         if not did:
             continue
