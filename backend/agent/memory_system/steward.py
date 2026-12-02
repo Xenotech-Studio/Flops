@@ -420,7 +420,9 @@ def _complete_steward(
         model=logical_model, step=step,
     ):
         model, route = get_litellm_model_and_kwargs(logical_model)
-        with llm_proxy_env_for_model(logical_model):
+        with llm_proxy_env_for_model(logical_model), auxiliary_observation.endpoint(
+            auxiliary_observation.chat_endpoint(model, route.get("api_base")), "chat_completions",
+        ):
             if completion is not None:
                 response = cast("ModelResponse", completion(
                     model=model, messages=messages,

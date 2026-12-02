@@ -565,6 +565,20 @@ def safe_usage(value: Any) -> dict[str, Any]:
     return result
 
 
+def usage_columns(usage: dict[str, Any]) -> dict[str, Any]:
+    details = cast(dict[str, Any], usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {})
+    return {
+        "input_tokens": usage.get("input_tokens", usage.get("prompt_tokens")),
+        "output_tokens": usage.get("output_tokens", usage.get("completion_tokens")),
+        "cached_tokens": details.get("cached_tokens", usage.get("cached_tokens",
+            usage.get("cache_read_input_tokens", usage.get("prompt_cache_hit_tokens")))),
+    }
+
+
+def defer_auxiliary(task: Callable[[], None], size: int) -> bool:
+    return _writer.submit("auxiliary", task, None, "auxiliary", size)
+
+
 class _Writer:
     def __init__(self) -> None:
         self.jobs: queue.Queue[tuple[str, Any, Any, str]] = queue.Queue(maxsize=8)
@@ -622,7 +636,9 @@ class _Writer:
             extra, size = bundle
             try:
                 store = CaptureStore()
-                if kind == "start":
+                if kind == "auxiliary":
+                    value()
+                elif kind == "start":
                     build, context = extra
                     if context.allows_capture():
                         self.note(capture_id, store.start(value, build))
@@ -635,7 +651,9 @@ class _Writer:
                                   "usage_json": None, "input_tokens": None, "cached_tokens": None,
                                   "output_tokens": None}
                     store.finish(value, result, require_active=(
-                        context.purpose == "reply_recommendation" or context.agent_scope is not None or context.purpose == "title" or context.purpose.startswith("memory_")
+                        context.purpose != "title" and not context.purpose.startswith("memory_") and (
+                            context.purpose == "reply_recommendation" or context.agent_scope is not None
+                        )
                     ))
             except Exception:
                 self.note(capture_id, "storage_error")
@@ -666,7 +684,8 @@ class Attempt:
         self.usage: dict[str, Any] = {}
         self.result: dict[str, Any] = {"outcome": "stream_closed", "terminal": None, "first_event_ms": None, "http_status": None}
 
-    async def request(self, request: httpx.Request, *, observed_at: float | None = None) -> None:
+    async def request(self, request: httpx.Request, *, observed_at: float | None = None,
+                      final: bool = False) -> None:
         try:
             self.started = time.monotonic()
             self.observed_at = observed_at if observed_at is not None else time.time()
@@ -765,7 +784,18 @@ class Attempt:
                                          + len(record["key_envelope"] or ""))
             record["stored_bytes"] = record["encrypted_bytes"] + len(record["payload_plaintext"] or b"") + len(record["context_plaintext"] or b"")
             writer_context = replace(context, projection={}, key_envelope=None)
-            self.accepted = _writer.submit("start", record, (build, writer_context), str(control["capture_id"]), record["stored_bytes"])
+            if final:
+                # Auxiliary requests arrive here after network and stream observation.
+                # Insert the body and final metadata atomically under the live control.
+                if not context.allows_capture():
+                    return
+                record.update(self.result, usage_json=json.dumps(self.usage) if self.usage else None,
+                              **usage_columns(self.usage))
+                status = CaptureStore().start(record, build)
+                self.accepted = status == "recorded"
+                _writer.note(str(control["capture_id"]), status)
+            else:
+                self.accepted = _writer.submit("start", record, (build, writer_context), str(control["capture_id"]), record["stored_bytes"])
         except Exception:
             _writer.skip(str(self.control["capture_id"]), "capture_error")
         finally:
@@ -795,12 +825,8 @@ class Attempt:
         if not self.accepted:
             return
         usage = self.usage
-        details = cast(dict[str, Any], usage.get("input_tokens_details") or usage.get("prompt_tokens_details") or {})
         self.result.update(finished_at=time.time(), duration_ms=(time.monotonic() - self.started) * 1000,
-                           usage_json=json.dumps(usage) if usage else None,
-                           input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
-                           cached_tokens=details.get("cached_tokens", usage.get("cache_read_input_tokens", usage.get("prompt_cache_hit_tokens"))),
-                           output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
+                           usage_json=json.dumps(usage) if usage else None, **usage_columns(usage))
         _writer.submit("finish", self.id, (self.result, replace(self.context, projection={}, key_envelope=None)), str(self.control["capture_id"]))
 
 

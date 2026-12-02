@@ -80,10 +80,10 @@ class CaptureStore:
                     raise ValueError("unsafe capture SQLite sidecar")
 
     @contextmanager
-    def connect(self, *, write: bool = False) -> Generator[sqlite3.Connection, None, None]:
+    def connect(self, *, write: bool = False, timeout: float | None = None) -> Generator[sqlite3.Connection, None, None]:
         self._private()
         uri = "file:" + quote(str(self.path.resolve()), safe="/") + ("?mode=rw" if write else "?mode=ro")
-        conn = sqlite3.connect(uri, uri=True, timeout=0.025 if write else 0.005)
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout if timeout is not None else (0.025 if write else 0.005))
         conn.row_factory = sqlite3.Row
         if not write:
             conn.execute("PRAGMA query_only=ON")
@@ -108,34 +108,48 @@ class CaptureStore:
             return
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == SCHEMA_VERSION:
-                return
-            if version not in (1, 2):
-                raise ValueError("unsupported capture schema version")
-            # Additive and atomic: do not rewrite old ciphertext, controls or AAD.
-            if version == 1:
-                conn.execute(f"ALTER TABLE attempts ADD COLUMN encoding TEXT NOT NULL DEFAULT '{ENCRYPTED_ENCODING}'")
-                conn.execute("ALTER TABLE attempts ADD COLUMN payload_plaintext BLOB")
-                conn.execute("ALTER TABLE attempts ADD COLUMN context_plaintext BLOB")
-                conn.execute("ALTER TABLE attempts ADD COLUMN body_sha256 TEXT")
-                conn.execute("ALTER TABLE attempts ADD COLUMN stored_bytes INTEGER")
-                conn.execute("ALTER TABLE controls ADD COLUMN skip_counts_json TEXT NOT NULL DEFAULT '{}'")
-            conn.execute("ALTER TABLE attempts ADD COLUMN agent_scope TEXT")
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            CaptureStore._migrate_locked(conn)
+
+    @staticmethod
+    def _migrate_locked(conn: sqlite3.Connection) -> None:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return
+        if version not in (1, 2):
+            raise ValueError("unsupported capture schema version")
+        # Additive and atomic: do not rewrite old ciphertext, controls or AAD.
+        if version == 1:
+            conn.execute(f"ALTER TABLE attempts ADD COLUMN encoding TEXT NOT NULL DEFAULT '{ENCRYPTED_ENCODING}'")
+            conn.execute("ALTER TABLE attempts ADD COLUMN payload_plaintext BLOB")
+            conn.execute("ALTER TABLE attempts ADD COLUMN context_plaintext BLOB")
+            conn.execute("ALTER TABLE attempts ADD COLUMN body_sha256 TEXT")
+            conn.execute("ALTER TABLE attempts ADD COLUMN stored_bytes INTEGER")
+            conn.execute("ALTER TABLE controls ADD COLUMN skip_counts_json TEXT NOT NULL DEFAULT '{}'")
+        conn.execute("ALTER TABLE attempts ADD COLUMN agent_scope TEXT")
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def initialize(self) -> None:
         self._private(create=True)
         uri = "file:" + quote(str(self.path.resolve()), safe="/") + "?mode=rw"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as conn, conn:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, SCHEMA_VERSION):
-                raise ValueError("unsupported capture schema version")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA wal_autocheckpoint=64")
-            conn.execute(f"PRAGMA max_page_count={MAX_ARCHIVE_BYTES // 4096}")
-            conn.executescript("""
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+                return
+            # SQLite may fail a journal-mode change immediately during another
+            # process's initialization. Retry that lock race with a bounded wait.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as error:
+                    if not any(term in str(error).lower() for term in ("locked", "busy")) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    schema = """
                 CREATE TABLE IF NOT EXISTS controls (
                     user_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
                     capture_id TEXT NOT NULL, enabled INTEGER NOT NULL,
@@ -167,11 +181,12 @@ class CaptureStore:
                 CREATE INDEX IF NOT EXISTS capture_run_step
                     ON attempts(user_id, conversation_id, run_id, step, observed_at);
                 CREATE INDEX IF NOT EXISTS capture_generation ON attempts(capture_id);
-            """)
-            if version == 0:
-                conn.execute("PRAGMA user_version=1")
-                conn.commit()
-            self._migrate(conn)
+            """
+                    for statement in schema.split(";"):
+                        if statement.strip():
+                            conn.execute(statement)
+                    conn.execute("PRAGMA user_version=1")
+                self._migrate_locked(conn)
 
     def enable(self, user: str, conversation: str, *, seconds: int = 86400,
                max_requests: int = 200, max_bytes: int = 128 * 1024 * 1024,
@@ -287,6 +302,12 @@ class CaptureStore:
         return "recorded"
 
     def finish(self, attempt_id: str, result: dict[str, Any], *, require_active: bool = False) -> None:
+        # Finalization can update diagnostics only and never create or replace a body.
+        fields = {"finished_at", "duration_ms", "first_event_ms", "headers_ms", "http_status",
+                  "send_ready_at", "capture_overhead_ms", "outcome", "terminal", "usage_json",
+                  "input_tokens", "cached_tokens", "output_tokens"}
+        if not result or result.keys() - fields:
+            raise ValueError("Invalid capture completion fields")
         with self.connect(write=True) as conn:
             assignments = ",".join(name + "=?" for name in result)
             sql = "UPDATE attempts SET " + assignments + " WHERE attempt_id=?"
@@ -309,15 +330,9 @@ class CaptureStore:
 
 
     def add_auxiliary(self, rows: list[tuple[Any, ...]]) -> None:
-        if not self.path.exists():
-            try:
-                self.initialize()
-            except (OSError, sqlite3.Error, ValueError):
-                # Another worker may still be creating the schema.
-                if not self.path.exists():
-                    raise
-        with self.connect(write=True) as conn:
-            conn.execute("PRAGMA busy_timeout=250")
+        self.initialize()
+        with self.connect(write=True, timeout=5) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("""CREATE TABLE IF NOT EXISTS auxiliary_requests (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL, conversation_id TEXT NOT NULL, run_id TEXT NOT NULL,
@@ -326,15 +341,18 @@ class CaptureStore:
                 capture_requested INTEGER NOT NULL,
                 model TEXT NOT NULL, backend TEXT, observed_at REAL NOT NULL, finished_at REAL NOT NULL,
                 http_status INTEGER, outcome TEXT NOT NULL, operation_outcome TEXT,
-                input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, agent_scope TEXT
+                input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, agent_scope TEXT,
+                send_evidence TEXT NOT NULL DEFAULT 'unconfirmed'
             )""")
+            if not any(column[1] == "send_evidence" for column in conn.execute("PRAGMA table_info(auxiliary_requests)")):
+                conn.execute("ALTER TABLE auxiliary_requests ADD COLUMN send_evidence TEXT NOT NULL DEFAULT 'unconfirmed'")
             conn.execute("""CREATE INDEX IF NOT EXISTS auxiliary_requests_owner
                 ON auxiliary_requests(user_id, conversation_id, seq)""")
             conn.executemany("""INSERT INTO auxiliary_requests (
                 user_id, conversation_id, run_id, request_id, batch_id, stage, step, attempt, http_attempt,
                 operation_id, capture_attempt_id, capture_requested, model, backend, observed_at, finished_at, http_status,
-                outcome, operation_outcome, input_tokens, output_tokens, cached_tokens, agent_scope
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+                outcome, operation_outcome, input_tokens, output_tokens, cached_tokens, agent_scope, send_evidence
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
 
     def auxiliary_rows(self, user: str, conversation: str, *, after: int, limit: int) -> list[dict[str, Any]]:
         if not self.path.exists():

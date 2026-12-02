@@ -38,7 +38,7 @@ usage ``input/output_tokens`` → ``prompt/completion_tokens``。
 """
 from __future__ import annotations
 
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 
 from agent.llm_system.stream_lifetime import ClosingStream
 from agent.llm_system.cache_diagnostics import CacheProbe, CACHE_DIAGNOSTIC_KWARG
@@ -84,6 +84,7 @@ _ERROR_BODY_LIMIT = 800
 #: 为什么要 sentinel 而不是看 ``model`` 前缀：siwc 的 market id ``siwc/<slug>`` 在
 #: ``get_litellm_model_and_kwargs`` 里已被改写成 ``openai/<slug>``，与 zhipu / suanli /
 #: compshare 等一众 OpenAI 兼容供应商同形，靠 model 字符串分不出来。
+from agent.llm_system import auxiliary_observation
 from agent.llm_system.responses_diagnostics import ResponsesDiagnostics
 
 FLOPS_BACKEND_KWARG = "flops_backend"
@@ -511,7 +512,11 @@ async def iter_responses_events(
     async with httpx.AsyncClient(trust_env=False, proxy=proxy, timeout=timeout,
                                  verify=shared_ssl_context(),
                                  **request_capture.http_options()) as client:
-        async with client.stream("POST", config.endpoint, json=payload, headers=headers) as resp:
+        async with AsyncExitStack() as stack:
+            with auxiliary_observation.endpoint(config.endpoint, "responses"):
+                resp = await stack.enter_async_context(
+                    client.stream("POST", config.endpoint, json=payload, headers=headers),
+                )
             if resp.status_code >= 400:
                 raw = (await resp.aread()).decode("utf-8", "replace")
                 retryable: Optional[bool] = None
@@ -894,7 +899,7 @@ async def iter_chat_chunks(
                         raise ResponsesUpstreamError(502, f"{etype}: {detail_text}", retryable=False if permanent else None)
                     # 已经开始流式输出之后才失败：HTTP 状态改不了了，至少把原因留进日志。
                     detail = _as_dict(event.get("error")) or _as_dict(_as_dict(event.get("response")).get("error"))
-                    if config.log_diagnostics:
+                    if config.log_diagnostics and not auxiliary_observation.is_observing():
                         logger.error(
                             "[%s] 上游流中失败 type=%s code=%s message=%s（已发正文=%s）",
                             config.log_label, etype, detail.get("code"),
@@ -939,7 +944,7 @@ async def iter_chat_chunks(
                 setattr(exc, "retryable", False)  # An upstream tool may already have run.
         raise
     finally:
-        if config.log_diagnostics:
+        if config.log_diagnostics and not auxiliary_observation.is_observing():
             logger.info("RESPONSES_ATTEMPT_END %s", json.dumps(diagnostics.snapshot(), ensure_ascii=False))
 
 

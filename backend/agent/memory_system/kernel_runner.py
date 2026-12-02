@@ -47,7 +47,16 @@ class CompletionAsKernelLLM:
     async def acompletion(self, **request: Any) -> AsyncIterator[StreamChunk]:
         messages: List[Dict[str, Any]] = request.get("messages") or []
         tools = request.get("tools")
-        resp = await asyncio.to_thread(self._call_fn, messages, tools, request["phase"], request["step"])
+        try:
+            resp = await asyncio.to_thread(self._call_fn, messages, tools, request["phase"], request["step"])
+            return self._response_stream(resp)
+        except Exception:
+            # Leave the handler before raising so the provider exception is not
+            # retained as an implicit context on the framework-visible error.
+            pass
+        raise RuntimeError("Memory steward model request failed") from None
+
+    def _response_stream(self, resp: Any) -> AsyncIterator[StreamChunk]:
         self.last_response = resp
         choices = getattr(resp, "choices", None)
         self.no_choices = not choices
@@ -71,7 +80,16 @@ class CompletionAsKernelLLM:
                 )
             yield FinishStreamChunk(reason="stop")
 
-        return _gen()
+        async def safe_stream() -> AsyncIterator[StreamChunk]:
+            try:
+                async for chunk in _gen():
+                    yield chunk
+                return
+            except Exception:
+                pass
+            raise RuntimeError("Memory steward model response failed") from None
+
+        return safe_stream()
 
 
 @dataclass

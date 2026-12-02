@@ -174,7 +174,9 @@ def _suggest_conversation_title_sync(
             with auxiliary_observation.observe(
                 origin, stage="title", model=_bundle.logical_model_id,
                 step=1, attempt=_attempt + 1,
-            ) as observation:
+            ) as observation, auxiliary_observation.endpoint(
+                auxiliary_observation.chat_endpoint(_lm_model, _bundle.api_base), "chat_completions",
+            ):
                 response = cast(
                     "ModelResponse",
                     litellm.completion(  # pyright: ignore[reportUnknownMemberType]

@@ -3307,13 +3307,15 @@ class _FlopsLLMStreamClient:
             except Exception as _err:
                 if not _xai_request and _is_transient_llm_error(_err) and _attempt < max_attempts:
                     _bo = self._BACKOFFS[min(_attempt - 1, len(self._BACKOFFS) - 1)]
+                    private = is_observing()
+                    status_code = getattr(_err, "status_code", None)
                     logging.getLogger("flops.llm.stream").warning(
                         "LLM 首字节前瞬时错误，退避重试 attempt=%d/%d backoff=%.1fs backend=%s type=%s status=%r cause=%r err=%r",
                         _attempt, self._MAX_ATTEMPTS, _bo, _backend.name if _backend is not None else "litellm",
                         type(_err).__name__,
-                        getattr(_err, "status_code", None),
-                        None if is_observing() else _err.__cause__,
-                        None if is_observing() else str(_err)[:200],
+                        status_code if not private or isinstance(status_code, int) else None,
+                        None if private else _err.__cause__,
+                        None if private else str(_err)[:200],
                     )
                     await asyncio.sleep(_bo)
                     continue

@@ -50,6 +50,9 @@ def provider(monkeypatch):
             self.end_headers()
             self.wfile.write(result)
 
+        def do_CONNECT(self):
+            self.send_error(403, "Local proxy refuses CONNECT")
+
         def log_message(self, *args):
             pass
 
@@ -107,9 +110,10 @@ def test_title_litellm_attempts_off_on_and_owner(archive, provider, monkeypatch)
     ])
     result = title_agent._suggest_conversation_title_sync("current", messages, "rq1", 0, "model", origin)
     assert result[:2] == (False, None)
+    request_capture._writer.jobs.join()
     assert archive.rows(OWNER, CONVERSATION, after=0, limit=5) == []
     rows = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
-    assert [(r["attempt"], r["outcome"], r["input_tokens"], r["cached_tokens"]) for r in rows] == [
+    assert [(r["attempt"], r["operation_outcome"], r["input_tokens"], r["cached_tokens"]) for r in rows] == [
         (1, "missing_decision", 15, None), (2, "completed", 20, 0),
     ]
     assert len({r["batch_id"] for r in rows}) == 1
@@ -154,7 +158,7 @@ def test_parallel_runs_and_unobserved_failure(archive, provider):
 
     def complete(run):
         origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, run, run)
-        with observer.observe(origin, stage="title", model="local", step=1):
+        with observer.observe(origin, stage="title", model="local", step=1), observer.endpoint(base + "/chat/completions", "chat_completions"):
             with httpx.Client(trust_env=False) as client:
                 client.post(base + "/chat/completions", content=json.dumps({"run": run}))
 
@@ -240,7 +244,7 @@ def test_agent_scope_archive_and_revocation(archive, provider, request, monkeypa
         origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-protected", "rq")
 
         def send():
-            with observer.observe(origin, stage="memory_day", model="local", step=1):
+            with observer.observe(origin, stage="memory_day", model="local", step=1), observer.endpoint(base + "/chat/completions", "chat_completions"):
                 with httpx.Client(trust_env=False) as client:
                     client.post(base + "/chat/completions", content=b'{"token":"synthetic"}')
 
@@ -281,7 +285,7 @@ def test_native_responses_and_transport_failure(archive, provider):
         with observer.observe(origin, stage="memory_recent", model="native/model", step=1):
             assert [item async for item in iter_responses_events({"input": "native exact"}, "secret-header", config)] == [event]
         with pytest.raises(httpx.RemoteProtocolError):
-            with observer.observe(origin, stage="memory_recent", model="native/model", step=2):
+            with observer.observe(origin, stage="memory_recent", model="native/model", step=2), observer.endpoint(base + "/responses", "responses"):
                 async with httpx.AsyncClient(trust_env=False) as client:
                     await client.post(base + "/responses", content=b'{"input":"sent before disconnect"}')
 
@@ -293,3 +297,201 @@ def test_native_responses_and_transport_failure(archive, provider):
     ]
     assert [row["payload_plaintext"] for row in archive.rows(OWNER, CONVERSATION, after=0, limit=5)] == bodies
     assert all(b"secret-header" not in body for body in bodies)
+
+
+def test_target_scope_mock_evidence_and_redirect(archive, provider):
+    base, bodies, replies = provider
+    archive.enable(OWNER, CONVERSATION)
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-evidence", "req")
+    target = base + "/chat/completions"
+    replies.append((302, "application/json", b"{}"))
+
+    def mocked(request):
+        request.extensions.get("trace", lambda *a: None)("http11.send_request_body.complete", {})
+        return httpx.Response(200, json={"usage": usage_json(11, 2)})
+
+    with observer.observe(origin, stage="title", model="local", step=1), observer.endpoint(target, "chat_completions"):
+        with httpx.Client(transport=httpx.MockTransport(mocked)) as client:
+            client.post("https://external.invalid/v1/chat/completions", json={"external": True})
+            client.post(base + "/not-the-model/chat/completions", json={"wrong_path": True})
+            client.post(target, json={"mocked": True})
+        with httpx.Client(trust_env=False) as client:
+            client.post(target, json={"redirect": True})
+    request_capture._writer.jobs.join()
+    rows = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert [(r["outcome"], r["send_evidence"], r["http_status"]) for r in rows] == [
+        ("completed", "unconfirmed", 200), ("http_redirect", "httpcore_body_sent", 302),
+    ]
+    raw, = archive.rows(OWNER, CONVERSATION)
+    assert raw["payload_plaintext"] == bodies[0]
+
+
+def test_interrupted_stream_retry_large_event_and_sync_in_loop(archive, provider):
+    base, bodies, replies = provider
+    archive.enable(OWNER, CONVERSATION)
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-interrupted", "req")
+    target = base + "/chat/completions"
+    replies.extend([
+        (200, "text/event-stream", b'data: {"choices":[]}\n\n'),
+        (200, "text/event-stream", b"data: " + b"x" * (2 * 1024 * 1024 + 8) + b"\n\n"
+         b'data: {"usage":\r\ndata: {"input_tokens":29,"output_tokens":4,"cached_tokens":0}}\r\n\r\ndata: [DONE]\n\n'),
+    ])
+
+    async def run():
+        # This deliberately exercises the sync send path on a thread with an
+        # existing event loop. Only the local test server is contacted.
+        with observer.observe(origin, stage="title", model="local", step=1), observer.endpoint(target, "chat_completions"):
+            with httpx.Client(trust_env=False) as client:
+                with client.stream("POST", target, content=b'{"attempt":1}') as res:
+                    list(res.iter_bytes())
+                with client.stream("POST", target, content=b'{"attempt":2}') as res:
+                    list(res.iter_bytes())
+
+    asyncio.run(run())
+    request_capture._writer.jobs.join()
+    rows = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert [(r["http_attempt"], r["outcome"], r["cached_tokens"]) for r in rows] == [
+        (1, "stream_interrupted", None), (2, "completed", 0),
+    ]
+    captured = archive.rows(OWNER, CONVERSATION)
+    assert [r["payload_plaintext"] for r in captured] == bodies
+    assert captured[1]["cached_tokens"] == rows[1]["cached_tokens"] == 0
+
+
+def test_native_error_does_not_escape_into_framework_log(archive, provider, monkeypatch, caplog):
+    import logging
+    import server
+    from agent.memory_system import steward, steward_tasks
+    from agent.llm_system.responses_backend import ResponsesBackendConfig
+
+    base, _, replies = provider
+    config = ResponsesBackendConfig(name="local_native", base_url=base, use_proxy=False, log_diagnostics=True)
+    monkeypatch.setattr(server, "_responses_backend_for_kwargs", lambda _: config)
+    monkeypatch.setattr(steward, "get_litellm_model_and_kwargs", lambda _: ("openai/local", {"api_key": "synthetic"}))
+    monkeypatch.setattr(steward, "get_agentf_text", lambda *args: "")
+    monkeypatch.setattr(steward, "ensure_agent_soul_file_exists", lambda *args: None)
+    secret = "synthetic-provider-echo"
+    replies.append((400, "application/json", json.dumps({"error":{"message":secret}}).encode()))
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-error", "req")
+
+    def completion(**kwargs):
+        return asyncio.run(steward_tasks._collect_steward_completion(server._FlopsLLMStreamClient(), **kwargs))
+
+    with caplog.at_level(logging.DEBUG, logger="flops_agent.engine.runner"):
+        steward.run_memory_steward_after_turn_sync(
+            object(), OWNER, "default", [{"role": "user", "content": secret}],
+            "openai/local", "req", 0, lambda _: "", "2026-12-02", CONVERSATION,
+            requested_phases=["conversation"], completion=completion, origin=origin,
+        )
+    request_capture._writer.jobs.join()
+    assert secret not in caplog.text
+    failure, = [row for row in caplog.records if "runner failed" in row.getMessage()]
+    error = failure.exc_info[1]
+    assert str(error) == "Memory steward model request failed"
+    assert error.__cause__ is None and error.__context__ is None
+    row, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert row["http_status"] == 400 and row["operation_outcome"] == "failed"
+    assert archive.rows(OWNER, CONVERSATION) == []
+
+
+def test_auxiliary_finish_after_stop_updates_only_existing_body(archive, provider):
+    base, bodies, replies = provider
+    archive.enable(OWNER, CONVERSATION)
+    target = base + "/chat/completions"
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-stop", "req")
+    replies.extend([chat_reply("", usage_json(1, 1)), chat_reply("", usage_json(2, 1))])
+    with observer.observe(origin, stage="title", model="local", step=1), observer.endpoint(target, "chat_completions"):
+        httpx.post(target, json={"first": True})
+    request_capture._writer.jobs.join()
+    row, = archive.rows(OWNER, CONVERSATION)
+    # Simulate a pending row from the pre-fix writer, followed by /stop.
+    with archive.connect(write=True) as conn:
+        conn.execute("UPDATE attempts SET outcome='pending' WHERE attempt_id=?", (row["attempt_id"],))
+    archive.disable(OWNER, CONVERSATION)
+    request_capture._writer.submit("finish", row["attempt_id"], ({"outcome": "completed"}, origin.__class__(
+        OWNER, CONVERSATION, "local", purpose="title",
+    )), row["capture_id"])
+    with observer.observe(origin, stage="title", model="local", step=2), observer.endpoint(target, "chat_completions"):
+        httpx.post(target, json={"second": True})
+    request_capture._writer.jobs.join()
+    finished, = archive.rows(OWNER, CONVERSATION)
+    assert finished["outcome"] == "completed" and finished["payload_plaintext"] == bodies[0]
+    assert len(archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)) == 2
+
+
+def test_first_archive_initialization_across_processes(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    path = tmp_path / "private" / "archive.sqlite3"
+    # Recreate the published-but-uninitialized file at the race boundary.
+    storage.CaptureStore(path)._private(create=True)
+    root = Path(__file__).resolve().parents[2]
+    code = """
+from pathlib import Path
+import sys
+from agent.llm_system.request_capture_store import CaptureStore
+store = CaptureStore(Path(sys.argv[1]))
+store.add_auxiliary([('owner', 'conv', sys.argv[2], None, 'batch', 'title', 1, 1,
+    None, sys.argv[2], None, 0, 'local', None, 0, 1, None, 'unobserved', 'failed',
+    None, None, None, None, 'unconfirmed')])
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (root / "backend", root / "backend/flops_agent/src")))}
+    processes = [subprocess.Popen([sys.executable, "-c", code, str(path), str(i)], env=env) for i in range(8)]
+    assert [proc.wait(timeout=30) for proc in processes] == [0] * 8
+    rows = storage.CaptureStore(path).auxiliary_rows("owner", "conv", after=0, limit=20)
+    assert {row["run_id"] for row in rows} == set(map(str, range(8)))
+
+
+def test_native_retry_after_first_200_without_terminal(archive, provider, monkeypatch):
+    import server
+    from agent.llm_system.responses_backend import ResponsesBackendConfig
+    from agent.memory_system.steward_tasks import _collect_steward_completion
+
+    base, bodies, replies = provider
+    config = ResponsesBackendConfig(name="test_native_retry", base_url=base, use_proxy=False)
+    monkeypatch.setattr(server, "_responses_backend_for_kwargs", lambda _: config)
+    monkeypatch.setattr(server._FlopsLLMStreamClient, "_BACKOFFS", (0.0, 0.0))
+    terminal = {"type": "response.completed", "response": {"usage": {"input_tokens": 8, "output_tokens": 1}}}
+    replies.extend([
+        (200, "text/event-stream", b'data: {"type":"response.created"}\n\n'),
+        (200, "text/event-stream", b"data: " + json.dumps(terminal).encode() + b"\n\n"),
+    ])
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-native-retry", "rq")
+
+    async def run():
+        with observer.observe(origin, stage="memory_router", model="local", step=1):
+            await _collect_steward_completion(
+                server._FlopsLLMStreamClient(), model="openai/local", api_key="synthetic",
+                messages=[{"role": "user", "content": "test retry"}],
+            )
+            # A new opt-in generation cannot retroactively authorize either send.
+            archive.enable(OWNER, CONVERSATION)
+
+    asyncio.run(run())
+    request_capture._writer.jobs.join()
+    assert len(bodies) == 2
+    rows = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert [(r["http_attempt"], r["outcome"], r["http_status"], r["operation_outcome"]) for r in rows] == [
+        (1, "stream_interrupted", 200, None), (2, "completed", 200, "completed"),
+    ]
+    assert rows[1]["input_tokens"] == 8
+    assert archive.rows(OWNER, CONVERSATION) == []
+
+
+
+def test_proxy_connect_is_not_evidence_of_model_post(archive, provider):
+    base, bodies, _ = provider
+    archive.enable(OWNER, CONVERSATION)
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-proxy", "req")
+    target = "https://upstream.invalid/v1/chat/completions"
+    with pytest.raises(httpx.ProxyError):
+        with observer.observe(origin, stage="title", model="local", step=1), observer.endpoint(target, "chat_completions"):
+            with httpx.Client(proxy=base.removesuffix("/v1"), trust_env=False) as client:
+                client.post(target, json={"not_sent": True})
+    request_capture._writer.jobs.join()
+    row, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert row["outcome"] == "transport_error" and row["send_evidence"] == "unconfirmed"
+    assert bodies == [] and archive.rows(OWNER, CONVERSATION) == []
