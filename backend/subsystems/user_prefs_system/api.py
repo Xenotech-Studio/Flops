@@ -3,8 +3,9 @@
 GET/POST /api/user/layout-preferences
 GET/PUT  /api/user/me/my-applets
 """
+import asyncio
 import json
-from typing import Any, Dict, List, cast
+from typing import Any, Callable, Dict, List, cast
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -15,13 +16,35 @@ from subsystems.auth_system.current_user import get_current_user_id
 router = APIRouter()
 
 
+def _default_my_applets() -> Dict[str, Any]:
+    return {"my_applets": []}
+
+
+def _read_json_pref(
+    r: Any, key: str, default_factory: Callable[[], Dict[str, Any]]
+) -> Dict[str, Any]:
+    """单次 GET 读取 JSON 偏好，消除 EXISTS+GET 双次 RTT 与竞态，保留缺键/坏 JSON/WRONGTYPE 默认值及连接错误语义。"""
+    try:
+        raw = r.get(key)
+    except Exception as exc:
+        if "WRONGTYPE" in str(exc):
+            return default_factory()
+        raise
+    if raw is None:
+        return default_factory()
+    try:
+        return cast(Dict[str, Any], json.loads(raw))
+    except Exception:
+        return default_factory()
+
+
 @router.get("/api/user/timezone")
 async def get_current_user_time_zone(user_id: str = Depends(get_current_user_id)) -> Dict[str, str]:
     """Return the caller's persisted IANA timezone (Shanghai for legacy users)."""
     r = redis_clients.redis_client_user
     if not r:
         raise HTTPException(status_code=503, detail="Redis not ready")
-    time_zone = get_user_time_zone(r, user_id)
+    time_zone = await asyncio.to_thread(get_user_time_zone, r, user_id)
     # Keep both spellings for existing JS clients and the FlowTask standalone API.
     return {"time_zone": time_zone, "timeZone": time_zone}
 
@@ -50,12 +73,7 @@ async def get_layout_preferences(user_id: str = Depends(get_current_user_id)) ->
     if not r:
         raise HTTPException(status_code=503, detail="Redis not ready")
     key = f"user_layout_preferences:{user_id}"
-    if r.exists(key):
-        try:
-            return cast(Dict[str, Any], json.loads(r.get(key)))
-        except Exception:
-            pass
-    return {}
+    return await asyncio.to_thread(_read_json_pref, r, key, dict)
 
 
 @router.post("/api/user/layout-preferences")
@@ -92,12 +110,7 @@ async def get_my_applets(user_id: str = Depends(get_current_user_id)) -> Dict[st
     if not r:
         raise HTTPException(status_code=503, detail="Redis not ready")
     key = _MY_APPLETS_KEY.format(user_id=user_id)
-    if r.exists(key):
-        try:
-            return cast(Dict[str, Any], json.loads(r.get(key)))
-        except Exception:
-            pass
-    return {"my_applets": []}
+    return await asyncio.to_thread(_read_json_pref, r, key, _default_my_applets)
 
 
 @router.put("/api/user/me/my-applets")
