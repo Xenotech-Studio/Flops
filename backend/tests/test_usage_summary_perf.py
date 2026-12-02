@@ -1,0 +1,308 @@
+"""Regression and event-loop responsiveness tests for usage_system.
+
+Covers:
+- Functional parity of v2 events + legacy v1 UTC-day records + IANA timezone boundaries.
+- Constant O(1) Redis round-trips via MGET for legacy v1 day keys (instead of D sequential GETs).
+- Graceful fallback when a minimal Redis fake only implements ``get`` (without ``mget``).
+- Isolated real Unix-socket Redis round-trip via root conftest database isolation.
+- Non-blocking FastAPI event loop while ``GET /api/user/usage-summary`` waits on slow sync Redis.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import sys
+import time
+import types
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+import pytest
+import redis
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
+
+from agent.usage_system.aggregation import (
+    _day_key,
+    _event_key,
+    accumulate_user_usage_for_request,
+    fetch_user_usage_summary,
+)
+from infra import redis_clients
+
+
+class _CountingFakeRedis:
+    def __init__(self, *, rtt_s: float = 0.0) -> None:
+        self.rtt_s = rtt_s
+        self.kv: Dict[str, str] = {}
+        self.zsets: Dict[str, List[tuple[float, str]]] = {}
+        self.counts: Dict[str, int] = {"get": 0, "mget": 0, "zrangebyscore": 0}
+
+    def _delay(self) -> None:
+        if self.rtt_s > 0:
+            time.sleep(self.rtt_s)
+
+    def get(self, key: str) -> Optional[str]:
+        self.counts["get"] += 1
+        self._delay()
+        return self.kv.get(key)
+
+    def mget(self, keys: List[str]) -> List[Optional[str]]:
+        self.counts["mget"] += 1
+        self._delay()
+        return [self.kv.get(k) for k in keys]
+
+    def zrangebyscore(self, key: str, min_score: float, max_score: float) -> List[str]:
+        self.counts["zrangebyscore"] += 1
+        self._delay()
+        return [m for s, m in self.zsets.get(key, []) if min_score <= s <= max_score]
+
+
+class _GetOnlyFakeRedis:
+    """Minimal Redis double without mget, ensuring graceful fallback."""
+
+    def __init__(self) -> None:
+        self.kv: Dict[str, str] = {}
+        self.zsets: Dict[str, List[tuple[float, str]]] = {}
+        self.get_calls = 0
+
+    def get(self, key: str) -> Optional[str]:
+        self.get_calls += 1
+        return self.kv.get(key)
+
+    def zrangebyscore(self, key: str, min_score: float, max_score: float) -> List[str]:
+        return [m for s, m in self.zsets.get(key, []) if min_score <= s <= max_score]
+
+
+def _make_event(at_iso: str, model: str, pt: int, ct: int, cost: float) -> str:
+    return json.dumps(
+        {
+            "id": f"ev-{at_iso}-{model}",
+            "at": at_iso,
+            "usage": {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": pt + ct,
+                "estimated_cost_usd": cost,
+                "by_model": {
+                    model: {
+                        "prompt_tokens": pt,
+                        "completion_tokens": ct,
+                        "estimated_cost_usd": cost,
+                    }
+                },
+            },
+        },
+        separators=(",", ":"),
+    )
+
+
+def _load_usage_api_module(tmp_path: Path):
+    """Import agent.usage_system.api even in clones without a local config.py."""
+    if "config" not in sys.modules and importlib.util.find_spec("config") is None:
+        pem_path = tmp_path / "ephemeral_transport.pem"
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem_path.write_bytes(
+            key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+        cfg = types.ModuleType("config")
+        cfg.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(pem_path)  # type: ignore[attr-defined]
+        sys.modules["config"] = cfg
+    from agent.usage_system import api as usage_api
+    from subsystems.auth_system.current_user import get_current_user_id
+
+    return usage_api, get_current_user_id
+
+
+def test_fetch_usage_summary_uses_single_mget_and_preserves_aggregation():
+    now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
+    uid = "test_usage_mget_user"
+    fake = _CountingFakeRedis()
+    fake.kv[f"user_timezone:{uid}"] = "Asia/Shanghai"  # UTC+8 -> local date 2026-12-03
+
+    # 2026-12-02T16:10:00Z is 2026-12-03 00:10 in Asia/Shanghai;
+    # 2026-12-02T15:50:00Z is 2026-12-02 23:50 in Asia/Shanghai.
+    t_day1 = datetime(2026, 12, 2, 16, 10, 0, tzinfo=timezone.utc)
+    t_day0 = datetime(2026, 12, 2, 15, 50, 0, tzinfo=timezone.utc)
+    fake.zsets[_event_key(uid)] = [
+        (t_day1.timestamp(), _make_event("2026-12-02T16:10:00Z", "m/a", 100, 40, 0.001234561)),
+        (t_day1.timestamp(), _make_event("2026-12-02T16:15:00Z", "m/b", 200, 60, 0.002345672)),
+        (t_day1.timestamp(), _make_event("2026-12-02T16:20:00Z", "m/a", 50, 10, 0.0005)),
+        (t_day0.timestamp(), _make_event("2026-12-02T15:50:00Z", "m/a", 300, 100, 0.004)),
+        (t_day0.timestamp(), "not-json"),
+        (t_day0.timestamp(), json.dumps({"at": "bad-ts", "usage": {"prompt_tokens": 999}})),
+    ]
+    fake.kv[_day_key(uid, "2026-12-02")] = json.dumps(
+        {
+            "prompt_tokens": 70,
+            "completion_tokens": 30,
+            "total_tokens": 100,
+            "estimated_cost_usd": 0.0015,
+            "by_model": {
+                "m/a": {"prompt_tokens": 70, "completion_tokens": 30, "estimated_cost_usd": 0.0015}
+            },
+        }
+    )
+
+    summary = fetch_user_usage_summary(fake, uid, 90, now=now)
+
+    # Constant 3 Redis calls: 1 timezone GET + 1 ZRANGEBYSCORE + 1 batched MGET (not 90 GETs).
+    assert fake.counts == {"get": 1, "mget": 1, "zrangebyscore": 1}
+    assert summary["time_zone"] == "Asia/Shanghai"
+    assert summary["includes_legacy_utc_aggregates"] is True
+    assert len(summary["daily"]) == 90
+    assert summary["daily"][-1]["date"] == "2026-12-03"
+    assert summary["daily"][-2]["date"] == "2026-12-02"
+
+    day_dec3 = summary["daily"][-1]
+    assert day_dec3["has_data"] is True
+    assert day_dec3["prompt_tokens"] == 350
+    assert day_dec3["completion_tokens"] == 110
+    assert day_dec3["total_tokens"] == 460
+    assert day_dec3["estimated_cost_usd"] == round(0.001234561 + 0.002345672 + 0.0005, 8)
+    assert day_dec3["by_model"]["m/a"] == {
+        "prompt_tokens": 150,
+        "completion_tokens": 50,
+        "estimated_cost_usd": round(0.001234561 + 0.0005, 8),
+    }
+    assert day_dec3["by_model"]["m/b"] == {
+        "prompt_tokens": 200,
+        "completion_tokens": 60,
+        "estimated_cost_usd": round(0.002345672, 8),
+    }
+
+    # Dec 2 combines v2 event (300/100/0.004) + v1 legacy (70/30/0.0015)
+    day_dec2 = summary["daily"][-2]
+    assert day_dec2["has_data"] is True
+    assert day_dec2["prompt_tokens"] == 370
+    assert day_dec2["completion_tokens"] == 130
+    assert day_dec2["total_tokens"] == 500
+    assert day_dec2["estimated_cost_usd"] == 0.0055
+
+    dec_month = [m for m in summary["monthly_totals"] if m["month"] == "2026-12"][0]
+    assert dec_month["total_tokens"] == 960
+    assert dec_month["estimated_cost_usd"] == round(day_dec3["estimated_cost_usd"] + day_dec2["estimated_cost_usd"], 8)
+
+
+def test_fetch_usage_summary_get_only_fake_fallback():
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+    uid = "test_usage_get_only_user"
+    fake = _GetOnlyFakeRedis()
+    fake.kv[_day_key(uid, "2026-12-01")] = json.dumps(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "estimated_cost_usd": 0.0001,
+            "by_model": {},
+        }
+    )
+
+    summary = fetch_user_usage_summary(fake, uid, 3, now=now)
+    assert summary["includes_legacy_utc_aggregates"] is True
+    assert fake.get_calls == 4  # 1 tz + 3 day fallback gets
+    by_date = {r["date"]: r for r in summary["daily"]}
+    assert by_date["2026-12-01"]["total_tokens"] == 15
+
+
+def test_fetch_usage_summary_with_isolated_real_redis():
+    client = redis.Redis(host="localhost", port=6379, db=7)
+    uid = "test_usage_real_redis_user"
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+    try:
+        accumulate_user_usage_for_request(
+            client,
+            uid,
+            {"m/test": {"input_per_1m_usd": 1.0, "output_per_1m_usd": 2.0}},
+            {
+                "prompt_tokens": 1000,
+                "completion_tokens": 500,
+                "total_tokens": 1500,
+                "by_model": {"m/test": {"prompt_tokens": 1000, "completion_tokens": 500}},
+            },
+            now=now - timedelta(hours=1),
+        )
+        client.set(
+            _day_key(uid, "2026-11-30"),
+            json.dumps(
+                {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 100,
+                    "total_tokens": 300,
+                    "estimated_cost_usd": 0.0004,
+                    "by_model": {},
+                }
+            ),
+        )
+
+        summary = fetch_user_usage_summary(client, uid, 7, now=now)
+        assert summary["includes_legacy_utc_aggregates"] is True
+        by_date = {r["date"]: r for r in summary["daily"]}
+        assert by_date["2026-12-02"]["total_tokens"] == 1500
+        assert by_date["2026-11-30"]["total_tokens"] == 300
+    finally:
+        client.delete(_event_key(uid), _day_key(uid, "2026-11-30"))
+        client.close()
+
+
+def test_usage_summary_endpoint_does_not_block_event_loop(tmp_path: Path):
+    usage_api, get_current_user_id = _load_usage_api_module(tmp_path)
+    uid = "test_usage_async_user"
+    # Each Redis call sleeps 40 ms (3 calls => ~120 ms total in worker thread).
+    # If the endpoint ran synchronously on the event loop, concurrent /_ping probes
+    # would stall until the full 120 ms completed.
+    fake = _CountingFakeRedis(rtt_s=0.04)
+
+    app = FastAPI()
+    app.include_router(usage_api.router)
+    app.dependency_overrides[get_current_user_id] = lambda: uid
+
+    @app.get("/_test_ping")
+    async def _test_ping() -> Dict[str, bool]:
+        return {"ok": True}
+
+    prev = redis_clients.redis_client_user
+    redis_clients.redis_client_user = fake  # type: ignore[assignment]
+    try:
+
+        async def _run() -> tuple[int, int, float, int]:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                usage_done = False
+                pings_completed = 0
+                max_ping_ms = 0.0
+
+                async def _ping_loop() -> None:
+                    nonlocal pings_completed, max_ping_ms
+                    await asyncio.sleep(0.005)
+                    while not usage_done:
+                        t0 = time.perf_counter()
+                        r = await client.get("/_test_ping")
+                        assert r.status_code == 200
+                        elapsed = (time.perf_counter() - t0) * 1000.0
+                        max_ping_ms = max(max_ping_ms, elapsed)
+                        pings_completed += 1
+                        await asyncio.sleep(0.005)
+
+                usage_task = asyncio.create_task(client.get("/api/user/usage-summary", params={"days": 90}))
+                ping_task = asyncio.create_task(_ping_loop())
+                resp = await usage_task
+                usage_done = True
+                await ping_task
+                return resp.status_code, pings_completed, max_ping_ms, sum(fake.counts.values())
+
+        status, pings_completed, max_ping_ms, total_redis_calls = asyncio.run(_run())
+        assert status == 200
+        assert total_redis_calls == 3
+        assert pings_completed >= 3, f"event loop stalled; only {pings_completed} concurrent pings finished"
+        assert max_ping_ms < 50.0, f"concurrent ping stalled for {max_ping_ms:.1f}ms"
+    finally:
+        redis_clients.redis_client_user = prev

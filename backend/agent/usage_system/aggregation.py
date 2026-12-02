@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from agent.usage_system.metering import merge_usage_stats
@@ -17,6 +17,9 @@ from infra.time_policy import get_user_time_zone, parse_instant, utc_now, zone_f
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
+
+_JsonDict = Dict[str, Any]
+_ModelMap = Dict[str, Dict[str, Any]]
 
 USAGE_KEY_PREFIX = "flops_usage_v1"
 USAGE_EVENT_KEY_PREFIX = "flops_usage_v2:events"
@@ -32,13 +35,49 @@ def _event_key(user_id: str) -> str:
 
 
 def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="replace")
     try:
         value = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    return cast(Dict[str, Any], value) if isinstance(value, dict) else None
+    return cast(_JsonDict, value) if isinstance(value, dict) else None
+
+
+def _accumulate_stored_usage_in_place(target: Dict[str, Any], delta: Optional[Dict[str, Any]]) -> None:
+    """Accumulate one already-priced record into ``target`` without copying ``by_model``."""
+    if not isinstance(delta, dict):
+        return
+    target["prompt_tokens"] += int(delta.get("prompt_tokens") or 0)
+    target["completion_tokens"] += int(delta.get("completion_tokens") or 0)
+    target["total_tokens"] += int(delta.get("total_tokens") or 0)
+    target["estimated_cost_usd"] += float(delta.get("estimated_cost_usd") or 0)
+    by_model = delta.get("by_model")
+    if not isinstance(by_model, dict):
+        return
+    target_by_model = cast(_ModelMap, target["by_model"])
+    for model_id, raw_model in cast(_JsonDict, by_model).items():
+        if not isinstance(raw_model, dict):
+            continue
+        model_usage = cast(_JsonDict, raw_model)
+        key = str(model_id)
+        model = target_by_model.get(key)
+        if model is None:
+            model = {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
+            target_by_model[key] = model
+        model["prompt_tokens"] += int(model_usage.get("prompt_tokens") or 0)
+        model["completion_tokens"] += int(model_usage.get("completion_tokens") or 0)
+        model["estimated_cost_usd"] += float(model_usage.get("estimated_cost_usd") or 0)
+
+
+def _round_usage_row_in_place(row: Dict[str, Any]) -> None:
+    row["estimated_cost_usd"] = round(float(row.get("estimated_cost_usd") or 0), 8)
+    by_model = row.get("by_model")
+    if isinstance(by_model, dict):
+        for model in cast(_ModelMap, by_model).values():
+            model["estimated_cost_usd"] = round(float(model.get("estimated_cost_usd") or 0), 8)
 
 
 def _merge_stored_usage(existing: Optional[Dict[str, Any]], delta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -50,31 +89,20 @@ def _merge_stored_usage(existing: Optional[Dict[str, Any]], delta: Optional[Dict
         "estimated_cost_usd": 0.0,
         "by_model": {},
     }
-    for part in (existing, delta):
-        if not isinstance(part, dict):
-            continue
-        out["prompt_tokens"] += int(part.get("prompt_tokens") or 0)
-        out["completion_tokens"] += int(part.get("completion_tokens") or 0)
-        out["total_tokens"] += int(part.get("total_tokens") or 0)
-        out["estimated_cost_usd"] += float(part.get("estimated_cost_usd") or 0)
-        by_model = part.get("by_model")
-        if not isinstance(by_model, dict):
-            continue
-        for model_id, raw_model in cast(Dict[str, Any], by_model).items():
-            if not isinstance(raw_model, dict):
-                continue
-            model_usage = cast(Dict[str, Any], raw_model)
-            model = out["by_model"].setdefault(
-                str(model_id),
-                {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0},
-            )
-            model["prompt_tokens"] += int(model_usage.get("prompt_tokens") or 0)
-            model["completion_tokens"] += int(model_usage.get("completion_tokens") or 0)
-            model["estimated_cost_usd"] += float(model_usage.get("estimated_cost_usd") or 0)
-    out["estimated_cost_usd"] = round(float(out["estimated_cost_usd"]), 8)
-    for model in out["by_model"].values():
-        model["estimated_cost_usd"] = round(float(model["estimated_cost_usd"]), 8)
+    _accumulate_stored_usage_in_place(out, existing)
+    _accumulate_stored_usage_in_place(out, delta)
+    _round_usage_row_in_place(out)
     return out
+
+
+def _mget_legacy_days(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
+    """Fetch all v1 legacy daily keys in one Redis MGET round-trip."""
+    if not keys:
+        return []
+    if hasattr(redis_client, "mget"):
+        raw = redis_client.mget(keys)
+        return list(cast(List[Any], raw)) if raw is not None else []
+    return [redis_client.get(key) for key in keys]
 
 
 def accumulate_user_usage_for_request(
@@ -134,7 +162,8 @@ def fetch_user_usage_summary(
     zone = zone_for(time_zone)
     end = instant.astimezone(zone).date()
     daily: List[Dict[str, Any]] = []
-    rows_by_date: Dict[str, Dict[str, Any]] = {}
+    rows_by_day: Dict[date, Dict[str, Any]] = {}
+    legacy_keys: List[str] = []
     for i in range(days):
         d = end - timedelta(days=i)
         ds = d.isoformat()
@@ -147,8 +176,9 @@ def fetch_user_usage_summary(
             "by_model": {},
             "has_data": False,
         }
-        rows_by_date[ds] = row
+        rows_by_day[d] = row
         daily.append(row)
+        legacy_keys.append(_day_key(user_id, ds))
 
     # Query slightly wider than the requested local-date range, then assign
     # each absolute event through the user's current IANA zone. This handles
@@ -165,31 +195,29 @@ def fetch_user_usage_summary(
         if not event or not isinstance(event.get("usage"), dict):
             continue
         try:
-            ds = parse_instant(event.get("at")).astimezone(zone).date().isoformat()
+            event_day = parse_instant(event.get("at")).astimezone(zone).date()
         except (TypeError, ValueError, OSError, OverflowError):
             continue
-        event_row = rows_by_date.get(ds)
+        event_row = rows_by_day.get(event_day)
         if event_row is None:
             continue
-        merged = _merge_stored_usage(
-            event_row if event_row["has_data"] else None,
-            cast(Dict[str, Any], event["usage"]),
-        )
-        event_row.update(merged)
+        _accumulate_stored_usage_in_place(event_row, cast(_JsonDict, event["usage"]))
         event_row["has_data"] = True
 
     # v1 had only UTC-day totals, so its precise local-day allocation is
     # irrecoverable. Preserve every total on its historic label and expose the
     # limitation instead of rewriting or guessing across adjacent days.
     includes_legacy = False
-    for ds, row in rows_by_date.items():
-        legacy = _decode_json(redis_client.get(_day_key(user_id, ds)))
+    for row, raw_legacy in zip(daily, _mget_legacy_days(redis_client, legacy_keys)):
+        legacy = _decode_json(raw_legacy)
         if legacy is None:
             continue
         includes_legacy = True
-        merged = _merge_stored_usage(row if row["has_data"] else None, legacy)
-        row.update(merged)
+        _accumulate_stored_usage_in_place(row, legacy)
         row["has_data"] = True
+    for row in daily:
+        if row["has_data"]:
+            _round_usage_row_in_place(row)
     daily.reverse()
 
     monthly_map: Dict[str, Dict[str, Any]] = {}
