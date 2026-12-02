@@ -8,6 +8,7 @@ Mobile (android) 暂时未在 upload 接口存 changelog，本轮跳过；后端
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -90,6 +91,14 @@ def _component_core(redis_client: "Optional[SyncRedisLike]") -> Dict[str, Any]:
     }
 
 
+def _build_about_components(redis_client: "SyncRedisLike") -> Dict[str, Any]:
+    return {
+        "desktop": _component_desktop(redis_client),
+        "cli": _component_cli(redis_client),
+        "core": _component_core(redis_client),
+    }
+
+
 def register_about_components_routes(app: FastAPI) -> None:
     redis_dep = Depends(_get_redis_user)
 
@@ -98,8 +107,4 @@ def register_about_components_routes(app: FastAPI) -> None:
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
         """公开：返回 desktop / cli / core 三家的最新已发布版本号与 changelog 列表。"""
-        return {
-            "desktop": _component_desktop(redis_client),
-            "cli": _component_cli(redis_client),
-            "core": _component_core(redis_client),
-        }
+        return await asyncio.to_thread(_build_about_components, redis_client)

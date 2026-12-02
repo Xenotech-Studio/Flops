@@ -4,6 +4,7 @@ Android 应用自动更新：版本元数据与 APK 托管、API 路由。
 Redis：android_releases（集合，成员为版本号）、android_release:{version}（单条版本 JSON，含 cos_url/filename/sha512/size/published 等）。
 """
 
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -73,19 +74,44 @@ def parse_version_from_filename(filename: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def _mget_values(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
+    """Batch-fetch Redis string values in 1 MGET (fallback for minimal test fakes)."""
+    if not keys:
+        return []
+    if hasattr(redis_client, "mget"):
+        raw = redis_client.mget(keys)
+        return list(cast(List[Any], raw)) if raw is not None else []
+    return [redis_client.get(k) if redis_client.exists(k) else None for k in keys]
+
+
+def _load_android_release_entries(
+    redis_client: "SyncRedisLike",
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Load Android release payloads in 1 SMEMBERS + 1 MGET, skipping missing keys."""
+    entries: List[Tuple[str, str]] = []
+    for raw in redis_client.smembers("android_releases"):
+        version = _decode_str(raw).strip()
+        if not version:
+            continue
+        entries.append((version, _release_key(version)))
+    if not entries:
+        return []
+    raw_payloads = _mget_values(redis_client, [key for _, key in entries])
+    loaded: List[Tuple[str, Dict[str, Any]]] = []
+    for (version, _key), raw_payload in zip(entries, raw_payloads):
+        if raw_payload is None:
+            continue
+        data = cast(Dict[str, Any], json.loads(raw_payload))
+        loaded.append((version, data))
+    return loaded
+
+
 def get_latest_release(redis_client: "Optional[SyncRedisLike]") -> Optional[Dict[str, Any]]:
     """返回已发布版本中最新的一条（用于客户端检查更新）。无则返回 None。"""
     if not redis_client:
         return None
     versions: List[Tuple[str, Dict[str, Any]]] = []
-    for raw in redis_client.smembers("android_releases"):
-        version = _decode_str(raw).strip()
-        if not version:
-            continue
-        key = _release_key(version)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for version, data in _load_android_release_entries(redis_client):
         if data.get("closed") is True:
             continue
         if not data.get("published"):
@@ -113,14 +139,7 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
     best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
     fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
     closed_hit: Optional[str] = None
-    for raw in redis_client.smembers("android_releases"):
-        version = _decode_str(raw).strip()
-        if not version:
-            continue
-        key = _release_key(version)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for version, data in _load_android_release_entries(redis_client):
         if (data.get("filename") or "").strip() != fn:
             continue
         if data.get("closed") is True:
@@ -237,14 +256,7 @@ def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any
     if not redis_client:
         return []
     releases: List[Dict[str, Any]] = []
-    for raw in redis_client.smembers("android_releases"):
-        version = _decode_str(raw).strip()
-        if not version:
-            continue
-        key = _release_key(version)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for _version, data in _load_android_release_entries(redis_client):
         data["published"] = data.get("published") is True
         data["closed"] = data.get("closed") is True
         data["close_reason"] = data.get("close_reason") or ""
@@ -334,7 +346,7 @@ def register_android_update_routes(
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> Dict[str, Any]:
         """公开：返回当前已发布的最新版本信息（版本号、下载 URL、文件名、大小等），供客户端检查更新。"""
-        latest = get_latest_release(redis_client)
+        latest = await asyncio.to_thread(get_latest_release, redis_client)
         if not latest:
             raise HTTPException(status_code=404, detail="No published Android release")
         return latest
@@ -344,7 +356,7 @@ def register_android_update_routes(
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> List[Dict[str, Any]]:
         """公开：列出所有已发布的 Android 版本（不含 cos_url，仅版本号/大小/日期等）。"""
-        all_releases = list_releases(redis_client)
+        all_releases = await asyncio.to_thread(list_releases, redis_client)
         published = [r for r in all_releases if r.get("published")]
         for r in published:
             r.pop("cos_url", None)
@@ -357,7 +369,7 @@ def register_android_update_routes(
         """公开：按 APK 文件名重定向到 COS 下载。"""
         if not filename.strip().lower().endswith(".apk"):
             raise HTTPException(status_code=400, detail="Invalid filename")
-        url = get_download_url(redis_client, filename)
+        url = await asyncio.to_thread(get_download_url, redis_client, filename)
         if not url:
             raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url=url, status_code=302)

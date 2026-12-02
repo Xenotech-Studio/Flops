@@ -5,6 +5,7 @@ FlopsResourceNode 桌面应用自动更新：版本元数据与安装包托管�
 Redis：resource_node_releases（集合）、resource_node_release:{version}:{platform}（darwin 时存 filename/cos_url 为 zip，filename_dmg/cos_url_dmg 为 dmg）。
 """
 
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -64,8 +65,73 @@ def _merge_optional_desktop_metadata(
         upsert_core_release_meta(redis_client, bcv, ccj)
 
 
+def _mget_values(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
+    """Batch-fetch Redis string values in 1 MGET (fallback for minimal test fakes)."""
+    if not keys:
+        return []
+    if hasattr(redis_client, "mget"):
+        raw = redis_client.mget(keys)
+        return list(cast(List[Any], raw)) if raw is not None else []
+    return [redis_client.get(k) if redis_client.exists(k) else None for k in keys]
+
+
+def _load_release_entries(
+    redis_client: "SyncRedisLike",
+    *,
+    platform_filter: Optional[str] = None,
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Load ResourceNode app release payloads in 1 SMEMBERS + 1 MGET, skipping missing keys."""
+    entries: List[Tuple[str, str, str]] = []
+    for raw in redis_client.smembers("resource_node_releases"):
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        version, plat = comp.split(":", 1)
+        if platform_filter is not None and plat != platform_filter:
+            continue
+        entries.append((version, plat, _release_key(version, plat)))
+    if not entries:
+        return []
+    raw_payloads = _mget_values(redis_client, [key for _, _, key in entries])
+    loaded: List[Tuple[str, str, Dict[str, Any]]] = []
+    for (version, plat, _key), raw_payload in zip(entries, raw_payloads):
+        if raw_payload is None:
+            continue
+        data = cast(Dict[str, Any], json.loads(raw_payload))
+        loaded.append((version, plat, data))
+    return loaded
+
+
+def _load_core_changelogs(
+    redis_client: "SyncRedisLike", core_versions: List[str]
+) -> Dict[str, List[Any]]:
+    """Batch-load unique bundled Core changelogs in 1 MGET."""
+    from subsystems.releasing_system.catalog import core_meta_key, parse_changelog_json_array
+
+    unique_versions: List[str] = list(dict.fromkeys(v for v in core_versions if v))
+    if not unique_versions:
+        return {}
+    raw_metas = _mget_values(redis_client, [core_meta_key(v) for v in unique_versions])
+    out: Dict[str, List[Any]] = {}
+    for ver, raw_meta in zip(unique_versions, raw_metas):
+        if raw_meta is None:
+            continue
+        try:
+            meta: Any = json.loads(raw_meta)
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        meta_dict = cast(Dict[str, Any], meta)
+        out[ver] = parse_changelog_json_array(meta_dict.get("changelog_json"))
+    return out
+
+
 def _decorate_desktop_release_row(
-    redis_client: "Optional[SyncRedisLike]", data: Dict[str, Any]
+    redis_client: "Optional[SyncRedisLike]",
+    data: Dict[str, Any],
+    *,
+    core_changelogs: Optional[Dict[str, List[Any]]] = None,
 ) -> Dict[str, Any]:
     from subsystems.releasing_system.catalog import enrich_record_with_core_meta
 
@@ -75,6 +141,11 @@ def _decorate_desktop_release_row(
         row["artifact_changelog"] = json.loads(acj) if str(acj).strip() else None
     except Exception:
         row["artifact_changelog"] = None
+    if core_changelogs is not None:
+        bcv = (row.get("bundled_core_version") or "").strip()
+        if bcv and bcv in core_changelogs:
+            row["core_changelog"] = list(core_changelogs[bcv])
+        return row
     return enrich_record_with_core_meta(redis_client, row)
 
 
@@ -136,17 +207,7 @@ def get_latest_yml_content(redis_client: "Optional[SyncRedisLike]", platform: st
     if platform not in PLATFORMS:
         raise HTTPException(status_code=400, detail="Invalid platform")
     candidates: List[Tuple[str, Dict[str, Any]]] = []
-    for raw in redis_client.smembers("resource_node_releases"):
-        comp = _decode_str(raw)
-        if ":" not in comp:
-            continue
-        version, p = comp.split(":", 1)
-        if p != platform:
-            continue
-        key = _release_key(version, platform)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for version, _p, data in _load_release_entries(redis_client, platform_filter=platform):
         if data.get("closed") is True:
             continue
         if not data.get("published"):
@@ -181,24 +242,13 @@ def get_download_url(redis_client: "Optional[SyncRedisLike]", filename: str) -> 
     """根据安装包文件名查找 COS 下载 URL。macOS 支持按 zip 或 dmg 文件名分别返回对应 URL（更新用 zip，Web 下载用 dmg）。"""
     if not redis_client or not filename or ".." in filename:
         return None
-    composite_keys = redis_client.smembers("resource_node_releases")
-    if not composite_keys:
-        return None
     filename = filename.strip()
     # smembers 顺序任意：同名文件跨记录复现时，要挑「版本号最大的已发布且未作废」那条，
     # 不能首个匹配就返回（否则会随机撞到历史/作废版本）。
     best: Optional[Tuple[Tuple[int, ...], Dict[str, Any], str]] = None
     fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any], str]] = None
     closed_hit: Optional[Tuple[str, str]] = None
-    for raw in composite_keys:
-        comp = _decode_str(raw)
-        if ":" not in comp:
-            continue
-        version, platform = comp.split(":", 1)
-        key = _release_key(version, platform)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for version, platform, data in _load_release_entries(redis_client):
         if (data.get("filename") or "").strip() == filename:
             url_field = "cos_url"
         elif (data.get("filename_dmg") or "").strip() == filename:
@@ -388,26 +438,25 @@ def list_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any
     """列出所有Resource Node版本（含 platform、published 标记）。macOS 仅当 zip 与 dmg 均存在时才展示，否则视为损坏不展示。"""
     if not redis_client:
         return []
-    composite_keys = redis_client.smembers("resource_node_releases")
+    loaded = [
+        (version, platform, data)
+        for version, platform, data in _load_release_entries(redis_client)
+        if not (platform == PLATFORM_DARWIN and not _is_darwin_release_complete(data))
+    ]
+    core_versions = [
+        str(data.get("bundled_core_version") or "").strip()
+        for _, _, data in loaded
+    ]
+    core_changelogs = _load_core_changelogs(redis_client, core_versions)
     releases: List[Dict[str, Any]] = []
-    for raw in composite_keys:
-        comp = _decode_str(raw)
-        if ":" not in comp:
-            continue
-        version, platform = comp.split(":", 1)
-        key = _release_key(version, platform)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
-        if platform == PLATFORM_DARWIN and not _is_darwin_release_complete(data):
-            continue
+    for _version, platform, data in loaded:
         data["published"] = data.get("published") is True
         data["closed"] = data.get("closed") is True
         data["close_reason"] = data.get("close_reason") or ""
         data["platform_label"] = PLATFORM_LABEL.get(platform, platform)
         if platform == PLATFORM_DARWIN and data.get("cos_url_dmg"):
             data["cos_url"] = data["cos_url_dmg"]
-        releases.append(_decorate_desktop_release_row(redis_client, data))
+        releases.append(_decorate_desktop_release_row(redis_client, data, core_changelogs=core_changelogs))
     releases.sort(key=lambda r: r.get("uploaded_at") or r.get("version") or "", reverse=True)
     return releases
 
@@ -506,7 +555,7 @@ def register_resource_node_release_routes(
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> PlainTextResponse:
         """Windows 客户端拉取：当前已发布版本的 latest.yml（匿名可访问）。"""
-        content = get_latest_yml_content(redis_client, PLATFORM_WIN32)
+        content = await asyncio.to_thread(get_latest_yml_content, redis_client, PLATFORM_WIN32)
         return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
 
     @app.get("/api/resource-node-update/latest-mac.yml")
@@ -514,7 +563,7 @@ def register_resource_node_release_routes(
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> PlainTextResponse:
         """Mac 客户端拉取：当前已发布版本的 latest-mac.yml（匿名可访问）。"""
-        content = get_latest_yml_content(redis_client, PLATFORM_DARWIN)
+        content = await asyncio.to_thread(get_latest_yml_content, redis_client, PLATFORM_DARWIN)
         return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
 
     @app.get("/api/resource-node-update/releases")
@@ -523,7 +572,7 @@ def register_resource_node_release_routes(
         redis_client: "SyncRedisLike" = redis_dep,
     ) -> List[Dict[str, Any]]:
         """公开接口：列出所有已发布的Resource Node版本。可选 ?platform=win32|darwin 筛选。"""
-        all_releases = list_releases(redis_client)
+        all_releases = await asyncio.to_thread(list_releases, redis_client)
         published = [r for r in all_releases if r.get("published")]
         if platform:
             plat = platform.strip().lower()
@@ -539,7 +588,7 @@ def register_resource_node_release_routes(
         filename: str, redis_client: "SyncRedisLike" = redis_dep
     ) -> RedirectResponse:
         """Resource Node下载安装包：按文件名重定向到 COS。"""
-        url = get_download_url(redis_client, filename)
+        url = await asyncio.to_thread(get_download_url, redis_client, filename)
         if not url:
             raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url=url, status_code=302)
