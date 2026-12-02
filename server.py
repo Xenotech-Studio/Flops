@@ -64,6 +64,7 @@ from subsystems.auth_system.user_mirror import run_user_mirror_worker
 from subsystems.auth_system.peer_accounts import account_peer_router, run_peer_cleanup_worker
 from subsystems.auth_system.peer_config import configured_account_peers
 from infra.paths import logs_dir
+from infra import sqlite_trace as _sqlite_trace
 from infra.loop_stall import watch_loop_stalls
 from agent.crypto_system import keystash as _keystash
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
@@ -464,6 +465,17 @@ except Exception as _fh_err:  # 任何环境不支持都不影响主流程
 # 会话日志：聊天请求期间将 log 写入 logs/llm_logs/<user_id>/<conversation_id>.log，不打到 stdout；
 # 记忆 steward 另写 logs/llm_logs/<user_id>/<conversation_id>_memstew.log（FLOPS_MEMORY_STEWARD_LOG=0 可关）
 _session_log_file: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("session_log_file", default=None)
+
+
+def _sqlite_lock_trace_context() -> Optional[str]:
+    """SQLite 锁追踪的关联 id：当前会话日志文件名（即对话 id），不带用户目录。"""
+    name = getattr(_session_log_file.get(None), "name", None)
+    if not isinstance(name, str) or not name.endswith(".log"):
+        return None
+    return os.path.basename(name)[:-4]
+
+
+_sqlite_trace.set_context_provider(_sqlite_lock_trace_context)
 
 
 def _sanitize_log_path(s: str) -> str:

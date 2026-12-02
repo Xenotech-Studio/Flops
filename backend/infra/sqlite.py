@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Generator, Optional
 
+from infra import sqlite_trace
+
 # Prod default is the on-server path; FLOPS_SQLITE_PATH lets off-server (local
 # dev) runs redirect to a writable location. Unset ⇒ identical to before.
 DB_PATH = Path(os.getenv("FLOPS_SQLITE_PATH", "/home/ubuntu/database/flops.sqlite"))
@@ -52,12 +54,17 @@ def _check_test_path(path: Path) -> None:
 def _connect() -> sqlite3.Connection:
     _check_test_path(DB_PATH)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None)
+    # Lock tracing only observes (logs/sqlite_lock.jsonl); semantics stay identical.
+    conn = sqlite3.connect(
+        str(DB_PATH), check_same_thread=False, isolation_level=None,
+        factory=sqlite_trace.connection_factory(),
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
+    sqlite_trace.attach(conn, db_path=str(DB_PATH.resolve()), busy_timeout_ms=5000)
     with _schema_lock:
         for stmt in _SCHEMA:
             conn.execute(stmt)
