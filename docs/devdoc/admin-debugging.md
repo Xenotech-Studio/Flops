@@ -122,6 +122,7 @@ python scripts/dev_decrypt_diag.py --failed-summary-log ./failure.log < ./conver
 用量合计；规则直出会标明未调用模型。卡片只显示已报告的用量及白名单参数，不记录请求体、
 响应原文、推理内容或工具参数。
 建议在主回复结束后异步运行，沿用正常模型请求的超时配置和流重试策略。打开的整轮卡片通过收件箱事件刷新。
+正常结束的工具回合同样可生成建议。归档为空时，桌面端只提示暂无记录，无法据此判断是否曾请求模型。
 
 新生成的记录按源 run 和 assistant 消息版本写入 SQLite 的
 `conversation_reply_recommendations`；`option_count` 是最终发布的选项数，

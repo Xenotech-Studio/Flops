@@ -2531,7 +2531,7 @@ class FlopsRunner(Runner):
         if (
             status is not RunStatus.DONE or self.suspend_marker is not None
             or self.run.stop_requested or not self.final_messages
-            or request is None or self.had_tools
+            or request is None or self.stopped_reason
             or not reply_recommendations.accepts_reply(self.finish_reason)
             or not self.assistant_text.strip() or self.runtime.llm is None
             or (not encrypted and keys.get("k_agent") is not None and self._recommendation_agent is None)
@@ -4705,6 +4705,7 @@ class FlopsRunner(Runner):
         if self.had_tools:
             repeated = repeated_tail_tool(self.chat_messages, self.chat_run_id)
             if repeated:
+                self._recommendation_request = None
                 notice = (
                     f"工具 {repeated} 已连续调用 {TOOL_REPEAT_LIMIT} 次无进展，"
                     "已自动暂停，回复可继续"

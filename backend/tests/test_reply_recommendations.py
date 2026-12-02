@@ -216,8 +216,10 @@ def test_call_summary_keeps_safe_request_parameters_only():
     }
 
 
-@pytest.mark.parametrize(("encrypted", "agent_encrypted"), [(False, False), (True, False), (False, True)])
-def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, monkeypatch, caplog, tmp_path):
+@pytest.mark.parametrize(("encrypted", "agent_encrypted", "with_tool"), [
+    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+])
+def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, with_tool, monkeypatch, caplog, tmp_path):
     draft = "我已重启，然后呢？"
     answer = "需要你重启开发客户端。"
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -254,9 +256,21 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
         calls = []
         release = asyncio.Event()
         entered = asyncio.Event()
+        notified = asyncio.Event()
         recommendation_args = {"common_ids": [], "custom_reply": draft}
         provider_failure = False
         transient_failure = False
+
+        broadcast = server._inbox_sse_broadcast_line
+
+        async def watch_reply_update(user_id, line):
+            await broadcast(user_id, line)
+            event = json.loads(line.removeprefix("data: "))
+            if user_id == TEST_USER and event.get("type") == "reply_recommendations_changed":
+                assert event["protected"] == agent_encrypted
+                notified.set()
+
+        monkeypatch.setattr(server, "_inbox_sse_broadcast_line", watch_reply_update)
 
         class TemporaryProviderError(RuntimeError):
             status_code = 503
@@ -264,6 +278,7 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
         class FakeClient:
             async def acompletion(self, **kwargs):
                 calls.append(copy.deepcopy(kwargs))
+                attempt = len(calls)
 
                 async def stream():
                     nonlocal transient_failure
@@ -282,9 +297,13 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                         yield ToolCallStreamChunk(index=0, id="reply-test", name=replies.TOOL_NAME,
                             arguments_delta=json.dumps(recommendation_args))
                         yield FinishStreamChunk("tool_calls", {"prompt_tokens": 99, "completion_tokens": 8})
+                    elif with_tool and attempt == 1:
+                        yield ToolCallStreamChunk(index=0, id="get-time", name="get_current_time", arguments_delta="{}")
+                        yield FinishStreamChunk("tool_calls", {"prompt_tokens": 10, "completion_tokens": 3})
                     else:
                         yield TextStreamChunk(answer)
-                        yield FinishStreamChunk("stop", {"prompt_tokens": 10, "completion_tokens": 3})
+                        yield FinishStreamChunk(None if with_tool and attempt == 2 else "stop",
+                                                {"prompt_tokens": 10, "completion_tokens": 3})
                 return stream()
 
         monkeypatch.setattr(chat_dispatch, "_llm_stream_client", FakeClient())
@@ -325,9 +344,12 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 ]
             assert any(frame.get("done") is True for frame in frames)
             await asyncio.wait_for(entered.wait(), timeout=2)
-            assert sum(frame.get("type") == "llm_call_end" for frame in frames) == 1
+            assert not notified.is_set()
+            assert sum(frame.get("type") == "llm_call_end" for frame in frames) == (2 if with_tool else 1)
+            if with_tool:
+                assert any(frame.get("type") == "tool_result" for frame in frames)
             assert (await client.get(result_path, params=params)).json() is None
-            if not encrypted and not agent_encrypted:
+            if not encrypted and not agent_encrypted and not with_tool:
                 await asyncio.sleep(5.5)
                 assert (await client.get(result_path, params=params)).json() is None
             release.set()
@@ -355,11 +377,12 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     await asyncio.sleep(0.02)
 
             card = await asyncio.wait_for(archived(run_query), timeout=3)
+            await asyncio.wait_for(notified.wait(), timeout=3)
             assert card["option_count"] == 1 and card["outcome"] == "ready"
             assert card["call"]["prompt_tokens"] == 99
             assert card["call"]["total_tokens"] == 107
             assert card["call"]["finish_reason"] == "tool_calls"
-            if not encrypted and not agent_encrypted:
+            if not encrypted and not agent_encrypted and not with_tool:
                 assert card["call"]["duration_ms"] >= 5500
             assert "options" not in card and "ciphertext" not in card
             cache_key = replies._key(
@@ -390,11 +413,13 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "other-test-owner")
             assert (await client.get(archive_path, params=export_path)).json()["records"] == []
             monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: TEST_USER)
-            assert len(calls) == 2
-            assert calls[1]["messages"][:-2] == calls[0]["messages"]
-            assert calls[1]["messages"][-2] == {"role": "assistant", "content": answer}
-            assert calls[1]["messages"][-1]["role"] == "user"
-            assert [item["function"]["name"] for item in calls[1]["tools"]] == [replies.TOOL_NAME]
+            assert len(calls) == (3 if with_tool else 2)
+            assert calls[-1]["messages"][:-2] == calls[-2]["messages"]
+            if with_tool:
+                assert any(message.get("tool_call_id") == "get-time" for message in calls[-2]["messages"])
+            assert calls[-1]["messages"][-2] == {"role": "assistant", "content": answer}
+            assert calls[-1]["messages"][-1]["role"] == "user"
+            assert [item["function"]["name"] for item in calls[-1]["tools"]] == [replies.TOOL_NAME]
             assert draft not in response.text and "must stay" not in response.text
             assert draft not in caplog.text and "must stay" not in caplog.text
             if agent_encrypted:

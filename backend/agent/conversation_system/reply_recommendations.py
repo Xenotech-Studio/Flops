@@ -81,7 +81,9 @@ class InvalidRecommendation(ValueError):
 
 
 def accepts_reply(reason: str | None) -> bool:
-    return reason in _stop
+    # Some normally exhausted streams omit a finish reason. The caller also
+    # requires a completed run and a persisted final assistant message.
+    return reason is None or reason in _stop
 
 
 def waiting_for_background(
