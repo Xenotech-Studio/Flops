@@ -1070,6 +1070,45 @@ class MessageList(MutableSequence[Dict[str, Any]]):
                             yield self._wrap_at(i)
                 pos = lo
 
+    def iter_reversed_before(
+        self,
+        upper: int,
+        *,
+        batch_size: int = 256,
+    ) -> Iterator[Tuple[int, Dict[str, Any]]]:
+        """Yield ``(logical_index, msg)`` descending from ``min(upper, len) - 1`` down to 0.
+
+        Reads the loaded window in memory first, then falls back to batched prefix
+        range loads so callers (e.g. ``gather_recent_tool_results_for_reinject``)
+        never trigger per-slot SQLite ``OFFSET`` scans on windowed histories.
+        """
+        hi = min(int(upper), len(self))
+        if hi <= 0:
+            return
+        win_lo = min(self._window_start, hi)
+        for i in range(hi - 1, win_lo - 1, -1):
+            yield i, self._wrap_at(i)
+        if win_lo <= 0:
+            return
+        step = max(1, int(batch_size))
+        pos = win_lo
+        while pos > 0:
+            lo = max(0, pos - step)
+            if all(i in self._point_cache for i in range(lo, pos)):
+                for i in range(pos - 1, lo - 1, -1):
+                    yield i, self._wrap_at(i)
+            else:
+                self._guard_sync_miss(pos - 1)
+                if self._range_loader is not None:
+                    fetched = self._range_loader(lo, pos)
+                    for off in range(len(fetched) - 1, -1, -1):
+                        idx = lo + off
+                        yield idx, self._point_cache.get(idx, fetched[off])
+                else:
+                    for i in range(pos - 1, lo - 1, -1):
+                        yield i, self._wrap_at(i)
+            pos = lo
+
     @override
     def append(self, value: Dict[str, Any], /) -> None:
         if self._expected_external_tail:

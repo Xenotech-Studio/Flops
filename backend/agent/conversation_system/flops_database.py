@@ -439,11 +439,16 @@ class FlopsDatabase:
                         if (
                             isinstance(stamped_epoch, int)
                             and not isinstance(stamped_epoch, bool)
-                            and stamped_epoch == cur_head.prefix_epoch
                             and isinstance(last_id, str)
                             and last_id
                             and isinstance(last_pos, int)
                             and not isinstance(last_pos, bool)
+                            and message_data.is_prefix_intact_since(
+                                session_id,
+                                from_prefix_epoch=min(stamped_epoch, cur_head.prefix_epoch),
+                                to_prefix_epoch=max(stamped_epoch, cur_head.prefix_epoch),
+                                last_storage_index=last_pos,
+                            )
                         ):
                             actual_pos = message_data.canonical_message_slot(
                                 session_id, last_id, owner_id=owner_id,

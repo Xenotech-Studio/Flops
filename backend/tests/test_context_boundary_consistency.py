@@ -628,7 +628,7 @@ def test_source_edit_after_final_read_defeats_compaction_cas(env, monkeypatch):
     compare_and_swap = persistence.compare_and_swap
 
     def edit_before_cas(*args, **kwargs):
-        if kwargs.get("expected_prefix_ids") is not None:
+        if kwargs.get("expected_prefix_ids") is not None or kwargs.get("expected_prefix_guard") is not None:
             _edit_first_persisted_message(c)
         return compare_and_swap(*args, **kwargs)
 

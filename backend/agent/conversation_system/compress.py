@@ -79,6 +79,9 @@ def load_merged_conversation(redis_client: Any, conv_key: str) -> Optional[Dict[
     uid, cid = parsed
     return _hybrid.load_merged_conversation(redis_client, uid, cid)
 
+
+_DEFAULT_LOAD_MERGED_CONVERSATION = load_merged_conversation
+
 try:
     import config as _flops_config
 except ImportError:
@@ -2055,8 +2058,18 @@ def _run_compaction_worker_sync(
 
     if not context_compress_enabled():
         return refuse_entry("disabled")
+    parsed_key = parse_conversation_key(redis_key)
     try:
-        conv = load_merged_conversation(redis_client, redis_key)
+        if (
+            context_policy.ENABLED
+            and parsed_key is not None
+            and load_merged_conversation is _DEFAULT_LOAD_MERGED_CONVERSATION
+        ):
+            conv = context_policy.load_windowed_conversation_for_compaction(
+                redis_client, parsed_key[0], parsed_key[1],
+            )
+        else:
+            conv = load_merged_conversation(redis_client, redis_key)
     except Exception:
         return refuse_entry("conversation_load_error")
     if not conv:

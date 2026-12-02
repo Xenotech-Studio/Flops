@@ -5460,9 +5460,30 @@ async def execute_manual_compaction(
 
     # 成功提交新代际后：仅当本对话未在期间新起 run 且历史条数一致时，刷新展示快照（投影 + 上下文环）。
     try:
+        from .message_list import MessageList as _MessageList
+
+        display_messages: Any = session.messages
+        _db_for_display = getattr(runtime, "database", None)
+        if (
+            isinstance(session.messages, _MessageList)
+            and _db_for_display is not None
+            and hasattr(_db_for_display, "open_session_messages")
+        ):
+            # Re-open a windowed MessageList aligned with the newly committed tail_start
+            # so display projection hits O(1) prefix verification instead of O(K^2) per-slot
+            # prefix loads against the pre-compaction window.
+            display_messages = await asyncio.to_thread(
+                functools.partial(
+                    _db_for_display.open_session_messages,
+                    conversation_id,
+                    owner_id=user_id,
+                    keys=keys,
+                    meta=session.meta,
+                ),
+            )
         proj_l1: Dict[str, Any] = await asyncio.to_thread(
             build_context_projection_l1_for_api,
-            {**session.meta, "messages": session.messages},
+            {**session.meta, "messages": display_messages},
             primary_system_l1_chars=runner.primary_cc,
             tools_schema_l1_chars=runner.tools_cc,
             primary_system_l1_tokens=runner.primary_tok,
@@ -5481,7 +5502,7 @@ async def execute_manual_compaction(
         wire = await asyncio.to_thread(
             context_usage.project_display_wire,
             session.meta,
-            session.messages,
+            display_messages,
             model_id=main_model,
             system=_sys_text,
             tools=_tools_list,
@@ -5503,7 +5524,7 @@ async def execute_manual_compaction(
             request_id=request_id,
             step=0,
             meta=session.meta,
-            messages=session.messages,
+            messages=display_messages,
             wire=wire,
             tools=_tools_list,
             anchor=anchor,
@@ -5518,7 +5539,7 @@ async def execute_manual_compaction(
             stored_count = await asyncio.to_thread(
                 functools.partial(db.count_messages, conversation_id, owner_id=user_id),
             )
-            if stored_count == len(session.messages):
+            if stored_count == len(display_messages):
                 session.meta["context_projection_snapshot"] = proj_snap
                 session.meta[context_usage.SNAPSHOT_KEY] = usage_snap
                 await asyncio.to_thread(
@@ -5535,7 +5556,7 @@ async def execute_manual_compaction(
                 )
 
         public_usage = context_usage.context_usage_for_api(
-            {**session.meta, "messages": session.messages, "message_count": len(session.messages)},
+            {**session.meta, "messages": display_messages, "message_count": len(display_messages)},
             user_id=user_id,
             conversation_id=conversation_id,
             selected_model_id=main_model,

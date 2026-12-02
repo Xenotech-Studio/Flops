@@ -61,6 +61,227 @@ def _projection_input(conversation: dict[str, Any], state: dict[str, Any],
     return messages, prepare
 
 
+def _is_prefix_proof_intact(
+    conversation_id: str,
+    user_id: str,
+    state: dict[str, Any],
+    proof: dict[str, Any] | None,
+    head: message_data.HistoryHead | None,
+) -> bool:
+    """O(1) proof that ``[0, tail_start)`` is untouched since ``proof`` was stamped."""
+    if head is None or not isinstance(proof, dict):
+        return False
+    start = int(state.get("tail_start") or 0)
+    if start <= 0:
+        return True
+    if start > head.canonical_count:
+        return False
+    if proof.get("projection_id") != state.get("projection_id") or proof.get("tail_start") != start:
+        return False
+    stamped_epoch = proof.get("prefix_epoch")
+    last_id = proof.get("last_id")
+    last_pos = proof.get("last_storage_index")
+    if (
+        not isinstance(stamped_epoch, int)
+        or isinstance(stamped_epoch, bool)
+        or not isinstance(last_id, str)
+        or not last_id
+        or not isinstance(last_pos, int)
+        or isinstance(last_pos, bool)
+    ):
+        return False
+    if not message_data.is_prefix_intact_since(
+        conversation_id,
+        from_prefix_epoch=min(stamped_epoch, head.prefix_epoch),
+        to_prefix_epoch=max(stamped_epoch, head.prefix_epoch),
+        last_storage_index=last_pos,
+    ):
+        return False
+    return message_data.canonical_message_slot(
+        conversation_id, last_id, owner_id=user_id,
+    ) == last_pos
+
+
+def load_windowed_conversation_for_compaction(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+) -> dict[str, Any] | None:
+    """Load conversation metadata, compactions, and a windowed ``MessageList`` for compaction.
+
+    Avoids loading or decrypting already-summarized prefix messages ``[0, tail_start)``
+    while keeping full decrypt + empty-placeholder normalization on the active tail
+    and reinjected slots.
+    """
+    from .data import hybrid_store
+    from .flops_database import FlopsDatabase
+    from agent.crypto_system.crypto_context import get_active_kconv
+
+    meta = hybrid_store.load_conversation_meta(redis_client, user_id, conversation_id)
+    if meta is None:
+        return None
+    encrypted = bool(meta.get("encrypted"))
+    kconv = get_active_kconv() if encrypted else None
+    keys: dict[str, Any] = {"k_conv": kconv} if kconv is not None else {}
+    db = FlopsDatabase(redis_client)
+    msgs = db.open_session_messages(conversation_id, owner_id=user_id, keys=keys, meta=meta)
+    conv = dict(meta)
+    conv["messages"] = msgs
+    conv["context_summaries"] = hybrid_store.list_conv_compactions(conversation_id)
+    return conv
+
+
+def _prepare_windowed_messages(ml: MessageList, encrypted: bool) -> MessageList:
+    """Apply ``_prepare_one`` only to loaded window and point-cache entries (zero prefix load)."""
+    prepared_window = [_prepare_one(ml.raw_at(i), encrypted) for i in range(ml.window_start, len(ml))]
+    prepared_points = {
+        idx: _prepare_one(ml.raw_at(idx), encrypted)
+        for idx in ml.point_cache_indices
+        if 0 <= idx < ml.window_start
+    }
+    orig_slot = ml._slot_loader  # pyright: ignore[reportPrivateUsage] —— 同包增量视图克隆
+    orig_range = ml._range_loader  # pyright: ignore[reportPrivateUsage]
+    orig_finder = ml._tool_call_finder  # pyright: ignore[reportPrivateUsage]
+
+    def _wrapped_slot(i: int) -> dict[str, Any] | None:
+        assert orig_slot is not None
+        row = orig_slot(i)
+        return _prepare_one(row, encrypted) if row is not None else None
+
+    def _wrapped_range(lo: int, hi: int) -> list[dict[str, Any]]:
+        assert orig_range is not None
+        return [_prepare_one(m, encrypted) for m in orig_range(lo, hi)]
+
+    return MessageList(
+        prepared_window,
+        head=ml.base_head,
+        conversation_id=ml.conversation_id,
+        owner_id=ml.owner_id,
+        window_start=ml.window_start,
+        point_cache=prepared_points,
+        slot_loader=_wrapped_slot if orig_slot is not None else None,
+        range_loader=_wrapped_range if orig_range is not None else None,
+        tool_call_finder=orig_finder,
+        verified_prefix_epoch=ml._verified_prefix_epoch,  # pyright: ignore[reportPrivateUsage]
+        verified_prefix_until=ml._verified_prefix_until,  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def _commit_windowed_compaction(
+    *,
+    conversation: dict[str, Any],
+    user_id: str,
+    conversation_id: str,
+    config: Any,
+    policy: Any,
+    state: dict[str, Any],
+    planned: dict[str, Any],
+    record: CompactionRecord,
+    messages: MessageList,
+    boundary: dict[str, Any] | None,
+    fixed_overhead_tokens: int,
+    send_safety: int,
+    trigger_reason: str,
+    budget: dict[str, Any],
+) -> tuple[str, str | None, str]:
+    """Validate and atomically commit a compaction using O(1) prefix-epoch guards (no full-N reload)."""
+    lo, hi = int(planned["prev_end"]), int(planned["new_until"])
+    pre_head = messages.base_head
+    if pre_head is None:
+        return "skip:conversation_unavailable", None, "source_validation"
+    segment_ids = [messages[i].get(IDENTITY_FIELD) for i in range(lo, hi)]
+    if len(segment_ids) < (hi - lo) or not all(isinstance(i, str) and i for i in segment_ids):
+        return "skip:summary_source_uncommitted", None, "source_validation"
+    lo_slot = (
+        message_data.canonical_slot_at_logical_index(
+            conversation_id, lo - 1, owner_id=user_id, canonical_count=pre_head.canonical_count,
+        )
+        if lo > 0
+        else ("", -1)
+    )
+    if lo > 0 and lo_slot is None:
+        return "skip:summary_source_changed", None, "source_validation"
+    latest = load_windowed_conversation_for_compaction(None, user_id, conversation_id)
+    if latest is None:
+        return "skip:conversation_unavailable", None, "source_validation"
+    current_state, current_active = persistence.load(user_id, conversation_id)
+    if current_state is None or current_state["projection_id"] != state["projection_id"]:
+        return "skip:concurrent_generation", None, "source_validation"
+    attach(latest, current_state, current_active)
+    latest_raw = latest.get("messages")
+    if not isinstance(latest_raw, MessageList) or latest_raw.base_head is None:
+        return "skip:conversation_unavailable", None, "source_validation"
+    latest_head = latest_raw.base_head
+    if lo > 0 and lo_slot is not None:
+        if (
+            latest_head.canonical_count < lo
+            or not message_data.is_prefix_intact_since(
+                conversation_id,
+                from_prefix_epoch=min(pre_head.prefix_epoch, latest_head.prefix_epoch),
+                to_prefix_epoch=max(pre_head.prefix_epoch, latest_head.prefix_epoch),
+                last_storage_index=lo_slot[1],
+            )
+            or message_data.canonical_message_slot(
+                conversation_id, lo_slot[0], owner_id=user_id,
+            ) != lo_slot[1]
+        ):
+            return "skip:summary_source_changed", None, "source_validation"
+    latest_messages = _prepare_windowed_messages(latest_raw, bool(latest.get("encrypted")))
+    if boundary is not None:
+        from .data import run_boundary
+        try:
+            latest_boundary = run_boundary.resolve_latest(
+                user_id=user_id, conversation_id=conversation_id, messages=latest_messages)
+        except run_boundary.BoundaryUnavailable as exc:
+            return f"skip:{exc}", str(exc), "source_validation"
+        if (latest_boundary["run_id"] != boundary["run_id"]
+                or int(latest_boundary["start_exclusive_end"]) != int(boundary["start_exclusive_end"])):
+            return "skip:extreme_run_boundary_changed", None, "source_validation"
+    if len(latest_messages) < hi or [latest_messages[i].get(IDENTITY_FIELD) for i in range(lo, hi)] != segment_ids:
+        return "skip:summary_source_changed", None, "source_validation"
+    if stable.chain_digest(latest_messages, lo, hi) != stable.chain_digest(messages, lo, hi):
+        return "skip:summary_source_changed", None, "source_validation"
+    latest_prefix_ok = _is_local_prefix_verified(latest_messages, state)
+    verdict = stable.check_history(state, latest_messages, prefix_verified=latest_prefix_ok)
+    if verdict.status not in ("match", "tail_rewritten"):
+        reason = "context_boundary_unverifiable" if verdict.status == "unverifiable" else "summary_source_changed"
+        return f"skip:{reason}", reason, "source_validation"
+    hi_slot = (
+        message_data.canonical_slot_at_logical_index(
+            conversation_id, hi - 1, owner_id=user_id, canonical_count=latest_head.canonical_count,
+        )
+        if hi > 0
+        else ("", -1)
+    )
+    if hi > 0:
+        expected_hi_id = str(segment_ids[-1]) if segment_ids else (lo_slot[0] if lo_slot is not None else "")
+        if hi_slot is None or hi_slot[0] != expected_hi_id:
+            return "skip:summary_source_changed", None, "source_validation"
+    baseline = stable.project(config, latest_messages, current_active, current_state,
+        format_metadata=format_message_metadata, fixed_overhead_tokens=fixed_overhead_tokens,
+        check_history=False, prefix_verified=latest_prefix_ok)
+    budget["baseline"] = stable.projection_budget(baseline)
+    candidate = stable.next_generation(config, policy, latest_messages, state, record,
+        format_metadata=format_message_metadata, target_tokens=int(planned["target_tokens"]),
+        fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]),
+        reason=trigger_reason, send_safety_tokens=send_safety,
+        baseline_tokens=baseline.total_tokens, budget=budget,
+        prefix_verified=latest_prefix_ok)
+    if not persistence.compare_and_swap(
+        user_id, conversation_id, state["projection_id"], candidate, record,
+        expected_latest_run_id=str(boundary["run_id"]) if boundary is not None else None,
+        expected_prefix_guard=(
+            latest_head.prefix_epoch,
+            hi,
+            hi_slot[0] if hi_slot is not None else "",
+            hi_slot[1] if hi_slot is not None else -1,
+        ),
+    ):
+        return "skip:concurrent_generation", None, "commit"
+    attach(conversation, candidate, record)
+    return f"ok:generation={candidate['generation']}", None, "commit"
+
+
 def _is_local_prefix_verified(messages: Sequence[dict[str, Any]], state: dict[str, Any]) -> bool:
     """Whether ``messages[0:tail_start)`` is proven unchanged without scanning it."""
     if stable.identity_field_of(state) is None:
@@ -262,33 +483,15 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
         identity = stable.identity_field_of(state)
         if identity is not None and db_head is not None:
             start = int(state["tail_start"])
-            # 1. O(1) steady-state prefix proof via sibling proof + boundary slot PK.
+            # 1. O(1) steady-state prefix proof via sibling proof + cut-watermark + boundary slot PK.
             o1_prefix_ok = False
             if start == 0:
                 o1_prefix_ok = True
             elif start <= db_head.canonical_count:
                 proof = persistence.load_prefix_proof(user_id, conversation_id)
-                if (
-                    isinstance(proof, dict)
-                    and proof.get("projection_id") == state.get("projection_id")
-                    and proof.get("tail_start") == start
-                ):
-                    stamped_epoch = proof.get("prefix_epoch")
-                    last_id = proof.get("last_id")
-                    last_pos = proof.get("last_storage_index")
-                    if (
-                        isinstance(stamped_epoch, int)
-                        and not isinstance(stamped_epoch, bool)
-                        and stamped_epoch == db_head.prefix_epoch
-                        and isinstance(last_id, str)
-                        and last_id
-                        and isinstance(last_pos, int)
-                        and not isinstance(last_pos, bool)
-                        and message_data.canonical_message_slot(
-                            conversation_id, last_id, owner_id=user_id,
-                        ) == last_pos
-                    ):
-                        o1_prefix_ok = True
+                o1_prefix_ok = _is_prefix_proof_intact(
+                    conversation_id, user_id, state, proof, db_head,
+                )
 
             tail_ok, pred_ok = _check_v3_tail_window(user_id, conversation_id, state, db_head)
             if o1_prefix_ok and pred_ok:
@@ -503,21 +706,14 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
     elif isinstance(local, MessageList):
         start = int(state.get("tail_start") or 0)
         proof = persistence.load_prefix_proof(user_id, conversation_id) if start > 0 else None
-        stamped_epoch = (
-            proof.get("prefix_epoch")
-            if (isinstance(proof, dict) and proof.get("projection_id") == state.get("projection_id") and proof.get("tail_start") == start)
-            else None
-        )
         if (
             start > 0
-            and isinstance(stamped_epoch, int)
-            and not isinstance(stamped_epoch, bool)
             and local.base_head is not None
-            and local.base_head.prefix_epoch == stamped_epoch
             and local.delta().tail_cut >= start
             and not any(i < start for i in local.delta().overlay_indices)
+            and _is_prefix_proof_intact(conversation_id, user_id, state, proof, local.base_head)
         ):
-            local.mark_prefix_verified(stamped_epoch, start)
+            local.mark_prefix_verified(local.base_head.prefix_epoch, start)
     prefix_ok = _is_local_prefix_verified(local, state)
     verdict = stable.check_history(state, local, prefix_verified=prefix_ok)
     if verdict.status == "tail_rewritten":
@@ -831,10 +1027,18 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                       summary_max_output_tokens=policy.max_output_tokens)
         stage = "plan"
         boundary: dict[str, Any] | None = None
-        messages: list[dict[str, Any]] = []
+        raw_msgs = conversation.get("messages")
+        encrypted = bool(conversation.get("encrypted"))
+        use_windowed = (
+            isinstance(raw_msgs, MessageList)
+            and raw_msgs.conversation_id == conversation_id
+            and raw_msgs.base_head is not None
+            and stable.identity_field_of(state) is not None
+        )
+        messages: Sequence[dict[str, Any]] = []
         if mode == "extreme_latest_run":
             from .data import run_boundary
-            messages = _prepared(conversation)
+            messages = _prepare_windowed_messages(raw_msgs, encrypted) if use_windowed and isinstance(raw_msgs, MessageList) else _prepared(conversation)
             try:
                 boundary = run_boundary.resolve_latest(
                     user_id=user_id, conversation_id=conversation_id, messages=messages)
@@ -859,7 +1063,7 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         if planned is None:
             return finish_task("skip:not_needed")
         if mode != "extreme_latest_run":
-            messages = _prepared(conversation)
+            messages = _prepare_windowed_messages(raw_msgs, encrypted) if use_windowed and isinstance(raw_msgs, MessageList) else _prepared(conversation)
         if task_trigger_kind == "automatic":
             compress.set_automatic_compaction_activity(redis_key, True)
             automatic_active = True
@@ -924,8 +1128,28 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             summary_text=abbreviate_repeated_summary_lines(summary),
             covers_exclusive_end=int(planned["new_until"]), supersedes=state["active_summary_id"])
         lo, hi = int(planned["prev_end"]), int(planned["new_until"])
-        # The summary covers messages[0:hi). Their ids, captured with the bodies that
-        # were summarized, are re-checked against storage inside the commit below.
+        if use_windowed and isinstance(messages, MessageList) and messages.base_head is not None and messages.window_start <= lo:
+            outcome, detail, stage = _commit_windowed_compaction(
+                conversation=conversation,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                config=config,
+                policy=policy,
+                state=state,
+                planned=planned,
+                record=record,
+                messages=messages,
+                boundary=boundary,
+                fixed_overhead_tokens=fixed_overhead_tokens,
+                send_safety=send_safety,
+                trigger_reason=trigger_reason,
+                budget=budget,
+            )
+            if outcome.startswith("ok:"):
+                rejected_candidate = ""
+            return finish_task(outcome, detail)
+
+        # Plain-list / non-v3 fallback (unit tests & legacy callers).
         source_ids = [m.get(IDENTITY_FIELD) for m in messages[:hi]]
         if len(source_ids) < hi or not all(isinstance(i, str) and i for i in source_ids):
             return finish_task("skip:summary_source_uncommitted")
@@ -949,21 +1173,12 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 return finish_task("skip:extreme_run_boundary_changed")
         if len(latest_messages) < hi or [m.get(IDENTITY_FIELD) for m in latest_messages[:hi]] != source_ids:
             return finish_task("skip:summary_source_changed")
-        # In-memory guard only (nothing persisted): the summarized bodies equal the
-        # reloaded ones, so an unsaved in-place edit of the source cannot slip through.
         if stable.chain_digest(latest_messages, lo, hi) != stable.chain_digest(messages, lo, hi):
             return finish_task("skip:summary_source_changed")
-        # Arrivals and tail rewrites during summarization (cancel marks, continue,
-        # regenerate after the boundary) are fine once the prefix the summary chain
-        # depends on is proven intact; the new range itself was compared above.
         verdict = stable.check_history(state, latest_messages)
         if verdict.status not in ("match", "tail_rewritten"):
             reason = "context_boundary_unverifiable" if verdict.status == "unverifiable" else "summary_source_changed"
             return finish_task(f"skip:{reason}", reason)
-        # The 33% target is the selection goal, not a commit gate: once optional tool
-        # restorations are gone, a summary that still misses it is accepted only if the
-        # request fits the same send safety line as the final request guard and is
-        # strictly smaller than the current generation's projection of the same history.
         stage = "candidate_budget"
         baseline = stable.project(config, latest_messages, current_active, current_state,
             format_metadata=format_message_metadata, fixed_overhead_tokens=fixed_overhead_tokens,
@@ -974,8 +1189,6 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             fixed_overhead_tokens=fixed_overhead_tokens, minimum_tail_tokens=int(planned["minimum_tail_tokens"]),
             reason=trigger_reason, send_safety_tokens=send_safety,
             baseline_tokens=baseline.total_tokens, budget=budget)
-        # CAS rejects concurrent compaction; the re-read above includes arrivals
-        # during summarization. Later arrivals still pass the final request guard.
         stage = "commit"
         if not persistence.compare_and_swap(
             user_id, conversation_id, state["projection_id"], candidate, record,
