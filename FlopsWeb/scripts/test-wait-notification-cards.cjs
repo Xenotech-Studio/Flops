@@ -8,6 +8,7 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const { transformSync } = require('esbuild');
 
 const origin = 'https://shop.example.test';
+const targetUrl = new URL('/_dev/browser-test/target.html', origin).href;
 const key = Buffer.alloc(32, 83);
 const nonce = randomBytes(12);
 const cipher = createCipheriv('aes-256-gcm', key, nonce);
@@ -50,7 +51,7 @@ for (const client of ['FlopsDesktop', 'FlopsWeb']) {
     assert.match(html, /Flops · 网站任务等待已登记 · 来源 https:\/\/shop\.example\.test/);
     assert.doesNotMatch(html, /agent-only/);
     const withLink = url => render({ ...event, notification: { ...event.notification, url } });
-    assert.match(withLink(origin + '/result'), /打开站点结果页/);
+    assert.match(withLink(targetUrl), /打开站点结果页/);
     for (const url of ['https://foreign.test/result', 'javascript:alert(1)', 'https://@shop.example.test/result']) {
       assert.doesNotMatch(withLink(url), /打开站点结果页/);
     }
