@@ -957,7 +957,7 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(
                 ], text=True, timeout=20)
                 lines = [json.loads(line) for line in output.splitlines()]
                 assert {line["purpose"]: line["body_analysis"] for line in lines} == {
-                    "main": "available", "reply_recommendation": "credential_redacted" if contains_credential else "available",
+                    "main": "available", "reply_recommendation": "available",
                 }
                 assert synthetic_secret not in output
                 assert "synthetic-capture-fixture" not in output
@@ -978,18 +978,14 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(
     wire = next(wire for _, _, wire, _ in upstream.calls[-2:] if "tool_choice" in wire)
     if contains_credential:
         assert synthetic_secret in json.dumps(wire)
-        assert synthetic_secret.encode() not in body
-        assert private["wire_encoding"] == "credential-redacted-json"
-        for file in archive.path.parent.iterdir():
-            assert synthetic_secret.encode() not in file.read_bytes()
-        redacted_answer = json.dumps({"status": "fixture answer", "access_token": capture._REDACTED}, separators=(",", ":"))
-        for message in wire["input"]:
-            for block in message.get("content", []):
-                if isinstance(block, dict) and block.get("text") == answer:
-                    block["text"] = redacted_answer
-    else:
-        assert private["wire_encoding"] == "httpx-request-content"
-    assert json.loads(body) == wire
+    assert private["wire_encoding"] == "httpx-request-content"
+    # Requests run concurrently, so identify them by their tool choice.
+    bodies = {
+        "reply_recommendation" if "tool_choice" in parsed else "main": raw
+        for parsed, raw in upstream.wire_bodies[-2:]
+    }
+    assert body == bodies["reply_recommendation"]
+    assert capture.read_record(main, key)[0] == bodies["main"]
     assert upstream.cred["access_token"].encode() not in body
     assert recommendation["outcome"] == "completed" and recommendation["terminal"] == "response.completed"
     assert (recommendation["input_tokens"], recommendation["cached_tokens"]) == (2048, 1024)

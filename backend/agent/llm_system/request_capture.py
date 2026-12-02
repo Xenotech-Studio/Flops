@@ -487,15 +487,10 @@ def _redact_credentials(value: Any, secrets: tuple[str, ...], reasons: set[str],
     return value
 
 
-def _stored_body(raw: bytes, secrets: tuple[str, ...], plaintext: bool) -> tuple[bytes | None, set[str]]:
-    parsed = json.loads(raw, object_pairs_hook=_unique_object)
-    if plaintext:
-        from .request_log import contains_wait_site_data
-        if contains_wait_site_data(parsed):
-            return None, set()
-    redactions: set[str] = set()
-    sanitized = _redact_credentials(parsed, secrets, redactions)
-    return (_json(sanitized) if redactions else raw), redactions
+def _plaintext_body_authorized(raw: bytes) -> bool:
+    from .request_log import contains_wait_site_data
+
+    return not contains_wait_site_data(json.loads(raw, object_pairs_hook=_unique_object))
 
 
 def _safe_usage(value: Any) -> dict[str, Any]:
@@ -647,6 +642,15 @@ class Attempt:
             if len(raw) > MAX_BODY_BYTES:
                 _writer.skip(str(control["capture_id"]), "body_too_large")
                 return
+            if encoding == PLAINTEXT_ENCODING:
+                try:
+                    authorized = await asyncio.to_thread(_plaintext_body_authorized, raw)
+                except (ValueError, RecursionError):
+                    _writer.skip(str(control["capture_id"]), "uninspectable_payload")
+                    return
+                if not authorized:
+                    _writer.skip(str(control["capture_id"]), "external_wait_site_data")
+                    return
             secret_values: set[str] = set()
             for secret in (agent_key, key if encoding == ENCRYPTED_ENCODING else None):
                 if secret is not None:
@@ -665,18 +669,6 @@ class Attempt:
                     secret_values.update(pair.partition("=")[2].strip() for pair in value.split(";"))
             secret_values.discard("")
             secrets = tuple(secret_values)
-            try:
-                stored, redactions = await asyncio.to_thread(_stored_body, raw, secrets, key is None)
-            except (ValueError, RecursionError):
-                _writer.skip(str(control["capture_id"]), "uninspectable_payload")
-                return
-            if stored is None:
-                _writer.skip(str(control["capture_id"]), "external_wait_site_data")
-                return
-            raw = stored
-            if len(raw) > MAX_BODY_BYTES:
-                _writer.skip(str(control["capture_id"]), "body_too_large")
-                return
             build = build_identity()
             context = self.context
             record: dict[str, Any] = {"attempt_id": self.id, "capture_id": control["capture_id"],
@@ -707,9 +699,6 @@ class Attempt:
                 _writer.skip(str(control["capture_id"]), "uninspectable_context")
                 return
             private_context["config_sha256"] = hashlib.sha256(_json(private_context["config"])).hexdigest()
-            if redactions:
-                private_context["wire_encoding"] = "credential-redacted-json"
-                private_context["body_redactions"] = sorted(redactions)
             if context_redactions:
                 private_context["context_redactions"] = sorted(context_redactions)
             record["payload_ciphertext"] = aes_gcm_encrypt(raw, key, aad=_aad(record, "body")) if key is not None else b""

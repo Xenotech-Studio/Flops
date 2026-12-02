@@ -34,14 +34,16 @@ def upstream(monkeypatch):
     r=redis.Redis(db=7);r.flushdb();monkeypatch.setattr(store,'_redis',lambda:r)
     monkeypatch.setattr(store,'_master_key',lambda:b'C'*32);monkeypatch.setattr(rm,'_service_key',lambda:b'H'*32)
     monkeypatch.setattr(catalog,'get_proxy_url',lambda:None);monkeypatch.setattr(rb,'get_proxy_url',lambda:None)
-    queue=deque();calls=[];closed=threading.Event()
+    queue=deque();calls=[];wire_bodies=[];closed=threading.Event()
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*_): pass
         def do_GET(self):
             calls.append(('GET',self.path,None,dict(self.headers)))
             status,data=queue.popleft();self.send_response(status);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(json.dumps(data).encode())
         def do_POST(self):
-            body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            raw = self.rfile.read(int(self.headers['Content-Length']))
+            body = json.loads(raw)
+            wire_bodies.append((body, raw))
             calls.append(('POST',self.path,body,dict(self.headers)))
             status,data=queue.popleft();self.send_response(status)
             self.send_header('Content-Type','text/event-stream' if status==200 else 'application/json');self.end_headers()

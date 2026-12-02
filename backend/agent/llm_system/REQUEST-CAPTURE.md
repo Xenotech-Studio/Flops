@@ -40,22 +40,16 @@ owner/run/step/attempt/build association. Recommendation requests use their own
 purpose and attempt records. Scoped recommendation Chat uses the same capture
 controls; generic LiteLLM and tool-internal provider calls remain unsupported.
 
-The archive stores byte-for-byte wire JSON when credential inspection finds no
-sensitive values. For detected credentials, the archive masks structured fields
-and credential-bearing text leaves and keeps the remaining request and response
-summary. Actual tool schema declarations can name sensitive fields. Literal
-defaults and examples containing credentials, credential-like strings and echoed
-transport credentials are removed from the archived copy. Uninspectable request
-bodies are skipped. The provider still receives its original request unchanged.
+With capture enabled, the archive stores the final HTTPX request body byte for
+byte, including any credentials embedded in the body. Request authorization
+headers are outside the recorded body. The separately collected diagnostic
+context keeps its credential protection. Plaintext capture remains limited to
+explicitly consenting owners and subject to the existing external-site data
+restriction. Keep capture archives and exports private.
 
-The private analysis context marks sanitized records as
-`credential-redacted-json` and stores fixed categories without field names or
-values. Size and integrity digests describe the archived copy. The analyzer
-reports `credential_redacted` and excludes those records from byte-prefix
-comparisons. HTTP headers and keys are outside the recorded body. Inspection
-covers recognized credential shapes, field names and known values. Arbitrary
-free text can still contain private content. Plaintext archives require private
-filesystem access.
+Historical records marked `credential-redacted-json` retain that marker. The
+analyzer excludes them from byte-prefix comparisons. Original bytes removed
+from those records cannot be recovered.
 
 ## Existing controls and counters
 
