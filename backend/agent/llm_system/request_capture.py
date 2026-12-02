@@ -125,7 +125,7 @@ def _cached_control(user_id: str, conversation_id: str) -> dict[str, Any] | None
     return control
 
 
-def owner_control(context: CaptureContext) -> dict[str, Any] | None:
+def owner_control(context: CaptureContext, *, active_only: bool = False) -> dict[str, Any] | None:
     from agent.conversation_system.protected_reply import active_run_authorization
 
     authorization = active_run_authorization.get()
@@ -135,7 +135,10 @@ def owner_control(context: CaptureContext) -> dict[str, Any] | None:
         # Never fall through to an ordinary encoding for a protected run.
         return None
     try:
-        control = _cached_control(context.user_id, context.conversation_id)
+        if active_only:
+            control = CaptureStore().active_control(context.user_id, context.conversation_id)
+        else:
+            control = _cached_control(context.user_id, context.conversation_id)
         return control if CaptureStore.active(control) and context.allows_capture() else None
     except Exception:
         _writer.note(json.dumps([context.user_id, context.conversation_id]), "control_read_error")
@@ -143,9 +146,6 @@ def owner_control(context: CaptureContext) -> dict[str, Any] | None:
 
 
 def auxiliary_control(context: CaptureContext) -> dict[str, Any] | None:
-    control = owner_control(context)
-    if control is None:
-        return None
     if context.agent_scope is not None:
         from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
 
@@ -154,7 +154,7 @@ def auxiliary_control(context: CaptureContext) -> dict[str, Any] | None:
             return None
     elif (context.force_encrypted or capture_encoding(context.user_id) != PLAINTEXT_ENCODING) and get_active_kconv() is None:
         return None
-    return control
+    return owner_control(context, active_only=True)
 
 
 def auxiliary_origin(user: str, conversation: str, run: str, request: str,

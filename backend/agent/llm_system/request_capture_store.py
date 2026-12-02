@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+from threading import Lock
 import time
 from typing import Any, Generator
 from urllib.parse import quote
@@ -53,7 +54,7 @@ class CaptureStore:
     def __init__(self, path: Path | None = None):
         self.path = path if path is not None else archive_path()
 
-    def _private(self, *, create: bool = False) -> None:
+    def _private(self, *, create: bool = False) -> os.stat_result:
         if create:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         parent = self.path.parent.lstat()
@@ -78,6 +79,7 @@ class CaptureStore:
                     continue  # Last SQLite connection may remove WAL/SHM concurrently.
                 if not stat.S_ISREG(item.st_mode) or item.st_nlink != 1 or item.st_uid != os.getuid() or item.st_mode & 0o077:
                     raise ValueError("unsafe capture SQLite sidecar")
+        return info
 
     @contextmanager
     def connect(self, *, write: bool = False, timeout: float | None = None) -> Generator[sqlite3.Connection, None, None]:
@@ -219,6 +221,10 @@ class CaptureStore:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM controls WHERE user_id=? AND conversation_id=?", (user, conversation)).fetchone()
             return dict(row) if row else None
+
+    def active_control(self, user: str, conversation: str) -> dict[str, Any] | None:
+        """Fresh, read-only admission lookup. Inactive rows stay in SQLite."""
+        return _active_reader.lookup(self, user, conversation)
 
     @staticmethod
     def active(row: dict[str, Any] | None) -> bool:
@@ -369,3 +375,65 @@ class CaptureStore:
                      AND raw.user_id=aux.user_id AND raw.conversation_id=aux.conversation_id
                    WHERE aux.user_id=? AND aux.conversation_id=? AND aux.seq>? ORDER BY aux.seq LIMIT ?""",
                 (user, conversation, after, min(max(1, limit), 100)))]
+
+
+class _ActiveControlReader:
+    """Reuse a private, read-only connection, never an admission decision."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.identity: tuple[Path, int, int] | None = None
+        self.connection: sqlite3.Connection | None = None
+
+    def lookup(self, store: CaptureStore, user: str, conversation: str) -> dict[str, Any] | None:
+        with self.lock:
+            try:
+                info = store._private()  # pyright: ignore[reportPrivateUsage]
+            except FileNotFoundError:
+                self._close()
+                return None
+            identity = (store.path, info.st_dev, info.st_ino)
+            if self.identity != identity or self.connection is None:
+                self._close()
+                uri = "file:" + quote(str(store.path.resolve()), safe="/") + "?mode=ro"
+                self.connection = sqlite3.connect(
+                    uri, uri=True, timeout=0.005, isolation_level=None, check_same_thread=False,
+                )
+                self.connection.row_factory = sqlite3.Row
+                self.identity = identity
+            try:
+                conn = self.connection
+                if conn.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, SCHEMA_VERSION):
+                    raise ValueError("unsupported capture schema version")
+                row = conn.execute(
+                    """SELECT * FROM controls WHERE user_id=? AND conversation_id=?
+                       AND enabled=1 AND expires_at>? AND recorded<max_requests AND stored_bytes<max_bytes""",
+                    (user, conversation, time.time()),
+                ).fetchone()
+                return dict(row) if row else None
+            except (ValueError, sqlite3.Error):
+                self._close()
+                raise
+
+    def _close(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+        self.connection = None
+        self.identity = None
+
+
+_active_reader = _ActiveControlReader()
+
+
+def _reset_active_reader() -> None:
+    global _active_reader
+    # Fork is serialized with the reader. Start with a new connection in the child.
+    _active_reader = _ActiveControlReader()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=lambda: _active_reader.lock.acquire(),
+        after_in_parent=lambda: _active_reader.lock.release(),
+        after_in_child=_reset_active_reader,
+    )

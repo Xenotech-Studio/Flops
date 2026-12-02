@@ -13,6 +13,7 @@ from threading import Lock
 import time
 from typing import Any, AsyncIterator, Generator, Iterator, cast
 import uuid
+from weakref import ReferenceType, ref
 
 import httpx
 
@@ -69,8 +70,12 @@ def chat_endpoint(model: str, api_base: Any) -> str | None:
             return None
         if provider == "openai":
             # LiteLLM's OpenAI SDK uses its base URL join for Chat Completions.
-            path = url.raw_path.partition(b"?")[0].rstrip(b"/")
-            return str(url.copy_with(raw_path=path + b"/chat/completions", query=url.query or None))
+            # OpenAI enforces a slash on the path, then joins the relative
+            # endpoint to raw_path (which includes the query bytes).
+            path, separator, query = url.raw_path.partition(b"?")
+            if not path.endswith(b"/"):
+                path += b"/"
+            return str(url.copy_with(raw_path=path + separator + query + b"chat/completions"))
         config = ProviderConfigManager.get_provider_chat_config(
             model=resolved_model, provider=LlmProviders(provider),
         )
@@ -99,6 +104,7 @@ class Exchange:
     capture_checked_at: float | None = None
     capture_generation: str | None = field(default=None, repr=False)
     sealed: bool = False
+    retention_task: asyncio.Task[bool] | None = field(default=None, repr=False)
     request: httpx.Request | None = field(default=None, repr=False)
     usage: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
 
@@ -347,9 +353,8 @@ _retained_body_bytes = 0
 _BODY_BUDGET = 16 * 1024 * 1024
 
 
-def _check_capture(exchange: Exchange, context: request_capture.CaptureContext) -> None:
+def _set_capture(exchange: Exchange, control: dict[str, Any] | None) -> None:
     global _retained_body_bytes
-    control = request_capture.auxiliary_control(context)
     with _body_lock:
         if exchange.sealed:
             return
@@ -358,6 +363,40 @@ def _check_capture(exchange: Exchange, context: request_capture.CaptureContext) 
             exchange.request = None
         exchange.capture_checked_at = time.time()
         exchange.capture_generation = str(control["capture_id"]) if control is not None else None
+
+
+def _check_capture(exchange: Exchange, context: request_capture.CaptureContext) -> None:
+    _set_capture(exchange, request_capture.auxiliary_control(context))
+
+
+async def _check_capture_async(exchange: Exchange, context: request_capture.CaptureContext) -> None:
+    # A missing archive cannot have a committed control. Avoid scheduling a
+    # worker in that case. Existing archives always get a live SQLite read.
+    try:
+        missing = not CaptureStore().path.exists()
+    except OSError:
+        missing = False  # Delegate the fail-closed lookup to the worker.
+    if missing:
+        _set_capture(exchange, None)
+        return
+    await asyncio.to_thread(_check_capture, exchange, context)
+
+
+def _may_retain(exchange: Exchange, context: request_capture.CaptureContext) -> bool:
+    generation = exchange.capture_generation
+    if generation is None or exchange.sealed:
+        return False
+    control = request_capture.auxiliary_control(context)
+    if control is None or control["capture_id"] != generation:
+        return False
+    if context.agent_scope is not None or context.authorized is not None:
+        # The authorization check may have waited on Redis. Refresh the
+        # independently stored SQLite control after that check.
+        try:
+            control = CaptureStore().active_control(context.user_id, context.conversation_id)
+        except Exception:
+            return False
+    return control is not None and control["capture_id"] == generation
 
 
 @contextmanager
@@ -452,7 +491,7 @@ def _trace(request: httpx.Request, exchange: Exchange, context: request_capture.
         if state == "start":
             _check_capture(exchange, context)
         elif state == "sent":
-            _retain_httpcore(request, exchange)
+            _retain_httpcore(request, exchange, context)
 
     def sync(name: str, info: dict[str, Any]) -> None:
         if previous is not None:
@@ -465,9 +504,9 @@ def _trace(request: httpx.Request, exchange: Exchange, context: request_capture.
         # Only the paired model body trace requires the authorization checks.
         state = mark(name, info)
         if state == "start":
-            await asyncio.to_thread(_check_capture, exchange, context)
-        elif state == "sent":
-            _retain_httpcore(request, exchange)
+            await _check_capture_async(exchange, context)
+        elif state == "sent" and exchange.capture_generation is not None:
+            await asyncio.to_thread(_retain_httpcore, request, exchange, context)
 
     request.extensions["trace"] = async_trace if asynchronous else sync
     try:
@@ -491,9 +530,12 @@ def _retain(exchange: Exchange, url: httpx.URL, raw: bytes) -> None:
         _retained_body_bytes += len(raw)
 
 
-def _retain_httpcore(request: httpx.Request, exchange: Exchange) -> None:
-    if exchange.capture_generation is None:
-        return
+def _retain_httpcore(request: httpx.Request, exchange: Exchange, context: request_capture.CaptureContext) -> None:
+    if _may_retain(exchange, context):
+        _retain_buffered(request, exchange)
+
+
+def _retain_buffered(request: httpx.Request, exchange: Exchange) -> None:
     try:
         raw = request.content
     except httpx.RequestNotRead:
@@ -501,10 +543,10 @@ def _retain_httpcore(request: httpx.Request, exchange: Exchange) -> None:
     _retain(exchange, request.url, raw)
 
 
-_aiohttp_exchange: ContextVar[tuple[_Endpoint | None, Exchange, request_capture.CaptureContext] | None] = ContextVar(
+_aiohttp_exchange: ContextVar[tuple[_Endpoint | None, Exchange, request_capture.CaptureContext, ReferenceType[httpx.Request]] | None] = ContextVar(
     "auxiliary_aiohttp_exchange", default=None,
 )
-_aiohttp_writer: ContextVar[tuple[Any, Any] | None] = ContextVar("auxiliary_aiohttp_writer", default=None)
+_aiohttp_writer: ContextVar[tuple[Any, bool] | None] = ContextVar("auxiliary_aiohttp_writer", default=None)
 
 
 def _install_aiohttp_observer() -> type[Any] | None:
@@ -525,13 +567,22 @@ def _install_aiohttp_observer() -> type[Any] | None:
         if candidate is None or type(self) is not ClientRequest or type(writer) is not StreamWriter:
             await write(self, writer, conn)
             return
-        route, exchange, context = candidate
+        route, exchange, context, original = candidate
         if (self.method != "POST" or _endpoint_key(httpx.URL(str(self.url))) != route
                 or self.compress or type(self.body) is not BytesPayload):
             await write(self, writer, conn)
             return
-        await asyncio.to_thread(_check_capture, exchange, context)
-        token = _aiohttp_writer.set((writer, self if exchange.capture_generation is not None else None))
+        await _check_capture_async(exchange, context)
+        exact = False
+        if exchange.capture_generation is not None:
+            request = original()
+            if request is not None:
+                try:
+                    exact = request.content == getattr(self.body, "_value", None)
+                except httpx.RequestNotRead:
+                    pass
+                del request
+        token = _aiohttp_writer.set((writer, exact))
         try:
             await write(self, writer, conn)
         finally:
@@ -543,17 +594,25 @@ def _install_aiohttp_observer() -> type[Any] | None:
         candidate = _aiohttp_exchange.get()
         writer = _aiohttp_writer.get()
         if candidate is not None and writer is not None and writer[0] is self:
-            _, exchange, _ = candidate
+            _, exchange, context, _ = candidate
             exchange.send_evidence = "aiohttp_body_sent"
-            if exchange.capture_generation is not None and writer[1] is not None:
-                original = writer[1]
-                raw = getattr(original.body, "_value", None)
-                if isinstance(raw, bytes):
-                    _retain(exchange, httpx.URL(str(original.url)), raw)
+            if writer[1]:
+                # Keep the authorization task metadata-only. The dispatch
+                # still owns the original HTTPX request while awaiting it.
+                exchange.retention_task = asyncio.create_task(asyncio.to_thread(_may_retain, exchange, context))
 
     ClientRequest.write_bytes = write_body
     StreamWriter.write_eof = write_eof
     return LiteLLMAiohttpTransport
+
+
+async def _finish_aiohttp_retention(exchange: Exchange, request: httpx.Request) -> None:
+    if exchange.retention_task is not None:
+        try:
+            if await asyncio.shield(exchange.retention_task):
+                _retain_buffered(request, exchange)
+        except Exception:
+            logger.warning("Auxiliary send-completion capture failed")
 
 
 def install_httpx_observer() -> None:
@@ -595,7 +654,7 @@ def install_httpx_observer() -> None:
                 with _trace(request, exchange, observation.context, asynchronous=True):
                     response = await async_send(self, request)
             elif aiohttp_transport is not None and type(transport) is aiohttp_transport:
-                token = _aiohttp_exchange.set((_endpoint_key(request.url), exchange, observation.context))
+                token = _aiohttp_exchange.set((_endpoint_key(request.url), exchange, observation.context, ref(request)))
                 try:
                     response = await async_send(self, request)
                 finally:
@@ -606,6 +665,14 @@ def install_httpx_observer() -> None:
             exchange.finished_at = time.time()
             if isinstance(error, asyncio.CancelledError):
                 exchange.outcome = "cancelled"
+            elif isinstance(error, Exception):
+                await _finish_aiohttp_retention(exchange, request)
+            raise
+        try:
+            await _finish_aiohttp_retention(exchange, request)
+        except asyncio.CancelledError:
+            exchange.outcome = "cancelled"
+            await response.aclose()
             raise
         exchange.observe_body(response, asynchronous=True)
         return response
