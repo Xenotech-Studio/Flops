@@ -448,3 +448,71 @@ def test_remote_mic_phones_ranking_dedup_visibility_and_nonblocking(tmp_path: Pa
         assert max_ping_ms < 50.0, f"concurrent ping stalled for {max_ping_ms:.1f}ms"
     finally:
         redis_clients.redis_client_user = prev
+
+
+def test_presence_lazy_prune_does_not_clobber_concurrent_write_on_real_redis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression for concurrent lazy-prune race: if ping/APNs register updates a stale key
+    between MGET and prune, WATCH + value comparison must keep the fresh write intact while
+    still pruning genuinely untouched stale keys."""
+    beacon, _remote_mic, _get_uid = _load_modules(tmp_path)
+    client = redis.Redis(host="localhost", port=6379, db=7)
+    uid = "test_presence_cas_prune_user"
+    now_ms = int(time.time() * 1000)
+    stale_ts = now_ms - (35 * 24 * 3600 * 1000)
+    k_raced = f"flops:presence:{uid}:ios_raced"
+    k_untouched = f"flops:presence:{uid}:ios_untouched_stale"
+
+    try:
+        client.delete(k_raced, k_untouched)
+        client.set(
+            k_raced,
+            json.dumps(
+                {
+                    "device_id": "ios_raced",
+                    "platform": "ios",
+                    "state": "offline",
+                    "last_seen_ts": stale_ts,
+                }
+            ),
+        )
+        client.set(
+            k_untouched,
+            json.dumps(
+                {
+                    "device_id": "ios_untouched_stale",
+                    "platform": "ios",
+                    "state": "offline",
+                    "last_seen_ts": stale_ts,
+                }
+            ),
+        )
+
+        orig_mget = beacon._mget_device_values
+
+        def _mget_then_concurrent_apns_register(r: Any, keys: List[Any]) -> List[Any]:
+            vals = orig_mget(r, keys)
+            # Simulate concurrent api_apns_register / beacon_ping refreshing k_raced after MGET
+            beacon.merge_apns_fields(
+                client,
+                uid,
+                "ios_raced",
+                apns_token="f" * 64,
+                apns_env="production",
+            )
+            return vals
+
+        monkeypatch.setattr(beacon, "_mget_device_values", _mget_then_concurrent_apns_register)
+
+        # Call list_known_devices (reads old snapshot via MGET, then attempts lazy prune)
+        beacon.list_known_devices(client, uid, {"ios"})
+
+        # Fresh APNs registration on k_raced MUST survive; genuinely untouched stale key MUST be pruned.
+        survived = beacon.load_record(client, uid, "ios_raced")
+        assert survived is not None
+        assert survived.get("apns_token") == "f" * 64
+        assert client.get(k_untouched) is None
+    finally:
+        client.delete(k_raced, k_untouched)
+        client.close()

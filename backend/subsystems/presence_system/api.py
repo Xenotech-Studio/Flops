@@ -46,7 +46,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
@@ -331,15 +331,48 @@ def _mget_device_values(r: "SyncRedisLike", keys: List[Any]) -> List[Any]:
     return out
 
 
+def _prune_unchanged_stale_keys(
+    r: "SyncRedisLike", stale_entries: List[Tuple[Any, Any]]
+) -> None:
+    """仅当键内容仍与读到的旧值一致时才惰性删除，避免并发 ping / APNs 注册写入被误删。"""
+    if not stale_entries:
+        return
+    if not hasattr(r, "pipeline"):
+        try:
+            r.delete(*(key for key, _raw in stale_entries))
+        except Exception:
+            pass
+        return
+    for key, expected_raw in stale_entries:
+        pipe = r.pipeline()
+        try:
+            pipe.watch(key)
+            current = pipe.get(key)
+            if current != expected_raw:
+                pipe.unwatch()
+                continue
+            pipe.multi()
+            pipe.delete(key)
+            pipe.execute()
+        except Exception:
+            # WatchError（并发写入胜出）或瞬时异常：保守跳过，绝不覆盖新写入
+            pass
+        finally:
+            try:
+                pipe.reset()
+            except Exception:
+                pass
+
+
 def _list_devices(
     r: "Optional[SyncRedisLike]", user_id: str, platforms: Optional[Set[str]], online_only: bool
 ) -> List[Dict[str, Any]]:
     """SCAN 该用户所有 presence key 后按批 MGET → 解码 + 惰性剔除超期/坏 key + 按 platform / 在线态过滤，
     按最近活跃降序。
 
-    惰性剔除（prune-on-read）：最近活动早于 _STALE_PRUNE_MS 的记录（含解码失败的非空坏 key）直接 DEL
-    并跳过（best-effort，失败不影响返回）；SCAN 与 MGET 间已自然过期消失的缺失键直接跳过。
-    online_only=True 时只留在线（:func:`is_online`）。"""
+    惰性剔除（prune-on-read）：最近活动早于 _STALE_PRUNE_MS 的记录（含解码失败的非空坏 key）经
+    WATCH+比对原值后 DEL（best-effort，并发新写入胜出不被误删）；SCAN 与 MGET 间已自然过期消失的
+    缺失键直接跳过。online_only=True 时只留在线（:func:`is_online`）。"""
     if r is None or not user_id:
         return []
     keys = list(dict.fromkeys(_scan_device_keys(r, user_id)))
@@ -347,27 +380,24 @@ def _list_devices(
         return []
     now_ms = int(time.time() * 1000)
     out: List[Dict[str, Any]] = []
-    stale_keys: List[Any] = []
+    stale_entries: List[Tuple[Any, Any]] = []
     for key, raw in zip(keys, _mget_device_values(r, keys)):
         if raw is None:
             continue
         rec = _decode(raw)
         if not rec:
-            stale_keys.append(key)
+            stale_entries.append((key, raw))
             continue
         if now_ms - _last_activity_ms(rec) > _STALE_PRUNE_MS:
-            stale_keys.append(key)
+            stale_entries.append((key, raw))
             continue
         if platforms is not None and (rec.get("platform") or "") not in platforms:
             continue
         if online_only and not is_online(rec, now_ms):
             continue
         out.append(rec)
-    if stale_keys:
-        try:
-            r.delete(*stale_keys)
-        except Exception:
-            pass
+    if stale_entries:
+        _prune_unchanged_stale_keys(r, stale_entries)
     out.sort(key=lambda d: int(d.get("last_seen_ts") or 0), reverse=True)
     return out
 
