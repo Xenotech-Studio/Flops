@@ -808,7 +808,10 @@ def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstre
 
 
 @pytest.mark.parametrize("mode", ["ordinary", "encrypted", "protected_agent", "disabled", "protected_disabled"])
-def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstream, monkeypatch, tmp_path, mode):
+@pytest.mark.parametrize("contains_credential", [False, True])
+def test_recommendation_capture_uses_same_control_with_its_own_http_record(
+    upstream, monkeypatch, tmp_path, mode, contains_credential,
+):
     import server
     from agent.conversation_system import protected_reply
     from agent.conversation_system.agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
@@ -837,10 +840,17 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
     usage = dict(input_tokens=2048, output_tokens=15, input_tokens_details={"cached_tokens": 1024})
     upstream.queue.extend([(200, [done([task], **usage)])] * 2)
     messages = [{"role": "user", "content": "synthetic-capture-fixture"}]
+    tools = [{"type": "function", "function": {"name": f"fixture_tool_{index}", "parameters": {
+        "type": "object", "properties": {"nested": {"type": "object", "properties": {
+            "authorization": {"type": "string", "description": "Credential field declaration"},
+        }}}},
+    }} for index in range(32)]
     request = {"messages": messages, "model": "openai/fixture-codex", "flops_backend": "codex",
-               "api_key": upstream.cred["access_token"]}
+               "api_key": upstream.cred["access_token"], "tools": tools}
     auth = protected_reply.RunAuthorization(uid, cid, binding) if binding else None
     crypto = AgentRunCrypto(auth, rid, KEY) if auth else None
+    synthetic_secret = "synthetic-opaque-fixture-credential"
+    answer = json.dumps({"status": "fixture answer", "access_token": synthetic_secret}) if contains_credential else "fixture answer"
     context = capture.CaptureContext(uid, cid, upstream.model, run_id=rid, purpose="main",
                                      agent_scope=crypto.marker if crypto else None)
     async def main_call():
@@ -848,24 +858,24 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
             token = protected_reply.active_run_authorization.set(auth)
             crypto_token = active_agent_run_crypto.set(crypto)
             try:
-                await upstream.call(messages, **{capture.CAPTURE_KWARG: lambda: context})
+                await upstream.call(messages, tools=tools, **{capture.CAPTURE_KWARG: lambda: context})
             finally:
                 active_agent_run_crypto.reset(crypto_token)
                 protected_reply.active_run_authorization.reset(token)
         else:
-            await upstream.call(messages, **{capture.CAPTURE_KWARG: lambda: context})
+            await upstream.call(messages, tools=tools, **{capture.CAPTURE_KWARG: lambda: context})
 
     async def scenario():
         await asyncio.gather(main_call(), replies._generate(
             server._llm_stream_client, None, uid, cid, rid, mid, encrypted,
-            KEY if encrypted else None, request, {"role": "assistant", "content": "fixture answer"},
+            KEY if encrypted else None, request, {"role": "assistant", "content": answer},
             upstream.model, 1, agent_binding=binding, agent_key=KEY if binding else None,
         ))
 
     asyncio.run(scenario())
     capture._writer.jobs.join()
     records = archive.rows(uid, cid)
-    assert len(upstream.calls[-2:]) == 2
+    assert sorted(len(call[2]["tools"]) for call in upstream.calls[-2:]) == [32, 33]
     if mode.endswith("disabled"):
         assert records == []
         return
@@ -946,7 +956,10 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
                     "--core-url", f"http://127.0.0.1:{listener.server_port}", "--user", uid, "--conversation", cid,
                 ], text=True, timeout=20)
                 lines = [json.loads(line) for line in output.splitlines()]
-                assert len(lines) == 2 and all(line["body_analysis"] == "available" for line in lines)
+                assert {line["purpose"]: line["body_analysis"] for line in lines} == {
+                    "main": "available", "reply_recommendation": "credential_redacted" if contains_credential else "available",
+                }
+                assert synthetic_secret not in output
                 assert "synthetic-capture-fixture" not in output
             finally:
                 listener.shutdown()
@@ -961,9 +974,22 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
             capture.read_record(recommendation, KEY)
     else:
         key = KEY if encrypted else None
-    body, _ = capture.read_record(recommendation, key)
-    parsed = json.loads(body)
-    assert parsed == next(wire for _, _, wire, _ in upstream.calls[-2:] if "tool_choice" in wire)
+    body, private = capture.read_record(recommendation, key)
+    wire = next(wire for _, _, wire, _ in upstream.calls[-2:] if "tool_choice" in wire)
+    if contains_credential:
+        assert synthetic_secret in json.dumps(wire)
+        assert synthetic_secret.encode() not in body
+        assert private["wire_encoding"] == "credential-redacted-json"
+        for file in archive.path.parent.iterdir():
+            assert synthetic_secret.encode() not in file.read_bytes()
+        redacted_answer = json.dumps({"status": "fixture answer", "access_token": capture._REDACTED}, separators=(",", ":"))
+        for message in wire["input"]:
+            for block in message.get("content", []):
+                if isinstance(block, dict) and block.get("text") == answer:
+                    block["text"] = redacted_answer
+    else:
+        assert private["wire_encoding"] == "httpx-request-content"
+    assert json.loads(body) == wire
     assert upstream.cred["access_token"].encode() not in body
     assert recommendation["outcome"] == "completed" and recommendation["terminal"] == "response.completed"
     assert (recommendation["input_tokens"], recommendation["cached_tokens"]) == (2048, 1024)

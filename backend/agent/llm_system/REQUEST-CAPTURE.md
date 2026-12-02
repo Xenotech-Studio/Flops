@@ -14,8 +14,8 @@ Schema 3 supports these explicit per-record `encoding` values:
 
 | Encoding | Body and context | Analysis |
 | --- | --- | --- |
-| `plaintext-http-v1` | Exact body bytes in `payload_plaintext`, private analysis JSON bytes in `context_plaintext` | Direct local analysis, no conversation key |
-| `aes256gcm-kconv-v1` | Original `payload_ciphertext` and `context_ciphertext` | Requires an already authorized conversation key |
+| `plaintext-http-v1` | Captured body bytes in `payload_plaintext`, private analysis JSON bytes in `context_plaintext` | Direct local analysis, no conversation key |
+| `aes256gcm-kconv-v1` | `payload_ciphertext` and `context_ciphertext` | Requires an already authorized conversation key |
 | `aes256gcm-agent-run-v1` | Ciphertext scoped to the owner, conversation, Agent binding and key revision, run and attempt | Requires a live authorized Core session |
 
 The owner `steven` explicitly authorized plaintext diagnostic storage. The
@@ -40,11 +40,22 @@ owner/run/step/attempt/build association. Recommendation requests use their own
 purpose and attempt records. Scoped recommendation Chat uses the same capture
 controls; generic LiteLLM and tool-internal provider calls remain unsupported.
 
-Headers, API keys, cookies and conversation keys are not recorded. Known
-credential-bearing payloads are rejected whole; they are not redacted into a
-misleading prefix comparison. This protection is not a general guarantee that
-arbitrary natural-language secrets are recognized. Plaintext diagnostic bodies
-contain private content and require the same private filesystem access as the DB.
+The archive stores byte-for-byte wire JSON when credential inspection finds no
+sensitive values. For detected credentials, the archive masks structured fields
+and credential-bearing text leaves and keeps the remaining request and response
+summary. Actual tool schema declarations can name sensitive fields. Literal
+defaults and examples containing credentials, credential-like strings and echoed
+transport credentials are removed from the archived copy. Uninspectable request
+bodies are skipped. The provider still receives its original request unchanged.
+
+The private analysis context marks sanitized records as
+`credential-redacted-json` and stores fixed categories without field names or
+values. Size and integrity digests describe the archived copy. The analyzer
+reports `credential_redacted` and excludes those records from byte-prefix
+comparisons. HTTP headers and keys are outside the recorded body. Inspection
+covers recognized credential shapes, field names and known values. Arbitrary
+free text can still contain private content. Plaintext archives require private
+filesystem access.
 
 ## Existing controls and counters
 
@@ -58,7 +69,7 @@ All endpoints require the authenticated conversation owner:
 
 Status reports `storage_encoding`, `requires_conversation_key`, `encryption`,
 actual `schema_version` and effective `enabled`. Record export base64-encodes both
-plaintext and ciphertext BLOB columns to preserve exact bytes; base64 is not
+plaintext and ciphertext BLOB columns to preserve the archived bytes; base64 is not
 encryption. Clients must use each record's `encoding`, not the current scope mode.
 
 `process_counters` contains current-process counters. `persistent_skip_counts`

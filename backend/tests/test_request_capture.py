@@ -225,14 +225,19 @@ def test_scope_fences_and_missing_key_never_fall_back(archive, monkeypatch, chan
 
 
 @pytest.mark.parametrize("content", [SECRET, '{"access_token":"synthetic-value"}', "https://example.invalid/image?access_token=synthetic-value"])
-def test_credential_payload_skipped_whole_without_mutating_request(archive, monkeypatch, content):
+def test_credential_payload_redacted_without_mutating_request(archive, monkeypatch, content):
     seen = transport(monkeypatch)
     control = archive.enable(USER, CONV)
     request = body();request["messages"][1]["content"] = content
     run(request)
     assert content in json.loads(seen[0][0])["input"][0]["content"][0]["text"]
-    assert rows(archive) == []
-    assert capture.counters(control["capture_id"])["credential_bearing_payload"] == 1
+    [record] = rows(archive)
+    raw, private = capture.read_record(record, KEY)
+    assert json.loads(raw)["input"][0]["content"][0]["text"] != content
+    assert content.encode() not in raw
+    assert private["wire_encoding"] == "credential-redacted-json"
+    assert archive.status(USER, CONV)["persistent_skip_counts"] == {}
+    assert record["capture_id"] == control["capture_id"]
 
 
 def test_caps_do_not_block_provider_and_disable_rechecks_queue(archive, monkeypatch):
@@ -446,6 +451,30 @@ def test_tool_schema_credential_names_do_not_count_as_credential_values(archive,
     assert len(rows(archive))==1
 
 
+def test_credential_values_inside_nested_schemas_and_metadata_are_redacted(archive, monkeypatch):
+    seen = transport(monkeypatch)
+    archive.enable(USER, CONV)
+    request = body()
+    request["tools"] = [{"type": "function", "function": {"name": "fixture_schema", "parameters": {
+        "type": "object", "properties": {"nested": {"items": {"anyOf": [
+            {"properties": {"authorization": {"type": "string", "default": "synthetic-default-secret"}}},
+        ]}}},
+        "examples": [{"password": "synthetic-example-secret", "status": "ready"}],
+    }}}]
+    run(request, ctx=context(projection={"client_secret": "synthetic-private-context-secret", "status": "ready"}))
+    [record] = rows(archive)
+    raw, private = capture.read_record(record, KEY)
+    schema = json.loads(raw)["tools"][0]["parameters"]
+    declaration = schema["properties"]["nested"]["items"]["anyOf"][0]["properties"]["authorization"]
+    assert declaration == {"type": "string", "default": capture._REDACTED}
+    assert schema["examples"] == [{"password": capture._REDACTED, "status": "ready"}]
+    assert b"synthetic-default-secret" in seen[0][0] and b"synthetic-example-secret" in seen[0][0]
+    assert b"synthetic-default-secret" not in raw and b"synthetic-example-secret" not in raw
+    assert private["projection"] == {"client_secret": capture._REDACTED, "status": "ready"}
+    assert private["context_redactions"] == ["credential_field"]
+
+
+
 def test_capture_observer_errors_do_not_fail_provider(archive,monkeypatch):
     transport(monkeypatch);archive.enable(USER,CONV)
     def fail(*args):raise RuntimeError("synthetic observer failure")
@@ -550,17 +579,37 @@ def test_plaintext_limits_and_failures_preserve_provider(archive, monkeypatch, p
     "flops-diag:v1:" + base64.b64encode(json.dumps({"user_id": USER, "k_conv_b64": base64.b64encode(KEY).decode()}).encode()).decode(),
     "flops-diag:v1:" + base64.b64encode(b'{"k_conv_b64":"' + b'a' * 80).decode(),
     '{"k_conv_b64":"synthetic-not-a-real-key"}'])
-def test_plaintext_credential_rejection_is_whole_and_persistent(archive, monkeypatch, plaintext_owner, secret):
+def test_plaintext_credential_redaction_is_persistent(archive, monkeypatch, plaintext_owner, secret):
     seen = transport(monkeypatch)
     archive.enable(USER, CONV)
     request = body()
     request["messages"][1]["content"] = secret
     assert run(request, key=None)
-    assert secret in json.loads(seen[0][0])["input"][0]["content"][0]["text"] and rows(archive) == []
-    assert archive.status(USER, CONV)["persistent_skip_counts"] == {"credential_bearing_payload": 1}
-    capture._writer = capture._Writer()  # Reload loses memory counters, not persisted metadata.
-    assert archive.status(USER, CONV)["persistent_skip_counts"]["credential_bearing_payload"] == 1
-    for file in archive.path.parent.iterdir(): assert secret.encode() not in file.read_bytes()
+    assert secret in json.loads(seen[0][0])["input"][0]["content"][0]["text"]
+    [record] = rows(archive)
+    capture._writer = capture._Writer()
+    raw, private = capture.read_record(record)
+    assert secret.encode() not in raw
+    assert private["wire_encoding"] == "credential-redacted-json"
+    assert archive.status(USER, CONV)["persistent_skip_counts"] == {}
+    for file in archive.path.parent.iterdir():
+        assert secret.encode() not in file.read_bytes()
+
+
+def test_uninspectable_body_records_only_fixed_skip_reason(archive):
+    control = archive.enable(USER, CONV)
+    attempt = capture.Attempt(context(), control, "codex")
+
+    async def inspect():
+        token = set_active_kconv(KEY)
+        try:
+            await attempt.request(httpx.Request("POST", "https://example.invalid", content=b'{"prompt":"top secret","prompt":"normal"}'))
+        finally:
+            clear_active_kconv(token)
+
+    asyncio.run(inspect())
+    assert rows(archive) == []
+    assert archive.status(USER, CONV)["persistent_skip_counts"] == {"uninspectable_payload": 1}
 
 
 def test_diagnostic_marker_and_keyless_descriptor_are_not_credentials(archive, monkeypatch, plaintext_owner):

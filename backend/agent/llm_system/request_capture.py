@@ -42,7 +42,8 @@ _scope: contextvars.ContextVar[CaptureContext | None] = contextvars.ContextVar("
 _attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar("capture_http_attempt", default=None)
 _SECRET_FIELDS = frozenset(("authorization", "proxy_authorization", "api_key", "apikey", "x_api_key", "access_token",
                             "refresh_token", "cookie", "cookies", "client_secret", "password", "k_conv_wire", "k_agent_wire", "k_conv_b64",
-                            "token", "id_token", "session_token", "secret_key", "private_key", "credentials"))
+                            "token", "id_token", "session_token", "secret_key", "private_key", "credentials",
+                            "k_agent_b64", "set_cookie", "x_auth_token"))
 
 
 @dataclass(frozen=True)
@@ -369,36 +370,132 @@ def projection_config() -> dict[str, Any]:
     return result
 
 
-def _credential_payload(value: Any, secrets: tuple[str, ...], depth: int = 0, path: tuple[str, ...] = ()) -> bool:
-    if depth > 80:
+_REDACTED = "[redacted credential]"
+_DIAGNOSTIC_ENVELOPE = re.compile(r"flops-diag:v1:([A-Za-z0-9+/_=-]{80,})")
+_CREDENTIAL_TEXT = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}|\bsk-[A-Za-z0-9_-]{20,}"
+    r"|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|[?&](?:access_token|api_key|token|auth|signature|x-amz-signature|q-signature)="
+)
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"""(?i)(?<![\w-])(?:%s)["']?\s*[:=]\s*["']?\S"""
+    % "|".join(sorted(key.replace("_", "[-_]") for key in _SECRET_FIELDS))
+)
+
+
+def _credential_field(key: str) -> bool:
+    return key.lower().replace("-", "_") in _SECRET_FIELDS
+
+
+def _credential_text(value: str, secrets: tuple[str, ...]) -> bool:
+    if any(secret in value for secret in secrets) or _CREDENTIAL_TEXT.search(value):
         return True
-    if isinstance(value, dict):
-        schema = bool(path and path[0] == "tools" and ("parameters" in path[:4] or "input_schema" in path[:4]))
-        return any((not schema and str(key).lower().replace("-", "_") in _SECRET_FIELDS)
-                   or _credential_payload(item, secrets, depth + 1, (*path, str(key)))
-                   for key, item in cast(dict[str, Any], value).items())
-    if isinstance(value, list):
-        return any(_credential_payload(item, secrets, depth + 1, (*path, str(index))) for index, item in enumerate(cast(list[Any], value)))
-    if isinstance(value, str):
-        for match in re.finditer(r"flops-diag:v1:([A-Za-z0-9+/=]{80,})", value):
-            # Marker-only documentation is harmless. A real key envelope, or a
-            # long truncated one which cannot safely be classified, is rejected.
-            try:
-                descriptor = json.loads(base64.b64decode(match.group(1), validate=True))
-                if isinstance(descriptor, dict) and "k_conv_b64" in descriptor:
-                    return True
-            except (ValueError, UnicodeError, RecursionError):
+    for match in _DIAGNOSTIC_ENVELOPE.finditer(value):
+        try:
+            descriptor = json.loads(base64.b64decode(match.group(1), validate=True))
+            if not isinstance(descriptor, dict) or any(_credential_field(key) for key in cast(dict[str, Any], descriptor)):
                 return True
-        if any(secret and secret in value for secret in secrets):
+        except (ValueError, UnicodeError, RecursionError):
             return True
-        if re.search(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}|\bsk-[A-Za-z0-9_-]{20,}|[?&](?:access_token|api_key|token|auth|signature|x-amz-signature|q-signature)=", value):
-            return True
+    return False
+
+
+def _tool_schema_properties(path: tuple[str, ...]) -> tuple[bool, bool]:
+    """Recognize declared properties via schema keywords, never via arbitrary data."""
+    if len(path) < 3 or path[0] != "tools" or not path[1].isdecimal():
+        return False, False
+    tail = path[2:]
+    if tail[:2] == ("function", "parameters"):
+        tail = tail[2:]
+    elif tail[0] in {"parameters", "input_schema"}:
+        tail = tail[1:]
+    else:
+        return False, False
+    sensitive = False
+    while tail:
+        field, rest = tail[0], tail[1:]
+        if field in {"properties", "$defs", "definitions", "patternProperties"}:
+            if not rest:
+                return field == "properties", sensitive
+            sensitive = sensitive or field == "properties" and _credential_field(rest[0])
+            tail = rest[1:]
+        elif field in {"items", "additionalProperties", "not", "if", "then", "else", "contains"}:
+            tail = rest
+        elif field in {"oneOf", "anyOf", "allOf", "prefixItems"} and rest and rest[0].isdecimal():
+            tail = rest[1:]
+        else:
+            break
+    return False, sensitive
+
+
+class _Uninspectable(ValueError):
+    pass
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _Uninspectable
+        result[key] = value
+    return result
+
+
+def _redact_credentials(value: Any, secrets: tuple[str, ...], reasons: set[str],
+                        depth: int = 0, path: tuple[str, ...] = ()) -> Any:
+    if depth > 80:
+        raise _Uninspectable
+    if isinstance(value, dict):
+        declarations, sensitive = _tool_schema_properties(path)
+        output: dict[str, Any] = {}
+        for name, item in cast(dict[str, Any], value).items():
+            if _credential_text(name, secrets) or _CREDENTIAL_ASSIGNMENT.search(name):
+                reasons.add("credential_key")
+                continue
+            if (_credential_field(name) and (not declarations or not isinstance(item, dict))
+                or sensitive and name in {"default", "const", "enum", "examples", "example"}):
+                reasons.add("credential_field")
+                output[name] = _REDACTED
+                continue
+            output[name] = _redact_credentials(item, secrets, reasons, depth + 1, (*path, name))
+        return output
+    if isinstance(value, list):
+        return [_redact_credentials(item, secrets, reasons, depth + 1, (*path, str(index)))
+                for index, item in enumerate(cast(list[Any], value))]
+    if isinstance(value, str):
+        if _credential_text(value, secrets):
+            reasons.add("credential_text")
+            return _REDACTED
         if value.lstrip().startswith(("{", "[")):
             try:
-                return _credential_payload(json.loads(value), secrets, depth + 1)
-            except (ValueError, RecursionError):
+                decoded = json.loads(value, object_pairs_hook=_unique_object)
+            except _Uninspectable:
+                reasons.add("opaque_json")
+                return _REDACTED
+            except RecursionError:
+                raise _Uninspectable from None
+            except ValueError:
                 pass
-    return False
+            else:
+                cleaned = _redact_credentials(decoded, secrets, reasons, depth + 1)
+                return value if cleaned == decoded else _json(cleaned).decode("utf-8")
+        if _CREDENTIAL_ASSIGNMENT.search(value):
+            reasons.add("credential_text")
+            return _REDACTED
+    return value
+
+
+def _stored_body(raw: bytes, secrets: tuple[str, ...], plaintext: bool) -> tuple[bytes | None, set[str]]:
+    parsed = json.loads(raw, object_pairs_hook=_unique_object)
+    if plaintext:
+        from .request_log import contains_wait_site_data
+        if contains_wait_site_data(parsed):
+            return None, set()
+    redactions: set[str] = set()
+    sanitized = _redact_credentials(parsed, secrets, redactions)
+    return (_json(sanitized) if redactions else raw), redactions
 
 
 def _safe_usage(value: Any) -> dict[str, Any]:
@@ -529,6 +626,7 @@ class Attempt:
             if (self.context.authorized is not None or self.context.agent_scope is not None) and not await asyncio.to_thread(self.context.allows_capture):
                 return
             marker = self.context.agent_scope
+            agent_key: bytes | None = None
             if marker is not None:
                 from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
 
@@ -538,30 +636,46 @@ class Attempt:
                     (self.context.user_id, self.context.conversation_id)):
                     return
                 encoding, key = AGENT_ENCODING, crypto.derive_key("request-capture")
+                agent_key = crypto.agent_key
             else:
                 encoding = ENCRYPTED_ENCODING if self.context.force_encrypted else capture_encoding(self.context.user_id)
                 key = None if encoding == PLAINTEXT_ENCODING else get_active_kconv()
             if encoding != PLAINTEXT_ENCODING and key is None:
                 _writer.skip(str(control["capture_id"]), "missing_conversation_key")
                 return
-            raw = request.content  # Final HTTPX serialization; never reserialize or mutate it.
+            raw = request.content  # Final HTTPX serialization; the outgoing request stays untouched.
             if len(raw) > MAX_BODY_BYTES:
                 _writer.skip(str(control["capture_id"]), "body_too_large")
                 return
-            secret_values: list[str] = []
+            secret_values: set[str] = set()
+            for secret in (agent_key, key if encoding == ENCRYPTED_ENCODING else None):
+                if secret is not None:
+                    secret_values.update((
+                        base64.b64encode(secret).decode("ascii").rstrip("="),
+                        base64.urlsafe_b64encode(secret).decode("ascii").rstrip("="),
+                    ))
             for header, value in request.headers.items():
-                if header.lower().replace("-", "_") in _SECRET_FIELDS:
-                    secret_values.append(value)
-                    if value.lower().startswith("bearer "):
-                        secret_values.append(value[7:])
-            parsed = json.loads(raw)
-            if key is None:
-                from .request_log import contains_wait_site_data
-                if contains_wait_site_data(parsed):
-                    _writer.skip(str(control["capture_id"]), "external_wait_site_data")
-                    return
-            if _credential_payload(parsed, tuple(secret_values)):
-                _writer.skip(str(control["capture_id"]), "credential_bearing_payload")
+                if not value or not _credential_field(header):
+                    continue
+                secret_values.add(value)
+                scheme, _, credential = value.partition(" ")
+                if scheme.lower() in {"bearer", "basic"} and credential:
+                    secret_values.add(credential)
+                if header == "cookie":
+                    secret_values.update(pair.partition("=")[2].strip() for pair in value.split(";"))
+            secret_values.discard("")
+            secrets = tuple(secret_values)
+            try:
+                stored, redactions = await asyncio.to_thread(_stored_body, raw, secrets, key is None)
+            except (ValueError, RecursionError):
+                _writer.skip(str(control["capture_id"]), "uninspectable_payload")
+                return
+            if stored is None:
+                _writer.skip(str(control["capture_id"]), "external_wait_site_data")
+                return
+            raw = stored
+            if len(raw) > MAX_BODY_BYTES:
+                _writer.skip(str(control["capture_id"]), "body_too_large")
                 return
             build = build_identity()
             context = self.context
@@ -581,16 +695,23 @@ class Attempt:
             affinity = {name: (hmac.new(key, request.headers[name].encode(), hashlib.sha256).hexdigest() if key is not None
                               else hashlib.sha256(request.headers[name].encode()).hexdigest())
                         for name in ("session-id", "thread-id") if name in request.headers}
-            config = projection_config()
-            private_context = {"projection": context.projection, "config": config,
-                               "config_sha256": hashlib.sha256(_json(config)).hexdigest(),
+            private_context = {"projection": context.projection, "config": projection_config(),
                                "affinity_hmac": affinity, "endpoint_host": request.url.host,
                                "affinity_digest_algorithm": "hmac-sha256" if key is not None else "sha256",
                                "method": request.method, "wire_encoding": "httpx-request-content",
                                "pre_encryption_ms": (time.monotonic() - self.started) * 1000}
-            if _credential_payload(private_context, tuple(secret_values)):
-                _writer.skip(str(control["capture_id"]), "credential_bearing_context")
+            try:
+                context_redactions: set[str] = set()
+                private_context = _redact_credentials(private_context, secrets, context_redactions)
+            except _Uninspectable:
+                _writer.skip(str(control["capture_id"]), "uninspectable_context")
                 return
+            private_context["config_sha256"] = hashlib.sha256(_json(private_context["config"])).hexdigest()
+            if redactions:
+                private_context["wire_encoding"] = "credential-redacted-json"
+                private_context["body_redactions"] = sorted(redactions)
+            if context_redactions:
+                private_context["context_redactions"] = sorted(context_redactions)
             record["payload_ciphertext"] = aes_gcm_encrypt(raw, key, aad=_aad(record, "body")) if key is not None else b""
             record["context_ciphertext"] = aes_gcm_encrypt(_json(private_context), key, aad=_aad(record, "context")) if key is not None else b""
             record["payload_plaintext"] = raw if key is None else None
@@ -598,7 +719,8 @@ class Attempt:
             record["encrypted_bytes"] = (len(record["payload_ciphertext"]) + len(record["context_ciphertext"])
                                          + len(record["key_envelope"] or ""))
             record["stored_bytes"] = record["encrypted_bytes"] + len(record["payload_plaintext"] or b"") + len(record["context_plaintext"] or b"")
-            self.accepted = _writer.submit("start", record, (build, context), str(control["capture_id"]), record["stored_bytes"])
+            writer_context = replace(context, projection={}, key_envelope=None)
+            self.accepted = _writer.submit("start", record, (build, writer_context), str(control["capture_id"]), record["stored_bytes"])
         except Exception:
             _writer.skip(str(self.control["capture_id"]), "capture_error")
         finally:
@@ -633,7 +755,7 @@ class Attempt:
                            input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
                            cached_tokens=details.get("cached_tokens", usage.get("cache_read_input_tokens", usage.get("prompt_cache_hit_tokens"))),
                            output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
-        _writer.submit("finish", self.id, (self.result, self.context), str(self.control["capture_id"]))
+        _writer.submit("finish", self.id, (self.result, replace(self.context, projection={}, key_envelope=None)), str(self.control["capture_id"]))
 
 
 def http_options() -> dict[str, Any]:

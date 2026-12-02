@@ -232,7 +232,7 @@ class CaptureStore:
     def note_skip(self, capture_id: str, reason: str) -> None:
         """Best effort counters for this generation; never store payload or errors."""
         if reason not in {"missing_conversation_key", "body_too_large", "credential_bearing_payload",
-                          "credential_bearing_context", "capture_error"}:
+                          "credential_bearing_context", "uninspectable_payload", "uninspectable_context", "capture_error"}:
             return
         with self.connect(write=True) as conn:
             conn.execute("BEGIN IMMEDIATE")

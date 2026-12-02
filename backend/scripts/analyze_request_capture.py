@@ -187,6 +187,12 @@ def main() -> None:
                                                    ("payload_ciphertext", "context_ciphertext")}}, key)
                 except Exception:
                     raise SystemExit("Cannot read this record with its declared encoding and available authorization") from None
+                if context.get("wire_encoding") == "credential-redacted-json":
+                    result["body_analysis"] = "credential_redacted"
+                    previous = None
+                    print(json.dumps(result, ensure_ascii=False))
+                    cursor = int(row["seq"])
+                    continue
                 result["body_analysis"] = "available"
                 result["config_sha256"] = context.get("config_sha256")
                 if previous is not None and all(previous[0][field] == row[field] for field in ("purpose", "capture_id", "model", "backend", "build_id")):
