@@ -125,6 +125,30 @@ def test_plain_conversation_capture_requires_compatible_run_encryption(archive):
         active_run_authorization.reset(token)
 
 
+def test_revoked_recommendation_capture_is_dropped_before_disk_write(archive):
+    control = archive.enable(USER, CONV)
+    revoked = context(purpose="reply_recommendation", authorized=lambda: False)
+    assert capture._writer.submit("start", {}, ({}, revoked), control["capture_id"])
+    assert rows(archive) == []
+
+
+def test_stop_during_recommendation_does_not_archive_late_response_summary(archive, monkeypatch):
+    archive.enable(USER, CONV)
+    transport(monkeypatch)
+    event = capture.Attempt.event
+
+    def stop_on_response(attempt, item):
+        if item["type"] == "response.completed":
+            capture._writer.jobs.join()
+            archive.disable(USER, CONV)
+        event(attempt, item)
+
+    monkeypatch.setattr(capture.Attempt, "event", stop_on_response)
+    run(body(), ctx=context(purpose="reply_recommendation"))
+    [record] = rows(archive)
+    assert record["outcome"] == "pending" and record["usage_json"] is None
+
+
 def test_default_off_creates_no_file_or_writer(archive, monkeypatch):
     transport(monkeypatch)
     assert run(body())

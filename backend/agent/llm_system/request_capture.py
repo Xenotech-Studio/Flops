@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import contextvars
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, wraps
@@ -26,11 +26,12 @@ import re
 import sys
 import threading
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, Generator, Iterator, cast
+from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, cast
 import uuid
 
 import httpx
 from flops_agent.crypto import aes_gcm_encrypt, aes_gcm_decrypt
+from flops_agent.entities.contracts import FinishStreamChunk, StreamChunk
 from agent.crypto_system.crypto_context import get_active_kconv
 from .request_capture_store import (CaptureStore, MAX_BODY_BYTES, SCHEMA_VERSION, user_wrapped_key_envelope,
                                    capture_encoding, ENCRYPTED_ENCODING, PLAINTEXT_ENCODING)
@@ -59,6 +60,14 @@ class CaptureContext:
     key_envelope: str | None = field(default=None, repr=False)
     operation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     attempts: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False, compare=False)
+    force_encrypted: bool = False
+    authorized: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+
+    def allows_capture(self) -> bool:
+        try:
+            return self.authorized is None or self.authorized()
+        except Exception:
+            return False
 
 
 def owner_control(context: CaptureContext) -> dict[str, Any] | None:
@@ -72,7 +81,7 @@ def owner_control(context: CaptureContext) -> dict[str, Any] | None:
         return None
     try:
         control = CaptureStore().control(context.user_id, context.conversation_id)
-        return control if CaptureStore.active(control) else None
+        return control if CaptureStore.active(control) and context.allows_capture() else None
     except Exception:
         _writer.note(json.dumps([context.user_id, context.conversation_id]), "control_read_error")
         return None
@@ -219,6 +228,8 @@ def capture_completion(function: Callable[..., Any]) -> Any:
 
 
 def note_unsupported() -> None:
+    if _attempt.get() is not None:
+        return  # The scoped recommendation client has a final HTTP hook.
     try:
         context = _scope.get()
         control = owner_control(context) if context else None
@@ -436,11 +447,18 @@ class _Writer:
             try:
                 store = CaptureStore()
                 if kind == "start":
-                    self.note(capture_id, store.start(value, extra))
+                    build, context = extra
+                    if context.allows_capture():
+                        self.note(capture_id, store.start(value, build))
                 elif kind == "skip":
                     store.note_skip(capture_id, value)
                 else:
-                    store.finish(value, extra)
+                    result, context = extra
+                    if not context.allows_capture():
+                        result = {**result, "outcome": "authorization_lost", "terminal": None,
+                                  "usage_json": None, "input_tokens": None, "cached_tokens": None,
+                                  "output_tokens": None}
+                    store.finish(value, result, require_active=context.purpose == "reply_recommendation")
             except Exception:
                 self.note(capture_id, "storage_error")
             finally:
@@ -478,7 +496,9 @@ class Attempt:
             # Writer rechecks disable/generation/limits atomically before insert.
             if not CaptureStore.active(control):
                 return
-            encoding = capture_encoding(self.context.user_id)
+            if self.context.authorized is not None and not await asyncio.to_thread(self.context.allows_capture):
+                return
+            encoding = ENCRYPTED_ENCODING if self.context.force_encrypted else capture_encoding(self.context.user_id)
             key = None if encoding == PLAINTEXT_ENCODING else get_active_kconv()
             if encoding == ENCRYPTED_ENCODING and key is None:
                 _writer.skip(str(control["capture_id"]), "missing_conversation_key")
@@ -535,7 +555,7 @@ class Attempt:
             record["encrypted_bytes"] = (len(record["payload_ciphertext"]) + len(record["context_ciphertext"])
                                          + len(record["key_envelope"] or ""))
             record["stored_bytes"] = record["encrypted_bytes"] + len(record["payload_plaintext"] or b"") + len(record["context_plaintext"] or b"")
-            self.accepted = _writer.submit("start", record, build, str(control["capture_id"]), record["stored_bytes"])
+            self.accepted = _writer.submit("start", record, (build, context), str(control["capture_id"]), record["stored_bytes"])
         except Exception:
             _writer.skip(str(self.control["capture_id"]), "capture_error")
         finally:
@@ -570,7 +590,7 @@ class Attempt:
                            input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
                            cached_tokens=details.get("cached_tokens", usage.get("cache_read_input_tokens", usage.get("prompt_cache_hit_tokens"))),
                            output_tokens=usage.get("output_tokens", usage.get("completion_tokens")))
-        _writer.submit("finish", self.id, self.result, str(self.control["capture_id"]))
+        _writer.submit("finish", self.id, (self.result, self.context), str(self.control["capture_id"]))
 
 
 def http_options() -> dict[str, Any]:
@@ -578,11 +598,52 @@ def http_options() -> dict[str, Any]:
     return {"event_hooks": {"request": [attempt.request], "response": [attempt.response]}} if attempt else {}
 
 
+@asynccontextmanager
+async def capture_recommendation_chat() -> AsyncGenerator[Callable[[StreamChunk], None], None]:
+    context = _scope.get()
+    control = await asyncio.to_thread(owner_control, context) if context and context.purpose == "reply_recommendation" else None
+    attempt = Attempt(context, control, "chat_completions") if context and control else None
+
+    def observe(chunk: StreamChunk) -> None:
+        if attempt is None:
+            return
+        if attempt.result["first_event_ms"] is None:
+            attempt.result["first_event_ms"] = (time.monotonic() - attempt.sent) * 1000
+        if isinstance(chunk, FinishStreamChunk):
+            usage = _safe_usage(chunk.usage)
+            if usage:
+                attempt.usage = usage
+            if chunk.reason:
+                attempt.result.update(terminal=chunk.reason if chunk.reason in {
+                    "stop", "tool_calls", "function_call", "length", "content_filter",
+                } else "other", outcome="completed")
+
+    token = _attempt.set(attempt)
+    try:
+        yield observe
+    except asyncio.CancelledError:
+        if attempt:
+            attempt.result["outcome"] = "cancelled"
+        raise
+    except Exception:
+        if attempt:
+            attempt.result["outcome"] = "error"
+        raise
+    finally:
+        _attempt.reset(token)
+        if attempt:
+            try:
+                attempt.finish()
+            except Exception:
+                _writer.note(str(attempt.control["capture_id"]), "finish_capture_error")
+
+
 def capture_responses_events(function: Callable[..., Any]) -> Any:
     @wraps(function)
     async def wrapped(payload: dict[str, Any], access_token: str, config: Any) -> AsyncIterator[dict[str, Any]]:
         context = _scope.get()
-        control = owner_control(context) if context else None
+        control = (await asyncio.to_thread(owner_control, context) if context and context.authorized is not None
+                   else owner_control(context) if context else None)
         attempt = Attempt(context, control, config.name) if context and control else None
         stream = function(payload, access_token, config)
         try:

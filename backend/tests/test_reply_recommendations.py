@@ -675,8 +675,9 @@ def test_obsolete_job_closes_provider_stream(monkeypatch, caplog):
      ["explain_more"], "Where can I check the export status?",
      ["Where can I check the export status?", "Explain a bit more"]),
 ])
-def test_recommendation_through_provider_http(upstream, backend, question, answer, ids, custom, expected, monkeypatch):
+def test_recommendation_through_provider_http(upstream, backend, question, answer, ids, custom, expected, monkeypatch, tmp_path):
     import server
+    from agent.llm_system import request_capture as capture, request_capture_store as store
 
     messages = [{"role": "user", "content": question}]
     arguments = json.dumps({"common_ids": ids, "custom_reply": custom})
@@ -712,8 +713,24 @@ def test_recommendation_through_provider_http(upstream, backend, question, answe
             monkeypatch.setattr(server, "get_llm_proxy_url", lambda: upstream.base)
     locale = replies.catalog_language(question, answer)
     request = replies.build_request(main, {"role": "assistant", "content": answer}, logical_model, locale)
+    if backend == "chat":
+        monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(store, "PLAINTEXT_CAPTURE_OWNERS", frozenset({TEST_USER}))
+        monkeypatch.setattr(capture, "_writer", capture._Writer())
+        archive = store.CaptureStore()
+        archive.enable(TEST_USER, "chat-capture-fixture")
+        context = capture.CaptureContext(TEST_USER, "chat-capture-fixture", logical_model,
+                                         purpose="reply_recommendation")
+        request[capture.CAPTURE_KWARG] = lambda: context
     assert asyncio.run(replies._collect(server._llm_stream_client, request, locale, {}, {})) == expected
     actual = upstream.calls[-1][2]
+    if backend == "chat":
+        capture._writer.jobs.join()
+        [record] = archive.rows(TEST_USER, "chat-capture-fixture")
+        assert record["backend"] == "chat_completions" and record["terminal"] == "tool_calls"
+        raw, _ = capture.read_record(record)
+        assert json.loads(raw) == actual
+        assert b"test-transport-key" not in raw
     tool = actual["tools"][0]
     assert (tool.get("function") or tool)["name"] == replies.TOOL_NAME
     choice = actual["tool_choice"]
@@ -788,3 +805,77 @@ def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstre
     upstream.queue.append((200, [done([CALL])]))
     with pytest.raises(replies.InvalidRecommendation):
         asyncio.run(replies._collect(server._llm_stream_client, request, 1, {}, {}))
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "encrypted", "protected_agent", "disabled"])
+def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstream, monkeypatch, tmp_path, mode):
+    import server
+    from agent.conversation_system import protected_reply
+    from agent.llm_system import request_capture as capture, request_capture_store as store
+
+    uid = upstream.uid
+    cid, rid, mid = "capture-test-conversation", "capture-test-run", "capture-test-message"
+    encrypted = mode == "encrypted"
+    binding = ("fixture-agent", "fixture-binding", "fixture-revision") if mode == "protected_agent" else None
+    monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(store, "PLAINTEXT_CAPTURE_OWNERS", frozenset({uid}))
+    monkeypatch.setattr(capture, "_writer", capture._Writer())
+    archive = store.CaptureStore()
+    archive.enable(uid, cid)
+    if mode == "disabled":
+        archive.disable(uid, cid)
+    monkeypatch.setattr(completions, "get", lambda *_: {"status": "completed", "messages": [[mid, 1]]})
+    monkeypatch.setattr(completions, "recommendation_source", lambda *_: True)
+    monkeypatch.setattr(completions, "save_recommendation", lambda *_: None)
+    monkeypatch.setattr(protected_reply, "binding", lambda *_: binding)
+    monkeypatch.setattr(replies, "_current", lambda *_: None)
+
+    upstream.directory()
+    task = {**CALL, "name": replies.TOOL_NAME, "arguments": '{"common_ids":["ok"],"custom_reply":null}'}
+    usage = dict(input_tokens=2048, output_tokens=15, input_tokens_details={"cached_tokens": 1024})
+    upstream.queue.extend([(200, [done([task], **usage)])] * 2)
+    messages = [{"role": "user", "content": "synthetic-capture-fixture"}]
+    request = {"messages": messages, "model": "openai/fixture-codex", "flops_backend": "codex",
+               "api_key": upstream.cred["access_token"]}
+    context = capture.CaptureContext(uid, cid, upstream.model, run_id=rid, purpose="main")
+    async def main_call():
+        if binding:
+            authorization = protected_reply.RunAuthorization(uid, cid, binding)
+            token = protected_reply.active_run_authorization.set(authorization)
+            try:
+                await upstream.call(messages, **{capture.CAPTURE_KWARG: lambda: context})
+            finally:
+                protected_reply.active_run_authorization.reset(token)
+        else:
+            await upstream.call(messages, **{capture.CAPTURE_KWARG: lambda: context})
+
+    async def scenario():
+        await asyncio.gather(main_call(), replies._generate(
+            server._llm_stream_client, None, uid, cid, rid, mid, encrypted,
+            KEY if encrypted else None, request, {"role": "assistant", "content": "fixture answer"},
+            upstream.model, 1, agent_binding=binding, agent_key=KEY if binding else None,
+        ))
+
+    asyncio.run(scenario())
+    capture._writer.jobs.join()
+    records = archive.rows(uid, cid)
+    assert len(upstream.calls[-2:]) == 2
+    if mode in {"disabled", "protected_agent"}:
+        assert records == []
+        return
+    by_purpose = {record["purpose"]: record for record in records}
+    assert len(records) == 2 and set(by_purpose) == {"main", "reply_recommendation"}
+    main, recommendation = by_purpose["main"], by_purpose["reply_recommendation"]
+    assert main["attempt_id"] != recommendation["attempt_id"]
+    assert main["operation_id"] != recommendation["operation_id"]
+    assert recommendation["request_id"] != main["request_id"]
+    assert main["run_id"] == recommendation["run_id"] == rid
+    if encrypted:
+        assert recommendation["encoding"] == store.ENCRYPTED_ENCODING
+        assert recommendation["payload_plaintext"] is None
+    body, _ = capture.read_record(recommendation, KEY if encrypted else None)
+    parsed = json.loads(body)
+    assert parsed == next(wire for _, _, wire, _ in upstream.calls[-2:] if "tool_choice" in wire)
+    assert upstream.cred["access_token"].encode() not in body
+    assert recommendation["outcome"] == "completed" and recommendation["terminal"] == "response.completed"
+    assert (recommendation["input_tokens"], recommendation["cached_tokens"]) == (2048, 1024)

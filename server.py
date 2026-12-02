@@ -3110,6 +3110,7 @@ _kernel_database: Optional[FlopsDatabase] = None
 
 
 from agent.llm_system.request_capture import capture_completion, note_unsupported
+from agent.llm_system.request_capture import capture_recommendation_chat, http_options as _capture_http_options
 from agent.conversation_system.reply_recommendations import RECOMMENDATION_MODEL_KWARG, wire_observer
 
 
@@ -3214,7 +3215,9 @@ class _FlopsLLMStreamClient:
         # The injected client bypasses LiteLLM's client construction. Match its
         # chat completion timeout resolution for the scoped transport.
         timeout = completion_kwargs.get("timeout") or completion_kwargs.get("request_timeout") or 600
-        async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=timeout) as http:
+        async with capture_recommendation_chat() as capture, httpx.AsyncClient(
+            proxy=proxy, trust_env=False, timeout=timeout, **_capture_http_options(),
+        ) as http:
             if provider in ("openai", "custom_openai"):
                 completion_kwargs["max_retries"] = 0
                 client = AsyncOpenAI(
@@ -3233,6 +3236,7 @@ class _FlopsLLMStreamClient:
             stream = adapt_litellm_stream(source)
             try:
                 async for chunk in stream:
+                    capture(chunk)
                     yield chunk
             finally:
                 close = getattr(stream, "aclose", None)

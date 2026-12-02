@@ -14,6 +14,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from agent.llm_system import request_capture
+from agent.crypto_system.crypto_context import clear_active_kconv, set_active_kconv
 from agent.llm_system.cache_diagnostics import CACHE_DIAGNOSTIC_KWARG
 from agent.llm_system.stream_diagnostics import MANAGED_RETRY_KWARG
 from agent.usage_system.metering import extract_context_cache_stats_from_usage
@@ -529,7 +530,20 @@ async def _generate(
             return
         call = _call_params(request, model)
         call_started = time.monotonic()
-        collect = asyncio.create_task(_collect_with_retry(llm, request, locale, usage, call, retry_policy))
+        # A protected Agent has no compatible key envelope in the request
+        # archive. The isolated task must preserve the main path's exclusion.
+        if agent_binding is None:
+            capture = request_capture.CaptureContext(
+                uid, cid, model, run_id=rid, request_id=f"reply-recommendation:{rid}", purpose="reply_recommendation",
+                force_encrypted=encrypted, authorized=source_authorized,
+            )
+            request[request_capture.CAPTURE_KWARG] = lambda: capture
+        token = set_active_kconv(key) if encrypted and key is not None else None
+        try:
+            collect = asyncio.create_task(_collect_with_retry(llm, request, locale, usage, call, retry_policy))
+        finally:
+            if token is not None:
+                clear_active_kconv(token)
         while not collect.done():
             if not (await asyncio.wait({collect}, timeout=0.35))[0]:
                 if not await asyncio.to_thread(source_authorized):

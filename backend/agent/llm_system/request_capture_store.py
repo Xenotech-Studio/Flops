@@ -283,10 +283,18 @@ class CaptureStore:
                          (size, record["user_id"], record["conversation_id"]))
         return "recorded"
 
-    def finish(self, attempt_id: str, result: dict[str, Any]) -> None:
+    def finish(self, attempt_id: str, result: dict[str, Any], *, require_active: bool = False) -> None:
         with self.connect(write=True) as conn:
             assignments = ",".join(name + "=?" for name in result)
-            conn.execute("UPDATE attempts SET " + assignments + " WHERE attempt_id=?", (*result.values(), attempt_id))
+            sql = "UPDATE attempts SET " + assignments + " WHERE attempt_id=?"
+            params = (*result.values(), attempt_id)
+            if require_active:
+                sql += """ AND EXISTS (
+                    SELECT 1 FROM controls c WHERE c.capture_id=attempts.capture_id
+                    AND c.enabled=1 AND c.expires_at>?
+                )"""
+                params += (time.time(),)
+            conn.execute(sql, params)
 
     def rows(self, user: str, conversation: str, *, after: int = 0, limit: int = 5) -> list[dict[str, Any]]:
         if not self.path.exists():

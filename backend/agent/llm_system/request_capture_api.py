@@ -32,7 +32,8 @@ def _owner(user: str, conversation: str) -> dict[str, Any]:
 def _status(store: CaptureStore, user: str, conversation: str) -> dict[str, Any]:
     result = store.status(user, conversation)
     result["process_counters"] = counters(str(result.get("capture_id") or ""), user, conversation)
-    result["coverage"] = "registered Responses transports, main and context_summary; LiteLLM transport unsupported"
+    result["coverage"] = ("registered Responses transports: main, context_summary, reply_recommendation; "
+                          "scoped Chat Completions: reply_recommendation only")
     return result
 
 
