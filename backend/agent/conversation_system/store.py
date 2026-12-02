@@ -1299,42 +1299,54 @@ def _write_messages(
 
 
 def delete_conversation_completely(r: Any, conv_key: str) -> int:
-    """彻底删除一个 conv：根 meta + 顺序 list + 全部 message:* / compaction:* 子键
-    （含 orphan 分支）。返回删除的 redis key 数。
+    """彻底删除一个 conv：根 meta + 顺序 list + 已知 compaction:* / 遗留 message:* 子键 + SQLite 级联删。
 
-    用于会话级删除路径。日常 regenerate / save 不应调这个——那条路径只重写 message_order，
-    orphan 子键保留，从而提供"硬找回老消息"的兜底。
+    不再做全 Redis DB ``SCAN``：单消息 Redis 键 ``message:{uid}:{cid}:*`` 已在 SQLite 化后停写，
+    按 ``compaction_order`` / 遗留 ``message_order`` 精确批量删除，避免 O(total_redis_keys) 扫描。
+    返回删除的 redis key 数。
     """
     parsed = parse_conversation_key(conv_key)
     if not parsed:
         return 0
     user_id, conversation_id = parsed
     deleted = 0
-    msg_prefix = f"message:{user_id}:{conversation_id}:"
-    comp_prefix = f"compaction:{user_id}:{conversation_id}:"
-    for k in r.scan_iter(match=f"{msg_prefix}*"):
+    msg_order_k = message_order_key(user_id, conversation_id)
+    comp_order_k = compaction_order_key(user_id, conversation_id)
+
+    keys_to_delete: List[str] = []
+    try:
+        comp_ids: List[Any] = r.lrange(comp_order_k, 0, -1) or []
+        for raw_cid in comp_ids:
+            cid_s = _decode_redis(raw_cid) or ""
+            if cid_s:
+                keys_to_delete.append(compaction_data_key(user_id, conversation_id, cid_s))
+    except Exception:
+        pass
+    try:
+        legacy_mids: List[Any] = r.lrange(msg_order_k, 0, -1) or []
+        for raw_mid in legacy_mids:
+            mid_s = _decode_redis(raw_mid) or ""
+            if mid_s:
+                keys_to_delete.append(message_data_key(user_id, conversation_id, mid_s))
+    except Exception:
+        pass
+    keys_to_delete.extend((msg_order_k, comp_order_k, conv_key))
+
+    # Batch DEL in 500-key chunks so large legacy conversations don't stall Redis.
+    for start in range(0, len(keys_to_delete), 500):
+        chunk = keys_to_delete[start : start + 500]
         try:
-            if r.delete(k):
-                deleted += 1
+            res = r.delete(*chunk)
+            if isinstance(res, int):
+                deleted += res
         except Exception:
-            pass
-    for k in r.scan_iter(match=f"{comp_prefix}*"):
-        try:
-            if r.delete(k):
-                deleted += 1
-        except Exception:
-            pass
-    for k in (
-        message_order_key(user_id, conversation_id),
-        compaction_order_key(user_id, conversation_id),
-        conv_key,
-    ):
-        try:
-            if r.delete(k):
-                deleted += 1
-        except Exception:
-            pass
-    # SQLite cascade-delete (best-effort). FK ON DELETE CASCADE removes msgs + comps.
+            for k in chunk:
+                try:
+                    if r.delete(k):
+                        deleted += 1
+                except Exception:
+                    pass
+    # SQLite cascade-delete (best-effort). FK ON DELETE CASCADE removes msgs + comps + child tables.
     _hs_double_write_delete_conv(conversation_id)
     return deleted
 

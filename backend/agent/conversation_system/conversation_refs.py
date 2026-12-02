@@ -112,11 +112,10 @@ def _validate_key(meta: dict[str, Any], cid: str, key: bytes | None) -> None:
         if meta.get("title_ciphertext"):
             decrypt_value(str(meta["title_ciphertext"]), key)
             return
-        for message in get_conv_messages(cid):
-            for _, cipher in ENCRYPTED_FIELDS:
-                if message.get(cipher):
-                    decrypt_value(str(message[cipher]), key)
-                    return
+        sample_ct = message_data.get_first_ciphertext_in_db(cid)
+        if sample_ct:
+            decrypt_value(sample_ct, key)
+            return
     except Exception as exc:
         raise RefError("credential_invalid", "引用凭证已失效，请重新引用", 403) from exc
     # 空的新对话可能尚无标题/消息密文可校验；沿用客户端首次提供 32 字节 K_conv
@@ -177,7 +176,11 @@ def read_ref(
                 for call in cast(list[dict[str, Any]], message.get("tool_calls") or []):
                     if isinstance(call.get("id"), str):
                         calls.setdefault(call["id"], []).append(int(message.get("_msg_index") or 0))
-            messages.extend(message_data.get_reference_tool_results(cid, uid, run_id, calls))
+            tool_results = [
+                _decrypt_message(m, key)
+                for m in message_data.get_reference_tool_results(cid, uid, run_id, calls)
+            ]
+            messages.extend(tool_results)
             messages.sort(key=lambda m: int(m.get("_msg_index") or 0))
     elif include_messages:
         # MVP 整对话仍沿用尾部读取上限；精确 run 永不偷偷裁剪。
@@ -187,11 +190,12 @@ def read_ref(
         title = "加密对话"
     fields = ("_msg_id", "_msg_index", "role", "run_id", "content", "tool_calls", "tool_call_id")
     visible: list[dict[str, Any]] = []
+    already_decrypted = bool(ref["kind"] == "conversation_message" and source.get("run_id"))
     if include_messages:
         for message in messages:
             if message.get("isMeta"):
                 continue
-            plain = _decrypt_message(message, key)
+            plain = message if already_decrypted else _decrypt_message(message, key)
             visible.append({field: plain[field] for field in fields if plain.get(field) is not None})
     return {"success": True, "status": "available", "conversation_id": cid, "title": title,
             "encrypted": bool(meta.get("encrypted")), "source": source, "messages": visible,

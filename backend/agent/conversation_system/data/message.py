@@ -1762,6 +1762,35 @@ def iter_canonical_message_batches(
             break
 
 
+def _canonical_logical_index_for_slot(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    slot: int,
+    *,
+    owner_id: str = "",
+) -> int:
+    """Resolve storage ``slot`` to logical index using nearest-end count."""
+    head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+    if head is not None and head.canonical_count > 0:
+        if slot == head.leaf_storage_index:
+            return head.canonical_count - 1
+        # When the target is in the upper half of storage indices, count from the tail
+        # (msg_index > slot) instead of from 0 so tail lookups stay O(tail) on 100k convs.
+        if head.leaf_storage_index > 0 and slot > (head.leaf_storage_index // 2):
+            after_row = conn.execute(
+                "SELECT COUNT(*) FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ?",
+                (conversation_id, owner_id, owner_id, slot),
+            ).fetchone()
+            return max(0, head.canonical_count - 1 - int(after_row[0]))
+    row = conn.execute(
+        "SELECT COUNT(*) FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
+        (conversation_id, owner_id, owner_id, slot),
+    ).fetchone()
+    return int(row[0])
+
+
 def canonical_logical_index_of_msg_id(
     conversation_id: str,
     msg_id: str,
@@ -1776,25 +1805,240 @@ def canonical_logical_index_of_msg_id(
     slot = canonical_message_slot(conversation_id, msg_id, owner_id=owner_id, connection=conn)
     if slot is None:
         return None
-    head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
-    if head is not None and head.canonical_count > 0:
-        if slot == head.leaf_storage_index:
-            return (head.canonical_count - 1, slot)
-        # When the target is in the upper half of storage indices, count from the tail
-        # (msg_index > slot) instead of from 0 so tail lookups stay O(tail) on 100k convs.
-        if head.leaf_storage_index > 0 and slot > (head.leaf_storage_index // 2):
-            after_row = conn.execute(
-                "SELECT COUNT(*) FROM messages "
-                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ?",
-                (conversation_id, owner_id, owner_id, slot),
-            ).fetchone()
-            return (max(0, head.canonical_count - 1 - int(after_row[0])), slot)
+    return (_canonical_logical_index_for_slot(conn, conversation_id, slot, owner_id=owner_id), slot)
+
+
+def list_user_turn_logical_indices_in_db(
+    conversation_id: str,
+    *,
+    max_count: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[int]:
+    """Return logical indices of standalone user turns using plaintext columns only (zero decrypt)."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    if max_count is not None and int(max_count) <= 0:
+        return []
+    conn = connection or get_conn()
+    if max_count is not None:
+        rows = conn.execute(
+            "WITH ranked AS ("
+            "  SELECT ROW_NUMBER() OVER (ORDER BY msg_index ASC) - 1 AS logical_idx,"
+            "         role, is_meta, arrival "
+            "  FROM messages "
+            "  WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "  ORDER BY msg_index ASC LIMIT ?"
+            ") "
+            "SELECT logical_idx FROM ranked "
+            "WHERE role='user' AND COALESCE(is_meta, 0)=0 AND (arrival IS NULL OR arrival <> 'injection')",
+            (conversation_id, owner_id, owner_id, int(max_count)),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "WITH ranked AS ("
+            "  SELECT ROW_NUMBER() OVER (ORDER BY msg_index ASC) - 1 AS logical_idx,"
+            "         role, is_meta, arrival "
+            "  FROM messages "
+            "  WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "  ORDER BY msg_index ASC"
+            ") "
+            "SELECT logical_idx FROM ranked "
+            "WHERE role='user' AND COALESCE(is_meta, 0)=0 AND (arrival IS NULL OR arrival <> 'injection')",
+            (conversation_id, owner_id, owner_id),
+        ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def find_rewind_anchor_before_in_db(
+    conversation_id: str,
+    *,
+    before_storage_index: int,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[str, str] | None:
+    """Find nearest preceding rewind anchor (standalone user or non-injected task_event) before storage index."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    conn = connection or get_conn()
+    rows = conn.execute(
+        "SELECT msg_id, is_meta, kind, task_event_json FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND msg_index < ? AND role='user' AND (arrival IS NULL OR arrival <> 'injection') "
+        "AND (COALESCE(is_meta, 0)=0 OR (is_meta=1 AND kind='task_event' AND task_event_json IS NOT NULL AND task_event_json <> '')) "
+        "ORDER BY msg_index DESC LIMIT 8",
+        (conversation_id, owner_id, owner_id, int(before_storage_index)),
+    ).fetchall()
+    for row in rows:
+        mid = str(row["msg_id"] or "")
+        if not mid:
+            continue
+        if not row["is_meta"]:
+            return (mid, "user")
+        te = _loads_or_none(row["task_event_json"])
+        if isinstance(te, dict):
+            return (mid, "task_event")
+    return None
+
+
+def has_assistant_tool_calls_in_range(
+    conversation_id: str,
+    *,
+    min_storage_index: int | None = None,
+    max_storage_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> bool:
+    """Bounded existence check for assistant messages carrying tool_calls (plain or encrypted) in range."""
+    if not conversation_id:
+        return False
+    conn = connection or get_conn()
+    clauses = [
+        "conversation_id=?",
+        "is_canonical=1",
+        "(?='' OR user_id=?)",
+        "role='assistant'",
+        "((tool_calls_json IS NOT NULL AND tool_calls_json <> '' AND tool_calls_json <> '[]') "
+        " OR (tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> ''))",
+    ]
+    params: list[Any] = [conversation_id, owner_id, owner_id]
+    if min_storage_index is not None:
+        clauses.append("msg_index >= ?")
+        params.append(int(min_storage_index))
+    if max_storage_index is not None:
+        clauses.append("msg_index <= ?")
+        params.append(int(max_storage_index))
     row = conn.execute(
-        "SELECT COUNT(*) FROM messages "
-        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
-        (conversation_id, owner_id, owner_id, slot),
+        f"SELECT 1 FROM messages WHERE {' AND '.join(clauses)} LIMIT 1",
+        tuple(params),
     ).fetchone()
-    return (int(row[0]), slot)
+    return row is not None
+
+
+def get_first_ciphertext_in_db(
+    conversation_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> str | None:
+    """Return one stored ciphertext string from canonical messages via LIMIT 1 (key validation)."""
+    if not conversation_id:
+        return None
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT content_ciphertext, tool_calls_ciphertext, "
+        "       reasoning_content_ciphertext, reasoning_seconds_ciphertext "
+        "FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND ((content_ciphertext IS NOT NULL AND content_ciphertext <> '') "
+        "  OR (tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> '') "
+        "  OR (reasoning_content_ciphertext IS NOT NULL AND reasoning_content_ciphertext <> '') "
+        "  OR (reasoning_seconds_ciphertext IS NOT NULL AND reasoning_seconds_ciphertext <> '')) "
+        "ORDER BY msg_index ASC LIMIT 1",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    if row is None:
+        return None
+    for idx in range(4):
+        val = row[idx]
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def load_rounds_window_raw(
+    conversation_id: str,
+    *,
+    limit_rounds: int = 1,
+    before_round_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    """Load only the requested round slice for ``_read_conversation_with_kconv(rounds_mode=True)``.
+
+    Identifies round boundaries using plaintext ``role``/``is_meta``/``msg_index`` columns
+    only, then loads full message rows ONLY for the selected ``[start_round, end_round)`` range.
+    Returns ``(rows, round_meta, total_canonical_count)``.
+    """
+    _require_nonempty_str(conversation_id, "conversation_id")
+    conn = connection or get_conn()
+    head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+    if head is not None:
+        total_msg_count = head.canonical_count
+    else:
+        cnt_row = conn.execute(
+            "SELECT COUNT(*) FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?)",
+            (conversation_id, owner_id, owner_id),
+        ).fetchone()
+        total_msg_count = int(cnt_row[0]) if cnt_row is not None else 0
+
+    # Round start boundaries = first non-meta row (if not role='user') + every non-meta role='user' row.
+    first_non_meta = conn.execute(
+        "SELECT msg_index, role FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND COALESCE(is_meta, 0)=0 "
+        "ORDER BY msg_index ASC LIMIT 1",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    user_rows = conn.execute(
+        "SELECT msg_index FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND COALESCE(is_meta, 0)=0 AND role='user' "
+        "ORDER BY msg_index ASC",
+        (conversation_id, owner_id, owner_id),
+    ).fetchall()
+    start_positions: list[int] = [int(r[0]) for r in user_rows]
+    if first_non_meta is not None:
+        first_pos = int(first_non_meta["msg_index"])
+        if not start_positions or start_positions[0] != first_pos:
+            start_positions.insert(0, first_pos)
+    elif not start_positions:
+        # Empty conversation: preserve legacy round_meta shape (total_rounds=1, empty slice).
+        return (
+            [],
+            {
+                "total_rounds": 1,
+                "round_start_index": 0,
+                "round_end_index": 0,
+                "has_more": False,
+            },
+            total_msg_count,
+        )
+
+    total_rounds = len(start_positions)
+    lr = max(1, min(int(limit_rounds or 1), 50))
+    if before_round_index is not None:
+        end_round = max(0, min(int(before_round_index), total_rounds))
+    else:
+        end_round = total_rounds
+    start_round = max(0, end_round - lr)
+
+    round_meta: dict[str, Any] = {
+        "total_rounds": total_rounds,
+        "round_start_index": start_round,
+        "round_end_index": max(start_round, end_round - 1),
+        "has_more": start_round > 0,
+    }
+    if start_round >= end_round or start_round >= total_rounds:
+        return ([], round_meta, total_msg_count)
+
+    min_pos = start_positions[start_round]
+    if end_round < total_rounds:
+        max_excl_pos = start_positions[end_round]
+        raw_rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND COALESCE(is_meta, 0)=0 AND msg_index >= ? AND msg_index < ? "
+            "ORDER BY msg_index ASC",
+            (conversation_id, owner_id, owner_id, min_pos, max_excl_pos),
+        ).fetchall()
+    else:
+        raw_rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND COALESCE(is_meta, 0)=0 AND msg_index >= ? "
+            "ORDER BY msg_index ASC",
+            (conversation_id, owner_id, owner_id, min_pos),
+        ).fetchall()
+    return ([_row_to_dict(r) for r in raw_rows], round_meta, total_msg_count)
 
 
 def count_user_turns_in_db(
@@ -1860,12 +2104,7 @@ def find_last_user_turn_in_db(
         return None
     msg = _row_to_dict(row)
     pos = int(row["msg_index"])
-    cnt_row = conn.execute(
-        "SELECT COUNT(*) FROM messages "
-        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
-        (conversation_id, owner_id, owner_id, pos),
-    ).fetchone()
-    return (int(cnt_row[0]), msg)
+    return (_canonical_logical_index_for_slot(conn, conversation_id, pos, owner_id=owner_id), msg)
 
 
 def has_any_tool_activity_in_db(
@@ -1981,12 +2220,7 @@ def find_tool_call_message_in_db(
                 matched = True
         if matched:
             pos = int(row["msg_index"])
-            cnt_row = conn.execute(
-                "SELECT COUNT(*) FROM messages "
-                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
-                (conversation_id, owner_id, owner_id, pos),
-            ).fetchone()
-            return (int(cnt_row[0]), msg)
+            return (_canonical_logical_index_for_slot(conn, conversation_id, pos, owner_id=owner_id), msg)
     return None
 
 

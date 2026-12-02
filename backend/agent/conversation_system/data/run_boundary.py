@@ -64,6 +64,10 @@ def init_schema() -> None:
             "CREATE INDEX IF NOT EXISTS idx_run_boundary_latest_v2 "
             "ON conversation_run_boundaries(user_id, conversation_id, created_at DESC, run_id DESC)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_run_boundary_conv_id "
+            "ON conversation_run_boundaries(conversation_id)"
+        )
         _schema_ready = True
 
 

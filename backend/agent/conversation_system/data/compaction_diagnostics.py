@@ -47,6 +47,7 @@ _SCHEMA: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_context_compaction_tasks_started ON context_compaction_tasks(started_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_compaction_tasks_frequency ON context_compaction_tasks(trigger_kind, outcome, initial_overflow)",
+    "CREATE INDEX IF NOT EXISTS idx_context_compaction_tasks_conv_id ON context_compaction_tasks(conversation_id)",
 )
 
 _schema_lock = threading.Lock()
