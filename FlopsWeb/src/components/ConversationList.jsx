@@ -44,6 +44,7 @@ import FlowtaskCreateProjectModal from './FlowtaskCreateProjectModal.jsx';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
+import { filterAndSortArchivedByUpdatedAtDesc } from '../utils/conversationTimeSort.js';
 import './ConversationList.css';
 
 const API_BASE = '/api';
@@ -1931,15 +1932,10 @@ export default function ConversationList({
     </div>
   );
 
-  const archivedConversationsSorted = useMemo(() => {
-    const list = conversations.filter((c) => archivedIds.has(String(c.id)));
-    list.sort((a, b) => {
-      const ta = userInstantEpoch(a.updated_at);
-      const tb = userInstantEpoch(b.updated_at);
-      return tb - ta;
-    });
-    return list;
-  }, [conversations, archivedIds]);
+  const archivedConversationsSorted = useMemo(
+    () => filterAndSortArchivedByUpdatedAtDesc(conversations, archivedIds, userInstantEpoch),
+    [conversations, archivedIds],
+  );
 
   /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
   useEffect(() => {

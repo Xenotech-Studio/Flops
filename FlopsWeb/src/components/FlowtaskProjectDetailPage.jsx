@@ -4,6 +4,7 @@ import { Folder, FolderPlus, MessageSquare, Plus, Search } from 'lucide-react';
 import { getArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
+import { sortByUpdatedAtDesc } from '../utils/conversationTimeSort.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
@@ -174,15 +175,10 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
     };
   }, [load]);
 
-  const sortedConversations = useMemo(() => {
-    const list = [...conversations];
-    list.sort((a, b) => {
-      const ta = userInstantEpoch(a.updated_at || 0);
-      const tb = userInstantEpoch(b.updated_at || 0);
-      return tb - ta;
-    });
-    return list;
-  }, [conversations]);
+  const sortedConversations = useMemo(
+    () => sortByUpdatedAtDesc(conversations, userInstantEpoch),
+    [conversations],
+  );
 
   const filteredConversations = useMemo(() => {
     const q = convSearch.trim().toLowerCase();
