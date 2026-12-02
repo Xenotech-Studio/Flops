@@ -43,6 +43,13 @@ class _RecordingLLM(_ScriptedLLM):
         self.systems: list = []
 
     async def acompletion(self, **kw):
+        from agent.conversation_system.reply_recommendations import RECOMMENDATION_MODEL_KWARG
+
+        if RECOMMENDATION_MODEL_KWARG in kw:
+            async def _empty():
+                if False:
+                    yield None
+            return _empty()
         msgs = kw.get("messages") or []
         self.systems.append(str(msgs[0].get("content") or "") if msgs else "")
         return await super().acompletion(**kw)

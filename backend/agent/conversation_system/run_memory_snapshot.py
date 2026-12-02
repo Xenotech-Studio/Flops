@@ -4,13 +4,13 @@ run 的首次 system 建造（首个模型请求之前）读一次最终记忆�
 空串也算），之后本 run 所有 step / 重试 / steer 逐字复用；新 run（含 regenerate /
 continue）重新读最新版。显式 memory_recall、记忆写入与压缩不经这里。
 
-授权不定格：每次复用前重算 :class:`MemoryAccess`（绑定 agent、record 是否还在 / 是否
-被删后重建、是否加密、当前 K_agent 指纹），与定格时不一致即视为授权变化 —— 既不用旧文本，
-也不重读新版，本 run 明确停止（runner 的 _memory_snapshot_gate）。
+授权不定格：每次复用前重算 :class:`MemoryAccess`（绑定 agent、绑定版本、record 是否还在 /
+是否被删后重建、是否加密、当前 K_agent 指纹），与定格时不一致即视为授权变化 —— 不复用旧文本，
+按当前身份、绑定与权限现读一次并重新定格到本轮结束（撤权 / 缺钥时现读本就只给空串或降级文案）。
 
 挂起续起会换 runner：挂起时把定格按 (owner, conversation, run) 暂存在本进程表里，
 续起用会话自己挂起标记里的 run_id 取走（一次性）。表有 TTL 与条数上限，不会无界
-驻留；换进程 / 重启后表为空，调用方须明确失败而不是静默读新版。
+驻留；换进程 / 重启后表为空，不阻断续跑，改为按当前有权访问的最新记忆现读一次并固定到本轮结束。
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class MemoryAccess:
     record_created_at: str
     encrypted: bool
     key_digest: str
+    binding_revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -41,13 +42,20 @@ class FrozenMemory:
     text: str
 
 
-def current_access(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) -> MemoryAccess:
+def current_access(
+    r: "Optional[SyncRedisLike]",
+    user_id: str,
+    agent_id: str,
+    *,
+    binding_revision: str = "",
+) -> MemoryAccess:
     from agent.identity_system.storage import agent_record_access_facts
 
     aid = (agent_id or "").strip()
+    brev = str(binding_revision or "").strip()
     facts = agent_record_access_facts(r, user_id, aid) if aid else None
     if facts is None:
-        return MemoryAccess(aid, False, "", False, "")
+        return MemoryAccess(aid, False, "", False, "", brev)
     encrypted, created_at = facts
     digest = ""
     if encrypted:
@@ -55,7 +63,7 @@ def current_access(r: "Optional[SyncRedisLike]", user_id: str, agent_id: str) ->
 
         k = get_active_kagent()
         digest = hashlib.sha256(k).hexdigest() if k is not None else ""
-    return MemoryAccess(aid, True, created_at, encrypted, digest)
+    return MemoryAccess(aid, True, created_at, encrypted, digest, brev)
 
 
 _Key = Tuple[str, str, str]

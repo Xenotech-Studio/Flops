@@ -12,7 +12,7 @@ from __future__ import annotations
 from infra import redis_clients
 import json
 import logging
-from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 
 from .authorization import AUTHZ_NOT_REQUIRED, authorization_fields, stamp_granted
 
@@ -321,3 +321,233 @@ def get_pending_user_interaction(user_id: str, conversation_id: str) -> _Optiona
     except Exception:
         pass
     return None
+
+
+def interaction_markers_match(stored: Any, expected: Any) -> bool:
+    """严格比对两个 pending_user_interaction 标记是否指向同一次挂起交互，防止误清新审核。"""
+    if not isinstance(stored, dict) or not isinstance(expected, dict):
+        return False
+    stored_d = cast(Dict[str, Any], stored)
+    expected_d = cast(Dict[str, Any], expected)
+    if not stored_d or not expected_d:
+        return False
+    kind = str(expected_d.get("kind") or "").strip()
+    if not kind or str(stored_d.get("kind") or "").strip() != kind:
+        return False
+    if str(stored_d.get("run_id") or "").strip() != str(expected_d.get("run_id") or "").strip():
+        return False
+    if str(stored_d.get("tool_call_id") or "").strip() != str(expected_d.get("tool_call_id") or "").strip():
+        return False
+    if kind == "sensitive_review":
+        return str(stored_d.get("review_id") or "").strip() == str(expected_d.get("review_id") or "").strip()
+    if kind == "titles_authorization":
+        return (
+            str(stored_d.get("titles_request_id") or "").strip()
+            == str(expected_d.get("titles_request_id") or "").strip()
+        )
+    if kind == "conversation_access":
+        return (
+            str(stored_d.get("access_request_id") or "").strip()
+            == str(expected_d.get("access_request_id") or "").strip()
+        )
+    if kind == "ask_user_question":
+        exp_ts = str(expected_d.get("created_at") or "").strip()
+        sto_ts = str(stored_d.get("created_at") or "").strip()
+        if exp_ts or sto_ts:
+            return exp_ts == sto_ts
+    return True
+
+
+def _decode_redis_json(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        obj: Any = _json.loads(text)
+    except Exception:
+        return None
+    return cast(Dict[str, Any], obj) if isinstance(obj, dict) else None
+
+
+def is_interaction_still_pending(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    marker: Dict[str, Any],
+    *,
+    answers: Any = None,
+    get_sensitive_review_key: Callable[[str, str, str], str],
+    get_ask_user_question_key: Callable[[str, str], str],
+) -> bool:
+    """判断挂起标记对应的底层交互记录是否仍处于未决策（status=='pending'）状态。
+
+    只在底层记录确实存在且 status=='pending' 时返回 True；已决策、已过期/缺失或未知 kind 返回 False。
+    """
+    if redis_client is None or not isinstance(marker, dict) or not marker:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return False
+    kind = str(marker.get("kind") or "").strip()
+    try:
+        if kind == "sensitive_review":
+            rid = str(marker.get("review_id") or "").strip()
+            rec = _decode_redis_json(redis_client.get(get_sensitive_review_key(user_id, conversation_id, rid))) if rid else None
+            return isinstance(rec, dict) and rec.get("status") == "pending"
+        if kind == "ask_user_question":
+            if isinstance(answers, list) and answers:
+                return False
+            rec = _decode_redis_json(redis_client.get(get_ask_user_question_key(user_id, conversation_id)))
+            return isinstance(rec, dict) and rec.get("status") == "pending"
+        if kind == "titles_authorization":
+            trid = str(marker.get("titles_request_id") or "").strip()
+            rec = _decode_redis_json(redis_client.get(conv_titles_req_key(user_id, trid))) if trid else None
+            return isinstance(rec, dict) and rec.get("status") == "pending"
+        if kind == "conversation_access":
+            arid = str(marker.get("access_request_id") or "").strip()
+            rec = _decode_redis_json(redis_client.get(conv_access_req_key(user_id, arid))) if arid else None
+            return isinstance(rec, dict) and rec.get("status") == "pending"
+    except Exception:
+        return False
+    return False
+
+
+def interaction_resume_claim_key(user_id: str, conversation_id: str, marker: Dict[str, Any]) -> str:
+    """单次挂起交互的续跑互斥锁键，按 (owner, conversation, kind, run_id, tool_call_id, req_id) 隔离。"""
+    kind = str(marker.get("kind") or "").strip()
+    run_id = str(marker.get("run_id") or "").strip()
+    tcid = str(marker.get("tool_call_id") or "").strip()
+    req_id = str(
+        marker.get("review_id")
+        or marker.get("titles_request_id")
+        or marker.get("access_request_id")
+        or marker.get("created_at")
+        or ""
+    ).strip()
+    return f"interaction_resume_claim:{user_id}:{conversation_id}:{kind}:{run_id}:{tcid}:{req_id}"
+
+
+def claim_interaction_resume(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    marker: Dict[str, Any],
+    run_id: str,
+    *,
+    ttl_seconds: int = 120,
+) -> bool:
+    """原子认领一次挂起续跑（SET NX EX），防止并发重复提交 / 双重 resume 重复执行工具。
+
+    同 run_id 幂等放行；被其它 run_id 抢先认领时返回 False；无 Redis 时保守放行。
+    """
+    if redis_client is None or not user_id or not conversation_id or not run_id:
+        return True
+    key = interaction_resume_claim_key(user_id, conversation_id, marker)
+    try:
+        claimed = redis_client.set(key, run_id, nx=True, ex=max(1, int(ttl_seconds)))
+        if claimed:
+            return True
+        raw_holder = redis_client.get(key)
+        holder = raw_holder.decode("utf-8") if isinstance(raw_holder, bytes) else str(raw_holder or "")
+        return holder.strip() == run_id
+    except Exception:
+        return True
+
+
+def cleanup_interaction_record(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    marker: Dict[str, Any],
+    *,
+    get_sensitive_review_key: Callable[[str, str, str], str],
+    get_ask_user_question_key: Callable[[str, str], str],
+) -> None:
+    """仅清理与 marker 精确匹配的底层交互记录，绝不误删同一会话的新审核 / 新提问。"""
+    if redis_client is None or not isinstance(marker, dict) or not marker:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return
+    kind = str(marker.get("kind") or "").strip()
+    try:
+        if kind == "sensitive_review":
+            rid = str(marker.get("review_id") or "").strip()
+            if rid:
+                redis_client.delete(get_sensitive_review_key(user_id, conversation_id, rid))
+        elif kind == "titles_authorization":
+            trid = str(marker.get("titles_request_id") or "").strip()
+            if trid:
+                redis_client.delete(conv_titles_req_key(user_id, trid))
+                take_titles_plain(trid)
+        elif kind == "conversation_access":
+            arid = str(marker.get("access_request_id") or "").strip()
+            if arid:
+                redis_client.delete(conv_access_req_key(user_id, arid))
+        elif kind == "ask_user_question":
+            aq_key = get_ask_user_question_key(user_id, conversation_id)
+            exp_ts = str(marker.get("created_at") or "").strip()
+            rec = _decode_redis_json(redis_client.get(aq_key))
+            if rec is None:
+                return
+            rec_ts = str(rec.get("created_at") or "").strip()
+            if not exp_ts or not rec_ts or rec_ts == exp_ts or rec.get("status") != "pending":
+                if not exp_ts or not rec_ts or rec_ts <= exp_ts:
+                    redis_client.delete(aq_key)
+    except Exception:
+        logger.debug("cleanup_interaction_record failed conv=%s kind=%s", conversation_id, kind, exc_info=True)
+
+
+def atomic_transition_pending_record(
+    redis_client: Any,
+    key: str,
+    *,
+    ttl_seconds: int,
+    transform: Callable[[Dict[str, Any]], Tuple[Optional[Dict[str, Any]], Any]],
+    max_retries: int = 8,
+) -> Tuple[bool, Optional[Dict[str, Any]], Any]:
+    """用 Redis WATCH/MULTI/EXEC 原子流转 pending 决策记录，保证并发重复提交至多成功一次。
+
+    返回 ``(transitioned, record, extra)``：
+    - 键不存在或损坏：``(False, None, None)``
+    - ``transform`` 返回 ``(None, extra)``（例如 status 已非 pending）：``(False, current_record, extra)``
+    - 原子写入成功：``(True, updated_record, extra)``
+    ``transform`` 内部抛出的校验/鉴权异常（如 HTTPException）会立刻 unwatch 并向上透传。
+    """
+    from redis.exceptions import WatchError
+
+    pipeline_fn = getattr(redis_client, "pipeline", None)
+    if not callable(pipeline_fn):
+        raw = redis_client.get(key)
+        rec = _decode_redis_json(raw)
+        if rec is None:
+            return False, None, None
+        updated, extra = transform(rec)
+        if updated is None:
+            return False, rec, extra
+        redis_client.set(key, _json.dumps(updated, ensure_ascii=False), ex=max(1, int(ttl_seconds)))
+        return True, updated, extra
+
+    for _ in range(max(1, int(max_retries))):
+        pipe: Any = redis_client.pipeline()
+        try:
+            pipe.watch(key)
+            raw = pipe.get(key)
+            rec = _decode_redis_json(raw)
+            if rec is None:
+                pipe.unwatch()
+                return False, None, None
+            updated, extra = transform(rec)
+            if updated is None:
+                pipe.unwatch()
+                return False, rec, extra
+            pipe.multi()
+            pipe.set(key, _json.dumps(updated, ensure_ascii=False), ex=max(1, int(ttl_seconds)))
+            pipe.execute()
+            return True, updated, extra
+        except WatchError:
+            continue
+        finally:
+            try:
+                pipe.reset()
+            except Exception:
+                pass
+    raw = redis_client.get(key)
+    rec = _decode_redis_json(raw)
+    if rec is None:
+        return False, None, None
+    return False, rec, None

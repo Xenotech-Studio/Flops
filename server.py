@@ -6201,6 +6201,7 @@ def _subagent_cli_task_finished_push(
 # ============================================================================
 # PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
 from agent.conversation_system.interrupt_helpers import (
+    atomic_transition_pending_record as _atomic_transition_pending_record,
     get_pending_user_interaction as _get_pending_user_interaction,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
@@ -18203,31 +18204,35 @@ async def submit_sensitive_review_decision(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     review_key = _get_sensitive_review_key(user_id, conversation_id, review_id)
-    if not redis_client_user.exists(review_key):  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-        raise HTTPException(status_code=404, detail="Sensitive review request not found or expired")
+    _review_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS
+    from agent.conversation_system.agent_run_crypto import seal_interaction
 
-    review_payload: Dict[str, Any] = json.loads(redis_client_user.get(review_key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-    review_payload, review_crypto = _open_protected_interaction_for_decision(
-        user_id, conversation_id, review_payload, "review:" + review_id, k_agent_wire,
+    def _apply_review_decision(raw_rec: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+        opened, review_crypto = _open_protected_interaction_for_decision(
+            user_id, conversation_id, raw_rec, "review:" + review_id, k_agent_wire,
+        )
+        cur_status = str(opened.get("status") or "")
+        if cur_status != "pending":
+            return None, cur_status
+        updated = dict(opened)
+        updated["status"] = "approved" if decision == "approve" else "rejected"
+        updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        updated["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
+        sealed = seal_interaction(updated, "review:" + review_id, review_crypto)
+        return sealed, str(updated["status"])
+
+    transitioned, stored_rec, resolved_status = _atomic_transition_pending_record(
+        redis_client_user, review_key, ttl_seconds=_review_ttl, transform=_apply_review_decision,
     )
-    status = review_payload.get("status")
-    if status != "pending":
+    if stored_rec is None:
+        raise HTTPException(status_code=404, detail="Sensitive review request not found or expired")
+    if not transitioned:
         return {
             "ok": True,
             "review_id": review_id,
-            "status": status,
+            "status": resolved_status or stored_rec.get("status"),
             "message": "Review already resolved",
         }
-
-    now = datetime.now(timezone.utc).isoformat()
-    review_payload["status"] = "approved" if decision == "approve" else "rejected"
-    review_payload["resolved_at"] = now
-    review_payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
-    # 挂起态记录用长 TTL（允许事后很久才回应）；老路径仍用短 TTL。
-    _review_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else SENSITIVE_REVIEW_TTL_SECONDS
-    from agent.conversation_system.agent_run_crypto import seal_interaction
-    review_record = seal_interaction(review_payload, "review:" + review_id, review_crypto)
-    redis_client_user.set(review_key, json.dumps(review_record), ex=_review_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
 
     # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
@@ -18239,7 +18244,7 @@ async def submit_sensitive_review_decision(
     return {
         "ok": True,
         "review_id": review_id,
-        "status": review_payload["status"],
+        "status": resolved_status,
         "message": "Review decision accepted",
     }
 
@@ -18267,24 +18272,31 @@ async def submit_ask_user_question_answer(
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     aq_key = _get_ask_user_question_key(user_id, conversation_id)
-    if not redis_client_user.exists(aq_key):  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-        raise HTTPException(status_code=404, detail="No pending question (expired or already answered)")
-
-    payload: Dict[str, Any] = json.loads(redis_client_user.get(aq_key))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-    payload, question_crypto = _open_protected_interaction_for_decision(
-        user_id, conversation_id, payload, "questions", k_agent_wire,
-    )
-    if payload.get("status") != "pending":
-        return {"ok": True, "status": payload.get("status"), "message": "already resolved"}
-
-    payload["status"] = "answered"
-    payload["answers"] = answers
-    payload["resolved_at"] = datetime.now(timezone.utc).isoformat()
-    payload["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
     _aq_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else ASK_USER_QUESTION_TTL_SECONDS
     from agent.conversation_system.agent_run_crypto import seal_interaction
-    question_record = seal_interaction(payload, "questions", question_crypto)
-    redis_client_user.set(aq_key, json.dumps(question_record), ex=_aq_ttl)  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+
+    def _apply_ask_answer(raw_rec: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+        opened, question_crypto = _open_protected_interaction_for_decision(
+            user_id, conversation_id, raw_rec, "questions", k_agent_wire,
+        )
+        cur_status = str(opened.get("status") or "")
+        if cur_status != "pending":
+            return None, cur_status
+        updated = dict(opened)
+        updated["status"] = "answered"
+        updated["answers"] = answers
+        updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        updated["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
+        sealed = seal_interaction(updated, "questions", question_crypto)
+        return sealed, "answered"
+
+    transitioned, stored_rec, resolved_status = _atomic_transition_pending_record(
+        redis_client_user, aq_key, ttl_seconds=_aq_ttl, transform=_apply_ask_answer,
+    )
+    if stored_rec is None:
+        raise HTTPException(status_code=404, detail="No pending question (expired or already answered)")
+    if not transitioned:
+        return {"ok": True, "status": resolved_status or stored_rec.get("status"), "message": "already resolved"}
 
     # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
@@ -19682,26 +19694,33 @@ async def submit_conversation_access_decision(
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
     req_key = _conv_access_req_key(user_id, request_id)
-    raw = redis_client_user.get(req_key)
-    if not raw:
-        raise HTTPException(status_code=404, detail="授权请求不存在或已过期")
-    try:
-        areq: Dict[str, Any] = json.loads(raw)
-    except Exception:
-        areq = {}
-    if not isinstance(areq, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-        raise HTTPException(status_code=404, detail="授权请求损坏")
-    if areq.get("status") != "pending":
-        return {"ok": True, "status": areq.get("status"), "message": "该授权请求已处理"}
-    requester = str(areq.get("requester_conversation_id") or "").strip()
-    target = str(areq.get("target_conversation_id") or "").strip()
-    # 路径 conversation_id 必须是发起方（防越权用别的对话的 token 提交）
-    if requester and conversation_id and requester != conversation_id:
-        raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
 
-    areq["status"] = "approved" if decision == "approve" else "rejected"
-    areq["resolved_at"] = datetime.now(timezone.utc).isoformat()
-    redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=7 * 24 * 3600)
+    def _apply_access_decision(raw_rec: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Tuple[str, str]]:
+        if raw_rec.get("status") != "pending":
+            return None, (str(raw_rec.get("requester_conversation_id") or "").strip(),
+                          str(raw_rec.get("target_conversation_id") or "").strip())
+        req_conv = str(raw_rec.get("requester_conversation_id") or "").strip()
+        tgt_conv = str(raw_rec.get("target_conversation_id") or "").strip()
+        # 路径 conversation_id 必须是发起方（防越权用别的对话的 token 提交）
+        if req_conv and conversation_id and req_conv != conversation_id:
+            raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
+        if decision == "approve":
+            if bool(raw_rec.get("need_conv_key", True)) and not target_wire:
+                raise HTTPException(status_code=400, detail="approve 需带 target_k_conv_wire（D 的 K_conv 经 transport.pub 包）")
+        updated = dict(raw_rec)
+        updated["status"] = "approved" if decision == "approve" else "rejected"
+        updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        return updated, (req_conv, tgt_conv)
+
+    transitioned, areq_opt, meta_pair = _atomic_transition_pending_record(
+        redis_client_user, req_key, ttl_seconds=7 * 24 * 3600, transform=_apply_access_decision,
+    )
+    if areq_opt is None:
+        raise HTTPException(status_code=404, detail="授权请求不存在或已过期")
+    areq: Dict[str, Any] = areq_opt
+    if not transitioned:
+        return {"ok": True, "status": areq.get("status"), "message": "该授权请求已处理"}
+    requester, target = cast(Tuple[str, str], meta_pair)
     logging.getLogger(__name__).info(
         "[conv-access] 决策 req=%s decision=%s requester=%s target=%s",
         request_id, decision, requester, target,
@@ -20085,21 +20104,27 @@ async def submit_conversation_titles_decision(
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
     req_key = _conv_titles_req_key(user_id, request_id)
-    raw = redis_client_user.get(req_key)
-    if not raw:
+
+    def _apply_titles_decision(raw_rec: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Tuple[str, Set[Any]]]:
+        req_conv = str(raw_rec.get("requester_conversation_id") or "").strip()
+        if raw_rec.get("status") != "pending":
+            return None, (req_conv, set())
+        if req_conv and conversation_id and req_conv != conversation_id:
+            raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
+        updated = dict(raw_rec)
+        updated["status"] = "approved" if decision == "approve" else "rejected"
+        updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        return updated, (req_conv, set(raw_rec.get("target_ids") or []))
+
+    transitioned, areq_opt, titles_meta = _atomic_transition_pending_record(
+        redis_client_user, req_key, ttl_seconds=_TITLES_REQ_TTL, transform=_apply_titles_decision,
+    )
+    if areq_opt is None:
         raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
-    try:
-        areq: Dict[str, Any] = json.loads(raw)
-    except Exception:
-        areq = {}
-    if not isinstance(areq, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-        raise HTTPException(status_code=404, detail="标题授权请求损坏")
-    if areq.get("status") != "pending":
+    areq: Dict[str, Any] = areq_opt
+    if not transitioned:
         return {"ok": True, "status": areq.get("status"), "message": "该标题授权请求已处理"}
-    requester = str(areq.get("requester_conversation_id") or "").strip()
-    if requester and conversation_id and requester != conversation_id:
-        raise HTTPException(status_code=403, detail="conversation_id 与授权请求的发起方不一致")
-    _allowed_ids = set(areq.get("target_ids") or [])
+    requester, _allowed_ids = cast(Tuple[str, Set[Any]], titles_meta)
 
     _cached_n = 0
     if decision == "approve":
@@ -20120,10 +20145,6 @@ async def submit_conversation_titles_decision(
         except Exception:
             pass
         _cached_n = len(_titles_plain_map)
-    # 决策写进请求记录（status=approved/rejected）——续起重入的权威来源，随记录 7d TTL 落盘、重启不丢。
-    areq["status"] = "approved" if decision == "approve" else "rejected"
-    areq["resolved_at"] = datetime.now(timezone.utc).isoformat()
-    redis_client_user.set(req_key, json.dumps(areq, ensure_ascii=False), ex=_TITLES_REQ_TTL)
 
     logging.getLogger(__name__).info(
         "[conv-titles] 决策(真挂起) req=%s decision=%s requester=%s cached=%d",

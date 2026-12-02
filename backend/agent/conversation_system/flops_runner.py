@@ -83,6 +83,13 @@ from agent.tools.tool_defs import (
 from subsystems.push_system.apns import push_event as apns_push_event, spawn_push
 from .chatv2_state_impl import ChatV2RunStore
 from . import run_memory_snapshot
+from .interrupt_helpers import (
+    claim_interaction_resume,
+    cleanup_interaction_record,
+    get_pending_user_interaction,
+    interaction_markers_match,
+    is_interaction_still_pending,
+)
 from .store import (
     LAYOUT_META_FIELDS,
     pending_task_events_key,
@@ -362,6 +369,12 @@ async def stage_authorization_suspend(
     if selection:
         marker = {**marker, "run_id": selection["run_id"], run_thinking.FIELD: selection}
     runner.runtime.mark_session_suspended(runner.session, marker)
+    run_memory_snapshot.park(
+        runner.user_id,
+        runner.conversation_id,
+        str(getattr(runner, "chat_run_id", "") or ""),
+        getattr(runner, "_memory_snapshot", None),
+    )
     # 手机提醒：safety 与 ask 早就有 need_confirm 推送，授权类（批量标题 / 档 B 对话访问）一直没有
     # —— 用户在手机上对"agent 等你授权"完全无感。这是对称性漏洞而非设计选择，这里补齐。
     try:
@@ -545,6 +558,12 @@ async def stage_safety_review(
                 await runner._persist_suspend_truncation(suspend_tcid)  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
             except Exception as _susp_e:
                 logger.warning(f"[{runner.request_id}] suspend(sensitive) save failed: {_susp_e}")
+            run_memory_snapshot.park(
+                runner.user_id,
+                runner.conversation_id,
+                str(getattr(runner, "chat_run_id", "") or ""),
+                getattr(runner, "_memory_snapshot", None),
+            )
 
             notify_pending_decision(runner, "sensitive_review")
             runner.safety_suspend = True
@@ -744,6 +763,9 @@ class FlopsRunner(Runner):
         # 权限现读一次再定格。_memory_snapshot_fallback 只记非敏感原因，供日志。
         self._memory_snapshot: Optional[run_memory_snapshot.FrozenMemory] = None
         self._memory_snapshot_fallback = ""
+        self._interaction_resume_noop = False
+        self._interaction_resume_marker: Optional[Dict[str, Any]] = None
+        self._interaction_resume_cleaned = False
         # 本步 system 平台尾的三个输入：_prepare_step 每步刷新，build_system_prompt 现场拼平台尾
         self._pkg_catalog: List[Dict[str, str]] = []
         self._opened_prompts: str = ""
@@ -943,6 +965,7 @@ class FlopsRunner(Runner):
                 pass
         _total_dur = time.time() - (self.request_start_time or time.time())
         if status is RunStatus.FAILED:
+            await self._cleanup_failed_interaction_resume()
             # 失败推送：不卡耗时阈值，被中途打断的对话用户更需要被叫回来（文案来自 describe_error）
             _msg = self._error_message or "本轮对话发生错误"
             logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} ========== 错误处理完成 ==========")
@@ -956,6 +979,10 @@ class FlopsRunner(Runner):
                 dedup_ttl=60,
             ))
         elif status in (RunStatus.DONE, RunStatus.SUSPENDED):
+            if status is RunStatus.SUSPENDED or self.suspend_marker is not None:
+                run_memory_snapshot.park(
+                    self.user_id, self.conversation_id, self.chat_run_id, self._memory_snapshot,
+                )
             # 完成推送：满 60s 的常规阈值；或任一台手机开着播报开关时不卡阈值。用户主动停止
             # （STOPPED）不推"已完成"—— 曾在 loop 外壳里连软停止也推，第 4 步收掉。
             if _total_dur >= 60.0 or _has_broadcasting_phone(redis_clients.redis_client_user, self.user_id):
@@ -1396,7 +1423,21 @@ class FlopsRunner(Runner):
         # 记忆段 run 内定格：首次建造读一次（去重 + 裁剪后的最终文本，空串也算），之后逐字复用，
         # 后台更新 / 去重参照 / 模型窗口变化都不改它。授权前提（绑定 agent / record / K_agent）每次
         # 重核：变了不用旧文本，按当前身份与权限现读（撤权 / 缺钥时现读本就只给空串或降级文案）再定格。
-        _access = run_memory_snapshot.current_access(redis_clients.redis_client_user, self.user_id, _baid)
+        _binding_rev = str((self.session.meta or {}).get("agent_binding_revision") or "").strip()
+        if not _binding_rev and redis_clients.redis_client_user is not None and self.user_id and self.conversation_id:
+            try:
+                _raw_cm = redis_clients.redis_client_user.get(f"conversation:{self.user_id}:{self.conversation_id}")
+                if _raw_cm:
+                    _cm: Any = json.loads(_raw_cm.decode("utf-8") if isinstance(_raw_cm, bytes) else str(_raw_cm))
+                    if isinstance(_cm, dict):
+                        _binding_rev = str(cast(Dict[str, Any], _cm).get("agent_binding_revision") or "").strip()
+                        if _binding_rev and self.session.meta is not None:  # pyright: ignore[reportUnnecessaryComparison]
+                            self.session.meta["agent_binding_revision"] = _binding_rev
+            except Exception:
+                pass
+        _access = run_memory_snapshot.current_access(
+            redis_clients.redis_client_user, self.user_id, _baid, binding_revision=_binding_rev,
+        )
         _frozen: Optional[run_memory_snapshot.FrozenMemory] = getattr(self, "_memory_snapshot", None)
         if _frozen is not None and _frozen.access == _access:
             _mem_sec = _frozen.text
@@ -2434,11 +2475,46 @@ class FlopsRunner(Runner):
         req = self.context
         self._memory_snapshot = None
         self._memory_snapshot_fallback = ""
+        self._interaction_resume_noop = False
+        self._interaction_resume_marker = None
+        self._interaction_resume_cleaned = False
         marker: Dict[str, Any] = self.session.meta.get(self.session.suspended_field) or {}
         marker_run = str(marker.get("run_id") or "")
         if req.internal_resume:
             kind, source_run = "reload_resume", str(req.internal_resume_run_id or "")
         elif req.resume_user_interaction:
+            if not isinstance(marker, dict) or not marker:  # pyright: ignore[reportUnnecessaryIsInstance]
+                self._interaction_resume_noop = True
+                return
+            req_body: Dict[str, Any] = getattr(req, "body", None) or {}
+            req_answers = req_body.get("answers") if isinstance(req_body, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance]
+            if is_interaction_still_pending(
+                redis_clients.redis_client_user,
+                self.user_id,
+                self.conversation_id,
+                marker,
+                answers=req_answers,
+                get_sensitive_review_key=_get_sensitive_review_key,
+                get_ask_user_question_key=_get_ask_user_question_key,
+            ):
+                # 用户尚未提交决策（如重连抢跑）：不消费挂起快照、不占位、静默收束。
+                self._interaction_resume_noop = True
+                return
+            if not claim_interaction_resume(
+                redis_clients.redis_client_user,
+                self.user_id,
+                self.conversation_id,
+                marker,
+                self.chat_run_id,
+            ):
+                # 同一挂起交互已被另一条并发续跑认领：不消费快照、不重复执行工具、静默收束。
+                logger.info(
+                    "[%s] interaction_resume duplicate skipped run=%s source_run=%s kind=%s",
+                    self.request_id, self.chat_run_id, marker_run, marker.get("kind"),
+                )
+                self._interaction_resume_noop = True
+                return
+            self._interaction_resume_marker = dict(marker)
             kind, source_run = "interaction_resume", marker_run
         else:
             run_memory_snapshot.drop_stale(self.user_id, self.conversation_id, marker_run)
@@ -2448,6 +2524,145 @@ class FlopsRunner(Runner):
             self._note_memory_snapshot_fallback(f"{kind}_snapshot_missing")
         else:
             self._memory_snapshot = frozen
+
+    async def _cleanup_failed_interaction_resume(self) -> None:
+        """续跑 run 在消费挂起交互之前失败：仅清理与本 run 认领完全匹配的挂起态与审核记录，
+        绝不误清新审核，并补齐悬空 tool_call 的配对 tool 结果。"""
+        if getattr(self, "_interaction_resume_cleaned", False):
+            return
+        expected_raw: Any = getattr(self, "_interaction_resume_marker", None)
+        if not getattr(self, "resume_user_interaction", False) or not isinstance(expected_raw, dict) or not expected_raw:
+            return
+        expected: Dict[str, Any] = cast(Dict[str, Any], expected_raw)
+        self._interaction_resume_cleaned = True
+        r = redis_clients.redis_client_user
+        if is_interaction_still_pending(
+            r,
+            self.user_id,
+            self.conversation_id,
+            expected,
+            get_sensitive_review_key=_get_sensitive_review_key,
+            get_ask_user_question_key=_get_ask_user_question_key,
+        ):
+            return
+
+        db: Any = getattr(getattr(self, "runtime", None), "database", None)
+        lock_fn: Any = getattr(getattr(self, "runtime", None), "_database_lock", None)
+
+        async def _load_stored_marker() -> Any:
+            if db is not None and callable(getattr(db, "load_meta", None)):
+                meta_now: Any = await asyncio.to_thread(
+                    functools.partial(db.load_meta, self.conversation_id, owner_id=self.user_id)
+                )
+                if isinstance(meta_now, dict):
+                    return cast(Dict[str, Any], meta_now).get(self.session.suspended_field)
+            from_redis = get_pending_user_interaction(self.user_id, self.conversation_id)
+            if from_redis is not None:
+                return from_redis
+            return (self.session.meta or {}).get(self.session.suspended_field)
+
+        matched = False
+        try:
+            if callable(lock_fn):
+                db_lock: Any = lock_fn(self.session)
+                async with db_lock:
+                    stored = await _load_stored_marker()
+                    if interaction_markers_match(stored, expected):
+                        matched = True
+                        self.session.clear_pending_interaction()
+                        patch = getattr(db, "patch_meta", None) if db is not None else None
+                        if callable(patch):
+                            await asyncio.to_thread(
+                                functools.partial(
+                                    patch,
+                                    self.conversation_id,
+                                    {self.session.suspended_field: None},
+                                    owner_id=self.user_id,
+                                )
+                            )
+            else:
+                stored = await _load_stored_marker()
+                if interaction_markers_match(stored, expected):
+                    matched = True
+                    self.session.clear_pending_interaction()
+                    patch = getattr(db, "patch_meta", None) if db is not None else None
+                    if callable(patch):
+                        await asyncio.to_thread(
+                            functools.partial(
+                                patch,
+                                self.conversation_id,
+                                {self.session.suspended_field: None},
+                                owner_id=self.user_id,
+                            )
+                        )
+        except Exception:
+            logger.warning(
+                "[%s] failed interaction resume compare-and-clear error conv=%s",
+                self.request_id, self.conversation_id, exc_info=True,
+            )
+            return
+
+        if not matched:
+            return
+
+        cleanup_interaction_record(
+            r,
+            self.user_id,
+            self.conversation_id,
+            expected,
+            get_sensitive_review_key=_get_sensitive_review_key,
+            get_ask_user_question_key=_get_ask_user_question_key,
+        )
+
+        # 补齐悬空 tool_call 的配对 tool 结果（不执行原工具、只记终止事实）。
+        tcid = str(expected.get("tool_call_id") or "").strip()
+        if (
+            tcid
+            and callable(getattr(self.session, "has_tool_call", None))
+            and callable(getattr(self.session, "has_tool_result", None))
+            and self.session.has_tool_call(tcid)
+            and not self.session.has_tool_result(tcid)
+        ):
+            aborted_payload = {
+                "success": False,
+                "status": "resume_aborted",
+                "executed": False,
+                "error": self._error_message or "续跑失败，挂起操作未执行。",
+            }
+            self.session.append({
+                "role": "tool",
+                "tool_call_id": tcid,
+                "run_id": self.chat_run_id,
+                "content": json.dumps(aborted_payload, ensure_ascii=False),
+            })
+            if db is not None:
+                try:
+                    await self.persist()
+                except PermissionError:
+                    # 非加密对话里若 bound_agent 授权已失效，仍允许用公开文案补齐配对 tool 结果，
+                    # 绝不触碰受保护消息、也不绕过加密对话的 K_conv。
+                    if not bool((self.session.meta or {}).get("encrypted")):
+                        c_tok = active_agent_run_crypto.set(None)
+                        a_tok = protected_reply.active_run_authorization.set(None)
+                        try:
+                            await self.persist()
+                        except Exception:
+                            logger.warning(
+                                "[%s] failed interaction resume tool-pair persist fallback failed conv=%s",
+                                self.request_id, self.conversation_id, exc_info=True,
+                            )
+                        finally:
+                            protected_reply.active_run_authorization.reset(a_tok)
+                            active_agent_run_crypto.reset(c_tok)
+                except Exception:
+                    logger.warning(
+                        "[%s] failed interaction resume tool-pair persist failed conv=%s",
+                        self.request_id, self.conversation_id, exc_info=True,
+                    )
+        try:
+            await self.notify_history_changed()
+        except Exception:
+            pass
 
     def _note_memory_snapshot_fallback(self, reason: str) -> None:
         """定格条件不具备、改为按当前权限现读：只记非敏感原因（不含记忆正文 / 密钥）。"""
@@ -2599,6 +2814,8 @@ class FlopsRunner(Runner):
     @override
     async def plan_step(self) -> StepPlan:
         """step top：产品步态刷新 → 挂起重入 → 桥接/Phase-5.C resume。"""
+        if self.step == 0 and getattr(self, "_interaction_resume_noop", False):
+            return StepPlan.finish("resume_user_interaction")
         await self._check_bound_agent_authorization()
         await self._prepare_step()
         # 挂起/恢复重入（内联 15411 同源）：必须在 Phase-5.C 检测之前——
@@ -3592,6 +3809,8 @@ class FlopsRunner(Runner):
         ``_reset_step_contexts`` 幂等撤掉）。这里抛异常不经 loop 外壳：框架 ``drive`` 记
         FAILED、经 ``describe_error`` 发 Error。"""
         self._bind_request_facts()
+        if getattr(self, "_interaction_resume_noop", False):
+            return
         if context_compress_enabled():
             self._compaction_activity_task = asyncio.create_task(self._watch_compaction_activity())
         # prefill 脉冲起点：run 刚绑完请求事实、_assemble_run_context 那段准备
