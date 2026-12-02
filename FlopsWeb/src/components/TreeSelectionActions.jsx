@@ -2,7 +2,7 @@ import React from "react";
 import { resolveTreeSelection } from "./treeSelectionModel.js";
 
 export default function TreeSelectionActions({ ids, flat, treeManager, onClose, onRequestDelete, onClearSelection }) {
-  const { items, roots, canDeleteRoots } = resolveTreeSelection(flat, ids);
+  const { items, canDeleteRoots } = resolveTreeSelection(flat, ids);
   const canDelete = canDeleteRoots && typeof treeManager?.deleteItems === "function";
   return <div className="fdt-selection-actions">
     <div className="fdt-selection-summary">已选 {items.length} 项</div>
