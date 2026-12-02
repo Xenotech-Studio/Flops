@@ -6,9 +6,12 @@ even if a writer only re-encrypted it. Never substitute a newer version/run.
 """
 from __future__ import annotations
 import json
+import sqlite3
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
+from infra import sqlite as _sqlite_mod
 from infra.sqlite import get_conn
 
 SCHEMA = """
@@ -45,6 +48,8 @@ CREATE TABLE IF NOT EXISTS conversation_run_completions (
  routed INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(user_id,conversation_id,run_id)
 );
+CREATE INDEX IF NOT EXISTS idx_run_completions_conv_id
+ ON conversation_run_completions(conversation_id);
 CREATE TABLE IF NOT EXISTS conversation_reply_recommendations (
  user_id TEXT NOT NULL,
  conversation_id TEXT NOT NULL,
@@ -81,8 +86,25 @@ END;
 """
 
 
+_schema_ready: set[str] = set()
+_schema_lock = threading.Lock()
+
+
+def _db_key(conn: sqlite3.Connection) -> str:
+    path = str(_sqlite_mod.DB_PATH)
+    return path if path and path != ":memory:" else f":memory:{id(conn)}"
+
+
 def init_schema() -> None:
-    get_conn().executescript(SCHEMA)
+    conn = get_conn()
+    key = _db_key(conn)
+    if key in _schema_ready:
+        return
+    with _schema_lock:
+        if key in _schema_ready:
+            return
+        conn.executescript(SCHEMA)
+        _schema_ready.add(key)
 
 
 def _has_completion_table(conn: Any) -> bool:

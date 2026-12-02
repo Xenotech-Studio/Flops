@@ -150,7 +150,10 @@ def _write() -> Generator[sqlite3.Connection, None, None]:
     """Durable write: the caller's 2xx happens only after this commits."""
     _ensure_schema()
     conn = get_conn()
-    conn.execute("PRAGMA synchronous=FULL")
+    prev_row = conn.execute("PRAGMA synchronous").fetchone()
+    prev_sync = int(prev_row[0]) if prev_row is not None else 1
+    if prev_sync != 2:
+        conn.execute("PRAGMA synchronous=FULL")
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
@@ -158,6 +161,12 @@ def _write() -> Generator[sqlite3.Connection, None, None]:
     except BaseException:
         conn.execute("ROLLBACK")
         raise
+    finally:
+        if prev_sync != 2 and not conn.in_transaction:
+            try:
+                conn.execute(f"PRAGMA synchronous={prev_sync}")
+            except Exception:
+                pass
 
 
 def digest(secret: str) -> str:
