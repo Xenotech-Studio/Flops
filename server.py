@@ -5865,7 +5865,8 @@ async def _conversation_run_finalize_notify(
     elif rec.get("kind") == "flops" and not rec.get("notification_revision"):
         upsert_subagent_session(redis_client_user, user_id, conversation_id,
             {"status": "done" if ref.get("status") == "completed" else "failed", "result_summary": ""})
-    await _publish_cloud_background(user_id)
+    if revision or rec or wakes:
+        await _publish_cloud_background(user_id)
     for uid, recipient in wakes:
         await _wake_spawner_for_subagent(uid, recipient, stash_handle=conversation_id)
 
@@ -18457,15 +18458,18 @@ async def enqueue_send_message(
     # 无活跃 run：入队即搁浅（没有任何消费者）——自起一个 send_queue_trigger run 立刻
     # 消费（「等一轮工作结束再发」的"没在工作就立刻发"半边；2026-07-23 事故补齐）。
     # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
-    try:
-        if runtime.active_run(conversation_id, owner_id=user_id) is None:
-            _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
-            _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
-            asyncio.create_task(
-                _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
-            )
-    except Exception:
-        logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
+    # _direct_input（来自 _chat_stream NEW_MESSAGE）：调用方 acceptance_stream 紧接着
+    # 会同步 await _spawn_send_queue_drain_run，此处不再重复 create_task 抢锁。
+    if not request.get("_direct_input"):
+        try:
+            if runtime.active_run(conversation_id, owner_id=user_id) is None:
+                _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
+                _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
+                asyncio.create_task(
+                    _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
+                )
+        except Exception:
+            logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
     return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**stored, "id": item_id}}
 
 

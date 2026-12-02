@@ -226,7 +226,6 @@ def repair_input_cache(
             pipe = redis.pipeline(transaction=True)
             pipe.delete('conv:' + cid)
             pipe.rpush(order_key, *(m['_msg_id'] for m in appended))
-            pipe.zadd('conv_msgs:' + cid, {m['_msg_id']: m['_msg_index'] for m in appended})
             pipe.set(root, json.dumps(meta, ensure_ascii=False))
             pipe.execute()
             return
@@ -237,10 +236,11 @@ def repair_input_cache(
     ).fetchall()
     meta['message_count'] = len(rows)
     pipe = redis.pipeline(transaction=True)
-    pipe.delete(order_key, 'conv:' + cid, 'conv_msgs:' + cid)
+    pipe.delete(order_key, 'conv:' + cid)
     if rows:
-        pipe.rpush(order_key, *(r['msg_id'] for r in rows))
-        pipe.zadd('conv_msgs:' + cid, {r['msg_id']: r['msg_index'] for r in rows})
+        mids = [r['msg_id'] for r in rows]
+        for i in range(0, len(mids), 1000):
+            pipe.rpush(order_key, *mids[i : i + 1000])
     pipe.set(root, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
 

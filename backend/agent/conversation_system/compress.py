@@ -1414,7 +1414,8 @@ async def await_context_compaction_if_past_hard_limit(
 
     rounds = max(1, int(max_drain_rounds))
     for i in range(rounds):
-        combined_v = await asyncio.to_thread(_combined)
+        if i > 0:
+            combined_v = await asyncio.to_thread(_combined)
         if combined_v <= hard:
             return True
 

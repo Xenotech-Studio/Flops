@@ -2466,16 +2466,21 @@ def append_conversation_messages(
     if not cache_aligned:
         _queue_order_rebuild(pipe, order_k, conversation_id, user_id)
     meta["message_count"] = new_head.canonical_count if new_head is not None else n_stored + len(msgs)
-    from itertools import chain
-    _set_conversation_preview(meta, chain(
-        reversed(msgs),
-        _stored_preview_messages_recent(
-            user_id, conversation_id, encrypted,
-            max_storage_index=cur_head.leaf_storage_index if n_stored > 0 else None,
-        ) if n_stored > 0 else (),
-    ))
-    if encrypted:
-        _encrypt_conv_meta_string_field(meta, "preview")
+    has_existing_preview = bool(meta.get("preview_ciphertext") if encrypted else meta.get("preview"))
+    needs_preview_refresh = (not has_existing_preview) or any(
+        m.get("role") in ("user", "assistant") for m in msgs
+    )
+    if needs_preview_refresh:
+        from itertools import chain
+        _set_conversation_preview(meta, chain(
+            reversed(msgs),
+            _stored_preview_messages_recent(
+                user_id, conversation_id, encrypted,
+                max_storage_index=cur_head.leaf_storage_index if n_stored > 0 else None,
+            ) if n_stored > 0 else (),
+        ))
+        if encrypted:
+            _encrypt_conv_meta_string_field(meta, "preview")
     if _incremental_msg_write_enabled(r):
         meta["leaf_msg_id"] = msgs[-1].get("_msg_id")
     pipe.set(conv_key, _serialize_root_meta(meta, conv_key))
@@ -2947,8 +2952,6 @@ def update_root_meta_active_summary_id(
     parsed = parse_conversation_key(conv_key)
     if not parsed:
         return False
-    if not r.exists(conv_key):
-        return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
         return False
@@ -2996,8 +2999,6 @@ def patch_conversation_root_meta(
     if not parsed:
         return False
     user_id, conversation_id = parsed
-    if not r.exists(conv_key):
-        return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
         return False
@@ -3071,8 +3072,6 @@ def append_conversation_attachment_to_root_meta(
     if not parsed:
         return False
     user_id, conversation_id = parsed
-    if not r.exists(conv_key):
-        return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
         return False
@@ -3129,8 +3128,6 @@ def append_compaction_record_and_set_active(
         return False
     cid = record.get("id")
     if not isinstance(cid, str) or not cid:
-        return False
-    if not r.exists(conv_key):
         return False
     raw = _decode_redis(r.get(conv_key))
     if not raw:
