@@ -4,6 +4,7 @@ import { ChevronRight, Clock, Folder, ListTodo, Plus, X } from 'lucide-react';
 import { fetchUserProjects, taskApi } from '../flowtaskCoreInit.js';
 import { ContextMenu } from '../flowtask-core';
 import { parseUserInstantEpoch } from '../utils/userTime.js';
+import { partitionAndSortCoplannerProjects } from './coplannerProjectSort.js';
 
 /** lastediteddatetime（ISO 字符串或时间戳）→ 中文相对时间（如"3 天前"）。无法解析返回空串。 */
 function formatRelativeTime(raw) {
@@ -227,19 +228,10 @@ export default function CoplannerProjectTreeSidebar({
     return () => window.removeEventListener('flowtask-projects-changed', onChanged);
   }, [controlled]);
 
-  const { activeProjects, archivedProjects } = useMemo(() => {
-    const byName = (a, b) =>
-      String(a?.name || '').localeCompare(String(b?.name || ''), 'zh-Hans-CN');
-    const active = [];
-    const archived = [];
-    for (const p of Array.isArray(projects) ? projects : []) {
-      if (p?.archived) archived.push(p);
-      else active.push(p);
-    }
-    active.sort(byName);
-    archived.sort(byName);
-    return { activeProjects: active, archivedProjects: archived };
-  }, [projects]);
+  const { activeProjects, archivedProjects } = useMemo(
+    () => partitionAndSortCoplannerProjects(projects),
+    [projects],
+  );
 
   const handlePick = useCallback(
     (proj) => {

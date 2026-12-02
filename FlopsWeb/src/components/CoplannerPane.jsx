@@ -8,6 +8,7 @@ import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import { fetchUserProjects } from '../flowtaskCoreInit.js';
 import { EditProjectModal } from '../flowtask-core';
 import { requestUserInfo } from '../userSystem';
+import { sortCoplannerProjectsArchivedLast } from './coplannerProjectSort.js';
 
 /** 右键菜单估算尺寸（clamp 用）：与 CowriterDocTabSegment 的右键菜单同一套定位规则。 */
 const FLOWTASK_WEB_ORIGIN = (import.meta.env.VITE_FLOWTASK_WEB_ORIGIN ?? 'https://task.xenotech.studio').trim().replace(/\/+$/, '');
@@ -451,14 +452,7 @@ export default function CoplannerPane({
  * （/api/flowtask/projects，归档置底 + 名称本地化排序）。选中后由父级加入 openProjectIds 并设为 active。
  */
 function CoplannerProjectPicker({ projects, loading, error, onSelectProject }) {
-  const sorted = useMemo(() => {
-    return [...(Array.isArray(projects) ? projects : [])].sort((a, b) => {
-      const aa = a?.archived ? 1 : 0;
-      const ab = b?.archived ? 1 : 0;
-      if (aa !== ab) return aa - ab;
-      return String(a?.name || '').localeCompare(String(b?.name || ''), 'zh-Hans-CN');
-    });
-  }, [projects]);
+  const sorted = useMemo(() => sortCoplannerProjectsArchivedLast(projects), [projects]);
 
   const handlePick = useCallback(
     (proj) => {
