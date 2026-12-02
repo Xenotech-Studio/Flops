@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from typing_extensions import override
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from flops_agent import Session
 from flops_agent.entities.session import MessageNotFound
 
+from .data.message import HistoryHead
+from .message_list import MessageList
 from .regenerate_prep import title_from_user_message
 from agent.conversation_system.message_normalize import _is_standalone_user_turn  # pyright: ignore[reportPrivateUsage]
 
@@ -40,9 +42,47 @@ class FlopsSession(Session):
         # TruncationNeedsConsent 翻成 409 确认流）。
         kwargs.setdefault("guard_user_message_loss", True)
         super().__init__(*args, **kwargs)
+        if isinstance(self.messages, MessageList):
+            self.messages.bind_context(self.session_id, self.owner_id)
+        else:
+            self.messages = MessageList(
+                self.messages, conversation_id=self.session_id, owner_id=self.owner_id,
+            )
         #: 本会话最近一轮 run 的 id（Runner finalize 时盖；记忆蒸馏日志/锁用）
         self.last_run_id: str = ""
-        self.persisted_message_ids = [self.message_id(m) for m in self.messages]
+        self._history_head: Optional[HistoryHead] = self.messages.base_head
+        # Only snapshot raw baseline IDs when constructed from an unbound list (tests / cold callers);
+        # bound MessageList tracks history via O(1) HistoryHead + delta without scanning N items.
+        self.persisted_message_ids: Optional[List[Optional[str]]] = (
+            None
+            if self.messages.base_head is not None
+            else [self.message_id(m) for m in self.messages]
+        )
+
+    def contains_message(self, message_id: str) -> bool:
+        """O(1) membership test for a message id in this session."""
+        if not message_id:
+            return False
+        if isinstance(self.messages, MessageList):
+            return self.messages.contains_id(message_id)
+        return any(self.message_id(m) == message_id for m in self.messages)
+
+    @override
+    def append(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        """Append a message and derive a title only on the first user turn (early-exit O(1))."""
+        self.messages.append(message)
+        if self.is_user_turn(message):
+            seen = 0
+            for m in self.messages:
+                if self.is_user_turn(m):
+                    seen += 1
+                    if seen > 1:
+                        break
+            if seen == 1:
+                derived = self.derive_title(message)
+                if derived:
+                    self.title = derived
+        return message
 
     @override
     def index_of(self, message_id: str) -> int:

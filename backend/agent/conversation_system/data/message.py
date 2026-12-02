@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import json
 from contextlib import nullcontext
+from dataclasses import dataclass
 import sqlite3
 import threading
-from typing import Any, Dict, cast
+from typing import Any, Dict, Sequence, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 from infra.time_policy import naive_clock_matches_utc, normalize_instant, parse_instant
@@ -294,6 +295,150 @@ class MessageIdentityViolation(ValueError):
     """An overwrite would change what the model sees under an existing ``msg_id``."""
 
 
+@dataclass(frozen=True)
+class HistoryHead:
+    """Authoritative O(1) head state of a conversation's canonical message sequence.
+
+    Maintained atomically inside SQLite write transactions by ``data/message.py``:
+    - ``history_rev`` increments on every canonical history mutation.
+    - ``prefix_epoch`` increments only on non-append mutations (truncation,
+      demotion, deletion, mid-history edit, identity reissue); pure appends
+      keep ``prefix_epoch`` unchanged so stale runs can merge unseen tail
+      events without scanning the prefix.
+    """
+
+    history_rev: int
+    prefix_epoch: int
+    canonical_count: int
+    leaf_msg_id: str | None
+    leaf_storage_index: int
+
+
+def _compute_head_from_messages(
+    conn: sqlite3.Connection, conversation_id: str, *, owner_id: str = "",
+) -> tuple[int, str | None, int]:
+    """Indexed O(log N) leaf + COUNT(*) fallback used only for lazy head init or leaf recompute."""
+    cnt_row = conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?)",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    count = int(cnt_row[0]) if cnt_row is not None else 0
+    if count == 0:
+        return 0, None, -1
+    leaf_row = conn.execute(
+        "SELECT msg_id, msg_index FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "ORDER BY msg_index DESC LIMIT 1",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    if leaf_row is None:
+        return 0, None, -1
+    return count, str(leaf_row[0]), int(leaf_row[1])
+
+
+def _compute_leaf_from_messages(
+    conn: sqlite3.Connection, conversation_id: str, *, owner_id: str = "",
+) -> tuple[str | None, int]:
+    """Indexed O(log N) single-row lookup for the current canonical leaf."""
+    leaf_row = conn.execute(
+        "SELECT msg_id, msg_index FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "ORDER BY msg_index DESC LIMIT 1",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    if leaf_row is None:
+        return None, -1
+    return str(leaf_row[0]), int(leaf_row[1])
+
+
+def load_head_state(
+    conversation_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> HistoryHead | None:
+    """Read authoritative canonical history head in O(1) via PK on ``conversations``."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT user_id, history_rev, prefix_epoch, history_count, leaf_msg_id, leaf_storage_index "
+        "FROM conversations WHERE id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if owner_id and str(row["user_id"]) != owner_id:
+        return None
+    if row["history_rev"] is None:
+        count, leaf_id, leaf_pos = _compute_head_from_messages(
+            conn, conversation_id, owner_id=owner_id,
+        )
+        return HistoryHead(
+            history_rev=0,
+            prefix_epoch=int(row["prefix_epoch"] or 0),
+            canonical_count=count,
+            leaf_msg_id=leaf_id,
+            leaf_storage_index=leaf_pos,
+        )
+    return HistoryHead(
+        history_rev=int(row["history_rev"]),
+        prefix_epoch=int(row["prefix_epoch"] or 0),
+        canonical_count=int(row["history_count"] or 0),
+        leaf_msg_id=str(row["leaf_msg_id"]) if row["leaf_msg_id"] is not None else None,
+        leaf_storage_index=int(row["leaf_storage_index"]) if row["leaf_storage_index"] is not None else -1,
+    )
+
+
+def sync_head_state(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    *,
+    branch_changed: bool = False,
+    count_delta: int | None = None,
+    new_leaf: tuple[str | None, int] | None = None,
+    recompute_leaf: bool = False,
+    recompute_count: bool = False,
+    pre_head: HistoryHead | None = None,
+) -> HistoryHead | None:
+    """Atomically advance ``conversations`` head columns inside an open write transaction."""
+    cur = pre_head if pre_head is not None else load_head_state(conversation_id, connection=conn)
+    if cur is None:
+        return None
+    if recompute_count:
+        new_count, computed_leaf_id, computed_leaf_pos = _compute_head_from_messages(conn, conversation_id)
+        leaf_id, leaf_pos = (computed_leaf_id, computed_leaf_pos) if (recompute_leaf or new_leaf is None) else new_leaf
+    else:
+        new_count = max(0, cur.canonical_count + (count_delta or 0))
+        if new_count == 0:
+            leaf_id, leaf_pos = None, -1
+        elif new_leaf is not None:
+            leaf_id, leaf_pos = new_leaf
+        elif recompute_leaf:
+            leaf_id, leaf_pos = _compute_leaf_from_messages(conn, conversation_id)
+        else:
+            leaf_id, leaf_pos = cur.leaf_msg_id, cur.leaf_storage_index
+    next_head = HistoryHead(
+        history_rev=cur.history_rev + 1,
+        prefix_epoch=cur.prefix_epoch + (1 if branch_changed else 0),
+        canonical_count=new_count,
+        leaf_msg_id=leaf_id,
+        leaf_storage_index=leaf_pos,
+    )
+    conn.execute(
+        "UPDATE conversations SET history_rev=?, prefix_epoch=?, history_count=?, "
+        "leaf_msg_id=?, leaf_storage_index=? WHERE id=?",
+        (
+            next_head.history_rev,
+            next_head.prefix_epoch,
+            next_head.canonical_count,
+            next_head.leaf_msg_id,
+            next_head.leaf_storage_index,
+            conversation_id,
+        ),
+    )
+    return next_head
+
+
 def _as_read(msg: dict[str, Any]) -> dict[str, Any]:
     """The incoming record in the shape ``_row_to_dict`` reads it back."""
     out = dict(msg)
@@ -309,7 +454,8 @@ def _as_read(msg: dict[str, Any]) -> dict[str, Any]:
 
 
 def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None = None,
-                 reencode_key: bytes | None = None) -> None:
+                 reencode_key: bytes | None = None,
+                 defer_head_sync: bool = False) -> None:
     """Full-row upsert. ``msg`` must include:
 
       - ``_msg_id`` (non-empty str)
@@ -412,6 +558,7 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
     is_canonical_int = 0 if msg.get("is_canonical") == 0 else 1
 
     with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        pre_head = None if defer_head_sync else load_head_state(cid, connection=conn)
         existing_row = conn.execute(
             "SELECT * FROM messages WHERE conversation_id=? AND msg_id=?", (cid, mid),
         ).fetchone()
@@ -422,23 +569,32 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
                 field = comparison.differs or "ciphertext encoding"
                 raise MessageIdentityViolation(
                     f"model-visible {field} changed under an existing msg_id; issue a new id")
+            # Preserve original created_at when updating an existing message without an explicit timestamp.
+            if not _is_real_number(created_at_raw) and _is_real_number(existing_row["created_at"]):
+                created_at = float(existing_row["created_at"])
+        was_same_canonical = existing_row is not None and bool(existing_row["is_canonical"])
+        old_pos = int(existing_row["msg_index"]) if was_same_canonical and existing_row is not None else None
         if metadata is not None:
             typed_metadata = cast(dict[str, Any], metadata)
-            previous = conn.execute(
-                "SELECT created_at FROM messages WHERE conversation_id=? AND msg_id=? AND user_id=?",
-                (cid, mid, uid),
-            ).fetchone() if isinstance(typed_metadata.get("timestamp"), str) else None
-            metadata = _metadata_for_write(typed_metadata, previous[0] if previous is not None else created_at_raw)
+            previous_created = (
+                existing_row["created_at"]
+                if (existing_row is not None and str(existing_row["user_id"]) == uid)
+                else created_at_raw
+            )
+            if isinstance(typed_metadata.get("timestamp"), str):
+                metadata = _metadata_for_write(typed_metadata, previous_created)
         # canonical 写：先把同位（conv, msg_index）的另一条 canonical 旧行降级为 orphan，
         # 而不是让 INSERT OR REPLACE 撞部分唯一索引把它删掉——这是「保留旧版本」的关键。
         # msg_id 相同的本行不降级（下面 OR REPLACE 原地更新它，is_canonical 保持 1）。
         # orphan 写（is_canonical=0，回填）不触发降级、也不受部分唯一索引约束。
+        demoted_count = 0
         if is_canonical_int == 1:
-            conn.execute(
+            demoted_cur = conn.execute(
                 "UPDATE messages SET is_canonical=0 "
                 "WHERE conversation_id=? AND msg_index=? AND is_canonical=1 AND msg_id<>?",
                 (cid, msg_index_raw, mid),
             )
+            demoted_count = int(demoted_cur.rowcount or 0)
         conn.execute(
             """
             INSERT OR REPLACE INTO messages (
@@ -481,6 +637,41 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
                 is_canonical_int,
             ),
         )
+        if not defer_head_sync and pre_head is not None:
+            if is_canonical_int == 1:
+                delta_count = 1 - (1 if was_same_canonical else 0) - demoted_count
+                pure_append = (
+                    (not was_same_canonical)
+                    and demoted_count == 0
+                    and msg_index_raw > pre_head.leaf_storage_index
+                )
+                if msg_index_raw >= pre_head.leaf_storage_index:
+                    new_leaf: tuple[str | None, int] | None = (mid, msg_index_raw)
+                    recompute_leaf = False
+                elif was_same_canonical and old_pos == pre_head.leaf_storage_index:
+                    new_leaf = None
+                    recompute_leaf = True
+                else:
+                    new_leaf = (pre_head.leaf_msg_id, pre_head.leaf_storage_index)
+                    recompute_leaf = False
+                sync_head_state(
+                    conn,
+                    cid,
+                    branch_changed=not pure_append,
+                    count_delta=delta_count,
+                    new_leaf=new_leaf,
+                    recompute_leaf=recompute_leaf,
+                    pre_head=pre_head,
+                )
+            elif was_same_canonical:
+                sync_head_state(
+                    conn,
+                    cid,
+                    branch_changed=True,
+                    count_delta=-1,
+                    recompute_leaf=(old_pos == pre_head.leaf_storage_index),
+                    pre_head=pre_head,
+                )
 
 
 def get_message(conv_id: str, msg_id: str) -> dict[str, Any] | None:
@@ -662,7 +853,9 @@ def list_all_messages(page: int = 1, page_size: int = 50) -> list[dict[str, Any]
     return [_row_to_dict(r) for r in rows]
 
 
-def delete_conversation_messages(conv_id: str) -> int:
+def delete_conversation_messages(
+    conv_id: str, *, connection: sqlite3.Connection | None = None,
+) -> int:
     """Bulk-delete every message in a conversation. Returns row count.
 
     Largely redundant with the FK CASCADE that fires when the parent
@@ -670,10 +863,24 @@ def delete_conversation_messages(conv_id: str) -> int:
     keeping the conversation row.
     """
     _require_nonempty_str(conv_id, "conv_id")
-    with transaction() as conn:
+    with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        pre_head = load_head_state(conv_id, connection=conn)
         cur = conn.execute(
             "DELETE FROM messages WHERE conversation_id = ?", (conv_id,)
         )
+        if pre_head is not None and (cur.rowcount > 0 or pre_head.canonical_count > 0):
+            sync_head_state(
+                conn,
+                conv_id,
+                branch_changed=True,
+                count_delta=-pre_head.canonical_count,
+                new_leaf=(None, -1),
+                pre_head=pre_head,
+            )
+            conn.execute(
+                "UPDATE conversations SET message_count = 0 WHERE id = ?",
+                (conv_id,),
+            )
         return cur.rowcount
 
 
@@ -773,3 +980,237 @@ def canonical_identity_prefix(conversation_id: str, *, owner_id: str, count: int
         'ORDER BY msg_index LIMIT ?',
         (conversation_id, owner_id, max(0, int(count))),
     )]
+
+
+def canonical_message_slot(
+    conversation_id: str,
+    msg_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> int | None:
+    """O(1) PK lookup returning ``msg_index`` if ``msg_id`` is currently canonical."""
+    if not conversation_id or not msg_id:
+        return None
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT msg_index FROM messages "
+        "WHERE conversation_id=? AND msg_id=? AND is_canonical=1 AND (?='' OR user_id=?)",
+        (conversation_id, msg_id, owner_id, owner_id),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def canonical_slot_at_logical_index(
+    conversation_id: str,
+    logical_index: int,
+    *,
+    owner_id: str = "",
+    canonical_count: int | None = None,
+    connection: sqlite3.Connection | None = None,
+) -> tuple[str, int] | None:
+    """Resolve logical offset ``logical_index`` to ``(msg_id, msg_index)``.
+
+    Uses reverse index scan when ``logical_index`` is closer to the tail so
+    tail edits/splices stay O(1) even on 100k-message conversations.
+    """
+    if logical_index < 0:
+        return None
+    conn = connection or get_conn()
+    if canonical_count is not None:
+        if logical_index >= canonical_count:
+            return None
+        from_tail = canonical_count - 1 - logical_index
+        if from_tail < logical_index:
+            row = conn.execute(
+                "SELECT msg_id, msg_index FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                "ORDER BY msg_index DESC LIMIT 1 OFFSET ?",
+                (conversation_id, owner_id, owner_id, from_tail),
+            ).fetchone()
+            return (str(row[0]), int(row[1])) if row is not None else None
+    row = conn.execute(
+        "SELECT msg_id, msg_index FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "ORDER BY msg_index ASC LIMIT 1 OFFSET ?",
+        (conversation_id, owner_id, owner_id, logical_index),
+    ).fetchone()
+    return (str(row[0]), int(row[1])) if row is not None else None
+
+
+def canonical_predecessor_slot(
+    conversation_id: str,
+    storage_index: int,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[str, int] | None:
+    """Nearest canonical predecessor before ``storage_index`` via ``idx_msg_conv_canon_idx``."""
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT msg_id, msg_index FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ? "
+        "ORDER BY msg_index DESC LIMIT 1",
+        (conversation_id, owner_id, owner_id, storage_index),
+    ).fetchone()
+    return (str(row[0]), int(row[1])) if row is not None else None
+
+
+def canonical_successor_slot(
+    conversation_id: str,
+    storage_index: int,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[str, int] | None:
+    """Nearest canonical successor after ``storage_index`` via ``idx_msg_conv_canon_idx``."""
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT msg_id, msg_index FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ? "
+        "ORDER BY msg_index ASC LIMIT 1",
+        (conversation_id, owner_id, owner_id, storage_index),
+    ).fetchone()
+    return (str(row[0]), int(row[1])) if row is not None else None
+
+
+def canonical_tail_after(
+    conversation_id: str,
+    *,
+    after_storage_index: int,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch only canonical rows strictly after ``after_storage_index`` in storage order."""
+    conn = connection or get_conn()
+    rows = conn.execute(
+        "SELECT * FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ? "
+        "ORDER BY msg_index ASC",
+        (conversation_id, owner_id, owner_id, after_storage_index),
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def canonical_recent_messages(
+    conversation_id: str,
+    *,
+    limit: int = 20,
+    max_storage_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch up to ``limit`` newest canonical messages (newest-first) for bounded preview lookup."""
+    if limit <= 0:
+        return []
+    conn = connection or get_conn()
+    if max_storage_index is not None:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index <= ? "
+            "ORDER BY msg_index DESC LIMIT ?",
+            (conversation_id, owner_id, owner_id, max_storage_index, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "ORDER BY msg_index DESC LIMIT ?",
+            (conversation_id, owner_id, owner_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def demote_canonical_after(
+    conversation_id: str,
+    *,
+    after_storage_index: int | None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+    defer_head_sync: bool = False,
+) -> int:
+    """Demote canonical rows after ``after_storage_index`` (or all if ``None``) to orphan.
+
+    Uses ``idx_msg_conv_canon_idx`` so tail truncation/splice is O(dropped), never O(N).
+    Returns the number of demoted rows.
+    """
+    _require_nonempty_str(conversation_id, "conversation_id")
+    with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        pre_head = None if defer_head_sync else load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+        if after_storage_index is None:
+            cur = conn.execute(
+                "UPDATE messages SET is_canonical = 0 "
+                "WHERE conversation_id = ? AND is_canonical = 1 AND (?='' OR user_id=?)",
+                (conversation_id, owner_id, owner_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE messages SET is_canonical = 0 "
+                "WHERE conversation_id = ? AND is_canonical = 1 AND (?='' OR user_id=?) AND msg_index > ?",
+                (conversation_id, owner_id, owner_id, after_storage_index),
+            )
+        demoted = int(cur.rowcount or 0)
+        if not defer_head_sync and pre_head is not None and demoted > 0:
+            sync_head_state(
+                conn,
+                conversation_id,
+                branch_changed=True,
+                count_delta=-demoted,
+                new_leaf=(None, -1) if after_storage_index is None else None,
+                recompute_leaf=(after_storage_index is not None),
+                pre_head=pre_head,
+            )
+        return demoted
+
+
+def demote_non_canonical_except(
+    conversation_id: str,
+    canonical_msg_ids: Sequence[str],
+    *,
+    connection: sqlite3.Connection | None = None,
+    defer_head_sync: bool = False,
+) -> int:
+    """Cold-path orphan demotion for full-rewrite compatibility; keeps SQL inside DAO."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    with (nullcontext(connection) if connection is not None else transaction(immediate=True)) as conn:
+        pre_head = None if defer_head_sync else load_head_state(conversation_id, connection=conn)
+        if not canonical_msg_ids:
+            cur = conn.execute(
+                "UPDATE messages SET is_canonical = 0 "
+                "WHERE conversation_id = ? AND is_canonical = 1",
+                (conversation_id,),
+            )
+            demoted = int(cur.rowcount or 0)
+            if not defer_head_sync and pre_head is not None and (demoted > 0 or pre_head.canonical_count > 0):
+                sync_head_state(
+                    conn,
+                    conversation_id,
+                    branch_changed=True,
+                    count_delta=-pre_head.canonical_count,
+                    new_leaf=(None, -1),
+                    pre_head=pre_head,
+                )
+            return demoted
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _trim_canonical (msg_id TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM _trim_canonical")
+        conn.executemany(
+            "INSERT OR IGNORE INTO _trim_canonical (msg_id) VALUES (?)",
+            [(m,) for m in canonical_msg_ids],
+        )
+        cur = conn.execute(
+            "UPDATE messages SET is_canonical = 0 WHERE conversation_id = ? "
+            "AND is_canonical = 1 "
+            "AND msg_id NOT IN (SELECT msg_id FROM _trim_canonical)",
+            (conversation_id,),
+        )
+        demoted = int(cur.rowcount or 0)
+        if not defer_head_sync and pre_head is not None and demoted > 0:
+            sync_head_state(
+                conn,
+                conversation_id,
+                branch_changed=True,
+                recompute_count=True,
+                recompute_leaf=True,
+                pre_head=pre_head,
+            )
+        return demoted

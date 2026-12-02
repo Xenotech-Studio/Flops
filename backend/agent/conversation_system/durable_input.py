@@ -72,7 +72,11 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
             from agent.conversation_system.message_normalize import _format_flops_refs_is_meta_content  # pyright: ignore[reportPrivateUsage] -- shared product helper
             messages.append({'role':'user','isMeta':True,'content':_format_flops_refs_is_meta_content(refs)})
 
+    from .message_list import MessageList
+
     meta_patch: dict[str, Any] = {}
+    head_state: dict[str, message_data.HistoryHead | None] = {'pre': None, 'post': None}
+
     def append(conn: Any, mid: str) -> None:
         if completion is not None:
             from .completion_delivery import prepare_completion_message
@@ -82,25 +86,57 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
             raw['metadata'] = {'client_msg_id': item['client_msg_id']}
             raw['arrival'] = arrival or item['payload'].get('arrival', 'injection')
             messages.append(raw)
-        history=conn.execute('SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
-                             (item['conversation_id'],item['user_id'])).fetchall()
-        # Positions can have holes after historical edits. Compare identities,
-        # not max(position)+1 against a logical list length; reject real stale views.
-        if [row['msg_id'] for row in history] != [msg.get('_msg_id') for msg in session.messages]:
+        cid, uid = item['conversation_id'], item['user_id']
+        pre_head = message_data.load_head_state(cid, owner_id=uid, connection=conn)
+        if pre_head is None:
             raise inbound.Conflict('history changed before input delivery; reload required')
-        tail=history[-1] if history else None
-        index=tail['msg_index']+1 if tail else 0
-        parent=tail['msg_id'] if tail else None
-        for offset,msg in enumerate(messages):
+        sess_msgs = session.messages
+        if isinstance(sess_msgs, MessageList) and sess_msgs.is_bound_to(cid, uid):
+            base = sess_msgs.base_head
+            if (
+                base is None
+                or sess_msgs.has_pending_changes
+                or base.history_rev != pre_head.history_rev
+                or len(sess_msgs) != pre_head.canonical_count
+                or (pre_head.canonical_count > 0 and sess_msgs.raw_at(-1).get('_msg_id') != pre_head.leaf_msg_id)
+            ):
+                raise inbound.Conflict('history changed before input delivery; reload required')
+        else:
+            # Untrusted plain list: reject count/leaf mismatch in O(1), then verify exact ids.
+            if (
+                len(sess_msgs) != pre_head.canonical_count
+                or (pre_head.canonical_count > 0 and sess_msgs[-1].get('_msg_id') != pre_head.leaf_msg_id)
+            ):
+                raise inbound.Conflict('history changed before input delivery; reload required')
+            if pre_head.canonical_count > 0:
+                history = conn.execute(
+                    'SELECT msg_id FROM messages WHERE conversation_id=? AND user_id=? AND is_canonical=1 ORDER BY msg_index',
+                    (cid, uid),
+                ).fetchall()
+                if [row['msg_id'] for row in history] != [msg.get('_msg_id') for msg in sess_msgs]:
+                    raise inbound.Conflict('history changed before input delivery; reload required')
+        index = pre_head.leaf_storage_index + 1 if pre_head.canonical_count > 0 else 0
+        parent = pre_head.leaf_msg_id if pre_head.canonical_count > 0 else None
+        for offset, msg in enumerate(messages):
             msg.update(_msg_id=mid if offset==0 else mid+'_'+str(offset),_msg_index=index+offset,_parent_msg_id=parent,
-                       conversation_id=item['conversation_id'],user_id=item['user_id'])
+                       conversation_id=cid,user_id=uid)
             stored=encrypt_message_for_storage(msg,key) if key else msg
             if isinstance(stored.get('content'), (list, dict)):
                 stored = {**stored, 'content': json.dumps(stored['content'],ensure_ascii=False),
                           'metadata': {**stored.get('metadata',{}), '_inbound_content_json':True}}
-            message_data.save_message(stored,connection=conn)
+            message_data.save_message(stored,connection=conn,defer_head_sync=True)
             parent=msg['_msg_id']
-        conv = conn.execute('SELECT meta_json FROM conversations WHERE id=?', (item['conversation_id'],)).fetchone()
+        post_head = message_data.sync_head_state(
+            conn,
+            cid,
+            branch_changed=False,
+            count_delta=len(messages),
+            new_leaf=(messages[-1]['_msg_id'], index + len(messages) - 1),
+            pre_head=pre_head,
+        )
+        head_state['pre'] = pre_head
+        head_state['post'] = post_head
+        conv = conn.execute('SELECT meta_json FROM conversations WHERE id=?', (cid,)).fetchone()
         meta = json.loads(conv['meta_json'] or '{}')
         attachments = list(meta.get('attachments') or [])
         known = {a.get('url') for a in attachments}
@@ -119,40 +155,93 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
         for field in ('attachments','bound_device_id','active_device_id','mentioned_devices'):
             if field in meta:
                 meta_patch[field] = meta[field]
+        new_count = post_head.canonical_count if post_head is not None else pre_head.canonical_count + len(messages)
         conn.execute('UPDATE conversations SET meta_json=? WHERE id=?',
-                     (json.dumps(meta,ensure_ascii=False),item['conversation_id']))
+                     (json.dumps(meta,ensure_ascii=False),cid))
         conn.execute('UPDATE conversations SET message_count=?,updated_at=? WHERE id=? AND user_id=?',
-                     (len(history)+len(messages),time.time(),item['conversation_id'],item['user_id']))
+                     (new_count,time.time(),cid,uid))
     if inbound.deliver(item,append,run_id=run_id) is None:
         return []
+    if head_state['post'] is not None and isinstance(session.messages, MessageList):
+        session.messages.expect_external_append(messages, head_state['post'])
     session.meta.update(meta_patch)
-    repair_input_cache(item, redis)
+    repair_input_cache(
+        item,
+        redis,
+        appended=messages,
+        pre_head=head_state['pre'],
+        new_head=head_state['post'],
+    )
     return messages
 
 
-def repair_input_cache(item: dict[str, Any], redis: Any) -> None:
-    """Rebuild from SQLite before execution. Cache failure must pause, never rewind history."""
+def repair_input_cache(
+    item: dict[str, Any],
+    redis: Any,
+    *,
+    appended: list[dict[str, Any]] | None = None,
+    pre_head: message_data.HistoryHead | None = None,
+    new_head: message_data.HistoryHead | None = None,
+) -> None:
+    """Update or rebuild disposable Redis indexes from SQLite before execution.
+
+    When called immediately after ``deliver`` with ``appended`` + head states and
+    the existing ``message_order`` matches ``pre_head``, performs an O(k) incremental
+    update without scanning SQLite or rewriting the full Redis list/ZSET. Falls back
+    to a full rebuild when the cache is absent or out of sync.
+    """
     from infra.sqlite import get_conn
     from agent.conversation_system.data.conversation import get_conversation
-    rows=get_conn().execute('SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND is_canonical=1 ORDER BY msg_index',
-                            (item['conversation_id'],)).fetchall()
-    record = get_conversation(item['conversation_id'])
-    if record is None or record['user_id'] != item['user_id']:
+    cid, uid = item['conversation_id'], item['user_id']
+    record = get_conversation(cid)
+    if record is None or record['user_id'] != uid:
         raise inbound.Conflict('conversation was removed before delivery cache repair')
-    root='conversation:'+item['user_id']+':'+item['conversation_id']
-    meta={**record, **record.get('meta', {}), **json.loads(redis.get(root) or '{}')}
+    root = 'conversation:' + uid + ':' + cid
+    order_key = root + ':message_order'
+    meta = {**record, **record.get('meta', {}), **json.loads(redis.get(root) or '{}')}
     meta.pop('meta', None)
     meta['encrypted'] = record['encrypted']
-    meta['message_count']=len(rows)
-    for field in ('attachments','bound_device_id','active_device_id','mentioned_devices'):
+    for field in ('attachments', 'bound_device_id', 'active_device_id', 'mentioned_devices'):
         if field in record.get('meta', {}):
             meta[field] = record['meta'][field]
-    pipe=redis.pipeline(transaction=True)
-    pipe.delete(root+':message_order','conv:'+item['conversation_id'],'conv_msgs:'+item['conversation_id'])
+
+    if appended and pre_head is not None and new_head is not None:
+        raw_len: Any = redis.llen(order_key)
+        cache_ok = (
+            isinstance(raw_len, int)
+            and not isinstance(raw_len, bool)
+            and raw_len == pre_head.canonical_count
+        )
+        if cache_ok and raw_len > 0:
+            tail_raw: list[Any] = list(redis.lrange(order_key, -1, -1) or [])
+            tail_val: Any = tail_raw[0] if tail_raw else None
+            tail_id = (
+                tail_val.decode('utf-8', errors='replace')
+                if isinstance(tail_val, bytes)
+                else (str(tail_val) if tail_val is not None else None)
+            )
+            cache_ok = tail_id == pre_head.leaf_msg_id
+        if cache_ok:
+            meta['message_count'] = new_head.canonical_count
+            pipe = redis.pipeline(transaction=True)
+            pipe.delete('conv:' + cid)
+            pipe.rpush(order_key, *(m['_msg_id'] for m in appended))
+            pipe.zadd('conv_msgs:' + cid, {m['_msg_id']: m['_msg_index'] for m in appended})
+            pipe.set(root, json.dumps(meta, ensure_ascii=False))
+            pipe.execute()
+            return
+
+    rows = get_conn().execute(
+        'SELECT msg_id,msg_index FROM messages WHERE conversation_id=? AND is_canonical=1 ORDER BY msg_index',
+        (cid,),
+    ).fetchall()
+    meta['message_count'] = len(rows)
+    pipe = redis.pipeline(transaction=True)
+    pipe.delete(order_key, 'conv:' + cid, 'conv_msgs:' + cid)
     if rows:
-        pipe.rpush(root+':message_order',*(r['msg_id'] for r in rows))
-        pipe.zadd('conv_msgs:'+item['conversation_id'],{r['msg_id']:r['msg_index'] for r in rows})
-    pipe.set(root,json.dumps(meta,ensure_ascii=False))
+        pipe.rpush(order_key, *(r['msg_id'] for r in rows))
+        pipe.zadd('conv_msgs:' + cid, {r['msg_id']: r['msg_index'] for r in rows})
+    pipe.set(root, json.dumps(meta, ensure_ascii=False))
     pipe.execute()
 
 
