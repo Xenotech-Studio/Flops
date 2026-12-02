@@ -486,23 +486,57 @@ def mark_resource_node_offline(redis_user: Any, user_id: str, node_id: str) -> N
         logger.warning("[resource-node] mark_resource_node_offline failed node_id=%s: %s", node_id, e)
 
 
+_MGET_CHUNK_SIZE = 500
+_READ_ERROR = object()
+
+
+def _mget_values(redis_user: Any, keys: List[str]) -> List[Any]:
+    """批量读取多个键；若 duck-typed redis_user 无 mget 或单批 mget 异常，回退逐键 get 并用哨兵标记读取异常。"""
+    if not keys:
+        return []
+    mget = getattr(redis_user, "mget", None)
+    use_mget = callable(mget)
+    out: List[Any] = []
+    for start in range(0, len(keys), _MGET_CHUNK_SIZE):
+        chunk = keys[start : start + _MGET_CHUNK_SIZE]
+        if use_mget:
+            try:
+                vals = mget(chunk)
+                if isinstance(vals, (list, tuple)) and len(vals) == len(chunk):
+                    out.extend(vals)
+                    continue
+            except Exception:
+                pass
+        for key in chunk:
+            try:
+                out.append(redis_user.get(key))
+            except Exception:
+                out.append(_READ_ERROR)
+    return out
+
+
 def list_user_resource_nodes(redis_user: Any, user_id: str) -> List[Dict[str, Any]]:
     """按 user_id 列出该用户注册过的资源节点（含离线）。供 GET /api/resource-node/mine。"""
     if redis_user is None or not user_id:
         return []
-    rows: List[Dict[str, Any]] = []
     try:
         members: List[Any] = redis_user.smembers(_rn_set_key(user_id)) or []
     except Exception:
-        members = []
-    for m in members:
-        node_id = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+        return []
+    if not members:
+        return []
+    node_ids = [m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m) for m in members]
+    keys = [_rn_key(user_id, nid) for nid in node_ids]
+    raw_values = _mget_values(redis_user, keys)
+    rows: List[Dict[str, Any]] = []
+    for node_id, raw in zip(node_ids, raw_values):
+        if raw is _READ_ERROR:
+            continue
+        if not raw:
+            # 集合里有但主键丢了（TTL/清理）：给一个最小占位，方便前端察觉
+            rows.append({"node_id": node_id, "user_id": user_id, "status": "unknown", "ws_connected": False})
+            continue
         try:
-            raw = redis_user.get(_rn_key(user_id, node_id))
-            if not raw:
-                # 集合里有但主键丢了（TTL/清理）：给一个最小占位，方便前端察觉
-                rows.append({"node_id": node_id, "user_id": user_id, "status": "unknown", "ws_connected": False})
-                continue
             data = json.loads(raw)
             if isinstance(data, dict):
                 rows.append(cast(Dict[str, Any], data))
