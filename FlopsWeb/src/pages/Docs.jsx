@@ -14,6 +14,7 @@ import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import './Docs.css';
 import useLang from '../hooks/useLang.js';
 import { languagePath } from '../utils/publicLanguage.js';
+import { buildLocalizedDocsCatalog, mergeLocalizedDocIndex } from './docsCatalogModel.js';
 
 function DocsNavigation({ activeSlug, groups, lang, onNavigate }) {
   return (
@@ -121,16 +122,16 @@ export default function Docs({ section: routeSection = 'use' }) {
   const { lang } = useLang();
   const en = lang === 'en';
   const base = en ? '/docs' : '/cn/docs';
-  const allPages = DOC_PAGES.map((page) => {
-    const translated = en && EN_PAGES.find((candidate) => candidate.slug === page.slug);
-    return { ...(translated || page), href: languagePath(page.href, lang), untranslated: en && !translated };
-  });
-  const groupLabels = { '参考': 'Reference', '概览': 'Overview', '架构说明': 'Architecture', '资源节点': 'Resource Nodes', '产品动态': 'Product Updates' };
-  const allGroups = DOC_GROUPS.map((group) => ({
-    ...group,
-    title: en ? EN_GROUPS.find((candidate) => candidate.pages.some((page) => group.pages.some((other) => other.slug === page.slug)))?.title || groupLabels[group.title] || group.title : group.title,
-    pages: group.pages.map((page) => allPages.find((candidate) => candidate.slug === page.slug)),
-  }));
+  const { allPages, allGroups } = useMemo(
+    () => buildLocalizedDocsCatalog({
+      docPages: DOC_PAGES,
+      enPages: EN_PAGES,
+      docGroups: DOC_GROUPS,
+      enGroups: EN_GROUPS,
+      lang,
+    }),
+    [lang],
+  );
   const t = (zh, english) => en ? english : zh;
   const { slug: singleSlug, area: routeArea, '*': nestedSlug } = useParams();
   const routeSlug = singleSlug || nestedSlug?.replace(/\/$/, '');
@@ -177,16 +178,7 @@ export default function Docs({ section: routeSection = 'use' }) {
       return data;
     };
     Promise.all([readIndex('/docs-index.json'), en ? readIndex('/docs-index-en.json') : Promise.resolve([])]).then(([chinese, english]) => {
-      const sectionLabels = { use: 'User Guide', build: 'Developers', contribute: 'Contribute', changelog: "What's New" };
-      setDocIndex(chinese.map((page) => {
-        const translated = en && english.find((candidate) => candidate.slug === page.slug);
-        return {
-          ...(translated || page),
-          canonical_url: languagePath(page.canonical_url, lang),
-          section_url: languagePath(page.section_url, lang),
-          section_title: en ? sectionLabels[page.section] || page.section_title : page.section_title,
-        };
-      }));
+      setDocIndex(mergeLocalizedDocIndex(chinese, english, lang));
       setIndexFailed(false);
     }).catch(() => { if (!controller.signal.aborted) setIndexFailed(true); });
     return () => controller.abort();
