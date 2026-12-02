@@ -342,7 +342,7 @@ class FlopsDatabase:
             # Fast windowed open when a v3 summary boundary covers a non-empty prefix.
             if is_v3 and isinstance(proj_state, dict) and 0 < raw_tail_start <= head.canonical_count:
                 for _attempt in range(2):
-                    cur_head = message_data.load_head_state(session_id, owner_id=owner_id)
+                    cur_head = head if _attempt == 0 else message_data.load_head_state(session_id, owner_id=owner_id)
                     if cur_head is None or raw_tail_start > cur_head.canonical_count:
                         break
                     total = cur_head.canonical_count

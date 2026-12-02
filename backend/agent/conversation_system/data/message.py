@@ -129,6 +129,20 @@ def init_schema() -> None:
             "CREATE INDEX IF NOT EXISTS idx_msg_conv_canon_idx "
             "ON messages(conversation_id, is_canonical, msg_index)"
         )
+        # Lightweight per-epoch minimum mutated storage slot watermark.
+        # Pure appends never write here; only non-append mutations (branch_changed=True)
+        # record 1 row so O(1) prefix verification distinguishes post-boundary tail edits
+        # from mid-prefix rewrites without scanning history.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_prefix_cuts (
+                conversation_id     TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                prefix_epoch        INTEGER NOT NULL,
+                min_storage_index   INTEGER NOT NULL,
+                PRIMARY KEY (conversation_id, prefix_epoch)
+            )
+            """
+        )
         _schema_ready = True
 
 
@@ -315,21 +329,26 @@ class HistoryHead:
 
 
 def _compute_head_from_messages(
-    conn: sqlite3.Connection, conversation_id: str, *, owner_id: str = "",
+    conn: sqlite3.Connection, conversation_id: str,
 ) -> tuple[int, str | None, int]:
-    """Indexed O(log N) leaf + COUNT(*) fallback used only for lazy head init or leaf recompute."""
+    """Covering-index COUNT(*) + O(log N) leaf lookup for one-time legacy head init or recompute.
+
+    Callers must verify conversation ownership via ``conversations.user_id`` first; omitting
+    ``messages.user_id`` allows SQLite to satisfy COUNT(*) purely from ``idx_msg_conv_canon_idx``
+    without touching table pages or message bodies.
+    """
     cnt_row = conn.execute(
-        "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?)",
-        (conversation_id, owner_id, owner_id),
+        "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_canonical=1",
+        (conversation_id,),
     ).fetchone()
     count = int(cnt_row[0]) if cnt_row is not None else 0
     if count == 0:
         return 0, None, -1
     leaf_row = conn.execute(
         "SELECT msg_id, msg_index FROM messages "
-        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "WHERE conversation_id=? AND is_canonical=1 "
         "ORDER BY msg_index DESC LIMIT 1",
-        (conversation_id, owner_id, owner_id),
+        (conversation_id,),
     ).fetchone()
     if leaf_row is None:
         return 0, None, -1
@@ -337,18 +356,69 @@ def _compute_head_from_messages(
 
 
 def _compute_leaf_from_messages(
-    conn: sqlite3.Connection, conversation_id: str, *, owner_id: str = "",
+    conn: sqlite3.Connection, conversation_id: str,
 ) -> tuple[str | None, int]:
     """Indexed O(log N) single-row lookup for the current canonical leaf."""
     leaf_row = conn.execute(
         "SELECT msg_id, msg_index FROM messages "
-        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "WHERE conversation_id=? AND is_canonical=1 "
         "ORDER BY msg_index DESC LIMIT 1",
-        (conversation_id, owner_id, owner_id),
+        (conversation_id,),
     ).fetchone()
     if leaf_row is None:
         return None, -1
     return str(leaf_row[0]), int(leaf_row[1])
+
+
+def _head_from_conv_row(row: sqlite3.Row) -> HistoryHead:
+    return HistoryHead(
+        history_rev=int(row["history_rev"]),
+        prefix_epoch=int(row["prefix_epoch"] or 0),
+        canonical_count=int(row["history_count"] or 0),
+        leaf_msg_id=str(row["leaf_msg_id"]) if row["leaf_msg_id"] is not None else None,
+        leaf_storage_index=int(row["leaf_storage_index"]) if row["leaf_storage_index"] is not None else -1,
+    )
+
+
+def _initialize_legacy_head_in_tx(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    *,
+    owner_id: str = "",
+) -> HistoryHead | None:
+    """Atomically initialize ``history_rev=0`` once inside an active write transaction."""
+    row = conn.execute(
+        "SELECT user_id, history_rev, prefix_epoch, history_count, leaf_msg_id, leaf_storage_index "
+        "FROM conversations WHERE id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if owner_id and str(row["user_id"]) != owner_id:
+        return None
+    if row["history_rev"] is not None:
+        return _head_from_conv_row(row)
+    count, leaf_id, leaf_pos = _compute_head_from_messages(conn, conversation_id)
+    cur = conn.execute(
+        "UPDATE conversations SET history_rev=0, history_count=?, leaf_msg_id=?, leaf_storage_index=? "
+        "WHERE id=? AND history_rev IS NULL",
+        (count, leaf_id, leaf_pos, conversation_id),
+    )
+    if cur.rowcount == 0:
+        fresh = conn.execute(
+            "SELECT user_id, history_rev, prefix_epoch, history_count, leaf_msg_id, leaf_storage_index "
+            "FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if fresh is not None and fresh["history_rev"] is not None:
+            return _head_from_conv_row(fresh)
+    return HistoryHead(
+        history_rev=0,
+        prefix_epoch=int(row["prefix_epoch"] or 0),
+        canonical_count=count,
+        leaf_msg_id=leaf_id,
+        leaf_storage_index=leaf_pos,
+    )
 
 
 def load_head_state(
@@ -357,7 +427,12 @@ def load_head_state(
     owner_id: str = "",
     connection: sqlite3.Connection | None = None,
 ) -> HistoryHead | None:
-    """Read authoritative canonical history head in O(1) via PK on ``conversations``."""
+    """Read authoritative canonical history head in O(1) via PK on ``conversations``.
+
+    Pre-upgrade rows with ``history_rev IS NULL`` are lazily initialized once via a
+    serialized CAS update (using covering-index COUNT(*), zero message bodies) so
+    subsequent reads and writes across all processes hit O(1).
+    """
     _require_nonempty_str(conversation_id, "conversation_id")
     conn = connection or get_conn()
     row = conn.execute(
@@ -370,23 +445,67 @@ def load_head_state(
     if owner_id and str(row["user_id"]) != owner_id:
         return None
     if row["history_rev"] is None:
-        count, leaf_id, leaf_pos = _compute_head_from_messages(
-            conn, conversation_id, owner_id=owner_id,
-        )
-        return HistoryHead(
-            history_rev=0,
-            prefix_epoch=int(row["prefix_epoch"] or 0),
-            canonical_count=count,
-            leaf_msg_id=leaf_id,
-            leaf_storage_index=leaf_pos,
-        )
-    return HistoryHead(
-        history_rev=int(row["history_rev"]),
-        prefix_epoch=int(row["prefix_epoch"] or 0),
-        canonical_count=int(row["history_count"] or 0),
-        leaf_msg_id=str(row["leaf_msg_id"]) if row["leaf_msg_id"] is not None else None,
-        leaf_storage_index=int(row["leaf_storage_index"]) if row["leaf_storage_index"] is not None else -1,
-    )
+        try:
+            if conn.in_transaction:
+                return _initialize_legacy_head_in_tx(conn, conversation_id, owner_id=owner_id)
+            if connection is None:
+                with transaction(immediate=True) as tx:
+                    return _initialize_legacy_head_in_tx(tx, conversation_id, owner_id=owner_id)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                head = _initialize_legacy_head_in_tx(conn, conversation_id, owner_id=owner_id)
+                conn.execute("COMMIT")
+                return head
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower():
+                raise
+            count, leaf_id, leaf_pos = _compute_head_from_messages(conn, conversation_id)
+            return HistoryHead(
+                history_rev=0,
+                prefix_epoch=int(row["prefix_epoch"] or 0),
+                canonical_count=count,
+                leaf_msg_id=leaf_id,
+                leaf_storage_index=leaf_pos,
+            )
+    return _head_from_conv_row(row)
+
+
+def is_prefix_intact_since(
+    conversation_id: str,
+    *,
+    from_prefix_epoch: int,
+    to_prefix_epoch: int,
+    last_storage_index: int,
+    connection: sqlite3.Connection | None = None,
+) -> bool:
+    """O(1) proof that canonical prefix ``[0 .. last_storage_index]`` was untouched across epochs.
+
+    - ``to_prefix_epoch == from_prefix_epoch``: zero non-append writes -> immediately ``True``.
+    - ``to_prefix_epoch > from_prefix_epoch``: requires every intermediate epoch bump in
+      ``(from_prefix_epoch, to_prefix_epoch]`` to have a recorded cut watermark in
+      ``conversation_prefix_cuts`` strictly greater than ``last_storage_index`` (fail-closed
+      if any bump is missing, e.g. from an unupgraded worker).
+    """
+    if to_prefix_epoch < from_prefix_epoch:
+        return False
+    if last_storage_index < 0:
+        return True
+    if to_prefix_epoch == from_prefix_epoch:
+        return True
+    conn = connection or get_conn()
+    expected = to_prefix_epoch - from_prefix_epoch
+    row = conn.execute(
+        "SELECT COUNT(*), MIN(min_storage_index) FROM conversation_prefix_cuts "
+        "WHERE conversation_id=? AND prefix_epoch > ? AND prefix_epoch <= ?",
+        (conversation_id, from_prefix_epoch, to_prefix_epoch),
+    ).fetchone()
+    if row is None or int(row[0] or 0) != expected or row[1] is None:
+        return False
+    return int(row[1]) > last_storage_index
 
 
 def sync_head_state(
@@ -399,6 +518,7 @@ def sync_head_state(
     recompute_leaf: bool = False,
     recompute_count: bool = False,
     pre_head: HistoryHead | None = None,
+    mutated_from_storage_index: int | None = None,
 ) -> HistoryHead | None:
     """Atomically advance ``conversations`` head columns inside an open write transaction."""
     cur = pre_head if pre_head is not None else load_head_state(conversation_id, connection=conn)
@@ -436,6 +556,14 @@ def sync_head_state(
             conversation_id,
         ),
     )
+    if branch_changed:
+        # Conservative default 0 (entire prefix) if a caller omits mutated_from_storage_index.
+        cut_pos = max(0, int(mutated_from_storage_index)) if mutated_from_storage_index is not None else 0
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_prefix_cuts "
+            "(conversation_id, prefix_epoch, min_storage_index) VALUES (?, ?, ?)",
+            (conversation_id, next_head.prefix_epoch, cut_pos),
+        )
     return next_head
 
 
@@ -654,6 +782,11 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
                 else:
                     new_leaf = (pre_head.leaf_msg_id, pre_head.leaf_storage_index)
                     recompute_leaf = False
+                mutated_from = (
+                    (min(msg_index_raw, old_pos) if old_pos is not None else msg_index_raw)
+                    if not pure_append
+                    else None
+                )
                 sync_head_state(
                     conn,
                     cid,
@@ -662,6 +795,7 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
                     new_leaf=new_leaf,
                     recompute_leaf=recompute_leaf,
                     pre_head=pre_head,
+                    mutated_from_storage_index=mutated_from,
                 )
             elif was_same_canonical:
                 sync_head_state(
@@ -671,6 +805,7 @@ def save_message(msg: dict[str, Any], *, connection: sqlite3.Connection | None =
                     count_delta=-1,
                     recompute_leaf=(old_pos == pre_head.leaf_storage_index),
                     pre_head=pre_head,
+                    mutated_from_storage_index=old_pos if old_pos is not None else 0,
                 )
 
 
@@ -876,6 +1011,7 @@ def delete_conversation_messages(
                 count_delta=-pre_head.canonical_count,
                 new_leaf=(None, -1),
                 pre_head=pre_head,
+                mutated_from_storage_index=0,
             )
             conn.execute(
                 "UPDATE conversations SET message_count = 0 WHERE id = ?",
@@ -1159,6 +1295,7 @@ def demote_canonical_after(
                 new_leaf=(None, -1) if after_storage_index is None else None,
                 recompute_leaf=(after_storage_index is not None),
                 pre_head=pre_head,
+                mutated_from_storage_index=0 if after_storage_index is None else (after_storage_index + 1),
             )
         return demoted
 
@@ -1189,6 +1326,7 @@ def demote_non_canonical_except(
                     count_delta=-pre_head.canonical_count,
                     new_leaf=(None, -1),
                     pre_head=pre_head,
+                    mutated_from_storage_index=0,
                 )
             return demoted
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS _trim_canonical (msg_id TEXT PRIMARY KEY)")
@@ -1196,6 +1334,17 @@ def demote_non_canonical_except(
         conn.executemany(
             "INSERT OR IGNORE INTO _trim_canonical (msg_id) VALUES (?)",
             [(m,) for m in canonical_msg_ids],
+        )
+        min_demoted_row = conn.execute(
+            "SELECT MIN(msg_index) FROM messages WHERE conversation_id = ? "
+            "AND is_canonical = 1 "
+            "AND msg_id NOT IN (SELECT msg_id FROM _trim_canonical)",
+            (conversation_id,),
+        ).fetchone()
+        min_demoted_pos = (
+            int(min_demoted_row[0])
+            if (min_demoted_row is not None and min_demoted_row[0] is not None)
+            else 0
         )
         cur = conn.execute(
             "UPDATE messages SET is_canonical = 0 WHERE conversation_id = ? "
@@ -1212,6 +1361,7 @@ def demote_non_canonical_except(
                 recompute_count=True,
                 recompute_leaf=True,
                 pre_head=pre_head,
+                mutated_from_storage_index=min_demoted_pos,
             )
         return demoted
 

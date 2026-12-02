@@ -323,7 +323,8 @@ role / content / tool_calls / tool_call_id / reasoning_content / isMeta，user �
 completion 引用按 msg_id 版本，重发即失效（保守口径不变）。tool_call_id 永不改变。
 
 所有对账写入都是对所核对代际的 CAS；输掉竞争的一方重新核对胜者。`history_digest`（v1）
-保持字节不变，`run_boundary` 的已存摘要值依赖它（它只哈希 id/位置/role/run_id，不含正文）。
+保持字节不变，仅用于兼容已存的 `run_boundary` v1 旧记录（v1 仅哈希 `role`）；新写入的
+`run_boundary` v2 改为零扫描 O(1) 锚点 + `prefix_epoch` + `conversation_prefix_cuts` 槽位水位证明。
 
 **未解决（不要当作已修复）**：加密对话的 `compactions.summary_text` 仍以明文存 SQLite；
 尚未改 id 链的 v2 代际仍带正文派生的 sha256（改链时整份状态被替换，SQLite 空闲页/WAL

@@ -19385,6 +19385,9 @@ async def _chat_stream(
         )
         # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
         await asyncio.to_thread(lambda: maybe_convert_continue_to_regenerate(_req, **_cenv))
+        # Capture pre-run boundary AFTER continue mark-stripping so deleting a trailing
+        # interrupt placeholder cannot leave _run_start_exclusive_end past len(session.messages).
+        _run_start_exclusive_end = len(session.messages)
         _query = None   # 六种写行为里只有新消息产生框架 Query
         if _req.regenerate:
             # 重答 = 会话实体操作直写：回复 ID 从完整历史解析回合；user 精确 ID 优先，兼容旧框架序号（rewind_to_user_turn，
@@ -19470,6 +19473,14 @@ async def _chat_stream(
             prepare_internal_resume(_req, **_cenv)      # reload 恢复：可续检查
         elif _req.background_trigger:
             prepare_background_trigger(_req, **_cenv)   # 自主 run：无新用户消息
+            _run_boundary_trigger = "background"
+            if _req.background_event_anchor:
+                try:
+                    _run_start_exclusive_end = await asyncio.to_thread(
+                        session.index_of, _req.background_event_anchor,
+                    )
+                except MessageNotFound:
+                    _run_start_exclusive_end = len(session.messages)
         elif _req.send_queue_trigger:
             pass   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
         elif _req.resume_user_interaction:
@@ -19521,6 +19532,28 @@ async def _chat_stream(
             _inflight_registered_rid = chat_run_id
 
         run_id = chat_run_id
+
+        # Persist the O(1) content-free boundary BEFORE runtime.start spawns the worker so
+        # the boundary captures a consistent pre-worker snapshot without racing run writes.
+        # Failure is safe: extreme compaction later refuses a missing boundary rather than guessing.
+        if not _req.internal_resume:
+            try:
+                from agent.conversation_system.data import run_boundary as _run_boundary
+                await asyncio.to_thread(
+                    _run_boundary.record,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    run_id=chat_run_id,
+                    messages=session.messages,
+                    start_exclusive_end=_run_start_exclusive_end,
+                    trigger_kind=_run_boundary_trigger,
+                )
+            except Exception as _boundary_exc:
+                logger.warning(
+                    "[%s] durable run boundary unavailable (%s); extreme compaction will refuse",
+                    request_id, type(_boundary_exc).__name__,
+                )
+
         # ══ 起 run（§5 装配消亡）：构建期 runtime 已配齐 runner/coalescer，
         # 请求级事实只剩两样 —— keys 走框架槽位，context 就是 ChatRequest 本身。
         # start() 内无 await：Run 构造（create_run 落盘 + latest 索引 + 池注册）在同一
@@ -19540,27 +19573,6 @@ async def _chat_stream(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
-
-        # runtime.start has synchronously registered the run before yielding to
-        # its worker.  Persist the content-free boundary now.  Failure is safe:
-        # extreme compaction later refuses a missing boundary rather than guessing.
-        if not _req.internal_resume:
-            try:
-                from agent.conversation_system.data import run_boundary as _run_boundary
-                await asyncio.to_thread(
-                    _run_boundary.record,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    run_id=chat_run_id,
-                    messages=session.messages,
-                    start_exclusive_end=_run_start_exclusive_end,
-                    trigger_kind=_run_boundary_trigger,
-                )
-            except Exception as _boundary_exc:
-                logger.warning(
-                    "[%s] durable run boundary unavailable (%s); extreme compaction will refuse",
-                    request_id, type(_boundary_exc).__name__,
-                )
 
         if _chat_has_shared_run_store():
             await run.initialize_store()

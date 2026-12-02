@@ -2533,6 +2533,7 @@ def truncate_conversation_messages(
             count_delta=-demoted,
             new_leaf=(anchor_id, anchor_pos if anchor_pos is not None else -1),
             pre_head=cur_head,
+            mutated_from_storage_index=(anchor_pos + 1) if anchor_pos is not None else 0,
         )
     else:
         new_head = cur_head
@@ -2630,6 +2631,7 @@ def replace_conversation_message(
         count_delta=0,
         new_leaf=new_leaf,
         pre_head=cur_head,
+        mutated_from_storage_index=storage_pos,
     )
     if final_id != stored_id:
         if cache_aligned:
@@ -2786,6 +2788,12 @@ def splice_conversation_tail(
 
     # 5. Finalize authoritative head state once for the entire transaction.
     branch_changed = (cut_logical_index < n_stored) or bool(overlay_edits)
+    cut_candidates: List[int] = []
+    if overlay_by_pos:
+        cut_candidates.append(min(overlay_by_pos))
+    if cut_logical_index < n_stored:
+        cut_candidates.append(start_pos)
+    mutated_from = min(cut_candidates) if cut_candidates else (0 if branch_changed else None)
     new_leaf_pair: Tuple[Optional[str], int] = (
         (prev_id, start_pos + len(tail_msgs) - 1)
         if tail_msgs
@@ -2798,6 +2806,7 @@ def splice_conversation_tail(
         count_delta=len(tail_msgs) - demoted,
         new_leaf=new_leaf_pair,
         pre_head=cur_head,
+        mutated_from_storage_index=mutated_from,
     )
 
     # 6. Schedule incremental post-commit Redis index update.
