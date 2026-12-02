@@ -2529,26 +2529,29 @@ class FlopsRunner(Runner):
         encrypted = bool(self.session.meta.get("encrypted"))
         keys = self.keys or {}
         if (
-            status is not RunStatus.DONE or self.suspend_marker is not None
-            or self.run.stop_requested or not self.final_messages
-            or request is None or self.stopped_reason
-            or not reply_recommendations.accepts_reply(self.finish_reason)
-            or not self.assistant_text.strip() or self.runtime.llm is None
+            status is not RunStatus.DONE or self.suspend_marker is not None or self.run.stop_requested
+        ):
+            return
+        if (
+            not self.final_messages or self.stopped_reason
+            or self.finish_reason == "content_filter"
             or (not encrypted and keys.get("k_agent") is not None and self._recommendation_agent is None)
         ):
+            logger.info("reply_recommendation run=%s outcome=source_unavailable", self.chat_run_id)
             return
         final = self.final_messages[-1]
         mid = final.get("_msg_id")
         rid = self.chat_run_id
         if not isinstance(mid, str) or not rid or final.get("role") != "assistant" or final.get("run_id") != rid:
+            logger.info("reply_recommendation run=%s outcome=source_unavailable", rid)
             return
         content = final.get("content")
-        if not isinstance(content, str) or not content.strip():
-            return
-        answer = {"role": "assistant", "content": content}
+        if not isinstance(content, str) or self.runtime.llm is None:
+            request = None
+        answer = {"role": "assistant", "content": content if isinstance(content, str) else ""}
         # The projected history already contains the user's real last message.
         user_content = next((m.get("content") for m in reversed(request["messages"])
-                             if m.get("role") == "user" and m.get("content")), "")
+                             if m.get("role") == "user" and m.get("content")), "") if request else ""
         locale = reply_recommendations.catalog_language(user_content, self.assistant_text)
         reply_recommendations.schedule(
             self.runtime.llm, redis_clients.redis_client_user, self.user_id, self.conversation_id,
@@ -3217,8 +3220,7 @@ class FlopsRunner(Runner):
         # Runtime's retry loop includes stream opening and completion validation.
         # Keep standalone callers' seam retry, but never multiply budgets here.
         _completion_kw[MANAGED_RETRY_KWARG] = getattr(self.runtime, "llm_stream_retry", None) is not None
-        if not self.background_trigger and not self.session.meta.get("subagent_spawner_conversation_id"):
-            _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
+        _completion_kw[reply_recommendations.WIRE_OBSERVER_KWARG] = self._record_recommendation_wire
         return _completion_kw
 
     def _record_recommendation_wire(self, request: Dict[str, Any]) -> None:
@@ -3234,9 +3236,6 @@ class FlopsRunner(Runner):
             if self._recommendation_agent is not None and (self.keys or {}).get("k_agent") is None:
                 return
         messages = request["messages"]
-        if messages and (messages[-1].get("prefix") or messages[-1].get("partial")):
-            # Prefix completion requires the assistant prefix to be the last item.
-            return
         self._recommendation_request = {**request, "messages": copy.deepcopy(messages)}
 
     async def _start_prefill_progress(self) -> None:

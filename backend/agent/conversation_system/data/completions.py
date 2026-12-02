@@ -134,6 +134,15 @@ def versions(uid: str, cid: str, rid: str) -> list[list[Any]]:
       ORDER BY m.msg_index''', (uid,cid,rid))]
 
 
+def recommendation_source(uid: str, cid: str, rid: str, mid: str, version: int | None, encrypted: bool) -> bool:
+    return get_conn().execute("""
+      SELECT 1 FROM messages m JOIN conversations c ON c.id=m.conversation_id AND c.user_id=m.user_id
+      LEFT JOIN completion_message_versions v ON v.conversation_id=m.conversation_id AND v.msg_id=m.msg_id
+      WHERE m.user_id=? AND m.conversation_id=? AND m.run_id=? AND m.msg_id=?
+        AND m.role='assistant' AND m.is_canonical=1 AND COALESCE(v.version,0)=? AND c.encrypted=?
+    """, (uid, cid, rid, mid, version, encrypted)).fetchone() is not None
+
+
 def recommendation_tail(uid: str, cid: str) -> tuple[str, str, int, bool] | None:
     """Return the current reply identity only while it is still the conversation tail."""
     conn = get_conn()
@@ -211,7 +220,12 @@ def save_recommendation(uid: str, cid: str, rid: str, mid: str, version: int, en
           LEFT JOIN completion_message_versions v ON v.conversation_id=c.id AND v.msg_id=m.msg_id
          WHERE c.user_id=? AND c.id=? AND c.encrypted=? AND m.run_id=? AND m.msg_id=?
            AND m.role='assistant' AND m.is_canonical=1 AND COALESCE(v.version,0)=?
-        ON CONFLICT(user_id,conversation_id,run_id) DO NOTHING
+        ON CONFLICT(user_id,conversation_id,run_id) DO UPDATE SET
+            details=excluded.details, option_count=excluded.option_count, options=excluded.options
+        WHERE json_extract(conversation_reply_recommendations.details, '$.outcome')='scheduled'
+          AND conversation_reply_recommendations.message_id=excluded.message_id
+          AND conversation_reply_recommendations.message_version=excluded.message_version
+          AND conversation_reply_recommendations.agent_scope IS excluded.agent_scope
     """, (version, json.dumps(scope) if scope else None, json.dumps(details), count, options,
           uid, cid, encrypted, rid, mid, version))
 

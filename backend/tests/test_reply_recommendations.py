@@ -150,7 +150,8 @@ def test_background_recommendation_checks_this_runs_pending_notifications(monkey
     assert not waiting(("executor", "task"))
 
 
-def test_confirmed_background_wait_publishes_progress_without_model(monkeypatch):
+@pytest.mark.parametrize("live", [True, False])
+def test_confirmed_background_wait_lets_model_choose(monkeypatch, live):
     class Redis:
         def set(self, _key, payload, *, ex):
             assert ex == replies.TTL
@@ -158,21 +159,66 @@ def test_confirmed_background_wait_publishes_progress_without_model(monkeypatch)
 
     storage = Redis()
     archived = []
+    calls = []
+
+    class Model:
+        async def acompletion(self, **kwargs):
+            calls.append(kwargs)
+
+            async def stream():
+                yield ToolCallStreamChunk(index=0, id="fixture", name=replies.TOOL_NAME,
+                    arguments_delta=json.dumps({"common_ids": ["ok"], "custom_reply": None}))
+                yield FinishStreamChunk("tool_calls", {})
+
+            return stream()
+
     from agent.conversation_system import protected_reply
     monkeypatch.setattr(protected_reply, "binding", lambda *_: None)
     monkeypatch.setattr(completions, "save_recommendation", lambda *args: archived.append(args))
     monkeypatch.setattr(completions, "get", lambda *_: {"status": "completed", "messages": [("msg", 1)]})
-    monkeypatch.setattr(replies, "_current", lambda *_: ("run", "msg", 1, False))
+    monkeypatch.setattr(completions, "recommendation_source", lambda *_: True)
+    monkeypatch.setattr(replies, "_current", lambda *_: ("run", "msg", 1, False) if live else None)
     monkeypatch.setattr(replies, "get_subagent_task_assoc", lambda *_: {
         "spawner_conversation_id": "parent", "track": "notify", "run_id": "run",
     })
     asyncio.run(replies._generate(
-        None, storage, "fixture", "parent", "run", "msg", False, None,
+        Model(), storage, "fixture", "parent", "run", "msg", False, None,
         {"messages": []}, {"role": "assistant", "content": "后台任务已经启动。"},
         "deepseek/deepseek-flash", 0, background_tasks={("executor", "task")},
     ))
-    assert storage.result["options"] == ["进展如何"]
-    assert archived[0][-3:] == ({"outcome": "ready", "call": None}, 1, '["进展如何"]')
+    assert len(calls) == 1
+    assert "background task started in this run is still pending" in calls[0]["messages"][-1]["content"]
+    assert calls[0]["tool_choice"]["function"]["name"] == replies.TOOL_NAME
+    assert hasattr(storage, "result") == live
+    assert archived[0][-3:] == ({"outcome": "scheduled", "call": None}, 0, None)
+    details, count, options = archived[-1][-3:]
+    assert details["outcome"] == "ready" and details["call"]["model"] == "deepseek/deepseek-flash"
+    assert count == 1 and json.loads(options) == [replies.CATALOG["ok"][0]]
+
+
+def test_new_run_does_not_cancel_another_runs_recommendation(monkeypatch):
+    async def scenario():
+        started = []
+        finished = []
+        release = asyncio.Event()
+
+        async def generate(_llm, _redis, _uid, _cid, rid, *_args, **_kwargs):
+            started.append(rid)
+            await release.wait()
+            finished.append(rid)
+
+        monkeypatch.setattr(replies, "_generate", generate)
+        monkeypatch.setattr(replies, "notify_ready", None)
+        for rid in ("first", "second", "second"):
+            replies.schedule(None, None, TEST_USER, "fixture", rid, "message", False, None,
+                             {}, {}, "model", 0)
+            await asyncio.sleep(0)
+        assert started == ["first", "second"]
+        release.set()
+        await asyncio.gather(*(replies._tasks[(TEST_USER, "fixture", rid)] for rid in started))
+        assert finished == started
+
+    asyncio.run(scenario())
 
 
 def test_keeps_wire_history_and_routes_only_recommendation_tool():
@@ -218,6 +264,7 @@ def test_call_summary_keeps_safe_request_parameters_only():
 
 @pytest.mark.parametrize(("encrypted", "agent_encrypted", "with_tool"), [
     (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+    (True, False, True), (False, True, True),
 ])
 def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, with_tool, monkeypatch, caplog, tmp_path):
     draft = "我已重启，然后呢？"
@@ -271,6 +318,22 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 notified.set()
 
         monkeypatch.setattr(server, "_inbox_sse_broadcast_line", watch_reply_update)
+        if with_tool:
+            from agent.conversation_system.flops_runner import FlopsRunner
+
+            after_tool = FlopsRunner.after_tool
+
+            async def finish_tool(runner, call, result):
+                processed = await after_tool(runner, call, result)
+                if call.function.name == "get_current_time":
+                    runner._recommendation_background_tasks.add(("executor", "background-fixture"))
+                    monkeypatch.setattr(replies, "get_subagent_task_assoc", lambda *_: {
+                        "spawner_conversation_id": runner.conversation_id,
+                        "run_id": runner.chat_run_id, "track": "notify", "execution_status": "running",
+                    })
+                return processed
+
+            monkeypatch.setattr(FlopsRunner, "after_tool", finish_tool)
 
         class TemporaryProviderError(RuntimeError):
             status_code = 503
@@ -317,7 +380,7 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                 from agent.conversation_system.store import patch_conversation_root_meta
                 from agent.identity_system.storage import _agent_record_key
 
-                agent_id = "recommendation-test-protected-agent"
+                agent_id = f"recommendation-test-{cid}"
                 client_redis.set(_agent_record_key(TEST_USER, agent_id), json.dumps({
                     "encrypted": True, "created_at": "fixture", "k_agent_blob": "wrapped-fixture",
                 }))
@@ -343,8 +406,17 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     for frame in frames
                 ]
             assert any(frame.get("done") is True for frame in frames)
-            await asyncio.wait_for(entered.wait(), timeout=2)
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+            except TimeoutError:
+                pytest.fail(f"no recommendation: calls={len(calls)} "
+                            f"frame_types={[frame.get('type') for frame in frames]} "
+                            f"errors={[frame['error'] for frame in frames if frame.get('error')]}")
             assert not notified.is_set()
+            archive_path = f"/api/conversations/{cid}/reply-recommendation-history"
+            scheduled = (await client.get(archive_path)).json()["records"]
+            assert len(scheduled) == 1
+            assert scheduled[0]["outcome"] == "scheduled" and scheduled[0]["call"] is None
             assert sum(frame.get("type") == "llm_call_end" for frame in frames) == (2 if with_tool else 1)
             if with_tool:
                 assert any(frame.get("type") == "tool_result" for frame in frames)
@@ -364,7 +436,6 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     await asyncio.sleep(0.02)
 
             result = await asyncio.wait_for(ready(), timeout=3)
-            archive_path = f"/api/conversations/{cid}/reply-recommendation-history"
             run_query = {"run_id": result["run_id"]}
 
             async def archived(query):
@@ -372,7 +443,7 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
                     history = await client.get(archive_path, params=query)
                     history.raise_for_status()
                     assert history.headers["Cache-Control"] == "no-store"
-                    if history.json()["records"]:
+                    if history.json()["records"] and history.json()["records"][0]["outcome"] != "scheduled":
                         return history.json()["records"][0]
                     await asyncio.sleep(0.02)
 
@@ -417,6 +488,7 @@ def test_chat_v2_completion_and_recommendation_http(encrypted, agent_encrypted, 
             assert calls[-1]["messages"][:-2] == calls[-2]["messages"]
             if with_tool:
                 assert any(message.get("tool_call_id") == "get-time" for message in calls[-2]["messages"])
+                assert "background task started in this run is still pending" in calls[-1]["messages"][-1]["content"]
             assert calls[-1]["messages"][-2] == {"role": "assistant", "content": answer}
             assert calls[-1]["messages"][-1]["role"] == "user"
             assert [item["function"]["name"] for item in calls[-1]["tools"]] == [replies.TOOL_NAME]
@@ -539,6 +611,8 @@ def test_obsolete_job_closes_provider_stream(monkeypatch, caplog):
         current = anchor
 
         def save(*args):
+            if args[-3]["outcome"] == "scheduled":
+                return
             saved.append(args[-3:])
             loop.call_soon_threadsafe(archived.set)
 
@@ -563,7 +637,7 @@ def test_obsolete_job_closes_provider_stream(monkeypatch, caplog):
         monkeypatch.setattr(replies.completions, "get", lambda *_: {
             "status": "completed", "messages": [[anchor[1], anchor[2]]],
         })
-        monkeypatch.setattr(replies, "_current", lambda *_: current)
+        monkeypatch.setattr(replies.completions, "recommendation_source", lambda *_: current is not None)
         monkeypatch.setattr(replies.completions, "save_recommendation", save)
         main = {"model": "deepseek/fixture", "messages": [{"role": "user", "content": "fixture"}]}
         job = asyncio.create_task(replies._generate(

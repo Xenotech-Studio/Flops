@@ -23,7 +23,7 @@ from flops_agent.engine.stream import StreamAccumulator
 from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChunk, TextStreamChunk, ToolCallStreamChunk
 
 from .data import completions
-from .protected_reply_envelope import ReplyScope
+from .protected_reply_envelope import ReplyScope, seal
 from .store import get_subagent_session, get_subagent_task_assoc, pending_user_injection_key
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ CATALOG = {
     "retry": ("重试", "Retry"),
 }
 TTL = 600
-_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+_tasks: dict[tuple[str, str, str], asyncio.Task[None]] = {}
 notify_ready: Callable[[str, str, bool], Coroutine[Any, Any, None]] | None = None
 # Han ideographs, compatibility forms, extensions and the ideographic zero.
 _han = re.compile(
@@ -78,12 +78,6 @@ wire_observer: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] =
 
 class InvalidRecommendation(ValueError):
     pass
-
-
-def accepts_reply(reason: str | None) -> bool:
-    # Some normally exhausted streams omit a finish reason. The caller also
-    # requires a completed run and a persisted final assistant message.
-    return reason is None or reason in _stop
 
 
 def waiting_for_background(
@@ -171,6 +165,7 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
 
 def build_request(
     main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
+    *, background_pending: bool = False,
 ) -> dict[str, Any]:
     request = dict(main)
     for key in (
@@ -221,7 +216,15 @@ def build_request(
         "at most 20 Han characters and 15 other words, for 1–3 total. "
         "Set custom_reply to null when unused."
     )
-    messages = [*main["messages"], answer, {"role": "user", "content": task}]
+    if background_pending:
+        task += (
+            " At least one background task started in this run is still pending. "
+            f"You may offer {PROGRESS_ID} if it is useful; choose the replies that fit the conversation."
+        )
+    history = list(main["messages"])
+    if history and (history[-1].get("prefix") or history[-1].get("partial")):
+        history[-1] = {k: v for k, v in history[-1].items() if k not in {"prefix", "partial"}}
+    messages = [*history, answer, {"role": "user", "content": task}]
     request.update(
         messages=messages,
         stream=True,
@@ -448,7 +451,7 @@ async def _collect_with_retry(
 
 async def _generate(
     llm: Any, redis: Any, uid: str, cid: str, rid: str, mid: str, encrypted: bool,
-    key: bytes | None, main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
+    key: bytes | None, main: dict[str, Any] | None, answer: dict[str, Any], model: str, locale: int,
     agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
     background_tasks: set[tuple[str, str]] | None = None,
     *, retry_policy: LLMStreamRetryPolicy | None = None,
@@ -463,33 +466,57 @@ async def _generate(
     call_started = 0.0
     count = 0
     archived_options: str | None = None
+    async def archive(details: dict[str, Any]) -> None:
+        if version is not None:
+            await asyncio.to_thread(
+                completions.save_recommendation, uid, cid, rid, mid, version, encrypted,
+                asdict(scope) if scope else None, details, count, archived_options,
+            )
+
+    def source_authorized() -> bool:
+        return completions.recommendation_source(uid, cid, rid, mid, version, encrypted) and (
+            encrypted or protected_reply.binding(redis, uid, cid) == agent_binding
+        )
+
     try:
         frozen = await asyncio.to_thread(completions.get, uid, cid, rid)
         version = next((v for m, v in (frozen or {}).get("messages", []) if m == mid), None)
         identity = (rid, mid, version, encrypted)
         if (frozen or {}).get("status") != "completed" or version is None:
             return
-        if await asyncio.to_thread(_current, redis, uid, cid) != identity:
-            return
         scope = ReplyScope(uid, cid, *agent_binding, rid, mid, version) if agent_binding else None
-        if scope and (not agent_key or not await asyncio.to_thread(protected_reply.authorized, redis, scope)):
+        if (encrypted and not key) or (scope and not agent_key):
+            outcome = "key_unavailable"
             return
-        request = build_request(main, answer, model, locale)
-        if background_tasks and await asyncio.to_thread(waiting_for_background, redis, uid, cid, rid, background_tasks):
-            options = [CATALOG[PROGRESS_ID][locale]]
-        else:
-            call = _call_params(request, model)
-            call_started = time.monotonic()
-            collect = asyncio.create_task(_collect_with_retry(llm, request, locale, usage, call, retry_policy))
-            while not collect.done():
-                if not (await asyncio.wait({collect}, timeout=0.35))[0]:
-                    if await asyncio.to_thread(_current, redis, uid, cid) != identity:
-                        return
-                    if scope and not await asyncio.to_thread(protected_reply.authorized, redis, scope):
-                        return
-            options = collect.result()
-        if await asyncio.to_thread(_current, redis, uid, cid) != identity:
+        if not await asyncio.to_thread(source_authorized):
             return
+        if main is None:
+            outcome = "source_unavailable"
+            return
+        try:
+            await archive({"outcome": "scheduled", "call": None})
+        except Exception as exc:
+            logger.warning("reply_recommendation_archive run=%s error_type=%s", rid, type(exc).__name__)
+        pending = False
+        if background_tasks:
+            try:
+                pending = await asyncio.to_thread(waiting_for_background, redis, uid, cid, rid, background_tasks)
+            except Exception as exc:
+                logger.warning("reply_recommendation_background run=%s error_type=%s", rid, type(exc).__name__)
+        request = build_request(main, answer, model, locale, background_pending=pending)
+        if not await asyncio.to_thread(source_authorized):
+            return
+        call = _call_params(request, model)
+        call_started = time.monotonic()
+        collect = asyncio.create_task(_collect_with_retry(llm, request, locale, usage, call, retry_policy))
+        while not collect.done():
+            if not (await asyncio.wait({collect}, timeout=0.35))[0]:
+                if not await asyncio.to_thread(source_authorized):
+                    return
+        options = collect.result()
+        if not await asyncio.to_thread(source_authorized):
+            return
+        live = await asyncio.to_thread(_current, redis, uid, cid) == identity
         expires_at = time.time() + TTL
         result: dict[str, Any] = {
             "conversation_id": cid,
@@ -500,19 +527,25 @@ async def _generate(
             "options": options,
         }
         if scope and agent_key:
-            if not await asyncio.to_thread(protected_reply.authorized, redis, scope):
-                return
             def publish() -> dict[str, Any] | None:
+                if not protected_reply.authorized(redis, scope):
+                    return None
                 storage = protected_reply.store()
                 storage.expire_offers(time.time())
                 storage.publish(scope, agent_key, rid, options, [*request["messages"][:-1]],
                                 expires_at, model)
                 return storage.read_offer(scope, rid, lambda value: protected_reply.authorized(redis, value))
-            protected = await asyncio.to_thread(publish)
-            if protected is None:
-                return
-            result.pop("options")
-            result.update(protected)
+            protected = None
+            if live:
+                try:
+                    protected = await asyncio.to_thread(publish)
+                except Exception as exc:
+                    logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
+            archived_options = protected["ciphertext"] if protected else seal(agent_key, scope, "options", rid, options)
+            live = protected is not None
+            if protected:
+                result.pop("options")
+                result.update(protected)
         elif encrypted:
             if key is None:
                 outcome = "key_unavailable"
@@ -520,12 +553,19 @@ async def _generate(
             sealed = encrypt_fields_for_storage({"payload": result}, key, [("payload", "ciphertext")])
             result = {k: v for k, v in result.items() if k != "options"}
             result["ciphertext"] = sealed["ciphertext"]
-        elif await asyncio.to_thread(protected_reply.binding, redis, uid, cid) is not None:
+        if not await asyncio.to_thread(source_authorized):
+            archived_options = None
             return
-        await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version), json.dumps(result, ensure_ascii=False), ex=TTL)
         outcome = "ready"
         count = len(options)
-        archived_options = result["ciphertext"] if scope or encrypted else json.dumps(options, ensure_ascii=False)
+        if not scope:
+            archived_options = result["ciphertext"] if encrypted else json.dumps(options, ensure_ascii=False)
+        if live and await asyncio.to_thread(_current, redis, uid, cid) == identity:
+            try:
+                await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
+                                        json.dumps(result, ensure_ascii=False), ex=TTL)
+            except Exception as exc:
+                logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
     except InvalidRecommendation:
         outcome = "invalid_output"
     except asyncio.CancelledError:
@@ -542,12 +582,7 @@ async def _generate(
             try:
                 if "total_tokens" not in usage and "prompt_tokens" in usage and "completion_tokens" in usage:
                     call["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-                await asyncio.to_thread(
-                    completions.save_recommendation, uid, cid, rid, mid, version, encrypted,
-                    asdict(scope) if scope else None,
-                    {"outcome": outcome.partition(":")[0], "call": {**call, **usage} if call_started else None},
-                    count, archived_options,
-                )
+                await archive({"outcome": outcome.partition(":")[0], "call": {**call, **usage} if call_started else None})
             except Exception as exc:
                 logger.warning("reply_recommendation_archive run=%s error_type=%s", rid, type(exc).__name__)
         if collect is not None:
@@ -557,18 +592,14 @@ async def _generate(
 
 def schedule(
     llm: Any, redis: Any, uid: str, cid: str, rid: str, mid: str, encrypted: bool,
-    key: bytes | None, main: dict[str, Any], answer: dict[str, Any], model: str, locale: int,
+    key: bytes | None, main: dict[str, Any] | None, answer: dict[str, Any], model: str, locale: int,
     *, agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
     background_tasks: set[tuple[str, str]] | None = None,
     retry_policy: LLMStreamRetryPolicy | None = None,
 ) -> None:
-    if encrypted and not key:
-        logger.info("reply_recommendation run=%s outcome=key_unavailable", rid)
+    slot = (uid, cid, rid)
+    if slot in _tasks:
         return
-    slot = (uid, cid)
-    previous = _tasks.get(slot)
-    if previous is not None:
-        previous.cancel()
     async def generate_and_notify() -> None:
         await _generate(
             llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale,
