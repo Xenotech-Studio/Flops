@@ -95,6 +95,7 @@ def _mk_runner():
     r.step = 0
     r.reply_rescue = None            # 框架 Runner.__init__ 的静默救回状态（_mk_runner 绕过 __init__）
     r.reply_rescue_attempts = 0
+    r.suspend_marker = None
     r.resuming = {}                  # 框架续派态（同上）
     r.stream_acc = None              # 框架活体 StreamAccumulator（同上）；各测试按需覆盖
     # 各测试按需覆盖。inbox 给一个空实现：框架默认 pending_input / pending_step_input

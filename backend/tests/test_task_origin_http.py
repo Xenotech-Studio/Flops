@@ -177,11 +177,19 @@ def test_real_input_completed_event_resume_and_http(wire, source, monkeypatch):
         assert current_origin_device_id() == ''
 
     asyncio.run(exercise())
-    audit_records = [json.loads(line) for line in audit.read_text().splitlines()]
-    writes = [entry for entry in audit_records if entry.get('method') == 'DELETE']
+    # The middleware writes the audit entry after sending the HTTP response.
+    deadline = time.monotonic() + 5
+    while True:
+        audit_text = audit.read_text()
+        audit_records = [json.loads(line) for line in audit_text.split('\n')[:-1]]
+        writes = [entry for entry in audit_records if entry.get('method') == 'DELETE']
+        remaining = deadline - time.monotonic()
+        if len(writes) >= 5 or remaining <= 0:
+            break
+        time.sleep(min(.02, remaining))
     assert len(writes) == 5
     assert {entry['device'] for entry in writes} == {source or '-'}
-    assert 'isolated-test-only' not in audit.read_text()
+    assert 'isolated-test-only' not in audit_text
     print('ATTRIBUTION_TCP', json.dumps(records), 'audit=', audit)
 
 
