@@ -29,6 +29,7 @@ from fastapi import FastAPI
 from agent.usage_system.aggregation import (
     _day_key,
     _event_key,
+    _merge_stored_usage,
     accumulate_user_usage_for_request,
     fetch_user_usage_summary,
 )
@@ -167,16 +168,19 @@ def test_fetch_usage_summary_uses_single_mget_and_preserves_aggregation():
     assert day_dec3["prompt_tokens"] == 350
     assert day_dec3["completion_tokens"] == 110
     assert day_dec3["total_tokens"] == 460
-    assert day_dec3["estimated_cost_usd"] == round(0.001234561 + 0.002345672 + 0.0005, 8)
+    expected_dec3_total = round(round(round(0.001234561, 8) + 0.002345672, 8) + 0.0005, 8)
+    expected_dec3_ma = round(round(0.001234561, 8) + 0.0005, 8)
+    expected_dec3_mb = round(0.002345672, 8)
+    assert day_dec3["estimated_cost_usd"] == expected_dec3_total
     assert day_dec3["by_model"]["m/a"] == {
         "prompt_tokens": 150,
         "completion_tokens": 50,
-        "estimated_cost_usd": round(0.001234561 + 0.0005, 8),
+        "estimated_cost_usd": expected_dec3_ma,
     }
     assert day_dec3["by_model"]["m/b"] == {
         "prompt_tokens": 200,
         "completion_tokens": 60,
-        "estimated_cost_usd": round(0.002345672, 8),
+        "estimated_cost_usd": expected_dec3_mb,
     }
 
     # Dec 2 combines v2 event (300/100/0.004) + v1 legacy (70/30/0.0015)
@@ -306,3 +310,81 @@ def test_usage_summary_endpoint_does_not_block_event_loop(tmp_path: Path):
         assert max_ping_ms < 50.0, f"concurrent ping stalled for {max_ping_ms:.1f}ms"
     finally:
         redis_clients.redis_client_user = prev
+
+
+def test_fetch_usage_summary_per_event_rounding_matches_original_merge():
+    """Boundary-data regression: per-event rounding must match step-by-step _merge_stored_usage.
+
+    Specifically covers sub-1e-8 micro-costs (3 * 4e-9 -> 0.0 vs end-of-day 1e-8;
+    2 * 6e-9 -> 2e-8 vs end-of-day 1e-8), half-to-even ties, multi-model interleaving,
+    and v2 + v1 legacy day merge.
+    """
+    now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+    uid = "test_usage_rounding_boundary"
+    fake = _CountingFakeRedis()
+    fake.kv[f"user_timezone:{uid}"] = "UTC"
+
+    day_cases = {
+        # 3 * 4e-9: per-event rounds to 0.0 each time, whereas end-of-day would round 1.2e-8 -> 1e-8
+        "2026-12-02": [
+            ("m/micro", 1, 1, 4e-9),
+            ("m/micro", 1, 1, 4e-9),
+            ("m/micro", 1, 1, 4e-9),
+        ],
+        # 2 * 6e-9: per-event rounds 6e-9 -> 1e-8 then 1.6e-8 -> 2e-8, whereas end-of-day gives 1e-8
+        "2026-12-01": [
+            ("m/up", 2, 1, 6e-9),
+            ("m/other", 3, 2, 0.001234565),
+            ("m/up", 2, 1, 6e-9),
+            ("m/other", 1, 1, 0.000000004),
+        ],
+        # Mixed boundary values + negative delta + legacy merge on same day
+        "2026-11-30": [
+            ("m/a", 10, 5, 0.123456784),
+            ("m/b", 10, 5, 0.123456786),
+            ("m/a", 1, 0, -4e-9),
+            ("m/a", 1, 0, 5e-9),
+        ],
+    }
+
+    zset_entries: List[tuple[float, str]] = []
+    expected_by_date: Dict[str, Dict[str, Any]] = {}
+    for ds, items in day_cases.items():
+        ref: Optional[Dict[str, Any]] = None
+        base_dt = datetime.fromisoformat(f"{ds}T01:00:00+00:00")
+        for idx, (model, pt, ct, cost) in enumerate(items):
+            ev_dt = base_dt + timedelta(minutes=idx)
+            raw_ev = _make_event(ev_dt.isoformat().replace("+00:00", "Z"), model, pt, ct, cost)
+            zset_entries.append((ev_dt.timestamp(), raw_ev))
+            ref = _merge_stored_usage(ref, json.loads(raw_ev)["usage"])
+        assert ref is not None
+        expected_by_date[ds] = ref
+
+    legacy_payload = {
+        "prompt_tokens": 5,
+        "completion_tokens": 5,
+        "total_tokens": 10,
+        "estimated_cost_usd": 6e-9,
+        "by_model": {"m/a": {"prompt_tokens": 5, "completion_tokens": 5, "estimated_cost_usd": 6e-9}},
+    }
+    fake.kv[_day_key(uid, "2026-11-30")] = json.dumps(legacy_payload)
+    expected_by_date["2026-11-30"] = _merge_stored_usage(expected_by_date["2026-11-30"], legacy_payload)
+    fake.zsets[_event_key(uid)] = zset_entries
+
+    summary = fetch_user_usage_summary(fake, uid, 5, now=now)
+    assert fake.counts == {"get": 1, "mget": 1, "zrangebyscore": 1}
+    actual_by_date = {row["date"]: row for row in summary["daily"]}
+
+    # Explicit sanity check on the exact diverging micro-cost cases
+    assert actual_by_date["2026-12-02"]["estimated_cost_usd"] == 0.0
+    assert actual_by_date["2026-12-02"]["by_model"]["m/micro"]["estimated_cost_usd"] == 0.0
+    assert actual_by_date["2026-12-01"]["by_model"]["m/up"]["estimated_cost_usd"] == 2e-8
+
+    for ds, exp in expected_by_date.items():
+        act = actual_by_date[ds]
+        assert act["prompt_tokens"] == exp["prompt_tokens"]
+        assert act["completion_tokens"] == exp["completion_tokens"]
+        assert act["total_tokens"] == exp["total_tokens"]
+        assert act["estimated_cost_usd"] == exp["estimated_cost_usd"]
+        assert act["by_model"] == exp["by_model"]
+

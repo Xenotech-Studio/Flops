@@ -46,14 +46,24 @@ def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
     return cast(_JsonDict, value) if isinstance(value, dict) else None
 
 
-def _accumulate_stored_usage_in_place(target: Dict[str, Any], delta: Optional[Dict[str, Any]]) -> None:
-    """Accumulate one already-priced record into ``target`` without copying ``by_model``."""
+def _accumulate_stored_usage_in_place(
+    target: Dict[str, Any],
+    delta: Optional[Dict[str, Any]],
+    *,
+    round_step: bool = False,
+) -> None:
+    """Accumulate one already-priced record into ``target`` without copying ``by_model``.
+
+    When ``round_step=True``, rounds only the touched cost fields to 8 decimals
+    so per-event rounding matches ``_merge_stored_usage`` bit-for-bit in O(m_e).
+    """
     if not isinstance(delta, dict):
         return
     target["prompt_tokens"] += int(delta.get("prompt_tokens") or 0)
     target["completion_tokens"] += int(delta.get("completion_tokens") or 0)
     target["total_tokens"] += int(delta.get("total_tokens") or 0)
-    target["estimated_cost_usd"] += float(delta.get("estimated_cost_usd") or 0)
+    total_cost = float(target["estimated_cost_usd"]) + float(delta.get("estimated_cost_usd") or 0)
+    target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
     by_model = delta.get("by_model")
     if not isinstance(by_model, dict):
         return
@@ -69,7 +79,8 @@ def _accumulate_stored_usage_in_place(target: Dict[str, Any], delta: Optional[Di
             target_by_model[key] = model
         model["prompt_tokens"] += int(model_usage.get("prompt_tokens") or 0)
         model["completion_tokens"] += int(model_usage.get("completion_tokens") or 0)
-        model["estimated_cost_usd"] += float(model_usage.get("estimated_cost_usd") or 0)
+        model_cost = float(model["estimated_cost_usd"]) + float(model_usage.get("estimated_cost_usd") or 0)
+        model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
 
 
 def _round_usage_row_in_place(row: Dict[str, Any]) -> None:
@@ -201,7 +212,7 @@ def fetch_user_usage_summary(
         event_row = rows_by_day.get(event_day)
         if event_row is None:
             continue
-        _accumulate_stored_usage_in_place(event_row, cast(_JsonDict, event["usage"]))
+        _accumulate_stored_usage_in_place(event_row, cast(_JsonDict, event["usage"]), round_step=True)
         event_row["has_data"] = True
 
     # v1 had only UTC-day totals, so its precise local-day allocation is
@@ -213,11 +224,8 @@ def fetch_user_usage_summary(
         if legacy is None:
             continue
         includes_legacy = True
-        _accumulate_stored_usage_in_place(row, legacy)
+        _accumulate_stored_usage_in_place(row, legacy, round_step=True)
         row["has_data"] = True
-    for row in daily:
-        if row["has_data"]:
-            _round_usage_row_in_place(row)
     daily.reverse()
 
     monthly_map: Dict[str, Dict[str, Any]] = {}
