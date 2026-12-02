@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  ancestorFolderIdsToReveal,
+  buildFlowDocTreeIndex,
+  buildSubtreeContainsOpenDocLookup,
+  computeFilterSets,
+  getSortedChildren,
+  getVisibleChildren,
+  idEq,
+  itemLabel,
+  shouldShowOpenDotMarker,
+  sortSiblings,
+  treeNodeHasChildren,
+} from "./cowriterFlowDocTreeModel.js";
+
+/** Reference pre-optimization traversal matching original CowriterFlowDocTreeSidebar.jsx */
+function legacyTraverse(tree, parentId, depth, expanded, subtreeContainsOpenDoc, visibleIds, out = []) {
+  const parentNode = tree.find((n) => String(n.id) === String(parentId));
+  const all = sortSiblings(tree.filter((n) => n.parentId == parentId), parentNode);
+  const children = visibleIds ? all.filter((n) => visibleIds.has(String(n.id))) : all;
+  for (const node of children) {
+    const sid = String(node.id);
+    const hasKids = tree.some((n) => n.parentId == node.id);
+    const open = expanded.has(sid);
+    let dotEligible = false;
+    if (subtreeContainsOpenDoc.get(sid) === true) {
+      if (!open) {
+        dotEligible = true;
+      } else {
+        const sub = sortSiblings(tree.filter((n) => n.parentId == node.id), node);
+        dotEligible = !sub.some((ch) => subtreeContainsOpenDoc.get(String(ch.id)) === true);
+      }
+    }
+    out.push({ id: sid, depth, hasKids, dotEligible, label: itemLabel(node) });
+    if (hasKids && open) {
+      legacyTraverse(tree, node.id, depth + 1, expanded, subtreeContainsOpenDoc, visibleIds, out);
+    }
+  }
+  return out;
+}
+
+function indexedTraverse(index, parentId, depth, expanded, subtreeContainsOpenDoc, visibleIds, out = []) {
+  const children = getVisibleChildren(index, parentId, visibleIds);
+  for (const node of children) {
+    const sid = String(node.id);
+    const hasKids = treeNodeHasChildren(index, node.id);
+    const open = expanded.has(sid);
+    const dotEligible = shouldShowOpenDotMarker(index, node, expanded, subtreeContainsOpenDoc);
+    out.push({ id: sid, depth, hasKids, dotEligible, label: itemLabel(node) });
+    if (hasKids && open) {
+      indexedTraverse(index, node.id, depth + 1, expanded, subtreeContainsOpenDoc, visibleIds, out);
+    }
+  }
+  return out;
+}
+
+test("sorts siblings by explicit parent.children order then createdAt fallback", () => {
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root", children: ["c", "a"] },
+    { id: "a", type: "document", parentId: "root", name: "Doc A", createdAt: 300 },
+    { id: "b", type: "document", parentId: "root", name: "Doc B", createdAt: 100 },
+    { id: "c", type: "document", parentId: "root", name: "Doc C", createdAt: 200 },
+    { id: "d", type: "document", parentId: "root", name: "Doc D", createdAt: 50 },
+  ];
+  const index = buildFlowDocTreeIndex(flat);
+  const ordered = getSortedChildren(index, "root").map((n) => n.id);
+  assert.deepEqual(ordered, ["c", "a", "d", "b"]);
+  // Re-reading returns the exact same pre-sorted array instance (no re-sort)
+  assert.equal(getSortedChildren(index, "root"), getSortedChildren(index, "root"));
+});
+
+test("preserves numeric/string ID equivalence and null/undefined parentId", () => {
+  const flat = [
+    { id: 1, type: "folder", parentId: undefined, name: "Root", children: ["3", 2] },
+    { id: 2, type: "document", parentId: "1", name: "Second", createdAt: 10 },
+    { id: "3", type: "document", parentId: 1, name: "First", createdAt: 20 },
+    { id: 4, type: "document", parentId: "3", name: "ChildOf3", createdAt: 30 },
+  ];
+  const index = buildFlowDocTreeIndex(flat);
+  assert.equal(idEq(1, "1"), true);
+  assert.equal(idEq(null, undefined), true);
+  assert.equal(idEq(null, "1"), false);
+  assert.deepEqual(getSortedChildren(index, null).map((n) => String(n.id)), ["1"]);
+  assert.deepEqual(getSortedChildren(index, "1").map((n) => String(n.id)), ["3", "2"]);
+  assert.equal(treeNodeHasChildren(index, 3), true);
+  assert.equal(treeNodeHasChildren(index, "2"), false);
+  assert.deepEqual(ancestorFolderIdsToReveal(index, 1, 4).map(String), ["3"]);
+});
+
+test("preserves open-dot marker semantics across collapsed, expanded, and doc-with-children nodes", () => {
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "f1", type: "folder", parentId: "root", name: "Folder 1", createdAt: 1 },
+    { id: "d1", type: "document", parentId: "f1", name: "Parent Doc", createdAt: 2 },
+    { id: "d2", type: "document", parentId: "d1", name: "Child Doc", createdAt: 3 },
+    { id: "f2", type: "folder", parentId: "root", name: "Folder 2", createdAt: 4 },
+    { id: "d3", type: "document", parentId: "f2", name: "Other Doc", createdAt: 5 },
+  ];
+  const index = buildFlowDocTreeIndex(flat);
+  const openLookup = buildSubtreeContainsOpenDocLookup(index, "root", ["d2"]);
+
+  // Collapsed f1 shows dot; expanded f1 delegates dot to collapsed d1; expanded d1 delegates to d2.
+  const expRootOnly = new Set(["root"]);
+  assert.equal(shouldShowOpenDotMarker(index, index.byId.get("f1"), expRootOnly, openLookup), true);
+  assert.equal(shouldShowOpenDotMarker(index, index.byId.get("f2"), expRootOnly, openLookup), false);
+
+  const expF1 = new Set(["root", "f1"]);
+  assert.equal(shouldShowOpenDotMarker(index, index.byId.get("f1"), expF1, openLookup), false);
+  assert.equal(shouldShowOpenDotMarker(index, index.byId.get("d1"), expF1, openLookup), true);
+
+  const expAll = new Set(["root", "f1", "d1"]);
+  assert.equal(shouldShowOpenDotMarker(index, index.byId.get("d1"), expAll, openLookup), false);
+  assert.equal(shouldShowOpenDotMarker(index, index.byId.get("d2"), expAll, openLookup), true);
+});
+
+test("search filtering retains ancestor path, preserves order, and guards cycles", () => {
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root", children: ["f2", "f1"] },
+    { id: "f1", type: "folder", parentId: "root", name: "Alpha" },
+    { id: "f2", type: "folder", parentId: "root", name: "Beta" },
+    { id: "d1", type: "document", parentId: "f1", title: "Weekly Report" },
+    { id: "d2", type: "document", parentId: "f2", label: "Budget" },
+    // Malformed cycle outside root should never hang search or ancestor reveal
+    { id: "cyc1", type: "folder", parentId: "cyc2", name: "Report Cycle 1" },
+    { id: "cyc2", type: "folder", parentId: "cyc1", name: "Cycle 2" },
+  ];
+  const index = buildFlowDocTreeIndex(flat);
+  assert.equal(computeFilterSets(index, flat, "root", "   "), null);
+
+  const res = computeFilterSets(index, flat, "root", "report");
+  assert.ok(res);
+  assert.equal(res.matched.has("d1"), true);
+  assert.equal(res.matched.has("cyc1"), true);
+  assert.equal(res.visible.has("f1"), true);
+  assert.equal(res.visible.has("root"), true);
+  assert.equal(res.visible.has("f2"), false);
+
+  assert.deepEqual(
+    getVisibleChildren(index, "root", res.visible).map((n) => n.id),
+    ["f1"],
+  );
+  // Cycle-safe ancestor reveal
+  const cycAnc = ancestorFolderIdsToReveal(index, "root", "cyc1");
+  assert.deepEqual(cycAnc, ["cyc2"]);
+});
+
+test("matches legacy full-scan traversal exactly on synthetic wide and deep trees", () => {
+  // 1. Wide tree: root -> 10 folders x 30 docs
+  const wide = [{ id: "root", type: "folder", parentId: null, name: "Root", children: [] }];
+  const wideExpanded = new Set(["root"]);
+  for (let f = 0; f < 10; f++) {
+    const fid = `f-${f}`;
+    wide[0].children.unshift(fid); // reverse explicit order
+    const fNode = { id: fid, type: "folder", parentId: "root", name: `Folder ${f}`, createdAt: f, children: [] };
+    wide.push(fNode);
+    if (f % 2 === 0) wideExpanded.add(fid);
+    for (let d = 0; d < 30; d++) {
+      const did = `d-${f}-${d}`;
+      if (d < 10) fNode.children.unshift(did);
+      wide.push({ id: did, type: "document", parentId: fid, name: `Doc ${f}-${d}`, createdAt: 100 - d });
+    }
+  }
+  const wideIndex = buildFlowDocTreeIndex(wide);
+  const wideOpen = buildSubtreeContainsOpenDocLookup(wideIndex, "root", ["d-2-5", "d-5-1"]);
+  const wideFilter = computeFilterSets(wideIndex, wide, "root", "Doc 4-1");
+
+  assert.deepEqual(
+    indexedTraverse(wideIndex, "root", 0, wideExpanded, wideOpen, null),
+    legacyTraverse(wide, "root", 0, wideExpanded, wideOpen, null),
+  );
+  const wideSearchExp = new Set([...wideExpanded, ...wideFilter.visible]);
+  assert.deepEqual(
+    indexedTraverse(wideIndex, "root", 0, wideSearchExp, wideOpen, wideFilter.visible),
+    legacyTraverse(wide, "root", 0, wideSearchExp, wideOpen, wideFilter.visible),
+  );
+
+  // 2. Deep tree: 60 levels deep with 2 siblings per level
+  const deep = [{ id: "root", type: "folder", parentId: null, name: "Root" }];
+  const deepExpanded = new Set(["root"]);
+  let parent = "root";
+  for (let lvl = 0; lvl < 60; lvl++) {
+    const branch = `b-${lvl}`;
+    const leaf = `l-${lvl}`;
+    deep.push({ id: branch, type: "folder", parentId: parent, name: `Level ${lvl}`, createdAt: 2 });
+    deep.push({ id: leaf, type: "document", parentId: parent, name: `Leaf ${lvl}`, createdAt: 1 });
+    if (lvl < 55) deepExpanded.add(branch);
+    parent = branch;
+  }
+  const deepIndex = buildFlowDocTreeIndex(deep);
+  const deepOpen = buildSubtreeContainsOpenDocLookup(deepIndex, "root", ["l-58"]);
+  assert.deepEqual(
+    indexedTraverse(deepIndex, "root", 0, deepExpanded, deepOpen, null),
+    legacyTraverse(deep, "root", 0, deepExpanded, deepOpen, null),
+  );
+});
