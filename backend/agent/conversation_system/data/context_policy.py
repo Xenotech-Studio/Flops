@@ -8,13 +8,21 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, cast
 
 from flops_agent.engine.stable_compaction import STATE_KEY
 from flops_agent.seams.compaction_store import CompactionRecord
 from infra.sqlite import after_commit, get_conn, transaction
 from .hybrid_store import invalidate_conversation_meta_cache
-from .message import canonical_identity_prefix
+from .message import (
+    canonical_identity_prefix,
+    canonical_slot_at_logical_index,
+    load_head_state,
+)
+
+#: Sibling key in ``conversations.meta_json`` storing the atomic O(1) prefix-epoch proof
+#: for ``context_projection_state_v1`` without polluting the framework state schema.
+PREFIX_PROOF_KEY = "context_projection_prefix_proof_v1"
 
 
 class InheritedProtectedSummary(ValueError):
@@ -35,6 +43,45 @@ def _inherited_protected_summary(text: str, user_id: str, conversation_id: str) 
         "SELECT 1 FROM conversation_run_boundaries WHERE run_id=? AND user_id=? AND conversation_id<>?",
         (run_id, user_id, conversation_id),
     ).fetchone() is not None
+
+
+def load_state_and_proof(
+    user_id: str, conversation_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Lightweight O(1) PK read of ``(state, prefix_proof)`` without loading summaries."""
+    if not conversation_id:
+        return None, None
+    row = get_conn().execute(
+        "SELECT meta_json FROM conversations WHERE id=? AND (?='' OR user_id=?)",
+        (conversation_id, user_id, user_id),
+    ).fetchone()
+    if row is None or not row["meta_json"]:
+        return None, None
+    try:
+        meta_raw = json.loads(row["meta_json"])
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(meta_raw, dict):
+        return None, None
+    meta = cast(dict[str, Any], meta_raw)
+    raw_state = meta.get(STATE_KEY)
+    raw_proof = meta.get(PREFIX_PROOF_KEY)
+    state = cast(dict[str, Any], raw_state) if isinstance(raw_state, dict) else None
+    proof = cast(dict[str, Any], raw_proof) if isinstance(raw_proof, dict) else None
+    if state is not None and proof is not None:
+        if proof.get("projection_id") != state.get("projection_id"):
+            proof = None
+    return state, proof
+
+
+def load_prefix_proof(user_id: str, conversation_id: str) -> dict[str, Any] | None:
+    """O(1) PK read of the stored prefix-epoch proof matching the current state."""
+    return load_state_and_proof(user_id, conversation_id)[1]
+
+
+def load_state_only(user_id: str, conversation_id: str) -> dict[str, Any] | None:
+    """Lightweight O(1) PK read of ``context_projection_state_v1`` without loading summaries."""
+    return load_state_and_proof(user_id, conversation_id)[0]
 
 
 def load(user_id: str, conversation_id: str) -> tuple[dict[str, Any] | None, CompactionRecord | None]:
@@ -95,15 +142,24 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
                      state: dict[str, Any], record: CompactionRecord | None = None,
                      expected_latest_run_id: str | None = None,
                      expected_history_rows: tuple[int, ...] | None = None,
-                     expected_prefix_ids: list[str] | None = None) -> bool:
+                     expected_prefix_ids: list[str] | None = None,
+                     expected_history_rev: int | None = None,
+                     expected_prefix_epoch: int | None = None) -> bool:
     """Commit ``state`` (and ``record``) iff the generation is still ``expected_projection_id``.
 
     ``expected_prefix_ids``: the ordered canonical ids a new summary was generated
     from. Ids change whenever model-visible content changes, so equality inside this
-    transaction proves the covered prefix is unchanged; the tail may differ."""
+    transaction proves the covered prefix is unchanged; the tail may differ.
+    ``expected_history_rev`` / ``expected_prefix_epoch``: O(1) atomic head guards
+    replacing O(N) ``expected_history_rows`` scans on hot paths.
+    """
     with transaction() as conn:
-        # Acquire SQLite's writer lock before reading the version (BEGIN is deferred).
-        conn.execute("UPDATE conversations SET id=id WHERE id=? AND user_id=?", (conversation_id, user_id))
+        # Acquire SQLite's writer lock before reading the version without touching PK `id`
+        # (updating `id=id` triggers an O(N) FK child scan over `messages`).
+        conn.execute(
+            "UPDATE conversations SET updated_at=updated_at WHERE id=? AND user_id=?",
+            (conversation_id, user_id),
+        )
         row = conn.execute("SELECT meta_json FROM conversations WHERE id=? AND user_id=?",
                            (conversation_id, user_id)).fetchone()
         if row is None:
@@ -120,6 +176,13 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
                 (user_id, conversation_id),
             ).fetchone()
             if latest_run is None or latest_run["run_id"] != expected_latest_run_id:
+                return False
+        head = load_head_state(conversation_id, owner_id=user_id, connection=conn)
+        if expected_history_rev is not None:
+            if head is None or head.history_rev != expected_history_rev:
+                return False
+        if expected_prefix_epoch is not None:
+            if head is None or head.prefix_epoch != expected_prefix_epoch:
                 return False
         if expected_history_rows is not None and canonical_rows(conversation_id) != expected_history_rows:
             return False
@@ -142,6 +205,32 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
                                        (conversation_id, active)).fetchone():
             raise ValueError("context_policy_missing_active_summary")
         meta[STATE_KEY] = state
+        # Stamp atomic prefix-epoch proof in sibling key so steady-state reads authenticate
+        # [0, tail_start) in O(1) without modifying the framework state schema.
+        if state.get("history_digest_version") == 3 and head is not None:
+            tail_start = int(state.get("tail_start") or 0)
+            if 0 < tail_start <= head.canonical_count:
+                boundary_slot = canonical_slot_at_logical_index(
+                    conversation_id,
+                    tail_start - 1,
+                    owner_id=user_id,
+                    canonical_count=head.canonical_count,
+                    connection=conn,
+                )
+                if boundary_slot is not None:
+                    meta[PREFIX_PROOF_KEY] = {
+                        "projection_id": state.get("projection_id"),
+                        "tail_start": tail_start,
+                        "prefix_epoch": head.prefix_epoch,
+                        "last_id": boundary_slot[0],
+                        "last_storage_index": boundary_slot[1],
+                    }
+                else:
+                    meta.pop(PREFIX_PROOF_KEY, None)
+            else:
+                meta.pop(PREFIX_PROOF_KEY, None)
+        else:
+            meta.pop(PREFIX_PROOF_KEY, None)
         conn.execute("UPDATE conversations SET meta_json=?, active_context_summary_id=? WHERE id=? AND user_id=?",
                      (json.dumps(meta, ensure_ascii=False), active, conversation_id, user_id))
     def invalidate() -> None:

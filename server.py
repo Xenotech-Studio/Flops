@@ -19336,16 +19336,19 @@ async def _chat_stream(
         chat_run_id = _req.internal_resume_run_id if _req.internal_resume else uuid.uuid4().hex
         _run_start_exclusive_end = len(session.messages)
         _run_boundary_trigger = "resume" if _req.internal_resume else "new_run"
-        from agent.conversation_system.agent_run_crypto import AgentRunCrypto, message_scope, receipt_key_for_agent
+        from agent.conversation_system.agent_run_crypto import AgentRunCrypto, receipt_key_for_agent
 
         agent_run_crypto: Optional[AgentRunCrypto] = None
 
         async def plan_agent_run_crypto() -> Optional[AgentRunCrypto]:
 
             if bound_agent_authorization is not None and _kagent_bytes is not None:
-                protected_history = any(message_scope(msg) is not None for msg in session.messages)
-                anchor_message = next((msg for msg in reversed(session.messages)
-                                       if msg.get("_msg_id") == _req.background_event_anchor), None)
+                protected_history = await asyncio.to_thread(session.has_protected_history)
+                anchor_message = (
+                    await asyncio.to_thread(session.get_message, _req.background_event_anchor)
+                    if _req.background_event_anchor
+                    else None
+                )
                 event: Dict[str, Any] = anchor_message.get("task_event") or {} if anchor_message is not None else {}
                 blob = event.get("notification_agent_ciphertext")
                 if isinstance(blob, str):
@@ -19380,14 +19383,14 @@ async def _chat_stream(
             log_prefix=lambda: f"[{request_id}] {get_time_offset(request_start_time)} ",
         )
         # continue 前置：剥打断尾注，剥出锚点则就地转 regenerate（改写 _req 与 body）
-        maybe_convert_continue_to_regenerate(_req, **_cenv)
+        await asyncio.to_thread(lambda: maybe_convert_continue_to_regenerate(_req, **_cenv))
         _query = None   # 六种写行为里只有新消息产生框架 Query
         if _req.regenerate:
             # 重答 = 会话实体操作直写：回复 ID 从完整历史解析回合；user 精确 ID 优先，兼容旧框架序号（rewind_to_user_turn，
             # 越界回退最后一轮），事件精确锚保留本条、删除其后全部（含相邻元消息）。
             # 老 task_id 只接受唯一匹配。「越过其他用户发言须确认」
             # 由框架 consent 守卫承担，端点只做 404/400/409 的 HTTP 翻译。
-            try:
+            def _do_regenerate_rewind() -> None:
                 if _req.regenerate_user_message_id:
                     session.rewind_to_user_message(_req.regenerate_user_message_id, consent=_req.confirm_truncate)
                 elif _req.regenerate_reply_message_id:
@@ -19403,15 +19406,24 @@ async def _chat_stream(
                     except MessageNotFound as _no_turn:
                         raise HTTPException(status_code=400, detail=str(_no_turn))
                 else:
-                    if not session.user_turns():
-                        raise HTTPException(status_code=400, detail="No user message to regenerate from")
                     _aui = _req.after_user_index
-                    _n = _aui if (_aui is not None and 0 <= _aui < len(session.user_turns())) else -1
-                    if _n == -1 and _aui is not None:
-                        logger.warning(
-                            f"[{request_id}] after_user_index={_aui} 超出范围，回退到最后一条 user"
-                        )
+                    if _aui is None:
+                        if session.last_user_turn_index() is None:
+                            raise HTTPException(status_code=400, detail="No user message to regenerate from")
+                        _n = -1
+                    else:
+                        _turns = session.user_turns()
+                        if not _turns:
+                            raise HTTPException(status_code=400, detail="No user message to regenerate from")
+                        _n = _aui if (0 <= _aui < len(_turns)) else -1
+                        if _n == -1:
+                            logger.warning(
+                                f"[{request_id}] after_user_index={_aui} 超出范围，回退到最后一条 user"
+                            )
                     session.rewind_to_user_turn(_n, consent=_req.confirm_truncate)
+
+            try:
+                await asyncio.to_thread(_do_regenerate_rewind)
             except MessageNotFound as _missing:
                 raise HTTPException(status_code=404, detail=str(_missing))
             except AmbiguousTaskEvent as _ambiguous:
@@ -19422,22 +19434,29 @@ async def _chat_stream(
                 logger.warning(
                     f"[{request_id}] regenerate 命中截断确认闸: {_tc}"
                 )
-                raise HTTPException(status_code=409, detail=_regenerate_confirm_detail(_req, session, _tc))
+                raise HTTPException(status_code=409, detail=await asyncio.to_thread(
+                    _regenerate_confirm_detail, _req, session, _tc,
+                ))
             if session.messages:
                 anchor = session.messages[-1]
                 task_event = anchor.get("task_event")
                 if isinstance(task_event, dict) and cast(Dict[str, Any], task_event).get("kind") == "external_wait":
                     _req.background_event_anchor = str(anchor.get("_msg_id") or "")
             agent_run_crypto = await plan_agent_run_crypto()
-            _prefix_len = apply_regenerate_edit(
-                _req, session=session, meta=session.meta,
-                log=logger, log_prefix=_cenv["log_prefix"],
+            _prefix_len = await asyncio.to_thread(
+                lambda: apply_regenerate_edit(
+                    _req, session=session, meta=session.meta,
+                    log=logger, log_prefix=_cenv["log_prefix"],
+                )
             )
-            persist_rewound_history(
-                session, session.meta, store=_conversation_store,
-                user_id=user_id, conversation_id=conversation_id,
-                unchanged_prefix_len=_prefix_len,
-                log=logger, log_prefix=_cenv["log_prefix"],
+            await asyncio.to_thread(
+                lambda: persist_rewound_history(
+                    session, session.meta, store=_conversation_store,
+                    user_id=user_id, conversation_id=conversation_id,
+                    unchanged_prefix_len=_prefix_len,
+                    log=logger, log_prefix=_cenv["log_prefix"],
+                    redis_client=redis_client_user,
+                )
             )
             # Re-answer keeps its selected user/task anchor as the first item of
             # the new run.  This derives from the completed entity rewind, never
@@ -19445,7 +19464,7 @@ async def _chat_stream(
             _run_start_exclusive_end = max(0, len(session.messages) - 1)
             _run_boundary_trigger = "regenerate"
         elif _req.continue_agent:
-            prepare_continue(_req, **_cenv)             # 尾部形态校验（400）+ meta patch
+            await asyncio.to_thread(lambda: prepare_continue(_req, **_cenv))             # 尾部形态校验（400）+ meta patch
         elif _req.internal_resume:
             prepare_internal_resume(_req, **_cenv)      # reload 恢复：可续检查
         elif _req.background_trigger:
@@ -19484,7 +19503,7 @@ async def _chat_stream(
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
-            _query = append_user_message(_req, **_cenv)  # 新消息落历史（框架自动命名标题）
+            _query = await asyncio.to_thread(lambda: append_user_message(_req, **_cenv))  # 新消息落历史（框架自动命名标题）
 
         if not _req.regenerate:
             agent_run_crypto = await plan_agent_run_crypto()

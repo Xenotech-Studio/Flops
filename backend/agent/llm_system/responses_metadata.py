@@ -11,7 +11,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, cast
+from typing import Any, Sequence, cast
 from urllib.parse import urlsplit
 from typing_extensions import override
 
@@ -212,7 +212,7 @@ def rekey_history(message: dict[str, Any], *, user_id: str, old_key: bytes, new_
         message["metadata"] = metadata
 
 
-def add_projection_markers(projected: list[dict[str, Any]], canonical_tail: list[dict[str, Any]],
+def add_projection_markers(projected: list[dict[str, Any]], canonical_tail: Sequence[dict[str, Any]],
                            model: str) -> list[dict[str, Any]]:
     """Nonsecret identity/estimated size shared by actual wire and display reconstruction.
 

@@ -213,7 +213,7 @@ def save_conversation(conv: dict[str, Any]) -> None:
         if previous is not None:
             previous_meta: dict[str, Any] = json.loads(previous["meta_json"] or "{}")
             merged_meta = dict(cast(dict[str, Any], meta or {}))
-            for field in (*CONVERSATION_GRANT_FIELDS, "context_projection_state_v1"):
+            for field in (*CONVERSATION_GRANT_FIELDS, "context_projection_state_v1", "context_projection_prefix_proof_v1"):
                 if field in previous_meta:
                     merged_meta[field] = previous_meta[field]
                 else:
@@ -229,6 +229,7 @@ def save_conversation(conv: dict[str, Any]) -> None:
             # not accept another conversation's frozen identity map as authority.
             initial_meta = dict(cast(dict[str, Any], meta))
             initial_meta.pop("context_projection_state_v1", None)
+            initial_meta.pop("context_projection_prefix_proof_v1", None)
             meta_json = json.dumps(initial_meta, ensure_ascii=False)
             conv["meta"] = initial_meta
         # UPSERT (not INSERT OR REPLACE). SQLite REPLACE deletes the existing

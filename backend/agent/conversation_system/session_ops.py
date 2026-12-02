@@ -20,18 +20,19 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, cast
 
 from fastapi import HTTPException
 
 from flops_agent import Contributor, Query
 
 from agent.conversation_system.message_normalize import (
+    _USER_INTERRUPT_TRAILING_MARK,  # pyright: ignore[reportPrivateUsage]
     _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
-    _continue_agent_strip_trailing_user_interrupt,  # pyright: ignore[reportPrivateUsage]
     _extract_text_from_message_content,  # pyright: ignore[reportPrivateUsage]
     _format_flops_attachment_is_meta_content,  # pyright: ignore[reportPrivateUsage]
     _format_flops_refs_is_meta_content,  # pyright: ignore[reportPrivateUsage]
+    _is_standalone_user_turn,  # pyright: ignore[reportPrivateUsage]
     _maybe_enqueue_video_preview,  # pyright: ignore[reportPrivateUsage]
     _touch_conversation_mentioned_device,  # pyright: ignore[reportPrivateUsage]
     replay_opened_tool_packages_from_messages,
@@ -39,11 +40,75 @@ from agent.conversation_system.message_normalize import (
 )
 
 from . import regenerate_prep as _regen_prep
+from .data import message as message_data
+from .flops_database import FlopsDatabase
+from .message_list import MessageList
 from .store import (
     append_conversation_attachment_to_root_meta,
     conversation_meta_key,
     patch_conversation_root_meta,
 )
+
+
+def _persist_session_and_meta(
+    session: Any,
+    meta: Dict[str, Any],
+    *,
+    store: Any,
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    unchanged_prefix_len: int,
+    meta_patch_keys: Sequence[str],
+) -> None:
+    """Persist session history delta in O(k) via ``FlopsDatabase`` when bound.
+
+    Falls back to ``store.save`` only for unbound/mock-store unit tests so real
+    sessions never regress to full-history ``save_merged_conversation`` scans.
+    """
+    msgs = getattr(session, "messages", None)
+    if (
+        isinstance(msgs, MessageList)
+        and msgs.is_bound_to(conversation_id, user_id)
+        and redis_client is not None
+    ):
+        db = FlopsDatabase(redis_client)
+        db.synchronize_session(session)
+        patch = {k: meta[k] for k in meta_patch_keys if k in meta}
+        if patch:
+            db.patch_meta(conversation_id, patch, owner_id=user_id)
+        return
+    store.save(user_id, conversation_id, meta, unchanged_prefix_len=unchanged_prefix_len)
+
+
+def _standalone_user_ordinal_at(
+    messages: Sequence[Dict[str, Any]],
+    index: int,
+    *,
+    user_id: str,
+    conversation_id: str,
+) -> int:
+    """0-based standalone user-turn ordinal of ``messages[index]`` without full prefix scan."""
+    if not (0 <= index < len(messages)) or not _is_standalone_user_turn(messages[index]):
+        return -1
+    if isinstance(messages, MessageList) and messages.is_windowed and messages.base_head is not None:
+        if index >= messages.window_start:
+            slot = message_data.canonical_slot_at_logical_index(
+                conversation_id,
+                messages.window_start,
+                owner_id=user_id,
+                canonical_count=messages.base_head.canonical_count,
+            )
+            prefix_turns = message_data.count_user_turns_in_db(
+                conversation_id,
+                max_storage_index=(slot[1] - 1) if slot is not None else None,
+                owner_id=user_id,
+            )
+            window_before = sum(
+                1 for k in range(messages.window_start, index) if _is_standalone_user_turn(messages[k])
+            )
+            return prefix_turns + window_before
+    return sum(1 for k in range(index) if _is_standalone_user_turn(messages[k]))
 
 
 def prepare_queued_user_message(
@@ -85,20 +150,86 @@ def maybe_convert_continue_to_regenerate(
     先剥掉/删空；剥出 after_user_index 锚则**就地把 req 改写成 regenerate**。"""
     if not (req.continue_agent and not req.regenerate):
         return
-    messages = meta.get("messages", [])
-    request = req.body
-    nmsgs, mchanged, raui = _continue_agent_strip_trailing_user_interrupt(messages)
-    if not mchanged:
+    messages = session.messages
+    if not messages:
         return
-    # 就地覆写：messages 与 session.messages / meta["messages"] 是同一列表，
-    # 保持身份让后续 session 实体操作（truncate_after 等）作用在同一份历史上。
-    messages[:] = nmsgs
+    request = req.body
+    _MARK = _USER_INTERRUPT_TRAILING_MARK
+
+    def _tail_non_is_meta_index() -> int:
+        k = len(messages) - 1
+        while k >= 0 and messages[k].get("role") == "user" and messages[k].get("isMeta"):
+            k -= 1
+        return k
+
+    # Fast check: mutate only the active tail in place without copying full history.
+    changed = False
+    while True:
+        j = _tail_non_is_meta_index()
+        if j < 0 or messages[j].get("role") != "assistant":
+            break
+        m = messages[j]
+        tcs = m.get("tool_calls")
+        has_tcs = bool(tcs) and isinstance(tcs, list) and len(cast(List[Any], tcs)) > 0
+        c = m.get("content")
+        if not isinstance(c, str):
+            break
+        t = c.rstrip()
+        if t == _MARK and not has_tcs:
+            del messages[j]
+            changed = True
+            j2 = _tail_non_is_meta_index()
+            if j2 >= 0 and messages[j2].get("role") == "user" and not messages[j2].get("isMeta"):
+                break
+            continue
+        break
+
+    j = _tail_non_is_meta_index()
+    if j >= 0 and messages[j].get("role") == "assistant":
+        m = messages[j]
+        c = m.get("content")
+        tcs = m.get("tool_calls")
+        has_tcs = bool(tcs) and isinstance(tcs, list) and len(cast(List[Any], tcs)) > 0
+        if isinstance(c, str):
+            t = c.rstrip()
+            if t.endswith(_MARK) and t != _MARK:
+                new_t = t[: -len(_MARK)].rstrip()
+                if not new_t and not has_tcs:
+                    del messages[j]
+                    changed = True
+                elif not new_t and has_tcs:
+                    updated = {**m, "content": "", "_content_is_replacement": True}
+                    updated.pop("content_ciphertext", None)
+                    messages[j] = updated
+                    changed = True
+                else:
+                    updated = {**m, "content": new_t, "_content_is_replacement": True}
+                    updated.pop("content_ciphertext", None)
+                    messages[j] = updated
+                    changed = True
+
+    if not changed:
+        return
+
+    raui: Optional[int] = None
+    j_end = _tail_non_is_meta_index()
+    if j_end >= 0 and messages[j_end].get("role") == "user" and not messages[j_end].get("isMeta"):
+        uix = _standalone_user_ordinal_at(
+            messages, j_end, user_id=user_id, conversation_id=conversation_id,
+        )
+        raui = uix if uix >= 0 else 0
+
+    meta["messages"] = messages
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
-    # 剥离只动尾段（删打断标记/就地剥末条后缀）：声明不变前缀免大会话全量重写；
-    # 声明不实（id 校验不过）自动回退全量，安全降级。
-    store.save(
-        user_id, conversation_id, meta,
-        unchanged_prefix_len=max(0, len(nmsgs) - 1),
+    _persist_session_and_meta(
+        session,
+        meta,
+        store=store,
+        redis_client=redis_client,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        unchanged_prefix_len=max(0, len(messages) - 1),
+        meta_patch_keys=("updated_at",),
     )
     if raui is not None:
         req.regenerate, req.continue_agent = True, False
@@ -153,21 +284,30 @@ def persist_rewound_history(
     unchanged_prefix_len: Optional[int] = None,
     log: Any,
     log_prefix: Callable[[], str],
+    redis_client: Any = None,
 ) -> None:
-    """截断/编辑后的历史落库：按新历史重放 opened_tool_packages、updated_at、
-    前缀截断快路径 save（不变前缀跳过 re-encrypt + ratchet + upsert，省掉加密
-    大会话 ~3.3s 的全量重写）。"""
+    """截断/编辑后的历史落库：按新历史重放 opened_tool_packages、updated_at，
+    经 ``FlopsDatabase`` 走 O(k) 增量落库（非绑定单测回落 ``store.save``）。"""
     messages = session.messages
     meta["messages"] = messages
-    meta["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
+    if hasattr(session, "replay_opened_tool_packages"):
+        meta["opened_tool_packages"] = session.replay_opened_tool_packages()
+    else:
+        meta["opened_tool_packages"] = replay_opened_tool_packages_from_messages(messages)
     meta["updated_at"] = datetime.now(timezone.utc).isoformat()
     log.info(
         f"{log_prefix()}重答截断后 {len(messages)} 条；"
         f"重放 opened_tool_packages: {meta['opened_tool_packages']}"
     )
-    store.save(
-        user_id, conversation_id, meta,
+    _persist_session_and_meta(
+        session,
+        meta,
+        store=store,
+        redis_client=redis_client,
+        user_id=user_id,
+        conversation_id=conversation_id,
         unchanged_prefix_len=(unchanged_prefix_len if unchanged_prefix_len is not None else len(messages)),
+        meta_patch_keys=("opened_tool_packages", "updated_at", "title", "attachments"),
     )
 
 def prepare_continue(
@@ -400,10 +540,26 @@ def append_user_message(
             meta, device_id=active_device_id, at=current_timestamp,
         )
 
-    # 先保存用户消息到 Redis
+    # 先保存用户消息（O(k) 增量追加 + 根 meta patch）
     log.info(f"{log_prefix()}保存用户消息到Redis")
-    meta["messages"] = messages
-    store.save(user_id, conversation_id, meta, unchanged_prefix_len=_unchanged_prefix_len)
+    meta["messages"] = session.messages
+    _patch_keys: List[str] = ["updated_at"]
+    if session.renamed:
+        _patch_keys.append("title")
+    if active_device_id:
+        _patch_keys.extend(["bound_device_id", "active_device_id", "mentioned_devices"])
+    if flops_attachment_meta:
+        _patch_keys.append("attachments")
+    _persist_session_and_meta(
+        session,
+        meta,
+        store=store,
+        redis_client=redis_client,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        unchanged_prefix_len=_unchanged_prefix_len,
+        meta_patch_keys=_patch_keys,
+    )
 
     return Query(
         content=message,

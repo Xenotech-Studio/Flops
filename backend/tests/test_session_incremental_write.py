@@ -60,7 +60,7 @@ def env(request, monkeypatch):
 
 def _load_session(env) -> FlopsSession:
     _, db, uid, cid, keys = env
-    msgs = db.load_messages(cid, owner_id=uid, keys=keys)
+    msgs = db.open_session_messages(cid, owner_id=uid, keys=keys)
     assert isinstance(msgs, MessageList)
     assert msgs.base_head is not None
     return FlopsSession(cid, owner_id=uid, messages=msgs, meta={"encrypted": True})

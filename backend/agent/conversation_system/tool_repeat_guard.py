@@ -7,12 +7,12 @@ non-tool message do. A tool-bearing assistant's text precedes its calls.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 TOOL_REPEAT_LIMIT = 10
 
 
-def repeated_tail_tool(messages: List[Dict[str, Any]], run_id: str) -> Optional[str]:
+def repeated_tail_tool(messages: Sequence[Dict[str, Any]], run_id: str) -> Optional[str]:
     """Return the tool name if this run's uninterrupted tail reaches the limit."""
     if not run_id:
         return None

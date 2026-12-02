@@ -1,5 +1,5 @@
 """Bind notification attribution to its owning task, never its execution device."""
-from typing import Any, cast
+from typing import Any, Sequence, cast
 
 from infra.device_attribution import sanitize_device_id
 
@@ -13,7 +13,7 @@ def task_origin(user_id: str, conversation_id: str, task_id: str, source: Any) -
     }
 
 
-def background_origin(messages: list[dict[str, Any]], user_id: str, conversation_id: str) -> str:
+def background_origin(messages: Sequence[dict[str, Any]], user_id: str, conversation_id: str) -> str:
     sources: set[str] = set()
     for message in reversed(messages):
         if not (message.get('role') == 'user' and message.get('isMeta')

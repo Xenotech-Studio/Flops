@@ -593,6 +593,13 @@ def _strip_for_api(msg: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in msg.items() if k not in _INTERNAL_MSG_FIELDS_FOR_API}
 
 
+def prepare_loaded_message(
+    msg: dict[str, Any], *, encrypted: bool, kconv: Optional[bytes]
+) -> dict[str, Any]:
+    """Apply read-side encryption view + API field stripping to one SQLite message row."""
+    return _strip_for_api(_apply_encryption_view(msg, encrypted=encrypted, kconv=kconv))
+
+
 def _float_to_iso(v: Any) -> Any:
     """Float epoch seconds → naive ISO 8601 string (legacy Redis shape).
     Pass through non-floats so this is safe to apply blindly."""

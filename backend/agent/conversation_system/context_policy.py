@@ -22,6 +22,8 @@ from flops_agent.seams.compaction_store import CompactionRecord
 
 from .data import context_policy as persistence
 from .data import compaction_diagnostics
+from .data import message as message_data
+from .message_list import MessageList
 
 logger = logging.getLogger(__name__)
 # Generation decisions are durable; new requests restore them before budgeting.
@@ -46,17 +48,171 @@ LAZY_PREPARE = True
 
 
 def _projection_input(conversation: dict[str, Any], state: dict[str, Any],
-                      ) -> tuple[list[dict[str, Any]], stable.PrepareMessage | None]:
+                      ) -> tuple[Sequence[dict[str, Any]], stable.PrepareMessage | None]:
     """``(messages, prepare_message)`` for framework projection/plan calls."""
     if not LAZY_PREPARE or stable.identity_field_of(state) is None:
         # v1/v2 content digests need every prepared body; keep the eager form.
         return _prepared(conversation), None
     encrypted = bool(conversation.get("encrypted"))
-    messages = cast(list[dict[str, Any]], conversation.get("messages") or [])
+    messages = cast(Sequence[dict[str, Any]], conversation.get("messages") or [])
 
     def prepare(message: dict[str, Any]) -> dict[str, Any]:
         return _prepare_one(message, encrypted)
     return messages, prepare
+
+
+def _is_local_prefix_verified(messages: Sequence[dict[str, Any]], state: dict[str, Any]) -> bool:
+    """Whether ``messages[0:tail_start)`` is proven unchanged without scanning it."""
+    if stable.identity_field_of(state) is None:
+        return False
+    start = int(state.get("tail_start") or 0)
+    if start <= 0:
+        return True
+    if isinstance(messages, MessageList):
+        return messages.has_verified_prefix(start)
+    return False
+
+
+def _check_v3_tail_window(
+    user_id: str,
+    conversation_id: str,
+    state: dict[str, Any],
+    db_head: message_data.HistoryHead,
+) -> tuple[bool, bool]:
+    """Verify v3 active tail ``[tail_start, boundary_count)`` and predecessor ``tail_start - 1``
+    reading ONLY those bounded rows from SQLite (zero prefix scan)."""
+    identity = stable.identity_field_of(state)
+    assert identity is not None
+    start = int(state["tail_start"])
+    boundary_count = int(state["boundary_count"])
+    total = db_head.canonical_count
+    if total < start:
+        return False, False
+    pred_ok = True
+    if start > 0 and state.get("prefix_last_message_sha256") is not None:
+        pred_rows = message_data.load_canonical_range(
+            conversation_id,
+            logical_start=start - 1,
+            limit=1,
+            canonical_count=total,
+            owner_id=user_id,
+        )
+        pred_ok = (
+            bool(pred_rows)
+            and stable.message_digest(pred_rows[0], identity) == state["prefix_last_message_sha256"]
+        )
+    if total < boundary_count or not 0 <= start <= boundary_count:
+        return False, pred_ok
+    tail_len = boundary_count - start
+    if tail_len == 0:
+        tail_rows: list[dict[str, Any]] = []
+    else:
+        tail_rows = message_data.load_canonical_range(
+            conversation_id,
+            logical_start=start,
+            limit=tail_len,
+            canonical_count=total,
+            owner_id=user_id,
+        )
+    if len(tail_rows) != tail_len:
+        return False, pred_ok
+    tail_ok = (
+        stable.chain_digest(tail_rows, 0, tail_len, identity_field=identity)
+        == state["boundary_history_sha256"]
+    )
+    return tail_ok, pred_ok
+
+
+def _verify_v3_prefix_batched(
+    user_id: str,
+    conversation_id: str,
+    state: dict[str, Any],
+    db_head: message_data.HistoryHead,
+    *,
+    batch_size: int = 2000,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Explicit keyset-batched ID-only prefix authentication for v3 generations.
+
+    Used ONLY when ``verified_prefix_epoch`` is missing or bumped (first check after
+    upgrade, or after a branch mutation). Never reads message bodies or decrypts rows,
+    and never guesses a fallback checkpoint by ordinal.
+    """
+    identity = stable.identity_field_of(state)
+    assert identity is not None
+    start = int(state["tail_start"])
+    checkpoints = [dict(cp) for cp in cast(list[dict[str, Any]], state.get("summary_checkpoints") or [])]
+    ends = sorted({e for e in ([start] + [int(cp["covers_exclusive_end"]) for cp in checkpoints]) if 0 <= e <= db_head.canonical_count})
+    if not ends:
+        return (start == 0), None
+    max_end = ends[-1]
+    digests: dict[int, str] = {}
+    end_idx = 0
+    running: str | None = None
+    seen = 0
+    if ends[0] == 0:
+        digests[0] = stable.chain_digest([], 0, 0, identity_field=identity)
+        end_idx = 1
+    for id_batch in message_data.iter_canonical_id_batches(
+        conversation_id, end_count=max_end, batch_size=batch_size, owner_id=user_id,
+    ):
+        batch_len = len(id_batch)
+        offset = 0
+        while end_idx < len(ends) and ends[end_idx] <= seen + batch_len:
+            take_until = ends[end_idx] - seen
+            if take_until > offset:
+                chunk = [{identity: mid} for mid in id_batch[offset:take_until]]
+                running = stable.chain_digest(chunk, 0, len(chunk), seed=running, identity_field=identity)
+                offset = take_until
+            digests[ends[end_idx]] = running or stable.chain_digest([], 0, 0, identity_field=identity)
+            end_idx += 1
+        if offset < batch_len:
+            chunk = [{identity: mid} for mid in id_batch[offset:]]
+            running = stable.chain_digest(chunk, 0, len(chunk), seed=running, identity_field=identity)
+        seen += batch_len
+    if start in digests and digests[start] == state["prefix_history_sha256"]:
+        return True, None
+    for cp in reversed(checkpoints):
+        end = int(cp["covers_exclusive_end"])
+        if end in digests and digests[end] == cp["prefix_sha256"] and end < start:
+            return False, dict(cp)
+    return False, None
+
+
+def _reanchor_v3_tail_only(
+    user_id: str,
+    conversation_id: str,
+    state: dict[str, Any],
+    db_head: message_data.HistoryHead,
+) -> dict[str, Any]:
+    """Reanchor a v3 generation after a tail rewrite by reading ONLY ``[tail_start - 1, total)``."""
+    start = int(state["tail_start"])
+    total = db_head.canonical_count
+    tail_rows = message_data.load_canonical_range(
+        conversation_id,
+        logical_start=start,
+        canonical_count=total,
+        owner_id=user_id,
+    )
+    point_cache: dict[int, dict[str, Any]] = {}
+    if start > 0:
+        pred_rows = message_data.load_canonical_range(
+            conversation_id,
+            logical_start=start - 1,
+            limit=1,
+            canonical_count=total,
+            owner_id=user_id,
+        )
+        if pred_rows:
+            point_cache[start - 1] = pred_rows[0]
+    windowed = MessageList(
+        tail_rows,
+        head=db_head,
+        conversation_id=conversation_id,
+        owner_id=user_id,
+        window_start=start,
+        point_cache=point_cache,
+    )
+    return stable.reanchor_state(state, windowed)
 
 
 def _prepared(conversation: dict[str, Any]) -> list[dict[str, Any]]:
@@ -67,7 +223,7 @@ def _prepared(conversation: dict[str, Any]) -> list[dict[str, Any]]:
     summarized history must not depend on that.
     """
     encrypted = bool(conversation.get("encrypted"))
-    messages = cast(list[dict[str, Any]], conversation.get("messages") or [])
+    messages = cast(Sequence[dict[str, Any]], conversation.get("messages") or [])
     return [_prepare_one(m, encrypted) for m in messages]
 
 
@@ -82,16 +238,17 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
                ) -> tuple[dict[str, Any], CompactionRecord | None]:
     """Verify the history and reconcile changes with a generation CAS.
 
-    v3 (identity) generations are checked from the stored ids alone. v2 (content)
-    generations are checked against prepared bodies and, on an exact match, re-keyed
-    to v3; until every covered message has an id they stay v2. v1 keeps its rules.
+    v3 (identity) generations authenticate the summarized prefix in O(1) via
+    ``verified_prefix_epoch`` + boundary-slot PK check when unchanged, falling
+    back to an explicit keyset-batched ID-only check (zero bodies) when the
+    prefix epoch moved or was not yet stamped. v2/v1 keep their full cold rules.
     """
     from .compress import context_policy_config
     config = context_policy_config()[0]
     from .data import hybrid_store
 
     for _attempt in range(4):
-        history_rows = persistence.canonical_rows(conversation_id)
+        db_head = message_data.load_head_state(conversation_id, owner_id=user_id)
         prepared_cache: list[list[dict[str, Any]]] = []
 
         def prepared() -> list[dict[str, Any]]:
@@ -102,30 +259,113 @@ def _reconcile(user_id: str, conversation_id: str, conversation: dict[str, Any],
                 prepared_cache.append(_prepared(canonical))
             return prepared_cache[0]
 
-        # A run can carry a shortened/stale view. Only canonical history may
-        # invalidate durable state; the common v3 path reads ids, not bodies.
         identity = stable.identity_field_of(state)
-        if identity:
-            from .data.message import canonical_identity_prefix
-            raw = [{identity: mid} for mid in canonical_identity_prefix(
-                conversation_id, owner_id=user_id, count=len(history_rows))]
-        else:
-            raw = prepared()
+        if identity is not None and db_head is not None:
+            start = int(state["tail_start"])
+            # 1. O(1) steady-state prefix proof via sibling proof + boundary slot PK.
+            o1_prefix_ok = False
+            if start == 0:
+                o1_prefix_ok = True
+            elif start <= db_head.canonical_count:
+                proof = persistence.load_prefix_proof(user_id, conversation_id)
+                if (
+                    isinstance(proof, dict)
+                    and proof.get("projection_id") == state.get("projection_id")
+                    and proof.get("tail_start") == start
+                ):
+                    stamped_epoch = proof.get("prefix_epoch")
+                    last_id = proof.get("last_id")
+                    last_pos = proof.get("last_storage_index")
+                    if (
+                        isinstance(stamped_epoch, int)
+                        and not isinstance(stamped_epoch, bool)
+                        and stamped_epoch == db_head.prefix_epoch
+                        and isinstance(last_id, str)
+                        and last_id
+                        and isinstance(last_pos, int)
+                        and not isinstance(last_pos, bool)
+                        and message_data.canonical_message_slot(
+                            conversation_id, last_id, owner_id=user_id,
+                        ) == last_pos
+                    ):
+                        o1_prefix_ok = True
+
+            tail_ok, pred_ok = _check_v3_tail_window(user_id, conversation_id, state, db_head)
+            if o1_prefix_ok and pred_ok:
+                if tail_ok:
+                    return state, active
+                candidate = _reanchor_v3_tail_only(user_id, conversation_id, state, db_head)
+            else:
+                # 2. Explicit batched ID-only verification (never reads message bodies).
+                prefix_ok, fallback_cp = _verify_v3_prefix_batched(
+                    user_id, conversation_id, state, db_head,
+                )
+                if prefix_ok:
+                    if tail_ok and pred_ok:
+                        # Stamp verified_prefix_epoch so subsequent requests hit O(1).
+                        if start > 0 and persistence.compare_and_swap(
+                            user_id,
+                            conversation_id,
+                            state["projection_id"],
+                            state,
+                            expected_history_rev=db_head.history_rev,
+                        ):
+                            stamped_state, stamped_active = persistence.load(user_id, conversation_id)
+                            if stamped_state is not None:
+                                return stamped_state, stamped_active
+                        return state, active
+                    candidate = _reanchor_v3_tail_only(user_id, conversation_id, state, db_head)
+                else:
+                    fallback = None
+                    if fallback_cp is not None:
+                        fallback = persistence.load_record(
+                            user_id, conversation_id, str(fallback_cp["summary_id"]),
+                        )
+                        if fallback is None or int(fallback.covers_exclusive_end) != int(fallback_cp["covers_exclusive_end"]):
+                            fallback = None
+                    try:
+                        candidate = stable.rebase_state(config, state, prepared(), fallback)
+                    except stable.ProjectionFailure:
+                        if fallback is None:
+                            raise
+                        candidate = stable.rebase_state(config, state, prepared(), None)
+
+            if persistence.compare_and_swap(
+                user_id,
+                conversation_id,
+                state["projection_id"],
+                candidate,
+                expected_history_rev=db_head.history_rev,
+            ):
+                if candidate["projection_id"] != state["projection_id"]:
+                    logger.warning("context generation recovered: %s -> %s (%s)",
+                                   state["projection_id"], candidate["projection_id"], candidate["reason"])
+                loaded_state, loaded_active = persistence.load(user_id, conversation_id)
+                if loaded_state is None:
+                    raise stable.ProjectionFailure("context_adoption_not_persisted")
+                if loaded_state.get("projection_id") == candidate["projection_id"] and (
+                        loaded_state.get("history_digest_version") == candidate.get("history_digest_version")):
+                    return loaded_state, loaded_active
+                state, active = loaded_state, loaded_active
+                continue
+            reloaded, reloaded_active = persistence.load(user_id, conversation_id)
+            if reloaded is None:
+                raise stable.ProjectionFailure("context_adoption_not_persisted")
+            state, active = reloaded, reloaded_active
+            continue
+
+        # Cold legacy v1/v2 reconciliation path.
+        history_rows = persistence.canonical_rows(conversation_id)
+        raw = prepared()
         verdict = stable.check_history(state, raw)
-        candidate: dict[str, Any]
         if verdict.legacy and active is not None:
-            # A v1 tail hash never authenticated the summary source. Rebuild from
-            # canonical history and leave the previous summary in the archive.
             candidate = stable.rebase_state(config, state, prepared(), None,
                                            reason="legacy_summary_source_unverified")
         elif verdict.status == "match":
-            if identity:
-                return state, active
             if verdict.legacy:
                 candidate = stable.upgrade_legacy_state(state, prepared(), active)
             else:
                 try:
-                    # Same decisions and trust label; only the digest basis changes.
                     candidate = stable.adopt_identity(state, prepared(), IDENTITY_FIELD)
                 except stable.ProjectionFailure as exc:
                     if str(exc) != "history_identity_incomplete":
@@ -200,7 +440,8 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
         except persistence.InheritedProtectedSummary as exc:
             from .data import hybrid_store
 
-            history_rows = persistence.canonical_rows(conversation_id)
+            db_head = message_data.load_head_state(conversation_id, owner_id=user_id)
+            history_rows = None if db_head is not None else persistence.canonical_rows(conversation_id)
             canonical = hybrid_store.load_merged_conversation(None, user_id, conversation_id)
             if canonical is None:
                 raise stable.ProjectionFailure("context_history_missing") from exc
@@ -213,14 +454,18 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
                 candidate = stable.rebase_state(config[0], exc.state, messages, None,
                     reason="inherited_protected_summary")
             expected = exc.state["projection_id"] if exc.state else None
-            persistence.compare_and_swap(user_id, conversation_id, expected, candidate,
-                                         expected_history_rows=history_rows)
+            persistence.compare_and_swap(
+                user_id, conversation_id, expected, candidate,
+                expected_history_rev=db_head.history_rev if db_head is not None else None,
+                expected_history_rows=history_rows,
+            )
     else:
         raise stable.ProjectionFailure("context_recovery_contended")
     if state is None:
         # An archive predating projection generations has no source digest either.
         from .data import hybrid_store
-        history_rows = persistence.canonical_rows(conversation_id)
+        db_head = message_data.load_head_state(conversation_id, owner_id=user_id)
+        history_rows = None if db_head is not None else persistence.canonical_rows(conversation_id)
         canonical = hybrid_store.load_merged_conversation(None, user_id, conversation_id)
         if canonical is None:
             raise stable.ProjectionFailure("context_history_missing")
@@ -238,8 +483,11 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
             # Uncommitted turns in the adopted prefix: content digests now, re-keyed
             # to identities by a later reconcile once every covered turn is stored.
             state = stable.initial_state(*compress.context_policy_config(), messages, None, **adoption_args)
-        persistence.compare_and_swap(user_id, conversation_id, None, state,
-                                     expected_history_rows=history_rows)
+        persistence.compare_and_swap(
+            user_id, conversation_id, None, state,
+            expected_history_rev=db_head.history_rev if db_head is not None else None,
+            expected_history_rows=history_rows,
+        )
         state, active = persistence.load(user_id, conversation_id)
         if state is None:
             raise stable.ProjectionFailure("context_adoption_not_persisted")
@@ -248,12 +496,32 @@ def ensure(user_id: str, conversation_id: str, conversation: dict[str, Any], mod
     state, active = _reconcile(user_id, conversation_id, conversation, state, active)
     # Runtime-only tail edits can use an ephemeral boundary. A different prefix
     # must fail closed, without deleting the summary owned by canonical history.
-    local = cast(list[dict[str, Any]], conversation.get("messages") or [])
-    if stable.identity_field_of(state) is None:
+    local = cast(Sequence[dict[str, Any]], conversation.get("messages") or [])
+    is_v3 = stable.identity_field_of(state) is not None
+    if not is_v3:
         local = _prepared(conversation)
-    verdict = stable.check_history(state, local)
+    elif isinstance(local, MessageList):
+        start = int(state.get("tail_start") or 0)
+        proof = persistence.load_prefix_proof(user_id, conversation_id) if start > 0 else None
+        stamped_epoch = (
+            proof.get("prefix_epoch")
+            if (isinstance(proof, dict) and proof.get("projection_id") == state.get("projection_id") and proof.get("tail_start") == start)
+            else None
+        )
+        if (
+            start > 0
+            and isinstance(stamped_epoch, int)
+            and not isinstance(stamped_epoch, bool)
+            and local.base_head is not None
+            and local.base_head.prefix_epoch == stamped_epoch
+            and local.delta().tail_cut >= start
+            and not any(i < start for i in local.delta().overlay_indices)
+        ):
+            local.mark_prefix_verified(stamped_epoch, start)
+    prefix_ok = _is_local_prefix_verified(local, state)
+    verdict = stable.check_history(state, local, prefix_verified=prefix_ok)
     if verdict.status == "tail_rewritten":
-        state = stable.reanchor_state(state, _prepared(conversation))
+        state = stable.reanchor_state(state, local if is_v3 else _prepared(conversation))
     elif verdict.status != "match":
         raise stable.ProjectionFailure("runtime_context_history_changed")
     attach(conversation, state, active)
@@ -278,7 +546,8 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
     messages, prepare = _projection_input(conversation, state)
     return stable.project(context_policy_config()[0], messages, active,
                           state, format_metadata=format_metadata,
-                          fixed_overhead_tokens=fixed_overhead_tokens, prepare_message=prepare)
+                          fixed_overhead_tokens=fixed_overhead_tokens, prepare_message=prepare,
+                          prefix_verified=_is_local_prefix_verified(messages, state))
 
 
 _CONTEXT_OVERFLOW_CODES = frozenset({
@@ -434,7 +703,8 @@ def plan(conversation: dict[str, Any], *, model_id: str | None, fixed_overhead_t
         return stable.plan(*compress.context_policy_config(), messages,
             _active(conversation), state, format_metadata=format_message_metadata,
             window_usable=window, fixed_overhead_tokens=fixed_overhead_tokens, force=force,
-            send_safety_tokens=safety, prepare_message=prepare, budget=preflight)
+            send_safety_tokens=safety, prepare_message=prepare, budget=preflight,
+            prefix_verified=_is_local_prefix_verified(messages, state))
     except stable.ProjectionFailure as exc:
         if preflight is not None:
             preflight["code"] = str(exc)
@@ -555,15 +825,16 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             return finish_task("disabled")
         ensure(user_id, conversation_id, conversation, main_model_id, fixed_overhead_tokens)
         state: dict[str, Any] = conversation[stable.STATE_KEY]
-        messages = _prepared(conversation)
         window_usable = compress.model_max_input_tokens_for(main_model_id)
         send_safety = compress.context_wire_safe_tokens(main_model_id)
         budget.update(window_usable_tokens=window_usable, send_safety_tokens=send_safety,
                       summary_max_output_tokens=policy.max_output_tokens)
         stage = "plan"
         boundary: dict[str, Any] | None = None
+        messages: list[dict[str, Any]] = []
         if mode == "extreme_latest_run":
             from .data import run_boundary
+            messages = _prepared(conversation)
             try:
                 boundary = run_boundary.resolve_latest(
                     user_id=user_id, conversation_id=conversation_id, messages=messages)
@@ -579,12 +850,16 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
                 send_safety_tokens=send_safety, budget=budget,
             )
         else:
-            planned = stable.plan(config, policy, messages, _active(conversation), state,
+            plan_msgs, plan_prepare = _projection_input(conversation, state)
+            planned = stable.plan(config, policy, plan_msgs, _active(conversation), state,
                 format_metadata=format_message_metadata, window_usable=window_usable,
                 fixed_overhead_tokens=fixed_overhead_tokens, force=force,
-                send_safety_tokens=send_safety, budget=budget)
+                send_safety_tokens=send_safety, prepare_message=plan_prepare, budget=budget,
+                prefix_verified=_is_local_prefix_verified(plan_msgs, state))
         if planned is None:
             return finish_task("skip:not_needed")
+        if mode != "extreme_latest_run":
+            messages = _prepared(conversation)
         if task_trigger_kind == "automatic":
             compress.set_automatic_compaction_activity(redis_key, True)
             automatic_active = True

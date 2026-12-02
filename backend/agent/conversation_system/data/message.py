@@ -26,7 +26,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import sqlite3
 import threading
-from typing import Any, Dict, Sequence, cast
+from typing import Any, Dict, Iterator, Sequence, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 from infra.time_policy import naive_clock_matches_utc, normalize_instant, parse_instant
@@ -1214,3 +1214,580 @@ def demote_non_canonical_except(
                 pre_head=pre_head,
             )
         return demoted
+
+
+# ---------------------------------------------------------------------------
+# Bounded / windowed read & intent queries (all indexed via PK or idx_msg_conv_canon_idx)
+# ---------------------------------------------------------------------------
+
+
+def load_canonical_tail(
+    conversation_id: str,
+    limit: int,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch the newest ``limit`` canonical messages in ascending logical order."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    n = max(0, int(limit))
+    if n == 0:
+        return []
+    conn = connection or get_conn()
+    rows = conn.execute(
+        "SELECT * FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "ORDER BY msg_index DESC LIMIT ?",
+        (conversation_id, owner_id, owner_id, n),
+    ).fetchall()
+    rows.reverse()
+    return [_row_to_dict(r) for r in rows]
+
+
+def load_canonical_range(
+    conversation_id: str,
+    *,
+    logical_start: int = 0,
+    limit: int | None = None,
+    canonical_count: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch canonical messages ``[logical_start, logical_start + limit)`` bounded in SQL.
+
+    When the requested slice sits at or near the tail, scans ``idx_msg_conv_canon_idx``
+    in reverse (``ORDER BY msg_index DESC``) so loading the active tail of a 100k-message
+    conversation reads only ``O(log N + k)`` index entries instead of skipping 100k rows.
+    """
+    _require_nonempty_str(conversation_id, "conversation_id")
+    start = max(0, int(logical_start))
+    if limit is not None and limit <= 0:
+        return []
+    conn = connection or get_conn()
+    total = canonical_count
+    if total is None:
+        head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+        if head is not None:
+            total = head.canonical_count
+    if total is not None:
+        if start >= total:
+            return []
+        actual_limit = (total - start) if limit is None else min(int(limit), total - start)
+        if actual_limit <= 0:
+            return []
+        from_tail = total - (start + actual_limit)
+        if from_tail < start:
+            if from_tail == 0:
+                rows = conn.execute(
+                    "SELECT * FROM messages "
+                    "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                    "ORDER BY msg_index DESC LIMIT ?",
+                    (conversation_id, owner_id, owner_id, actual_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM messages "
+                    "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                    "ORDER BY msg_index DESC LIMIT ? OFFSET ?",
+                    (conversation_id, owner_id, owner_id, actual_limit, from_tail),
+                ).fetchall()
+            rows.reverse()
+            return [_row_to_dict(r) for r in rows]
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "ORDER BY msg_index ASC LIMIT ? OFFSET ?",
+            (conversation_id, owner_id, owner_id, actual_limit, start),
+        ).fetchall()
+        return [_row_to_dict(r) for r in rows]
+    if limit is None:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "ORDER BY msg_index ASC LIMIT -1 OFFSET ?",
+            (conversation_id, owner_id, owner_id, start),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "ORDER BY msg_index ASC LIMIT ? OFFSET ?",
+            (conversation_id, owner_id, owner_id, int(limit), start),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def load_canonical_at_logical_indices(
+    conversation_id: str,
+    indices: Sequence[int],
+    *,
+    canonical_count: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Point-fetch specific logical indices (e.g. ``tail_start - 1``, ``reinject_indices``)."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    unique = sorted({int(i) for i in indices if int(i) >= 0})
+    if not unique:
+        return {}
+    conn = connection or get_conn()
+    total = canonical_count
+    if total is None:
+        head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+        if head is not None:
+            total = head.canonical_count
+    out: dict[int, dict[str, Any]] = {}
+    for idx in unique:
+        if total is not None and idx >= total:
+            continue
+        rows = load_canonical_range(
+            conversation_id,
+            logical_start=idx,
+            limit=1,
+            canonical_count=total,
+            owner_id=owner_id,
+            connection=conn,
+        )
+        if rows:
+            out[idx] = rows[0]
+    return out
+
+
+def iter_canonical_id_batches(
+    conversation_id: str,
+    *,
+    end_count: int | None = None,
+    batch_size: int = 2000,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> Iterator[list[str]]:
+    """Explicit keyset-paginated cold reader of canonical ``msg_id`` values (zero bodies)."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    size = max(1, int(batch_size))
+    limit_total = None if end_count is None else max(0, int(end_count))
+    if limit_total == 0:
+        return
+    conn = connection or get_conn()
+    last_pos: int | None = None
+    yielded = 0
+    while True:
+        want = size if limit_total is None else min(size, limit_total - yielded)
+        if want <= 0:
+            break
+        if last_pos is None:
+            rows = conn.execute(
+                "SELECT msg_id, msg_index FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                "ORDER BY msg_index ASC LIMIT ?",
+                (conversation_id, owner_id, owner_id, want),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT msg_id, msg_index FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ? "
+                "ORDER BY msg_index ASC LIMIT ?",
+                (conversation_id, owner_id, owner_id, last_pos, want),
+            ).fetchall()
+        if not rows:
+            break
+        yield [str(r[0]) for r in rows]
+        yielded += len(rows)
+        last_pos = int(rows[-1][1])
+        if len(rows) < want:
+            break
+
+
+def iter_canonical_message_batches(
+    conversation_id: str,
+    *,
+    start: int = 0,
+    end: int | None = None,
+    batch_size: int = 500,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Explicit keyset-paginated cold reader of canonical message dicts in ``[start, end)``."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    lo = max(0, int(start))
+    hi = None if end is None else max(lo, int(end))
+    if hi is not None and hi <= lo:
+        return
+    size = max(1, int(batch_size))
+    conn = connection or get_conn()
+    head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+    total = head.canonical_count if head is not None else None
+    if total is not None and lo >= total:
+        return
+    first_pos: int | None = None
+    if lo > 0:
+        slot = canonical_slot_at_logical_index(
+            conversation_id, lo, owner_id=owner_id, canonical_count=total, connection=conn,
+        )
+        if slot is None:
+            return
+        first_pos = slot[1]
+    yielded = 0
+    max_items = None if hi is None else (hi - lo)
+    last_pos: int | None = None
+    while True:
+        want = size if max_items is None else min(size, max_items - yielded)
+        if want <= 0:
+            break
+        if last_pos is None:
+            if first_pos is None:
+                rows = conn.execute(
+                    "SELECT * FROM messages "
+                    "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                    "ORDER BY msg_index ASC LIMIT ?",
+                    (conversation_id, owner_id, owner_id, want),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM messages "
+                    "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index >= ? "
+                    "ORDER BY msg_index ASC LIMIT ?",
+                    (conversation_id, owner_id, owner_id, first_pos, want),
+                ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ? "
+                "ORDER BY msg_index ASC LIMIT ?",
+                (conversation_id, owner_id, owner_id, last_pos, want),
+            ).fetchall()
+        if not rows:
+            break
+        yield [_row_to_dict(r) for r in rows]
+        yielded += len(rows)
+        last_pos = int(rows[-1]["msg_index"])
+        if len(rows) < want:
+            break
+
+
+def canonical_logical_index_of_msg_id(
+    conversation_id: str,
+    msg_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[int, int] | None:
+    """Resolve ``msg_id`` to ``(logical_index, storage_index)`` via PK + nearest-end index count."""
+    if not conversation_id or not msg_id:
+        return None
+    conn = connection or get_conn()
+    slot = canonical_message_slot(conversation_id, msg_id, owner_id=owner_id, connection=conn)
+    if slot is None:
+        return None
+    head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+    if head is not None and head.canonical_count > 0:
+        if slot == head.leaf_storage_index:
+            return (head.canonical_count - 1, slot)
+        # When the target is in the upper half of storage indices, count from the tail
+        # (msg_index > slot) instead of from 0 so tail lookups stay O(tail) on 100k convs.
+        if head.leaf_storage_index > 0 and slot > (head.leaf_storage_index // 2):
+            after_row = conn.execute(
+                "SELECT COUNT(*) FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ?",
+                (conversation_id, owner_id, owner_id, slot),
+            ).fetchone()
+            return (max(0, head.canonical_count - 1 - int(after_row[0])), slot)
+    row = conn.execute(
+        "SELECT COUNT(*) FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
+        (conversation_id, owner_id, owner_id, slot),
+    ).fetchone()
+    return (int(row[0]), slot)
+
+
+def count_user_turns_in_db(
+    conversation_id: str,
+    *,
+    min_storage_index: int | None = None,
+    max_storage_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> int:
+    """Count standalone user turns matching ``_is_standalone_user_turn`` in SQLite."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    conn = connection or get_conn()
+    clauses = [
+        "conversation_id=?",
+        "is_canonical=1",
+        "(?='' OR user_id=?)",
+        "role='user'",
+        "COALESCE(is_meta, 0)=0",
+        "(arrival IS NULL OR arrival <> 'injection')",
+    ]
+    params: list[Any] = [conversation_id, owner_id, owner_id]
+    if min_storage_index is not None:
+        clauses.append("msg_index >= ?")
+        params.append(int(min_storage_index))
+    if max_storage_index is not None:
+        clauses.append("msg_index <= ?")
+        params.append(int(max_storage_index))
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM messages WHERE {' AND '.join(clauses)}",
+        tuple(params),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def find_last_user_turn_in_db(
+    conversation_id: str,
+    *,
+    before_storage_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    """Return ``(logical_index, message_dict)`` for the newest standalone user turn in SQLite."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    conn = connection or get_conn()
+    if before_storage_index is not None:
+        row = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND role='user' AND COALESCE(is_meta, 0)=0 AND (arrival IS NULL OR arrival <> 'injection') "
+            "AND msg_index < ? ORDER BY msg_index DESC LIMIT 1",
+            (conversation_id, owner_id, owner_id, int(before_storage_index)),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND role='user' AND COALESCE(is_meta, 0)=0 AND (arrival IS NULL OR arrival <> 'injection') "
+            "ORDER BY msg_index DESC LIMIT 1",
+            (conversation_id, owner_id, owner_id),
+        ).fetchone()
+    if row is None:
+        return None
+    msg = _row_to_dict(row)
+    pos = int(row["msg_index"])
+    cnt_row = conn.execute(
+        "SELECT COUNT(*) FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
+        (conversation_id, owner_id, owner_id, pos),
+    ).fetchone()
+    return (int(cnt_row[0]), msg)
+
+
+def has_any_tool_activity_in_db(
+    conversation_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> bool:
+    """Bounded existence check for any tool call or tool result in canonical history."""
+    if not conversation_id:
+        return False
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT 1 FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND (role='tool' "
+        "  OR (tool_calls_json IS NOT NULL AND tool_calls_json <> '' AND tool_calls_json <> '[]') "
+        "  OR (tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> '')) "
+        "LIMIT 1",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    return row is not None
+
+
+def has_tool_result_in_db(
+    conversation_id: str,
+    tool_call_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> bool:
+    """Bounded existence check for a canonical tool result matching ``tool_call_id``."""
+    if not conversation_id or not tool_call_id:
+        return False
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT 1 FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND role='tool' AND tool_call_id=? LIMIT 1",
+        (conversation_id, owner_id, owner_id, tool_call_id),
+    ).fetchone()
+    return row is not None
+
+
+def has_protected_history_in_db(
+    conversation_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> bool:
+    """Bounded existence check for any canonical message carrying ``protected_agent_run``."""
+    if not conversation_id:
+        return False
+    conn = connection or get_conn()
+    row = conn.execute(
+        "SELECT 1 FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND metadata_json LIKE '%protected_agent_run%' LIMIT 1",
+        (conversation_id, owner_id, owner_id),
+    ).fetchone()
+    return row is not None
+
+
+def find_tool_call_message_in_db(
+    conversation_id: str,
+    tool_call_id: str,
+    *,
+    before_storage_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    """Locate the newest canonical assistant row containing ``tool_call_id``.
+
+    Checks plaintext ``tool_calls_json`` and ``metadata_json`` (``protected_tool_call_ids``)
+    first; callers with an active K_conv may additionally decrypt encrypted assistant rows
+    when plaintext lookup misses.
+    """
+    if not conversation_id or not tool_call_id:
+        return None
+    conn = connection or get_conn()
+    pattern = f"%{tool_call_id}%"
+    if before_storage_index is not None:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND role='assistant' AND msg_index < ? "
+            "AND (tool_calls_json LIKE ? OR metadata_json LIKE ?) "
+            "ORDER BY msg_index DESC LIMIT 32",
+            (conversation_id, owner_id, owner_id, int(before_storage_index), pattern, pattern),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND role='assistant' "
+            "AND (tool_calls_json LIKE ? OR metadata_json LIKE ?) "
+            "ORDER BY msg_index DESC LIMIT 32",
+            (conversation_id, owner_id, owner_id, pattern, pattern),
+        ).fetchall()
+    for row in rows:
+        msg = _row_to_dict(row)
+        tcs = msg.get("tool_calls")
+        matched = False
+        if isinstance(tcs, list):
+            for tc in cast(list[Any], tcs):
+                if isinstance(tc, dict) and cast(dict[str, Any], tc).get("id") == tool_call_id:
+                    matched = True
+                    break
+        if not matched:
+            meta = msg.get("metadata")
+            ids = cast(dict[str, Any], meta).get("protected_tool_call_ids") if isinstance(meta, dict) else None
+            if msg.get("tool_calls_ciphertext") and isinstance(ids, list) and tool_call_id in ids:
+                matched = True
+        if matched:
+            pos = int(row["msg_index"])
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index < ?",
+                (conversation_id, owner_id, owner_id, pos),
+            ).fetchone()
+            return (int(cnt_row[0]), msg)
+    return None
+
+
+def iter_encrypted_tool_call_assistants_reverse(
+    conversation_id: str,
+    *,
+    before_storage_index: int | None = None,
+    batch_size: int = 128,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Reverse keyset-paginated scan of encrypted assistant rows carrying ``tool_calls_ciphertext``."""
+    if not conversation_id:
+        return
+    conn = connection or get_conn()
+    size = max(1, int(batch_size))
+    upper: int | None = int(before_storage_index) if before_storage_index is not None else None
+    while True:
+        if upper is None:
+            rows = conn.execute(
+                "SELECT * FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                "AND role='assistant' AND tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> '' "
+                "ORDER BY msg_index DESC LIMIT ?",
+                (conversation_id, owner_id, owner_id, size),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                "AND role='assistant' AND tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> '' "
+                "AND msg_index < ? ORDER BY msg_index DESC LIMIT ?",
+                (conversation_id, owner_id, owner_id, upper, size),
+            ).fetchall()
+        if not rows:
+            break
+        yield [_row_to_dict(r) for r in rows]
+        upper = int(rows[-1]["msg_index"])
+        if len(rows) < size:
+            break
+
+
+def find_task_event_ids_by_task_id(
+    conversation_id: str,
+    task_id: str,
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[str]:
+    """Find canonical ``task_event`` message IDs matching ``task_id`` without loading full history."""
+    if not conversation_id or not task_id:
+        return []
+    conn = connection or get_conn()
+    rows = conn.execute(
+        "SELECT msg_id, task_event_json FROM messages "
+        "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+        "AND role='user' AND is_meta=1 AND kind='task_event' "
+        "ORDER BY msg_index ASC",
+        (conversation_id, owner_id, owner_id),
+    ).fetchall()
+    matches: list[str] = []
+    for row in rows:
+        te = _loads_or_none(row["task_event_json"])
+        if isinstance(te, dict) and str(cast(dict[str, Any], te).get("task_id") or "") == task_id:
+            matches.append(str(row["msg_id"]))
+    return matches
+
+
+def load_package_action_messages(
+    conversation_id: str,
+    *,
+    max_storage_index: int | None = None,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Load canonical assistant messages that may carry open/close tool-package calls."""
+    if not conversation_id:
+        return []
+    conn = connection or get_conn()
+    if max_storage_index is not None:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND role='assistant' AND msg_index <= ? "
+            "AND (tool_calls_json LIKE '%open_tool_packages%' "
+            "  OR tool_calls_json LIKE '%close_tool_packages%' "
+            "  OR (tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> '')) "
+            "ORDER BY msg_index ASC",
+            (conversation_id, owner_id, owner_id, int(max_storage_index)),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages "
+            "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            "AND role='assistant' "
+            "AND (tool_calls_json LIKE '%open_tool_packages%' "
+            "  OR tool_calls_json LIKE '%close_tool_packages%' "
+            "  OR (tool_calls_ciphertext IS NOT NULL AND tool_calls_ciphertext <> '')) "
+            "ORDER BY msg_index ASC",
+            (conversation_id, owner_id, owner_id),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]

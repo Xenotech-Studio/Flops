@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, MutableSequence, Optional, cast
 
 from infra import redis_clients
 from agent.conversation_system.store import drain_pending_task_events, drain_user_injections
@@ -675,7 +675,7 @@ def poll_task_events(user_id: str, conversation_id: str, arrival: str = "injecti
 def _drain_pending_task_events_into_messages(
     user_id: str,
     conversation_id: str,
-    messages: List[Dict[str, Any]],
+    messages: MutableSequence[Dict[str, Any]],
     arrival: str = "injection",
 ) -> List[Dict[str, Any]]:
     """从 Redis 队列拿完所有 task_finished，渲染为 isMeta user 消息追加到 messages。
@@ -729,7 +729,7 @@ def _te_event_max_observed_at(events: List[Dict[str, Any]]) -> str:
     return best
 
 
-def _task_event_insert_index(messages: List[Dict[str, Any]], events: List[Dict[str, Any]]) -> int:
+def _task_event_insert_index(messages: MutableSequence[Dict[str, Any]], events: List[Dict[str, Any]]) -> int:
     """把 task_event isMeta 消息插入 messages 的下标。默认末尾(append)。
     仅当末尾是"本轮新加的真实用户消息"（role=user、非 isMeta、非 task_event）时，才考虑插到它之前——
     这类消息是本 run 刚 append 的，而事件先入队、时间更早。判据：事件 observed_at 早于该用户消息时间戳

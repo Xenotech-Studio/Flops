@@ -1097,7 +1097,7 @@ def _append_messages_incremental(
     r: Any,
     user_id: str,
     conversation_id: str,
-    messages: List[Any],
+    messages: Sequence[Any],
     *,
     pipe: Any = None,
     encrypted: bool = False,
@@ -1155,7 +1155,7 @@ def _write_messages_prefix_trim(
     r: Any,
     user_id: str,
     conversation_id: str,
-    messages: List[Any],
+    messages: Sequence[Any],
     *,
     unchanged_prefix_len: int,
     pipe: Any = None,
@@ -1226,7 +1226,7 @@ def _write_messages(
     r: Any,
     user_id: str,
     conversation_id: str,
-    messages: List[Any],
+    messages: Sequence[Any],
     *,
     pipe: Any = None,
     encrypted: bool = False,
@@ -2311,7 +2311,11 @@ def save_merged_conversation(
         raise ValueError(f"invalid conversation key: {conv_key}")
     user_id, conversation_id = parsed
     _messages_raw = merged.get("messages")
-    messages: List[Any] = cast(List[Any], _messages_raw) if isinstance(_messages_raw, list) else []
+    messages: Sequence[Any] = (
+        cast(Sequence[Any], _messages_raw)
+        if isinstance(_messages_raw, Sequence) and not isinstance(_messages_raw, (str, bytes))
+        else []
+    )
     _summaries_raw = merged.get("context_summaries")
     summaries: List[Any] = cast(List[Any], _summaries_raw) if isinstance(_summaries_raw, list) else []
 

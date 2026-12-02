@@ -24,7 +24,7 @@ import re
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
 if TYPE_CHECKING:
     from litellm import Choices, ModelResponse
@@ -297,7 +297,7 @@ def _tools_for_phase(phase: str) -> List[Dict[str, Any]]:
     return out
 
 
-def _last_user_text_for_phase_router(messages: List[Dict[str, Any]]) -> str:
+def _last_user_text_for_phase_router(messages: Sequence[Dict[str, Any]]) -> str:
     """与 server 侧抽取一致：取最后一条 user 的可见文本。"""
     for m in reversed(messages or []):
         if (m.get("role") or "") != "user":
@@ -425,13 +425,13 @@ def _memory_steward_phase_router_user_message(dialog_text: str) -> str:
 """
 
 
-def select_memory_steward_phases_legacy_regex(messages: List[Dict[str, Any]]) -> List[str]:
+def select_memory_steward_phases_legacy_regex(messages: Sequence[Dict[str, Any]]) -> List[str]:
     """
     旧版规则：最后一条 user 命中寒暄则跳过；命中复盘/记住等则四步全跑；否则 conversation+day。
     供 FLOPS_MEMORY_STEWARD_PHASE_ROUTER=legacy 时回退。
     """
-    # 类型标注是契约；本函数在 __all__ 中导出为公开 API，防调用方误传非 list
-    if not isinstance(messages, list) or not messages:  # pyright: ignore[reportUnnecessaryIsInstance]
+    # 类型标注是契约；本函数在 __all__ 中导出为公开 API，防调用方误传非序列
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)) or not messages:  # pyright: ignore[reportUnnecessaryIsInstance]
         return []
     last_user = _last_user_text_for_phase_router(messages)
     if not last_user:

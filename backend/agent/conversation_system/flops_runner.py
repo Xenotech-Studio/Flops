@@ -37,7 +37,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple, Set, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Mapping, MutableSequence, Optional, Sequence, Tuple, Set, cast
 
 from agent.conversation_system.tool_repeat_guard import repeated_tail_tool, TOOL_REPEAT_LIMIT
 from infra import redis_clients
@@ -444,7 +444,7 @@ async def stage_safety_review(
     runner: "FlopsRunner", tool_index: int, tool_calls_dict: List[Dict[str, Any]], tool_name: str,
     parsed_tool_args: Dict[str, Any], command_text: str, cwd_text: str,
     matched_rules: Optional[List[Any]], local_decision: str, local_reason: str, local_advice: str,
-    executor_ctx: Optional[Dict[str, Any]], recent_messages: List[Dict[str, Any]],
+    executor_ctx: Optional[Dict[str, Any]], recent_messages: Sequence[Dict[str, Any]],
 ) -> None:
     """敏感命令审核 + staging（原 _FlopsAgentHooks._stage_safety_review）。
 
@@ -460,10 +460,16 @@ async def stage_safety_review(
     runner.safety_rejected = False
     runner.safety_autoapproved = False
 
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+    _rev_lo = max(0, len(recent_messages) - 32)
+    if isinstance(recent_messages, MessageList) and _is_on_running_event_loop():
+        _rev_lo = max(_rev_lo, recent_messages.window_start)
+    _review_tail = list(recent_messages[_rev_lo:])
+
     safety_review = _sr.review_sensitive_local_command(
         command_text,
         cwd_text,
-        recent_messages,
+        _review_tail,
         matched_rules=matched_rules,
         local_suggested_decision=local_decision,
         local_reason=local_reason,
@@ -552,7 +558,7 @@ async def stage_safety_review(
                 "run_id": (runner.chat_run_id or ""),
                 run_thinking.FIELD: runner._bound_thinking_selection(),  # pyright: ignore[reportPrivateUsage] -- same product module
                 "created_at": now,
-                "msg_count_at_suspend": len([_m for _m in runner.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+                "msg_count_at_suspend": len(runner.chat_messages),
             })
             try:
                 await runner._persist_suspend_truncation(suspend_tcid)  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
@@ -773,7 +779,7 @@ class FlopsRunner(Runner):
         self.user_id = ""
         self.conversation_id = ""
         self.conv_key = ""
-        self.chat_messages: List[Dict[str, Any]] = []      # 基类 messages 是 session 属性视图，故用别名
+        self.chat_messages: MutableSequence[Dict[str, Any]] = []      # 基类 messages 是 session 属性视图，故用别名
         self.client_ip = ""
         self.active_device_id: Any = None
         self.regenerate = False
@@ -2843,7 +2849,7 @@ class FlopsRunner(Runner):
         marker[run_thinking.FIELD] = self._bound_thinking_selection()
         if req.kind == "ask_user_question":
             marker["questions"] = list(req.payload.get("questions") or [])
-        marker["msg_count_at_suspend"] = len([m for m in self.chat_messages if isinstance(m, dict)])  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+        marker["msg_count_at_suspend"] = len(self.chat_messages)
         return marker
 
     @override
@@ -2884,23 +2890,23 @@ class FlopsRunner(Runner):
         DeepSeek 的 prefix 与 function call 全方位互斥（wire 历史含 tool_calls/
         tool 轮即 400），所以先自查本对话历史——有工具痕迹直接回落 system。
         查历史而非投影：压缩可能把早期工具轮折进摘要，那样查投影会漏判。"""
-        _msgs = self.chat_messages or []
-        _has_fc = any(
-            isinstance(_m, dict) and (_m.get("role") == "tool" or _m.get("tool_calls"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-            for _m in _msgs
-        )
+        _has_fc = self.session.has_any_tool_activity()
         return silent_reply_rescue_plan_for_model(
             self.model_for_user, has_function_calls=_has_fc
         )
 
     @staticmethod
-    def _recent_assistant_has_reasoning(messages: List[Dict[str, Any]]) -> bool:
+    def _recent_assistant_has_reasoning(messages: Sequence[Dict[str, Any]]) -> bool:
         """近 12 条里有带 reasoning 的 assistant 轮（合成轮据此补一段思考，与历史一致）。"""
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+        lo = max(0, len(messages) - 12)
+        if isinstance(messages, MessageList) and _is_on_running_event_loop():
+            lo = max(lo, messages.window_start)
         return any(
-            isinstance(_m, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
-            and _m.get("role") == "assistant"
-            and (_m.get("reasoning_content") or "").strip()
-            for _m in messages[-12:]
+            isinstance(messages[i], dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 消息列表源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+            and messages[i].get("role") == "assistant"
+            and (messages[i].get("reasoning_content") or "").strip()
+            for i in range(lo, len(messages))
         )
 
     async def _plan_step_bridges(self) -> StepPlan:
@@ -3003,7 +3009,11 @@ class FlopsRunner(Runner):
         每步现算，不再维护平行列表。重活（按需解密 + tool 分级 + expand/裁剪）
         丢线程池，别钉住事件循环。尾部 zwsp 占位是续写口径的 wire-only 补丁，不进历史。
         """
-        history = list(self.chat_messages)
+        history = self.chat_messages
+        # Pre-warm tool-activity flag off-loop so synchronous reply_rescue_plan on the
+        # event loop never touches SQLite on windowed sessions.
+        if getattr(self.session, "_cached_has_tool_activity", True) is None:
+            await asyncio.to_thread(self.session.has_any_tool_activity)
         projection = await asyncio.to_thread(
             prepare_context_projection,
             {**self.session.meta, "messages": history},
@@ -4544,7 +4554,7 @@ class FlopsRunner(Runner):
                     "titles_request_id": _req_id,
                     "run_id": (self.chat_run_id or ""),
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+                    "msg_count_at_suspend": len(self.chat_messages),
                 }
                 # 授权按钮内嵌进发起工具的卡（list_conversations 或 subagent_find_sessions(scope=all)）：发
                 # run-SSE 事件，客户端据 index/tool_call_id 把该 tool block 标成 awaiting_authorization + auth_request。
@@ -4593,7 +4603,7 @@ class FlopsRunner(Runner):
                     "parsed_tool_args": (cast(Dict[str, Any], _pta) if isinstance(_pta, dict) else {}),
                     "run_id": (self.chat_run_id or ""),
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                    "msg_count_at_suspend": len([_m for _m in self.chat_messages if isinstance(_m, dict)]),  # pyright: ignore[reportUnnecessaryIsInstance] —— chat_messages 源自 Redis/JSON 落库回读，元素形状不受静态类型保证
+                    "msg_count_at_suspend": len(self.chat_messages),
                 }
                 # 授权按钮内嵌进发起工具的卡（与 titles / safety 同款 run-SSE 标记）。
                 await self.emit(_ev.ProductEvent('tool_authorization_required', {
@@ -4974,9 +4984,17 @@ class FlopsRunner(Runner):
 
     def _tool_origin_device_id(self) -> str:
         from infra.device_attribution import sanitize_device_id
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
         input_id = ''
         source = ''
-        for index, message in reversed(list(enumerate(self.session.messages))):
+        msgs = self.session.messages
+        lo = (
+            msgs.window_start
+            if (isinstance(msgs, MessageList) and _is_on_running_event_loop())
+            else 0
+        )
+        for index in range(len(msgs) - 1, lo - 1, -1):
+            message = msgs[index]
             if message.get('role') == 'user' and not message.get('isMeta'):
                 metadata = cast(Dict[str, Any], message.get('metadata') or {})
                 input_id = str(message.get('_msg_id') or metadata.get('timestamp') or f'index:{index}')
