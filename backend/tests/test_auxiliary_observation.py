@@ -56,6 +56,8 @@ def loopback_provider(tls=None):
             bodies.append(body)
             bodies.targets.append(self.path)
             status, kind, result = replies.pop(0)
+            if callable(result):
+                result = result()
             if status is None:
                 return
             self.send_response(status)
@@ -808,7 +810,18 @@ def test_openai_base_query_uses_real_sdk_request_target(archive, provider, monke
     request_capture._writer.jobs.join()
     meta, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
     raw, = archive.rows(OWNER, CONVERSATION)
-    assert received.targets == ["/v1/?tenant=" + sentinel + "chat/completions"]
+    from importlib.metadata import version
+
+    # Validate independently of the observer. These SDK releases normalize
+    # the trailing slash differently when the base contains a query.
+    expected = {
+        "2.37.0": f"/v1?tenant={sentinel}/chat/completions",
+        "3.57.0": f"/v1/?tenant={sentinel}chat/completions",
+    }
+    if version("openai") in expected:
+        assert received.targets == [expected[version("openai")]]
+    else:
+        assert len(received.targets) == 1 and sentinel in received.targets[0]
     assert meta["http_status"] == 200 and meta["input_tokens"] == 13
     assert raw["payload_plaintext"] == received[0]
     assert sentinel not in repr(meta) and sentinel not in repr(raw)
@@ -895,3 +908,49 @@ def test_missing_archive_skips_executor_without_creating_control(archive, monkey
     asyncio.run(observer._check_capture_async(exchange, origin))
     assert exchange.capture_checked_at is not None
     assert exchange.capture_generation is None and not archive.path.exists()
+
+
+
+def test_aiohttp_stop_after_second_grant_before_response_headers(archive, provider, monkeypatch):
+    from threading import Event
+    import litellm
+
+    base, received, replies = provider
+    archive.enable(OWNER, CONVERSATION)
+    granted = Event()
+    real_check = observer._may_retain
+
+    def observe_grant(exchange, context):
+        allowed = real_check(exchange, context)
+        if allowed and exchange.send_evidence == "aiohttp_body_sent":
+            granted.set()
+        return allowed
+
+    def respond():
+        assert granted.wait(5), "the real aiohttp body-send check never returned a grant"
+        archive.disable(OWNER, CONVERSATION)
+        return chat_reply("local reply", usage_json(19, 3))[2]
+
+    monkeypatch.setattr(observer, "_may_retain", observe_grant)
+    replies.append((200, "application/json", respond))
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-stop-after-grant", "rq")
+
+    async def send():
+        await litellm.acompletion(
+            model="openai/local", api_base=base, api_key="synthetic", num_retries=0, timeout=8,
+            messages=[{"role": "user", "content": "local request"}],
+        )
+
+    with observer.observe(origin, stage="title", model="openai/local", step=1) as operation, observer.endpoint(
+        base + "/chat/completions", "chat_completions",
+    ):
+        asyncio.run(send())
+        assert granted.is_set() and not archive.status(OWNER, CONVERSATION)["enabled"]
+        exchange, = operation.exchanges
+        assert exchange.request is None  # verify before the archive writer can intervene
+
+    request_capture._writer.jobs.join()
+    meta, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert len(received) == 1 and meta["send_evidence"] == "aiohttp_body_sent"
+    assert meta["capture_requested"] == 1 and meta["input_tokens"] == 19
+    assert archive.rows(OWNER, CONVERSATION) == []

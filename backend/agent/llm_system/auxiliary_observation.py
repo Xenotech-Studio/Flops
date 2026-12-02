@@ -11,6 +11,7 @@ import json
 import logging
 from threading import Lock
 import time
+from types import SimpleNamespace
 from typing import Any, AsyncIterator, Generator, Iterator, cast
 import uuid
 from weakref import ReferenceType, ref
@@ -69,13 +70,16 @@ def chat_endpoint(model: str, api_base: Any) -> str | None:
         if _endpoint_key(url) is None or url.fragment:
             return None
         if provider == "openai":
-            # LiteLLM's OpenAI SDK uses its base URL join for Chat Completions.
-            # OpenAI enforces a slash on the path, then joins the relative
-            # endpoint to raw_path (which includes the query bytes).
-            path, separator, query = url.raw_path.partition(b"?")
-            if not path.endswith(b"/"):
-                path += b"/"
-            return str(url.copy_with(raw_path=path + separator + query + b"chat/completions"))
+            # Use the installed SDK's own URL routines without constructing a
+            # client. Across releases even the trailing-slash behavior for
+            # query-bearing base URLs differs. Only the base_url field is read.
+            from openai import _base_client  # pyright: ignore[reportPrivateUsage]
+
+            sdk = cast(Any, _base_client)
+            base = sdk.BaseClient._enforce_trailing_slash(None, sdk.URL(api_base))
+            prepared = sdk.BaseClient._prepare_url(SimpleNamespace(base_url=base), "/chat/completions")
+            target = httpx.URL(str(prepared))
+            return str(target) if _endpoint_key(target) is not None and not target.fragment else None
         config = ProviderConfigManager.get_provider_chat_config(
             model=resolved_model, provider=LlmProviders(provider),
         )
@@ -491,7 +495,7 @@ def _trace(request: httpx.Request, exchange: Exchange, context: request_capture.
         if state == "start":
             _check_capture(exchange, context)
         elif state == "sent":
-            _retain_httpcore(request, exchange, context)
+            _retain_if_live(request, exchange, context)
 
     def sync(name: str, info: dict[str, Any]) -> None:
         if previous is not None:
@@ -506,7 +510,7 @@ def _trace(request: httpx.Request, exchange: Exchange, context: request_capture.
         if state == "start":
             await _check_capture_async(exchange, context)
         elif state == "sent" and exchange.capture_generation is not None:
-            await asyncio.to_thread(_retain_httpcore, request, exchange, context)
+            await asyncio.to_thread(_retain_if_live, request, exchange, context)
 
     request.extensions["trace"] = async_trace if asynchronous else sync
     try:
@@ -530,7 +534,7 @@ def _retain(exchange: Exchange, url: httpx.URL, raw: bytes) -> None:
         _retained_body_bytes += len(raw)
 
 
-def _retain_httpcore(request: httpx.Request, exchange: Exchange, context: request_capture.CaptureContext) -> None:
+def _retain_if_live(request: httpx.Request, exchange: Exchange, context: request_capture.CaptureContext) -> None:
     if _may_retain(exchange, context):
         _retain_buffered(request, exchange)
 
@@ -606,11 +610,15 @@ def _install_aiohttp_observer() -> type[Any] | None:
     return LiteLLMAiohttpTransport
 
 
-async def _finish_aiohttp_retention(exchange: Exchange, request: httpx.Request) -> None:
+async def _finish_aiohttp_retention(
+    exchange: Exchange, request: httpx.Request, context: request_capture.CaptureContext,
+) -> None:
     if exchange.retention_task is not None:
         try:
             if await asyncio.shield(exchange.retention_task):
-                _retain_buffered(request, exchange)
+                # A receiver can delay its headers until after stop/revocation.
+                # Check again in the same worker that takes ownership of bytes.
+                await asyncio.to_thread(_retain_if_live, request, exchange, context)
         except Exception:
             logger.warning("Auxiliary send-completion capture failed")
 
@@ -666,10 +674,10 @@ def install_httpx_observer() -> None:
             if isinstance(error, asyncio.CancelledError):
                 exchange.outcome = "cancelled"
             elif isinstance(error, Exception):
-                await _finish_aiohttp_retention(exchange, request)
+                await _finish_aiohttp_retention(exchange, request, observation.context)
             raise
         try:
-            await _finish_aiohttp_retention(exchange, request)
+            await _finish_aiohttp_retention(exchange, request, observation.context)
         except asyncio.CancelledError:
             exchange.outcome = "cancelled"
             await response.aclose()
