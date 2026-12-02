@@ -735,8 +735,9 @@ def test_fork_adopts_sqlite_summary_with_a_new_message_identity_chain(env, encry
     child_id = forked["id"]
     child = hybrid_store.load_merged_conversation(env.r, UID, child_id)
     assert child is not None
-    assert child["active_context_summary_id"] == source_summary.id
-    assert [record["id"] for record in child["context_summaries"]] == [source_summary.id]
+    active_id = child["active_context_summary_id"]
+    assert active_id and active_id != source_summary.id
+    assert [record["id"] for record in child["context_summaries"]] == [active_id]
 
     # The copied archive is adopted into a child-owned state: it keeps the
     # useful summary but authenticates it with freshly allocated child ids.
@@ -747,7 +748,8 @@ def test_fork_adopts_sqlite_summary_with_a_new_message_identity_chain(env, encry
         if token is not None:
             clear_active_kconv(token)
     child_state, child_summary = persistence.load(UID, child_id)
-    assert child_summary and child_summary.id == source_summary.id
-    assert child_state["active_summary_id"] == source_summary.id
+    assert child_summary and child_summary.id == active_id
+    assert child_summary.summary_text == source_summary.summary_text
+    assert child_state["active_summary_id"] == active_id
     assert child_state["history_identity_field"] == "_msg_id"
     assert child_state["prefix_history_sha256"] != source_state["prefix_history_sha256"]

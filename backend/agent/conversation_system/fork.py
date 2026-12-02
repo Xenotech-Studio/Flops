@@ -21,8 +21,8 @@ trim 黑名单（仅处理已验证摘要之外的尾部；摘要覆盖前缀完
 错误标记（metadata.error / aborted）的消息**保留** —— 错误本身也是对话信息。
 
 继承的元数据字段：agent_id / encrypted / flowtask_project_id / flowtask_folder_id /
-  active_skill_prompt / active_skill_user_injection / active_context_summary_id +
-  对应 compaction 记录。不继承：active_chat_v2_run_id（runtime）/ usage_stats（fork
+  active_skill_prompt / active_skill_user_injection。经验证的普通摘要另建子对话记录。
+  不继承：active_chat_v2_run_id（runtime）/ usage_stats（fork
   后归零重新统计）/ bound_device_id / active_device_id / title_user_set（让 Title
   agent 在 forked 标记下有自己的节奏）。
 
@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -47,7 +48,6 @@ from agent.conversation_system.message_crypto import (
 from .store import (
     _decode_redis,  # pyright: ignore[reportPrivateUsage]
     _generate_msg_id,  # pyright: ignore[reportPrivateUsage]
-    _hs_double_write_comp,  # pyright: ignore[reportPrivateUsage]
     _hs_double_write_conv,  # pyright: ignore[reportPrivateUsage]
     _hs_double_write_msg,  # pyright: ignore[reportPrivateUsage]
     _meta_for_persistence,  # pyright: ignore[reportPrivateUsage]
@@ -60,6 +60,9 @@ from .store import (
 )
 from agent.conversation_system.data import message as _message_data
 from agent.conversation_system.data import hybrid_store as _hybrid_store
+from flops_agent.seams.compaction_store import CompactionRecord
+from infra.sqlite import transaction
+from .agent_run_crypto import is_protected_run_text
 from .conversation_grants import authoritative_meta, fork_reference_grants
 
 
@@ -111,6 +114,7 @@ FORKED_META_DROP_FIELDS = frozenset(
         # Projection state authenticates the parent's message-id namespace.
         # The child adopts retained summaries into its own fresh generation.
         "context_projection_state_v1",
+        "active_context_summary_id",
         # 父对话 message_count（child 重算）
         "message_count",
         # per-conv K 加密字段：跟 title 同款问题——child 是全新 K_child，父密文原样带过来
@@ -449,7 +453,8 @@ def _verified_fork_compaction(
                     and isinstance(record.get("id"), str) and record["id"]
                     and record.get("covers_exclusive_end") == end
                     and isinstance(record.get("summary_text"), str)
-                    and record["summary_text"].strip()):
+                    and record["summary_text"].strip()
+                    and not is_protected_run_text(record["summary_text"])):
                 return [dict(record)]
     return []
 
@@ -470,17 +475,6 @@ def _encrypt_plaintext_messages(
     return out
 
 
-def _transcrypt_compactions(
-    compactions: List[Dict[str, Any]],
-    k_parent: bytes,
-    k_child: bytes,
-    encrypted: bool,
-) -> List[Dict[str, Any]]:
-    """compaction 记录目前没有加密字段（context_summary 文本明文存），
-    原样 copy 即可。预留接口供将来字段加密化。"""
-    return [dict(rec) for rec in compactions]
-
-
 def _allocate_new_msg_ids(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """给新 conv 命名空间下的消息分配新 _msg_id，重写 _parent_msg_id 链。
     保留 _msg_index 由 _write_*_for_fork 重新分配。"""
@@ -499,14 +493,12 @@ def _allocate_new_msg_ids(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     return out
 
 
-def _adopt_child_summary_generation(
-    user_id: str,
-    child_cid: str,
+def _child_summary_generation(
     child_messages: List[Dict[str, Any]],
     child_meta: Dict[str, Any],
-    compactions: List[Dict[str, Any]],
+    active_data: Dict[str, Any],
     source_meta: Dict[str, Any],
-) -> None:
+) -> tuple[CompactionRecord, Dict[str, Any]]:
     """Create a child-owned verified generation for a retained summary.
 
     ``ensure`` intentionally refuses to adopt pre-generation archives, so a
@@ -514,19 +506,12 @@ def _adopt_child_summary_generation(
     calculated from freshly allocated child message ids. Explicit user trust
     remains labelled with its original provenance; it is not source verification.
     """
-    active_id = child_meta.get("active_context_summary_id")
-    active_data = next((record for record in compactions if record.get("id") == active_id), None)
-    if active_data is None:
-        return
     from flops_agent.engine import stable_compaction as stable
-    from flops_agent.seams.compaction_store import CompactionRecord
     from . import compress, context_policy
-    from .data import context_policy as persistence
 
     active = CompactionRecord(
-        id=str(active_data["id"]), summary_text=str(active_data["summary_text"]),
+        id=f"cs-{uuid.uuid4().hex}", summary_text=str(active_data["summary_text"]),
         covers_exclusive_end=int(active_data["covers_exclusive_end"]),
-        supersedes=active_data.get("supersedes"), created_at=active_data.get("created_at"),
     )
     model_id = child_meta.get("model") if isinstance(child_meta.get("model"), str) else None
     state = stable.initial_state(
@@ -542,8 +527,7 @@ def _adopt_child_summary_generation(
             from copy import deepcopy
             state["legacy_summary_trust"] = deepcopy(trust)
             state["reason"] = "user_trusted_legacy_summary"
-    if not persistence.compare_and_swap(user_id, child_cid, None, state):
-        raise RuntimeError("fork child context generation was concurrently initialized")
+    return active, state
 
 
 def _write_new_conv_pipeline(
@@ -552,14 +536,9 @@ def _write_new_conv_pipeline(
     new_cid: str,
     meta: Dict[str, Any],
     messages: List[Dict[str, Any]],
-    compactions: List[Dict[str, Any]],
     src_cid: str,
 ) -> None:
-    """原子写入：新 conv meta + message_order + 所有 message:* + compaction_order + 所有
-    compaction:* + descendants 索引 + user 会话集合。
-
-    用 Redis pipeline(transaction=True) 保证整批要么全成要么全失败（exec 阶段）。
-    """
+    """Publish the Redis discovery indexes after SQLite commits the fork."""
     pipe = r.pipeline(transaction=True)
 
     # 1. meta
@@ -572,44 +551,18 @@ def _write_new_conv_pipeline(
     # 2. messages
     order_k = message_order_key(user_id, new_cid)
     pipe.delete(order_k)
-    for idx, m in enumerate(messages):
-        m["_msg_index"] = idx
+    for m in messages:
         mid = m["_msg_id"]
-        # message:* body 已退役：不写 Redis 消息体（SQLite 双写在下方补齐，读走 SQLite）。
-        # 仍维护 message_order（写路径承重件）。
+        # 消息体由 SQLite 持有。Redis 仍维护写路径使用的 message_order。
         pipe.rpush(order_k, mid)
 
-    # 3. compactions
-    comp_order_k = compaction_order_key(user_id, new_cid)
-    pipe.delete(comp_order_k)
-    for rec in compactions:
-        cid = rec.get("id")
-        if not isinstance(cid, str) or not cid:
-            continue
-        pipe.set(
-            compaction_data_key(user_id, new_cid, cid),
-            json.dumps(rec, ensure_ascii=False),
-        )
-        pipe.rpush(comp_order_k, cid)
-
-    # 4. user 会话集合
+    # 3. user 会话集合
     pipe.sadd(f"conversations:{user_id}", new_cid)
 
-    # 5. 源 conv 的 fork 子嗣索引（v2 lineage awareness 用，v1 写不读）
+    # 4. 源 conv 的 fork 子嗣索引（v2 lineage awareness 用，v1 写不读）
     pipe.sadd(descendants_key(user_id, src_cid), new_cid)
 
     pipe.execute()
-
-    # SQLite dual-write：与 store.py 所有写路径同款纪律。fork 早于 hybrid 迁移，
-    # 此前只写 legacy Redis keyspace（conversation:* / message:*），从不落 SQLite；
-    # 而 fork 后 caller 立刻 hybrid_store.load_merged_conversation() reload 走的是
-    # SQLite canonical，读不到 → "fork succeeded but conversation reload failed" 500。
-    # 这里补齐 conv meta / messages / compactions 三类的 SQLite 镜像，与 Redis 同源。
-    _hs_double_write_conv(user_id, new_cid, persist_meta)
-    for idx, m in enumerate(messages):
-        _hs_double_write_msg(user_id, new_cid, m, idx)
-    for rec in compactions:
-        _hs_double_write_comp(new_cid, rec)
 
 
 def fork_conversation(
@@ -723,10 +676,6 @@ def fork_conversation(
     )
     final_messages = transcrypted_messages
 
-    transcrypted_compactions = _transcrypt_compactions(
-        selected_compactions, k_parent or b"", k_child or b"", src_encrypted,
-    )
-
     # 构造 child meta
     child_cid = _new_cid()
     now = _now_iso()
@@ -742,15 +691,6 @@ def fork_conversation(
     child_meta["updated_at"] = now
     child_meta["message_count"] = len(final_messages)
     child_meta.update(ref_grants)
-
-    # Do not leave a pointer to a discarded summary in the child.  A retained
-    # pointer is immediately adopted into a fresh child generation below: it
-    # receives the child's new message ids and owns its own validation chain
-    # rather than trusting the parent's state.
-    if transcrypted_compactions:
-        child_meta["active_context_summary_id"] = transcrypted_compactions[0]["id"]
-    else:
-        child_meta.pop("active_context_summary_id", None)
 
     # title
     if src_encrypted:
@@ -804,13 +744,29 @@ def fork_conversation(
         src_lineage_root = src_meta.get("lineage_root")
     child_meta["lineage_root"] = (src_lineage_root or src_cid)
 
-    # 写入
-    _write_new_conv_pipeline(
-        r, user_id, child_cid, child_meta, final_messages, transcrypted_compactions, src_cid
-    )
-    _adopt_child_summary_generation(
-        user_id, child_cid, child_plain_messages, child_meta, transcrypted_compactions, src_meta
-    )
+    generation = _child_summary_generation(
+        child_plain_messages, child_meta, selected_compactions[0], src_meta
+    ) if selected_compactions else None
+
+    # Commit the canonical child and its first generation before publishing it.
+    from .data import context_policy as persistence
+
+    child_summary_id = None
+    with transaction():
+        _hs_double_write_conv(user_id, child_cid, _meta_for_persistence(child_meta))
+        for idx, message in enumerate(final_messages):
+            message["_msg_index"] = idx
+            _hs_double_write_msg(user_id, child_cid, message, idx)
+        if generation is not None:
+            record, state = generation
+            prefix_ids = [m["_msg_id"] for m in child_plain_messages[:record.covers_exclusive_end]]
+            if not persistence.compare_and_swap(user_id, child_cid, None, state, record=record,
+                                                expected_prefix_ids=prefix_ids):
+                raise RuntimeError("fork child context generation was concurrently initialized")
+            child_summary_id = record.id
+    _write_new_conv_pipeline(r, user_id, child_cid, child_meta, final_messages, src_cid)
+    if child_summary_id is not None:
+        child_meta["active_context_summary_id"] = child_summary_id
 
     # FlowTask 反向索引同步（继承自源 conv）
     ftpid = (child_meta.get("flowtask_project_id") or "").strip() if isinstance(child_meta.get("flowtask_project_id"), str) else ""

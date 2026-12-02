@@ -113,7 +113,10 @@ def test_summary_fallback_estimate_excludes_parent_future(env, encrypted, monkey
     child, key = _fork_fixture(env, source)
     conv, usage = initialize(env, child, key)
     assert usage['basis'] == 'wire_estimate'
-    assert usage['history_boundary']['summary_id'] == archives[1].id
+    summary_id = conv['active_context_summary_id']
+    assert summary_id and summary_id != archives[1].id
+    assert usage['history_boundary']['summary_id'] == summary_id
+    assert [record['summary_text'] for record in conv['context_summaries']] == [archives[1].summary_text]
     assert len(conv['messages']) == archives[1].covers_exclusive_end
 
 

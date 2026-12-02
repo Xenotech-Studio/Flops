@@ -94,7 +94,8 @@ def test_fork_keeps_trust_origin_and_valid_prefix(env, tail_edit, encrypted, ver
                               k_parent=c.k, k_child=os.urandom(32) if encrypted else None, k_child_blob_b64='synthetic',
                               new_title_ciphertext='synthetic', wrapped_parent_kconv_b64='synthetic')
     child_state, child_active = persistence.load(UID, child['id'])
-    assert child_active is not None and child_active.id == active.id
+    assert child_active is not None and child_active.id != active.id
+    assert child_active.summary_text == active.summary_text
     assert child_state['legacy_summary_trust'] == marker
     assert child_state['reason'] == 'user_trusted_legacy_summary'
 
@@ -201,7 +202,8 @@ def test_fork_retains_covered_empty_message_and_summary(env, position, encrypted
                              k_child_blob_b64='synthetic', new_title_ciphertext='synthetic',
                              wrapped_parent_kconv_b64='synthetic')
     _, active = persistence.load(UID, child['id'])
-    assert active is not None and active.id == before[1].id
+    assert active is not None and active.id != before[1].id
+    assert active.summary_text == before[1].summary_text
     assert c.state() == before
 
 

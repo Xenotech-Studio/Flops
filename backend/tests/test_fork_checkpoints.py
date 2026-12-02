@@ -59,10 +59,10 @@ def test_fork_preserves_covered_orphan_and_latest_summary(env, encrypted):
     assert len(state["summary_checkpoints"]) == 2
     result, key = _fork_fixture(env, source)
     child_state, archive = persistence.load(UID, result["id"])
-    assert archive is not None and archive.id == active.id
+    assert archive is not None and archive.id != active.id and archive.summary_text == active.summary_text and archive.supersedes is None
     assert child_state["tail_start"] == active.covers_exclusive_end
     assert child_state["prefix_history_sha256"] != first_state["prefix_history_sha256"]
-    assert result["meta"]["active_context_summary_id"] == active.id
+    assert result["meta"]["active_context_summary_id"] == archive.id
     assert len(hybrid_store.list_conv_compactions(result["id"])) == 1
 
 
@@ -108,7 +108,10 @@ def test_fork_skips_invalid_newer_checkpoints(env, encrypted, fault):
         expected = None if fault == "all_edited" else expected
     result, _key = _fork_fixture(env, source)
     child_state, child_archive = persistence.load(UID, result["id"])
-    assert (child_archive.id if child_archive else None) == (expected.id if expected else None)
+    assert (child_archive is None) == (expected is None)
+    if expected is not None:
+        assert child_archive.id != expected.id
+        assert child_archive.summary_text == expected.summary_text
     if expected is None:
         assert child_state is None
     else:
@@ -143,7 +146,7 @@ def test_fallback_keeps_trust_and_child_real_edit_invalidates(env, encrypted):
     result, key = _fork_fixture(env, source)
     cid = result["id"]
     child_state, archive = persistence.load(UID, cid)
-    assert archive.id == archives[1].id
+    assert archive.id != archives[1].id and archive.summary_text == archives[1].summary_text
     assert child_state["legacy_summary_trust"] == marker
     assert child_state["reason"] == "user_trusted_legacy_summary"
     assert child_state["projection_id"] != state["projection_id"]
@@ -151,7 +154,7 @@ def test_fallback_keeps_trust_and_child_real_edit_invalidates(env, encrypted):
     try:
         child = hybrid_store.load_merged_conversation(env.r, UID, cid)
         context_policy.ensure(UID, cid, child, MODEL)
-        assert persistence.load(UID, cid)[1].id == archives[1].id
+        assert persistence.load(UID, cid)[1].id == archive.id
         replacement = {**child["messages"][0], "content": "child prefix actually edited"}
         replacement.pop("content_ciphertext", None)
         replace_conversation_message(env.r, f"conversation:{UID}:{cid}", 0, replacement)
@@ -182,7 +185,7 @@ def test_fork_concurrent_new_generation_cannot_leak_past_snapshot(env, monkeypat
     monkeypatch.setattr(fork, "_read_source_messages_and_compactions", read)
     result, _key = _fork_fixture(env, source)
     state, archive = persistence.load(UID, result["id"])
-    assert archive.id == archives[-1].id
+    assert archive.id != archives[-1].id and archive.summary_text == archives[-1].summary_text
     assert result["message_count"] == len(snapshot)
     assert source.state()[1].id != archive.id
     assert state["tail_start"] <= len(snapshot)
@@ -259,8 +262,15 @@ def test_formal_continue_api_preserves_covered_history_and_continues(env, encryp
             return child
 
     child = asyncio.run(request())
-    assert child["active_context_summary_id"] == source_state[1].id
+    assert child["active_context_summary_id"] != source_state[1].id
+    child_archive = persistence.load(UID, child["id"])[1]
+    assert child_archive.id == child["active_context_summary_id"]
+    assert child_archive.summary_text == source_state[1].summary_text
     assert len(child["messages"]) == 97
+    assert source.state() == source_state
+    from agent.conversation_system.store import delete_conversation_completely
+    delete_conversation_completely(env.r, source.key)
+    assert hybrid_store.get_conversation(source.cid) is None
     token = set_active_kconv(child_key) if child_key else None
     try:
         child = hybrid_store.load_merged_conversation(env.r, UID, child["id"])
@@ -268,15 +278,31 @@ def test_formal_continue_api_preserves_covered_history_and_continues(env, encryp
         save_merged_conversation(env.r, f"conversation:{UID}:{child['id']}", child)
         child = hybrid_store.load_merged_conversation(env.r, UID, child["id"])
         context_policy.ensure(UID, child["id"], child, MODEL)
-        projection = context_policy.project(child, fixed_overhead_tokens=0, format_metadata=lambda _: "")
-        assert projection.tail_start == source_state[1].covers_exclusive_end
-        assert not any("Synthetic summary number 1" in str(m.get("content")) for m in projection.messages)
-        assert any("Synthetic summary number 2" in str(m.get("content")) for m in projection.messages)
-        assert projection.messages[-1]["content"] == "new child followup"
+        from agent.conversation_system.flops_runner import FlopsRunner
+        from agent.conversation_system.flops_session import FlopsSession
+
+        child_session = FlopsSession(child["id"], owner_id=UID, messages=child["messages"], meta=child)
+        runner = FlopsRunner(runtime=env.rt, session=child_session, query=None, run=None)
+        runner.user_id, runner.conversation_id = UID, child["id"]
+        runner.chat_messages = child_session.messages
+        runner.main_model_for_compress = runner.model_for_user = MODEL
+        wire = asyncio.run(runner.project_messages())
+        assert child[stable.STATE_KEY]["tail_start"] == source_state[1].covers_exclusive_end
+        assert not any("Synthetic summary number 1" in str(m.get("content")) for m in wire)
+        assert any("Synthetic summary number 2" in str(m.get("content")) for m in wire)
+        assert wire[-1]["content"] == "new child followup"
+        from agent.conversation_system import compress
+        assert compress._run_compaction_worker_sync(
+            redis_client=env.r, redis_key=f"conversation:{UID}:{child['id']}", main_model_id=MODEL,
+            primary_system_l1_chars=0, tools_schema_l1_chars=0, request_id="child-compaction",
+            force=True,
+        ).startswith("ok:")
+        _, next_archive = persistence.load(UID, child["id"])
+        assert next_archive.supersedes == child_archive.id
+        assert next_archive.covers_exclusive_end > child_archive.covers_exclusive_end
     finally:
         if token is not None:
             clear_active_kconv(token)
-    assert source.state() == source_state
 
 
 @pytest.mark.parametrize("fault", [None, "missing", "digest", "uncheckpointed", "future", "identity"])
@@ -322,7 +348,8 @@ def test_simultaneous_forks_own_distinct_generations(env, encrypted):
     ids = [result[0]["id"] for result in results]
     assert ids[0] != ids[1]
     states = [persistence.load(UID, cid) for cid in ids]
-    assert all(record.id == archives[-1].id for _, record in states)
+    assert len({record.id for _, record in states} | {archives[-1].id}) == 3
+    assert all(record.summary_text == archives[-1].summary_text for _, record in states)
     assert states[0][0]["projection_id"] != states[1][0]["projection_id"]
     assert states[0][0]["prefix_history_sha256"] != states[1][0]["prefix_history_sha256"]
     assert source.state() == before
@@ -350,7 +377,7 @@ def test_encrypted_native_history_rekey_follows_source_validation(env, version):
         assert persistence.compare_and_swap(UID, source.cid, state["projection_id"], updated)
     before = source.reloaded()[3]
     result, key = _fork_fixture(env, source)
-    assert persistence.load(UID, result["id"])[1].id == active.id
+    assert persistence.load(UID, result["id"])[1].summary_text == active.summary_text
     token = set_active_kconv(key)
     try:
         child = hybrid_store.load_merged_conversation(env.r, UID, result["id"])
@@ -396,7 +423,7 @@ def test_early_orphan_before_every_checkpoint_is_preserved(env, encrypted, runni
     before = source.reloaded()
     result, key = _fork_fixture(env, source)
     child_state, archive = persistence.load(UID, result["id"])
-    assert archive.id == before_state[1].id
+    assert archive.id != before_state[1].id and archive.summary_text == before_state[1].summary_text
     assert child_state["tail_start"] == before_state[0]["tail_start"]
     assert not result["meta"].get("active_chat_v2_run_id")
     child = hybrid_store.get_conv_messages(result["id"])
@@ -455,3 +482,88 @@ def test_archives_do_not_authenticate_themselves(fault):
     elif fault == "pointer_mismatch":
         meta["active_context_summary_id"] = "different"
     assert fork._verified_fork_compaction(meta, messages, [archive]) == []
+
+
+@pytest.mark.parametrize("ordinary_checkpoint", [True, False])
+def test_fork_never_adopts_protected_summary(env, monkeypatch, ordinary_checkpoint):
+    from agent.conversation_system import agent_run_crypto, protected_reply
+
+    source, archives = _three_checkpoints(env)
+    scope = agent_run_crypto.AgentRunCrypto(
+        protected_reply.RunAuthorization(UID, source.cid, ("agent", "binding", "key")),
+        "source-run", os.urandom(32), "source-receipt",
+    )
+    monkeypatch.setattr(protected_reply.RunAuthorization, "authorized", lambda *_: True)
+    # Model a source receipt that becomes invalid before the second fork.
+    receipt = {"valid": True}
+    monkeypatch.setattr(agent_run_crypto, "authorized_receipt", lambda *_: receipt["valid"])
+    token = agent_run_crypto.active_agent_run_crypto.set(scope)
+    try:
+        sealed = [agent_run_crypto.seal_summary(a.summary_text, UID, source.cid, a.id) for a in archives]
+    finally:
+        agent_run_crypto.active_agent_run_crypto.reset(token)
+    with sqlite.transaction() as conn:
+        for index in range(2 if ordinary_checkpoint else 0, len(archives)):
+            conn.execute("UPDATE compactions SET summary_text=? WHERE conversation_id=? AND id=?",
+                         (sealed[index], source.cid, archives[index].id))
+    for valid in (True, False):
+        receipt["valid"] = valid
+        result, _ = _fork_fixture(env, source)
+        state, record = persistence.load(UID, result["id"])
+        if ordinary_checkpoint:
+            assert record.summary_text == archives[1].summary_text
+            assert state["tail_start"] == archives[1].covers_exclusive_end
+            assert all(row["summary_text"] not in sealed
+                       for row in hybrid_store.list_conv_compactions(result["id"]))
+        else:
+            assert state is record is None
+            assert "active_context_summary_id" not in result["meta"]
+
+
+def test_child_cas_failure_rolls_back_unpublished_fork(env, monkeypatch):
+    source = Conv(env, rounds(12))
+    assert source.compact().startswith("ok:")
+    child_id = "synthetic-cas-loser"
+    monkeypatch.setattr(fork, "_new_cid", lambda: child_id)
+    monkeypatch.setattr(persistence, "compare_and_swap", lambda *args, **kwargs: False)
+    with pytest.raises(RuntimeError, match="concurrently initialized"):
+        _fork_fixture(env, source)
+    assert hybrid_store.get_conversation(child_id) is None
+    assert not env.r.exists(f"conversation:{UID}:{child_id}")
+    assert not env.r.sismember(fork.descendants_key(UID, source.cid), child_id)
+
+
+def test_oversized_fork_without_checkpoint_refuses_full_summary_input(env, monkeypatch):
+    from agent.conversation_system import compress
+
+    source = Conv(env, rounds(12))
+    result, _ = _fork_fixture(env, source)
+    child_id = result["id"]
+    monkeypatch.setattr(compress, "model_max_input_tokens_for", lambda _: 1000)
+    child = hybrid_store.load_merged_conversation(env.r, UID, child_id)
+    context_policy.ensure(UID, child_id, child, MODEL)
+    before = persistence.load(UID, child_id)
+    assert before[0]["tail_start"] == 0 and before[1] is None
+    assert compress._run_compaction_worker_sync(
+        redis_client=env.r, redis_key=f"conversation:{UID}:{child_id}", main_model_id=MODEL,
+        primary_system_l1_chars=0, tools_schema_l1_chars=0, request_id="oversized-fork",
+        force=True,
+    ) == "skip:fork_summary_input_over_budget"
+    assert not env.calls
+    assert persistence.load(UID, child_id) == before
+
+    from agent.conversation_system import flops_runner
+    from agent.conversation_system.flops_session import FlopsSession
+
+    session = FlopsSession(child_id, owner_id=UID, messages=child["messages"], meta=child)
+    runner = flops_runner.FlopsRunner(runtime=env.rt, session=session, query=None, run=None)
+    runner.user_id, runner.conversation_id = UID, child_id
+    runner.chat_messages = session.messages
+    runner.main_model_for_compress = runner.model_for_user = MODEL
+    runner._step_system_content = "Synthetic system prompt"
+    monkeypatch.setattr(flops_runner, "context_wire_safe_tokens", lambda _: 1000)
+    with pytest.raises(flops_runner.PreflightError, match="已阻止发送"):
+        asyncio.run(runner._build_completion_kw(
+            backfill=False, compaction_retry=False, context_prepared=True,
+        ))
+    assert persistence.load(UID, child_id) == before

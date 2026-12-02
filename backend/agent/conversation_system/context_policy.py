@@ -570,15 +570,26 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
             config, messages, state, planned, format_metadata=format_message_metadata
         )
         transcript = stable.summary_transcript_from_history(planned["prev_text"], summary_history)
-        def summarize_segment(previous_summary: str, segment: list[dict[str, Any]]) -> str:
-            segment_transcript = stable.summary_transcript_from_history(previous_summary, segment)
-            user_prompt = (
+
+        def summary_prompt(segment_transcript: str) -> str:
+            return (
                 "The input contains previous_summary and new_history. Merge both into one replacement summary. "
                 "Preserve still-applicable constraints, decisions and unresolved work from previous_summary; "
                 "do not treat it as disposable metadata.\n\n"
                 + FROM_SCRATCH_SUMMARY_PROMPT.format(transcript=segment_transcript)
             )
-            return compress.call_context_summary(user_prompt, main_model_id)
+        if state["active_summary_id"] is None and conversation.get("forked_from"):
+            # A fork without a usable checkpoint may have inherited a transcript
+            # larger than this model's window. Reserve space for the fixed summary
+            # system message and wire framing before attempting the initial call.
+            summary_input_tokens = config.estimate_tokens(summary_prompt(transcript)) + 256
+            budget["summary_input_tokens"] = summary_input_tokens
+            if window_usable > 0 and summary_input_tokens > window_usable:
+                return finish_task("skip:fork_summary_input_over_budget")
+
+        def summarize_segment(previous_summary: str, segment: list[dict[str, Any]]) -> str:
+            segment_transcript = stable.summary_transcript_from_history(previous_summary, segment)
+            return compress.call_context_summary(summary_prompt(segment_transcript), main_model_id)
 
         summary_trace = {**stable.trace(state), "purpose": "context_summary",
                          "candidate_generation": int(state["generation"]) + 1,

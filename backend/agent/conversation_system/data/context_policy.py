@@ -12,7 +12,7 @@ from typing import Any
 
 from flops_agent.engine.stable_compaction import STATE_KEY
 from flops_agent.seams.compaction_store import CompactionRecord
-from infra.sqlite import get_conn, transaction
+from infra.sqlite import after_commit, get_conn, transaction
 from .hybrid_store import invalidate_conversation_meta_cache
 from .message import canonical_identity_prefix
 
@@ -122,10 +122,12 @@ def compare_and_swap(user_id: str, conversation_id: str, expected_projection_id:
         meta[STATE_KEY] = state
         conn.execute("UPDATE conversations SET meta_json=?, active_context_summary_id=? WHERE id=? AND user_id=?",
                      (json.dumps(meta, ensure_ascii=False), active, conversation_id, user_id))
-    try:
-        invalidate_conversation_meta_cache(conversation_id)
-    except Exception:
-        # SQLite has committed. Request restoration always reads that authority;
-        # a disposable cache outage cannot turn this into a half-generation.
-        pass
+    def invalidate() -> None:
+        try:
+            invalidate_conversation_meta_cache(conversation_id)
+        except Exception:
+            # SQLite has committed. Request restoration reads that authority.
+            pass
+
+    after_commit(invalidate)
     return True
