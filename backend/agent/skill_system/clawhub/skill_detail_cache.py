@@ -29,6 +29,7 @@ MAX_AGE_DAYS = int(os.environ.get("FLOPS_CLAWHUB_SKILL_DETAIL_CACHE_MAX_AGE_DAYS
 TOP_FRAC = float(os.environ.get("FLOPS_CLAWHUB_SKILL_DETAIL_CACHE_TOP_FRAC", "0.2") or "0.2")
 SCHEDULE_MAX_REFRESH = int(os.environ.get("FLOPS_SKILL_DETAIL_SCHEDULE_MAX_REFRESH", "400") or "400")
 SCHEDULE_CONCURRENCY = int(os.environ.get("FLOPS_SKILL_DETAIL_SCHEDULE_CONCURRENCY", "4") or "4")
+_REDIS_BATCH_SIZE = 500
 
 
 def normalize_site_key(site: str) -> str:
@@ -178,17 +179,50 @@ def increment_hit(redis_client: Any, *, site_key: str, slug: str) -> None:
         pass
 
 
-def read_hit_count(redis_client: Any, *, site_key: str, slug: str) -> int:
-    if not redis_client:
-        return 0
+def _decode_hit_count(raw: Any) -> int:
     try:
-        raw = redis_client.hget(_hits_key(site_key), slug)
         s = _redis_decode(raw)
         if not s:
             return 0
         return max(0, int(s))
     except Exception:
         return 0
+
+
+def read_hit_count(redis_client: Any, *, site_key: str, slug: str) -> int:
+    if not redis_client:
+        return 0
+    try:
+        raw = redis_client.hget(_hits_key(site_key), slug)
+        return _decode_hit_count(raw)
+    except Exception:
+        return 0
+
+
+def _read_hit_counts_batch(redis_client: Any, *, site_key: str, slugs: List[str]) -> Dict[str, int]:
+    """按批 HMGET 读取多个 slug 的访问计数；无 hmget 或单批异常/长度不符时回退逐键 read_hit_count。"""
+    if not redis_client or not slugs:
+        return {}
+    unique_slugs = list(dict.fromkeys(slugs))
+    out: Dict[str, int] = {}
+    hits_key = _hits_key(site_key)
+    has_hmget = hasattr(redis_client, "hmget")
+    for offset in range(0, len(unique_slugs), _REDIS_BATCH_SIZE):
+        batch = unique_slugs[offset : offset + _REDIS_BATCH_SIZE]
+        if has_hmget:
+            try:
+                raw_batch = redis_client.hmget(hits_key, batch)
+                if raw_batch is not None:
+                    raw_list = cast(List[Any], list(raw_batch))
+                    if len(raw_list) == len(batch):
+                        for slug, raw in zip(batch, raw_list):
+                            out[slug] = _decode_hit_count(raw)
+                        continue
+            except Exception:
+                pass
+        for slug in batch:
+            out[slug] = read_hit_count(redis_client, site_key=site_key, slug=slug)
+    return out
 
 
 def _cache_entry_age_days(refreshed_at_iso: str) -> float:
@@ -200,6 +234,24 @@ def _cache_entry_age_days(refreshed_at_iso: str) -> float:
         return 9999.0
 
 
+def _decode_entry_info(raw: Any) -> Optional[Tuple[float, bool, str]]:
+    """Decode cached detail JSON once into (age_days, success_payload, refreshed_at_iso)."""
+    text = _redis_decode(raw)
+    if not text:
+        return None
+    try:
+        env_any: Any = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(env_any, dict):
+        return None
+    env = cast(Dict[str, Any], env_any)
+    refreshed = str(env.get("refreshed_at_iso") or "")
+    payload_any = env.get("payload")
+    ok = isinstance(payload_any, dict) and bool(cast(Dict[str, Any], payload_any).get("success"))
+    return _cache_entry_age_days(refreshed), ok, refreshed
+
+
 def _load_entry_meta(
     redis_client: Any,
     *,
@@ -209,20 +261,38 @@ def _load_entry_meta(
     slot: str,
 ) -> Optional[Tuple[float, bool]]:
     """Returns (age_days, success_payload) or None if missing."""
-    raw = _redis_decode(redis_client.get(_data_key(site_key, auth, slug, slot)))
-    if not raw:
+    info = _decode_entry_info(redis_client.get(_data_key(site_key, auth, slug, slot)))
+    if info is None:
         return None
-    try:
-        env_any: Any = json.loads(raw)
-    except Exception:
-        return None
-    if not isinstance(env_any, dict):
-        return None
-    env = cast(Dict[str, Any], env_any)
-    refreshed = str(env.get("refreshed_at_iso") or "")
-    payload_any = env.get("payload")
-    ok = isinstance(payload_any, dict) and bool(cast(Dict[str, Any], payload_any).get("success"))
-    return _cache_entry_age_days(refreshed), ok
+    return info[0], info[1]
+
+
+def _load_entries_info_batch(
+    redis_client: Any,
+    keys: List[str],
+) -> Dict[str, Optional[Tuple[float, bool, str]]]:
+    """按批 MGET 读取并解码缓存记录；无 mget 或单批异常/长度不符时回退逐键 GET。"""
+    if not redis_client or not keys:
+        return {}
+    unique_keys = list(dict.fromkeys(keys))
+    out: Dict[str, Optional[Tuple[float, bool, str]]] = {}
+    has_mget = hasattr(redis_client, "mget")
+    for offset in range(0, len(unique_keys), _REDIS_BATCH_SIZE):
+        batch = unique_keys[offset : offset + _REDIS_BATCH_SIZE]
+        if has_mget:
+            try:
+                raw_batch = redis_client.mget(batch)
+                if raw_batch is not None:
+                    raw_list = cast(List[Any], list(raw_batch))
+                    if len(raw_list) == len(batch):
+                        for key, raw in zip(batch, raw_list):
+                            out[key] = _decode_entry_info(raw)
+                        continue
+            except Exception:
+                pass
+        for key in batch:
+            out[key] = _decode_entry_info(redis_client.get(key))
+    return out
 
 
 def list_index_members(redis_client: Any, *, site_key: str) -> List[str]:
@@ -259,36 +329,47 @@ def select_scheduled_refresh_members(
     if not members:
         return []
 
-    rows: List[Dict[str, Any]] = []
+    parsed_rows: List[Tuple[str, str, str]] = []
     for m in members:
         parsed = parse_index_member(m)
         if not parsed:
             continue
         auth, slug, slot, _iv, _vl = parsed
-        meta = _load_entry_meta(redis_client, site_key=site_key, auth=auth, slug=slug, slot=slot)
-        if meta is None:
-            continue
-        age_days, ok = meta
-        if not ok:
-            continue
-        hits = read_hit_count(redis_client, site_key=site_key, slug=slug)
-        rows.append({"member": m, "age_days": age_days, "hits": hits})
-
-    n = len(rows)
-    if n == 0:
+        parsed_rows.append((m, slug, _data_key(site_key, auth, slug, slot)))
+    if not parsed_rows:
         return []
 
+    entries = _load_entries_info_batch(redis_client, [key for _, _, key in parsed_rows])
+    ok_rows: List[Tuple[str, str, float]] = []
+    for m, slug, key in parsed_rows:
+        info = entries.get(key)
+        if info is None or not info[1]:
+            continue
+        ok_rows.append((m, slug, info[0]))
+    if not ok_rows:
+        return []
+
+    hits_by_slug = _read_hit_counts_batch(redis_client, site_key=site_key, slugs=[slug for _, slug, _ in ok_rows])
+    rows: List[Dict[str, Any]] = [
+        {"member": m, "age_days": age_days, "hits": hits_by_slug.get(slug, 0)}
+        for m, slug, age_days in ok_rows
+    ]
+
+    n = len(rows)
     rows.sort(key=lambda r: (-int(r["hits"]), -float(r["age_days"]), str(r["member"])))
     top_k = max(1, int(math.ceil(n * max(0.01, min(1.0, top_frac)))))
     top_members = {r["member"] for r in rows[:top_k]}
 
+    age_by_member: Dict[str, float] = {}
     need: List[str] = []
     for r in rows:
+        mem = str(r["member"])
+        age_by_member.setdefault(mem, float(r["age_days"]))
         if r["age_days"] >= max_age_days or r["member"] in top_members:
-            need.append(str(r["member"]))
+            need.append(mem)
 
     # 去重保序；优先刷新更旧、再更高 hit
-    need.sort(key=lambda mem: next((float(x["age_days"]) for x in rows if x["member"] == mem), 0), reverse=True)
+    need.sort(key=lambda mem: age_by_member.get(mem, 0.0), reverse=True)
     seen: Set[str] = set()
     ordered: List[str] = []
     for m in need:
@@ -302,26 +383,30 @@ def admin_summary_payload(redis_client: Any, *, site: Optional[str] = None, samp
     site_resolved = (site or "").strip() or agent.skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site_resolved)
     members = list_index_members(redis_client, site_key=site_key) if redis_client else []
-    rows: List[Dict[str, Any]] = []
+
+    parsed_rows: List[Tuple[str, str, str, str, bool, int, str]] = []
     for m in members:
         parsed = parse_index_member(m)
         if not parsed:
             continue
         auth, slug, slot, iv, vl = parsed
-        meta = _load_entry_meta(redis_client, site_key=site_key, auth=auth, slug=slug, slot=slot) if redis_client else None
-        if meta is None:
+        parsed_rows.append((m, auth, slug, slot, iv, vl, _data_key(site_key, auth, slug, slot)))
+
+    entries = _load_entries_info_batch(redis_client, [row[6] for row in parsed_rows]) if redis_client else {}
+    present_rows: List[Tuple[str, str, str, str, bool, int, Tuple[float, bool, str]]] = []
+    for m, auth, slug, slot, iv, vl, key in parsed_rows:
+        info = entries.get(key)
+        if info is None:
             continue
-        age_days, ok = meta
-        hits = read_hit_count(redis_client, site_key=site_key, slug=slug) if redis_client else 0
-        raw = _redis_decode(redis_client.get(_data_key(site_key, auth, slug, slot))) if redis_client else None
-        refreshed_iso = ""
-        if raw:
-            try:
-                env_any: Any = json.loads(raw)
-                if isinstance(env_any, dict):
-                    refreshed_iso = str(cast(Dict[str, Any], env_any).get("refreshed_at_iso") or "")
-            except Exception:
-                pass
+        present_rows.append((m, auth, slug, slot, iv, vl, info))
+
+    hits_by_slug = (
+        _read_hit_counts_batch(redis_client, site_key=site_key, slugs=[row[2] for row in present_rows])
+        if redis_client
+        else {}
+    )
+    rows: List[Dict[str, Any]] = []
+    for m, auth, slug, slot, iv, vl, (age_days, ok, refreshed_iso) in present_rows:
         rows.append(
             {
                 "index_member": m,
@@ -330,7 +415,7 @@ def admin_summary_payload(redis_client: Any, *, site: Optional[str] = None, samp
                 "slot": slot,
                 "include_versions": iv,
                 "versions_limit": vl,
-                "hits": hits,
+                "hits": hits_by_slug.get(slug, 0),
                 "age_days": round(age_days, 3),
                 "ok": ok,
                 "refreshed_at_iso": refreshed_iso,
