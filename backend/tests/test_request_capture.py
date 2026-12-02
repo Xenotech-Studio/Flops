@@ -505,7 +505,7 @@ def test_plaintext_exact_wire_without_key_and_no_headers(archive, monkeypatch, p
         assert SECRET.encode() not in file.read_bytes() and KEY not in file.read_bytes()
     assert archive.path.parent.stat().st_mode & 0o777 == 0o700
     with archive.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
         assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
     with pytest.raises(ValueError):
         capture.read_record({**record, "payload_plaintext": raw + b" "})
@@ -593,7 +593,8 @@ def test_plaintext_owner_api_accepts_unencrypted_conversation_and_exact_export(a
     assert client.delete(url + "/records").status_code == 200
 
 
-def test_schema1_read_and_lazy_migration_preserve_ciphertext_and_control(archive, monkeypatch):
+@pytest.mark.parametrize("legacy_version", [1, 2])
+def test_legacy_read_and_lazy_migration_preserve_ciphertext_and_control(archive, monkeypatch, legacy_version):
     from flops_agent.crypto import aes_gcm_encrypt
     transport(monkeypatch); archive.enable(USER, CONV); run(body())
     record, = rows(archive)
@@ -603,17 +604,19 @@ def test_schema1_read_and_lazy_migration_preserve_ciphertext_and_control(archive
                                   ensure_ascii=False, separators=(",", ":")).encode()
     cipher = aes_gcm_encrypt(raw, KEY, aad=aad("body"))
     ctx = aes_gcm_encrypt(b'{}', KEY, aad=aad("context"))
-    # Synthetic v1 fixture: remove only v2 columns, never touch production DB.
+    # Recreate the selected legacy schema in the disposable archive.
     with archive.connect(write=True) as conn:
         conn.execute("UPDATE attempts SET payload_ciphertext=?,context_ciphertext=?", (cipher, ctx))
-        for name in ("encoding", "payload_plaintext", "context_plaintext", "body_sha256", "stored_bytes"):
-            conn.execute("ALTER TABLE attempts DROP COLUMN " + name)
-        conn.execute("ALTER TABLE controls DROP COLUMN skip_counts_json")
-        conn.execute("PRAGMA user_version=1")
+        conn.execute("ALTER TABLE attempts DROP COLUMN agent_scope")
+        if legacy_version == 1:
+            for name in ("encoding", "payload_plaintext", "context_plaintext", "body_sha256", "stored_bytes"):
+                conn.execute("ALTER TABLE attempts DROP COLUMN " + name)
+            conn.execute("ALTER TABLE controls DROP COLUMN skip_counts_json")
+        conn.execute(f"PRAGMA user_version={legacy_version}")
     before = archive.control(USER, CONV)
     legacy, = archive.rows(USER, CONV)
     assert capture.read_record(legacy, KEY) == (raw, {})
-    with archive.connect() as conn: assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    with archive.connect() as conn: assert conn.execute("PRAGMA user_version").fetchone()[0] == legacy_version
     monkeypatch.setattr(storage, "PLAINTEXT_CAPTURE_OWNERS", frozenset({USER}))
     assert run(body(), key=None)  # Already enabled window, no new start or key.
     old, new = rows(archive)
@@ -624,7 +627,7 @@ def test_schema1_read_and_lazy_migration_preserve_ciphertext_and_control(archive
     for name in ("capture_id", "created_at", "expires_at", "enabled", "max_requests", "max_bytes"):
         assert after[name] == before[name]
     assert after["recorded"] == before["recorded"] + 1
-    with archive.connect() as conn: assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    with archive.connect() as conn: assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
 
 
 def test_analysis_auto_plaintext_skips_legacy_and_never_prints_values(archive, monkeypatch, capsys):

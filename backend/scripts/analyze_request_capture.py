@@ -7,11 +7,14 @@ No model calls, product database access, credential recovery, or plaintext expor
 from __future__ import annotations
 
 import argparse
+import base64
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import sys
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND / "flops_agent" / "src"))
@@ -19,7 +22,7 @@ sys.path.insert(0, str(BACKEND))
 sys.path.insert(0, str(BACKEND.parent))
 
 from agent.llm_system.request_capture import read_record
-from agent.llm_system.request_capture_store import CaptureStore, ENCRYPTED_ENCODING, PLAINTEXT_ENCODING
+from agent.llm_system.request_capture_store import AGENT_ENCODING, CaptureStore, ENCRYPTED_ENCODING, PLAINTEXT_ENCODING
 
 _FIELDS = frozenset({"instructions", "tools", "input", "model", "prompt_cache_key", "reasoning", "effort", "summary",
                      "type", "role", "content", "text", "arguments", "output", "call_id", "id", "name", "parameters",
@@ -112,7 +115,9 @@ def compare(left: bytes, right: bytes) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--db", type=Path)
+    source.add_argument("--core-url", help="native Core loopback URL for live authorized Agent exports")
     parser.add_argument("--user", required=True)
     parser.add_argument("--conversation", required=True)
     parser.add_argument("--after", type=int, default=0, help="exclusive archive sequence cursor")
@@ -126,13 +131,36 @@ def main() -> None:
         key = os.read(args.key_fd, 33)
         if len(key) != 32:
             parser.error("key descriptor must contain exactly 32 bytes")
-    store = CaptureStore(args.db)
+    store = CaptureStore(args.db) if args.db else None
+    core = urlsplit(args.core_url or "")
+    if args.core_url and (core.scheme != "http" or core.netloc != f"127.0.0.1:{core.port}"
+                          or core.path not in ("", "/") or core.query or core.fragment):
+        parser.error("--core-url requires http://127.0.0.1:PORT")
     previous: tuple[dict[str, Any], bytes] | None = None
-    cursor = args.after
+    cursor: int = args.after
     while True:
-        rows = store.rows(args.user, args.conversation, after=cursor)
+        if store:
+            rows = store.rows(args.user, args.conversation, after=cursor)
+            next_after = rows[-1]["seq"] if rows else cursor
+        else:
+            conn = HTTPConnection("127.0.0.1", port=core.port, timeout=90)
+            try:
+                conn.request("POST", "/core/chat/request_capture_records",
+                             body=json.dumps({"conversation_id": args.conversation, "after": cursor}),
+                             headers={"Content-Type": "application/json"})
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise SystemExit("Core could not authorize the capture export")
+                page = json.load(response)
+            finally:
+                conn.close()
+            rows = [row for row in page["records"] if row["user_id"] == args.user]
+            next_after = page["next_after"]
         if not rows:
-            break
+            if next_after <= cursor or args.through is not None and next_after >= args.through:
+                break
+            cursor, previous = int(next_after), None
+            continue
         for row in rows:
             if args.through is not None and row["seq"] > args.through:
                 return
@@ -141,9 +169,22 @@ def main() -> None:
                                                    "observed_at", "outcome", "input_tokens", "cached_tokens", "body_bytes")}
             encoding = row.get("encoding", ENCRYPTED_ENCODING)
             result["encoding"] = encoding
-            if encoding == PLAINTEXT_ENCODING or key is not None:
+            if encoding == AGENT_ENCODING and "payload_opened" not in row:
+                result["body_analysis"] = "agent_capture_requires_live_core"
+                previous = None
+            elif encoding == PLAINTEXT_ENCODING or key is not None or encoding == AGENT_ENCODING:
                 try:
-                    raw, context = read_record(row, key)
+                    if encoding == AGENT_ENCODING:
+                        raw = base64.b64decode(row["payload_opened"], validate=True)
+                        context = json.loads(base64.b64decode(row["context_opened"], validate=True))
+                    elif store or encoding == PLAINTEXT_ENCODING:
+                        if not store:
+                            row = {**row, **{field: base64.b64decode(row[field]) for field in
+                                   ("payload_plaintext", "context_plaintext")}}
+                        raw, context = read_record(row, key)
+                    else:
+                        raw, context = read_record({**row, **{field: base64.b64decode(row[field]) for field in
+                                                   ("payload_ciphertext", "context_ciphertext")}}, key)
                 except Exception:
                     raise SystemExit("Cannot read this record with its declared encoding and available authorization") from None
                 result["body_analysis"] = "available"
@@ -156,7 +197,7 @@ def main() -> None:
                 result["body_analysis"] = "legacy_encrypted_no_key"
                 previous = None  # Never bridge a gap hidden by an unreadable request.
             print(json.dumps(result, ensure_ascii=False))
-            cursor = row["seq"]
+            cursor = int(row["seq"])
 
 
 if __name__ == "__main__":

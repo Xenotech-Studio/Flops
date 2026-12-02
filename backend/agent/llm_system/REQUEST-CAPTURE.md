@@ -10,12 +10,13 @@ is `/home/ubuntu/database`). Directory permissions are 0700; database/WAL/SHM ar
 
 ## Storage and consent
 
-Schema 2 supports two explicit per-record `encoding` values:
+Schema 3 supports these explicit per-record `encoding` values:
 
 | Encoding | Body and context | Analysis |
 | --- | --- | --- |
 | `plaintext-http-v1` | Exact body bytes in `payload_plaintext`, private analysis JSON bytes in `context_plaintext` | Direct local analysis, no conversation key |
 | `aes256gcm-kconv-v1` | Original `payload_ciphertext` and `context_ciphertext` | Requires an already authorized conversation key |
+| `aes256gcm-agent-run-v1` | Ciphertext scoped to the owner, conversation, Agent binding and key revision, run and attempt | Requires a live authorized Core session |
 
 The owner `steven` explicitly authorized plaintext diagnostic storage. The
 `PLAINTEXT_CAPTURE_OWNERS` policy applies that consent only to this owner and
@@ -24,8 +25,8 @@ expiry and limits. Other owners retain encrypted capture and its key requirement
 Unencrypted product conversations are eligible for the consenting owner; product
 conversation encryption is not changed.
 
-Schema 1 is readable without migration. The first actual diagnostic write lazily
-adds schema 2 columns in a transaction; it does not decrypt, replace or delete old
+Schemas 1 and 2 are readable without migration. The first actual diagnostic write lazily
+adds missing columns in a transaction; it does not decrypt, replace or delete old
 records. The encrypted encoding keeps its original v1 AAD independently of the
 database schema version. `stored_bytes` counts new records of either encoding;
 capacity accounting falls back to legacy `encrypted_bytes` for old rows. Plaintext
@@ -35,8 +36,9 @@ and no key envelope. A checksum is an integrity aid, not authentication.
 The capture hook reads final HTTPX `request.content` after the provider adapter,
 native-history substitution and serializer. It never rewrites the outgoing body,
 headers or cache identity. Main and context-summary operations retain their
-owner/run/step/attempt/build association. LiteLLM transport and tool-internal
-provider calls remain unsupported.
+owner/run/step/attempt/build association. Recommendation requests use their own
+purpose and attempt records. Scoped recommendation Chat uses the same capture
+controls; generic LiteLLM and tool-internal provider calls remain unsupported.
 
 Headers, API keys, cookies and conversation keys are not recorded. Known
 credential-bearing payloads are rejected whole; they are not redacted into a
@@ -86,6 +88,12 @@ provide an authorization channel. New plaintext records require no such step.
 HTTP byte/item prefixes are not the provider-rendered token prefix and do not
 reveal internal cache routing. Use absolute input and cached tokens as well as
 ratios, and distinguish unknown usage from explicit zero.
+
+For Agent-scoped records replace `--db PATH` with `--core-url http://127.0.0.1:PORT`.
+The authenticated server filters retired binding and key revisions, including revoked
+receipt scopes. Core revalidates the binding and export before opening records.
+The analyzer still prints structure and counters only. Advance an export cursor
+even when all rows on a page were filtered. Copies already exported cannot be recalled.
 
 Use SQLite backup against a read-only source for an independent backup; copying
 only the main file while WAL is active is not a consistent backup. This now copies

@@ -34,7 +34,7 @@ from flops_agent.crypto import aes_gcm_encrypt, aes_gcm_decrypt
 from flops_agent.entities.contracts import FinishStreamChunk, StreamChunk
 from agent.crypto_system.crypto_context import get_active_kconv
 from .request_capture_store import (CaptureStore, MAX_BODY_BYTES, SCHEMA_VERSION, user_wrapped_key_envelope,
-                                   capture_encoding, ENCRYPTED_ENCODING, PLAINTEXT_ENCODING)
+                                   capture_encoding, AGENT_ENCODING, ENCRYPTED_ENCODING, PLAINTEXT_ENCODING)
 
 CAPTURE_KWARG = "_flops_request_capture"
 PROJECTION_RECORD_VERSION = "final-http-body-v1"
@@ -62,22 +62,43 @@ class CaptureContext:
     attempts: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False, compare=False)
     force_encrypted: bool = False
     authorized: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    agent_scope: dict[str, Any] | None = None
 
     def allows_capture(self) -> bool:
         try:
-            return self.authorized is None or self.authorized()
+            return (self.authorized is None or self.authorized()) and (
+                self.agent_scope is None or agent_capture_authorized(self.user_id, self.conversation_id, self.agent_scope, self.run_id)
+            )
         except Exception:
             return False
+
+
+def agent_capture_authorized(user: str, conversation: str, marker: Any, run_id: str | None) -> bool:
+    from agent.conversation_system.agent_run_crypto import authorized_receipt
+    from agent.conversation_system.protected_reply import RunAuthorization
+    from infra.redis_clients import redis_client_user
+
+    if not isinstance(marker, dict) or not run_id:
+        return False
+    scope = cast(dict[str, Any], marker)
+    values = tuple(scope.get(name) for name in ("agent_id", "binding_revision", "agent_key_revision"))
+    receipt = scope.get("receipt_event_id")
+    if (scope.get("v") != 1 or scope.get("run_id") != run_id
+            or not all(isinstance(value, str) and value for value in values)
+            or (receipt is not None and not isinstance(receipt, str))):
+        return False
+    auth = RunAuthorization(user, conversation, cast(tuple[str, str, str], values))
+    return auth.authorized(redis_client_user) and (receipt is None or authorized_receipt(auth, receipt))
 
 
 def owner_control(context: CaptureContext) -> dict[str, Any] | None:
     from agent.conversation_system.protected_reply import active_run_authorization
 
     authorization = active_run_authorization.get()
-    if authorization is not None and (context.user_id, context.conversation_id) == (
+    if context.agent_scope is None and authorization is not None and (context.user_id, context.conversation_id) == (
         authorization.account_id, authorization.conversation_id,
     ):
-        # Legacy capture has only a conversation-key envelope.
+        # Never fall through to an ordinary encoding for a protected run.
         return None
     try:
         control = CaptureStore().control(context.user_id, context.conversation_id)
@@ -97,6 +118,9 @@ def scope(context: CaptureContext | None) -> Generator[None, None, None]:
 
 
 def _runner_context(runner: Any, purpose: str = "main") -> CaptureContext:
+    from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
+
+    crypto = active_agent_run_crypto.get()
     meta = runner.session.meta
     projection = {key: meta.get(key) for key in ("active_context_summary_id", "context_usage_snapshot") if key in meta}
     policy_trace = getattr(runner, "_context_policy_trace", None)
@@ -112,6 +136,7 @@ def _runner_context(runner: Any, purpose: str = "main") -> CaptureContext:
                           request_id=runner.request_id, step=runner.step + 1,
                           runner_attempt=getattr(runner, "_attempt_serial", None),
                           retry=getattr(runner, "_step_retry_count", None), purpose=purpose, projection=projection,
+                          agent_scope=crypto.marker if crypto else None,
                           key_envelope=meta.get("k_conv_blob") if isinstance(meta.get("k_conv_blob"), str) else None)
 
 
@@ -245,6 +270,9 @@ def _json(value: Any) -> bytes:
 
 def _aad(record: dict[str, Any], part: str) -> bytes:
     # Encryption format v1 is independent of the evolving SQLite schema version.
+    if record.get("encoding") == AGENT_ENCODING:
+        return _json(["flops-request-capture", AGENT_ENCODING, record["user_id"], record["conversation_id"],
+                      record["capture_id"], record["attempt_id"], record["agent_scope"], part])
     return _json(["flops-request-capture", 1, record["user_id"], record["conversation_id"],
                   record["capture_id"], record["attempt_id"], part])
 
@@ -264,7 +292,7 @@ def read_record(record: dict[str, Any], key: bytes | None = None) -> tuple[bytes
         if hashlib.sha256(body).hexdigest() != record["body_sha256"] or len(body) != record["body_bytes"]:
             raise ValueError("capture plaintext integrity mismatch")
         return body, cast(dict[str, Any], json.loads(record["context_plaintext"]))
-    if encoding != ENCRYPTED_ENCODING:
+    if encoding not in (ENCRYPTED_ENCODING, AGENT_ENCODING):
         raise ValueError("unsupported capture encoding")
     if key is None:
         raise ValueError("legacy ciphertext requires an already authorized conversation key")
@@ -458,7 +486,9 @@ class _Writer:
                         result = {**result, "outcome": "authorization_lost", "terminal": None,
                                   "usage_json": None, "input_tokens": None, "cached_tokens": None,
                                   "output_tokens": None}
-                    store.finish(value, result, require_active=context.purpose == "reply_recommendation")
+                    store.finish(value, result, require_active=(
+                        context.purpose == "reply_recommendation" or context.agent_scope is not None
+                    ))
             except Exception:
                 self.note(capture_id, "storage_error")
             finally:
@@ -496,11 +526,22 @@ class Attempt:
             # Writer rechecks disable/generation/limits atomically before insert.
             if not CaptureStore.active(control):
                 return
-            if self.context.authorized is not None and not await asyncio.to_thread(self.context.allows_capture):
+            if (self.context.authorized is not None or self.context.agent_scope is not None) and not await asyncio.to_thread(self.context.allows_capture):
                 return
-            encoding = ENCRYPTED_ENCODING if self.context.force_encrypted else capture_encoding(self.context.user_id)
-            key = None if encoding == PLAINTEXT_ENCODING else get_active_kconv()
-            if encoding == ENCRYPTED_ENCODING and key is None:
+            marker = self.context.agent_scope
+            if marker is not None:
+                from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
+
+                crypto = active_agent_run_crypto.get()
+                if (crypto is None or crypto.marker != marker or
+                    (crypto.authorization.account_id, crypto.authorization.conversation_id) !=
+                    (self.context.user_id, self.context.conversation_id)):
+                    return
+                encoding, key = AGENT_ENCODING, crypto.derive_key("request-capture")
+            else:
+                encoding = ENCRYPTED_ENCODING if self.context.force_encrypted else capture_encoding(self.context.user_id)
+                key = None if encoding == PLAINTEXT_ENCODING else get_active_kconv()
+            if encoding != PLAINTEXT_ENCODING and key is None:
                 _writer.skip(str(control["capture_id"]), "missing_conversation_key")
                 return
             raw = request.content  # Final HTTPX serialization; never reserialize or mutate it.
@@ -530,7 +571,9 @@ class Attempt:
                 "runner_attempt": context.runner_attempt, "retry": context.retry, "purpose": context.purpose,
                 "operation_id": context.operation_id, "http_attempt": self.http_attempt,
                 "model": context.model, "backend": self.backend, "build_id": build["build_id"],
-                "key_envelope": (user_wrapped_key_envelope(context.key_envelope) or control.get("key_envelope")) if key is not None else None,
+                "key_envelope": (user_wrapped_key_envelope(context.key_envelope) or control.get("key_envelope"))
+                if encoding == ENCRYPTED_ENCODING else None,
+                "agent_scope": _json(marker).decode("utf-8") if marker is not None else None,
                 "observed_at": self.observed_at, "outcome": "pending", "body_bytes": len(raw),
                 "encoding": encoding,
                 "body_hmac": hmac.new(key, b"capture-body-v1\0" + raw, hashlib.sha256).hexdigest() if key is not None else "",
@@ -642,7 +685,7 @@ def capture_responses_events(function: Callable[..., Any]) -> Any:
     @wraps(function)
     async def wrapped(payload: dict[str, Any], access_token: str, config: Any) -> AsyncIterator[dict[str, Any]]:
         context = _scope.get()
-        control = (await asyncio.to_thread(owner_control, context) if context and context.authorized is not None
+        control = (await asyncio.to_thread(owner_control, context) if context and (context.authorized is not None or context.agent_scope is not None)
                    else owner_control(context) if context else None)
         attempt = Attempt(context, control, config.name) if context and control else None
         stream = function(payload, access_token, config)

@@ -179,13 +179,13 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L2926) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L2927) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3096)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
+- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3097)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
   （逐对话开关默认关闭。加密会话和受保护的 Agent run 会拦截明文请求归档）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L3672)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L3673)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来

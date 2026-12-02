@@ -19,8 +19,9 @@ import uuid
 
 from infra.paths import DATA_DIR
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ENCRYPTED_ENCODING = "aes256gcm-kconv-v1"
+AGENT_ENCODING = "aes256gcm-agent-run-v1"
 PLAINTEXT_ENCODING = "plaintext-http-v1"
 # Explicit consent for this diagnostic feature, not permission to enable scopes.
 # Keep other owners' existing encrypted persistence unchanged.
@@ -86,7 +87,7 @@ class CaptureStore:
         conn.row_factory = sqlite3.Row
         if not write:
             conn.execute("PRAGMA query_only=ON")
-        if conn.execute("PRAGMA user_version").fetchone()[0] not in (1, SCHEMA_VERSION):
+        if conn.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, SCHEMA_VERSION):
             conn.close()
             raise ValueError("unsupported capture schema version")
         if write:
@@ -110,15 +111,17 @@ class CaptureStore:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
                 return
-            if version != 1:
+            if version not in (1, 2):
                 raise ValueError("unsupported capture schema version")
             # Additive and atomic: do not rewrite old ciphertext, controls or AAD.
-            conn.execute(f"ALTER TABLE attempts ADD COLUMN encoding TEXT NOT NULL DEFAULT '{ENCRYPTED_ENCODING}'")
-            conn.execute("ALTER TABLE attempts ADD COLUMN payload_plaintext BLOB")
-            conn.execute("ALTER TABLE attempts ADD COLUMN context_plaintext BLOB")
-            conn.execute("ALTER TABLE attempts ADD COLUMN body_sha256 TEXT")
-            conn.execute("ALTER TABLE attempts ADD COLUMN stored_bytes INTEGER")
-            conn.execute("ALTER TABLE controls ADD COLUMN skip_counts_json TEXT NOT NULL DEFAULT '{}'")
+            if version == 1:
+                conn.execute(f"ALTER TABLE attempts ADD COLUMN encoding TEXT NOT NULL DEFAULT '{ENCRYPTED_ENCODING}'")
+                conn.execute("ALTER TABLE attempts ADD COLUMN payload_plaintext BLOB")
+                conn.execute("ALTER TABLE attempts ADD COLUMN context_plaintext BLOB")
+                conn.execute("ALTER TABLE attempts ADD COLUMN body_sha256 TEXT")
+                conn.execute("ALTER TABLE attempts ADD COLUMN stored_bytes INTEGER")
+                conn.execute("ALTER TABLE controls ADD COLUMN skip_counts_json TEXT NOT NULL DEFAULT '{}'")
+            conn.execute("ALTER TABLE attempts ADD COLUMN agent_scope TEXT")
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def initialize(self) -> None:
@@ -126,7 +129,7 @@ class CaptureStore:
         uri = "file:" + quote(str(self.path.resolve()), safe="/") + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as conn, conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, SCHEMA_VERSION):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise ValueError("unsupported capture schema version")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")

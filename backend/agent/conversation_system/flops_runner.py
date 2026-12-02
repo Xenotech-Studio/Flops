@@ -2571,6 +2571,7 @@ class FlopsRunner(Runner):
             agent_binding=self._recommendation_agent, agent_key=keys.get("k_agent"),
             background_tasks=self._recommendation_background_tasks.copy(),
             retry_policy=self.runtime.llm_stream_retry,
+            agent_crypto=active_agent_run_crypto.get(),
         )
 
     async def _teardown_run(self) -> None:

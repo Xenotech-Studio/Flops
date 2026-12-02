@@ -807,27 +807,29 @@ def test_codex_provider_wire_keeps_ordered_prefix_and_rejects_other_tools(upstre
         asyncio.run(replies._collect(server._llm_stream_client, request, 1, {}, {}))
 
 
-@pytest.mark.parametrize("mode", ["ordinary", "encrypted", "protected_agent", "disabled"])
+@pytest.mark.parametrize("mode", ["ordinary", "encrypted", "protected_agent", "disabled", "protected_disabled"])
 def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstream, monkeypatch, tmp_path, mode):
     import server
     from agent.conversation_system import protected_reply
+    from agent.conversation_system.agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
     from agent.llm_system import request_capture as capture, request_capture_store as store
 
     uid = upstream.uid
     cid, rid, mid = "capture-test-conversation", "capture-test-run", "capture-test-message"
     encrypted = mode == "encrypted"
-    binding = ("fixture-agent", "fixture-binding", "fixture-revision") if mode == "protected_agent" else None
+    binding = ("fixture-agent", "fixture-binding", "fixture-revision") if mode.startswith("protected_") else None
     monkeypatch.setattr(store, "DATA_DIR", tmp_path)
     monkeypatch.setattr(store, "PLAINTEXT_CAPTURE_OWNERS", frozenset({uid}))
     monkeypatch.setattr(capture, "_writer", capture._Writer())
     archive = store.CaptureStore()
     archive.enable(uid, cid)
-    if mode == "disabled":
+    if mode.endswith("disabled"):
         archive.disable(uid, cid)
     monkeypatch.setattr(completions, "get", lambda *_: {"status": "completed", "messages": [[mid, 1]]})
     monkeypatch.setattr(completions, "recommendation_source", lambda *_: True)
     monkeypatch.setattr(completions, "save_recommendation", lambda *_: None)
-    monkeypatch.setattr(protected_reply, "binding", lambda *_: binding)
+    current_binding = binding
+    monkeypatch.setattr(protected_reply, "binding", lambda *_: current_binding)
     monkeypatch.setattr(replies, "_current", lambda *_: None)
 
     upstream.directory()
@@ -837,14 +839,18 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
     messages = [{"role": "user", "content": "synthetic-capture-fixture"}]
     request = {"messages": messages, "model": "openai/fixture-codex", "flops_backend": "codex",
                "api_key": upstream.cred["access_token"]}
-    context = capture.CaptureContext(uid, cid, upstream.model, run_id=rid, purpose="main")
+    auth = protected_reply.RunAuthorization(uid, cid, binding) if binding else None
+    crypto = AgentRunCrypto(auth, rid, KEY) if auth else None
+    context = capture.CaptureContext(uid, cid, upstream.model, run_id=rid, purpose="main",
+                                     agent_scope=crypto.marker if crypto else None)
     async def main_call():
-        if binding:
-            authorization = protected_reply.RunAuthorization(uid, cid, binding)
-            token = protected_reply.active_run_authorization.set(authorization)
+        if auth:
+            token = protected_reply.active_run_authorization.set(auth)
+            crypto_token = active_agent_run_crypto.set(crypto)
             try:
                 await upstream.call(messages, **{capture.CAPTURE_KWARG: lambda: context})
             finally:
+                active_agent_run_crypto.reset(crypto_token)
                 protected_reply.active_run_authorization.reset(token)
         else:
             await upstream.call(messages, **{capture.CAPTURE_KWARG: lambda: context})
@@ -860,7 +866,7 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
     capture._writer.jobs.join()
     records = archive.rows(uid, cid)
     assert len(upstream.calls[-2:]) == 2
-    if mode in {"disabled", "protected_agent"}:
+    if mode.endswith("disabled"):
         assert records == []
         return
     by_purpose = {record["purpose"]: record for record in records}
@@ -873,7 +879,89 @@ def test_recommendation_capture_uses_same_control_with_its_own_http_record(upstr
     if encrypted:
         assert recommendation["encoding"] == store.ENCRYPTED_ENCODING
         assert recommendation["payload_plaintext"] is None
-    body, _ = capture.read_record(recommendation, KEY if encrypted else None)
+    if crypto:
+        from agent.llm_system import request_capture_api as api
+        assert all(row["encoding"] == store.AGENT_ENCODING and row["payload_plaintext"] is None for row in records)
+        key = crypto.derive_key("request-capture")
+        monkeypatch.setattr(api, "_owner", lambda *_: {})
+        page = api.records(cid, after=0, limit=5, user_id=uid)
+        assert len(page["records"]) == 2
+        from pathlib import Path
+        from types import SimpleNamespace
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "FlopsDesktop"))
+        from python_core.shared.service.runtime_service import RuntimeService
+        from python_core.shared.service.server import build_handler
+        from python_core.client import srp_client
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from http.server import ThreadingHTTPServer
+        from http.client import HTTPConnection
+        import subprocess
+        import sys
+        from threading import Thread
+
+        user_key = b"u" * 32
+        key_blob = base64.b64encode(srp_client._aes_gcm_encrypt(KEY, user_key)).decode()
+        session = SimpleNamespace(user_id=uid, server_base_url="http://capture-fixture", access_token="fixture",
+                                  device_id="fixture", k_user_base64=base64.b64encode(user_key).decode())
+        service = RuntimeService.__new__(RuntimeService)
+        service.store = SimpleNamespace(load=lambda: session)
+        service._load_session_or_raise = lambda: session
+        service.client_remote = SimpleNamespace(get_conversation_meta=lambda **_kwargs: {
+            "id": cid, "encrypted": False, "bound_agent_id": binding[0], "agent_binding_revision": binding[1],
+            "agent_profile": {"encrypted": True, "agent_id": binding[0], "k_agent_blob": key_blob,
+                              "key_revision": current_binding[2]},
+        } if current_binding else {})
+        app = FastAPI()
+        app.include_router(api.router)
+        app.dependency_overrides[api.get_current_user_id] = lambda: uid
+        test_client = TestClient(app)
+        def request_json(**kwargs):
+            reply = test_client.get(kwargs["path"], params=kwargs["query"])
+            reply.raise_for_status()
+            return reply.json()
+        monkeypatch.setattr("python_core.shared.http.request_json", request_json)
+        with ThreadingHTTPServer(("127.0.0.1", 0), build_handler(service)) as listener:
+            thread = Thread(target=listener.serve_forever, daemon=True)
+            thread.start()
+            try:
+                cursor = 0
+                for record in records:
+                    conn = HTTPConnection("127.0.0.1", listener.server_port, timeout=10)
+                    try:
+                        conn.request("POST", "/core/chat/request_capture_records",
+                                     body=json.dumps({"conversation_id": cid, "after": cursor}),
+                                     headers={"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        assert response.status == 200
+                        assert response.getheader("Cache-Control") == "no-store"
+                        result = json.load(response)
+                    finally:
+                        conn.close()
+                    [opened] = result["records"]
+                    assert base64.b64decode(opened["payload_opened"]) == capture.read_record(record, key)[0]
+                    cursor = result["next_after"]
+                output = subprocess.check_output([
+                    sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/analyze_request_capture.py"),
+                    "--core-url", f"http://127.0.0.1:{listener.server_port}", "--user", uid, "--conversation", cid,
+                ], text=True, timeout=20)
+                lines = [json.loads(line) for line in output.splitlines()]
+                assert len(lines) == 2 and all(line["body_analysis"] == "available" for line in lines)
+                assert "synthetic-capture-fixture" not in output
+            finally:
+                listener.shutdown()
+                thread.join()
+        current_binding = (binding[0], binding[1], "rotated")
+        revoked = api.records(cid, after=0, limit=5, user_id=uid)
+        assert revoked["records"] == [] and revoked["next_after"] == page["next_after"]
+        assert service.request_capture_records({"conversation_id": cid})["records"] == []
+        current_binding = None
+        assert api.records(cid, after=0, limit=5, user_id=uid)["records"] == []
+        with pytest.raises(Exception):
+            capture.read_record(recommendation, KEY)
+    else:
+        key = KEY if encrypted else None
+    body, _ = capture.read_record(recommendation, key)
     parsed = json.loads(body)
     assert parsed == next(wire for _, _, wire, _ in upstream.calls[-2:] if "tool_choice" in wire)
     assert upstream.cred["access_token"].encode() not in body

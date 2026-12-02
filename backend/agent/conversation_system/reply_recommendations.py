@@ -25,6 +25,7 @@ from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChu
 
 from .data import completions
 from .protected_reply_envelope import ReplyScope, seal
+from .agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
 from .store import get_subagent_session, get_subagent_task_assoc, pending_user_injection_key
 
 logger = logging.getLogger(__name__)
@@ -476,7 +477,7 @@ async def _generate(
     key: bytes | None, main: dict[str, Any] | None, answer: dict[str, Any], model: str, locale: int,
     agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
     background_tasks: set[tuple[str, str]] | None = None,
-    *, retry_policy: LLMStreamRetryPolicy | None = None,
+    *, retry_policy: LLMStreamRetryPolicy | None = None, agent_crypto: AgentRunCrypto | None = None,
 ) -> None:
     from . import protected_reply
     usage: dict[str, int] = {}
@@ -530,18 +531,25 @@ async def _generate(
             return
         call = _call_params(request, model)
         call_started = time.monotonic()
-        # A protected Agent has no compatible key envelope in the request
-        # archive. The isolated task must preserve the main path's exclusion.
-        if agent_binding is None:
+        if agent_binding is not None and agent_key is not None and agent_crypto is None:
+            agent_crypto = AgentRunCrypto(protected_reply.RunAuthorization(uid, cid, agent_binding), rid, agent_key)
+        if agent_crypto is not None:
+            if (agent_binding is None or agent_crypto.run_id != rid or agent_crypto.agent_key != agent_key
+                or agent_crypto.authorization != protected_reply.RunAuthorization(uid, cid, agent_binding)):
+                return
+        if agent_binding is None or agent_crypto is not None:
             capture = request_capture.CaptureContext(
                 uid, cid, model, run_id=rid, request_id=f"reply-recommendation:{rid}", purpose="reply_recommendation",
                 force_encrypted=encrypted, authorized=source_authorized,
+                agent_scope=agent_crypto.marker if agent_crypto else None,
             )
             request[request_capture.CAPTURE_KWARG] = lambda: capture
         token = set_active_kconv(key) if encrypted and key is not None else None
+        agent_token = active_agent_run_crypto.set(agent_crypto)
         try:
             collect = asyncio.create_task(_collect_with_retry(llm, request, locale, usage, call, retry_policy))
         finally:
+            active_agent_run_crypto.reset(agent_token)
             if token is not None:
                 clear_active_kconv(token)
         while not collect.done():
@@ -635,6 +643,7 @@ def schedule(
     *, agent_binding: tuple[str, str, str] | None = None, agent_key: bytes | None = None,
     background_tasks: set[tuple[str, str]] | None = None,
     retry_policy: LLMStreamRetryPolicy | None = None,
+    agent_crypto: AgentRunCrypto | None = None,
 ) -> None:
     slot = (uid, cid, rid)
     if slot in _tasks:
@@ -642,7 +651,7 @@ def schedule(
     async def generate_and_notify() -> None:
         await _generate(
             llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale,
-            agent_binding, agent_key, background_tasks, retry_policy=retry_policy,
+            agent_binding, agent_key, background_tasks, retry_policy=retry_policy, agent_crypto=agent_crypto,
         )
         notify = notify_ready
         if notify is not None:
