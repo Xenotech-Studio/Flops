@@ -20,6 +20,7 @@ import {
   AlertCircle,
   Star,
 } from 'lucide-react';
+import { buildInstalledSkillEntries } from './settingsSkillsModel.js';
 
 const API_SEARCH = '/api/skill-registry/search';
 const API_HOT = '/api/skill-registry/hot';
@@ -80,25 +81,6 @@ function shouldFetchClawhubDetail(localCtx) {
   if (!localCtx || typeof localCtx !== 'object') return true;
   const src = String(localCtx.skill_source?.source || '').trim().toLowerCase();
   return src === 'clawhub';
-}
-
-function normalizeWorkspaceSkills(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const slug = String(item.skill_slug ?? '').trim();
-    if (!slug) continue;
-    const row = {
-      skill_slug: slug,
-      skill_md_relative: String(item.skill_md_relative ?? '').trim(),
-      description: String(item.description ?? '').trim(),
-    };
-    if (item.skill_source && typeof item.skill_source === 'object') row.skill_source = item.skill_source;
-    out.push(row);
-  }
-  out.sort((a, b) => a.skill_slug.localeCompare(b.skill_slug, 'en'));
-  return out;
 }
 
 function parseDetailPayload(data, registry) {
@@ -523,22 +505,10 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     () => SKILL_REGISTRY_OPTIONS.find((o) => o.value === registry)?.label ?? registry,
     [registry],
   );
-  const installedEntries = useMemo(() => {
-    const out = [];
-    for (const d of devices) {
-      const ws = normalizeWorkspaceSkills(d.workspace_skills);
-      for (const sk of ws) {
-        out.push({
-          ...sk,
-          _device_name: String(d.device_name || d.device_id || '').trim() || '设备',
-          _device_id: String(d.device_id || '').trim(),
-          _online: Boolean(d.online),
-        });
-      }
-    }
-    out.sort((a, b) => a.skill_slug.localeCompare(b.skill_slug, 'en'));
-    return out;
-  }, [devices]);
+  const installedEntries = useMemo(
+    () => buildInstalledSkillEntries(devices),
+    [devices],
+  );
 
   const detailParsed = useMemo(() => parseDetailPayload(detailRaw, detailRegistry), [detailRaw, detailRegistry]);
   const detailLocalSourceLabel = useMemo(() => formatSkillSourceLabel(detailLocalContext?.skill_source), [detailLocalContext]);
