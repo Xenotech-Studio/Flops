@@ -6,7 +6,7 @@ import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import { MarkdownContent, ContextCompressDivider, UserMessageBubbleRow } from '../flops-chat-ui';
 import MiniSlateComposer from './MiniSlateComposer.jsx';
 import TaskEventCard from './TaskEventCard.jsx';
-import { formatUsageHoverDetail, formatUsageTiny } from '../utils/formatUsage.js';
+import { formatAssistantUsageDisplay } from '../utils/formatUsage.js';
 import { useMessageDetailsMenu } from './useMessageDetailsMenu.jsx';
 
 /**
@@ -230,6 +230,28 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     });
   }, [streamBlocks, messageAskSignatures]);
 
+  const lastAssistantUsage =
+    showTokenUsageInChat &&
+    lastAssistantMessageIndex >= 0 &&
+    !mergeStreamIntoLastAssistant
+      ? usageByAssistantIdx?.[lastAssistantMessageIndex] ?? null
+      : null;
+
+  const lastAssistantUsageDisplay = useMemo(
+    () =>
+      formatAssistantUsageDisplay(lastAssistantUsage, {
+        currencyMode: usageCurrencyDisplay,
+        modelPriceReference: modelConfigSnapshot?.model_price_reference,
+        selectedModelId: modelConfigSnapshot?.selected_model,
+      }),
+    [
+      lastAssistantUsage,
+      usageCurrencyDisplay,
+      modelConfigSnapshot?.model_price_reference,
+      modelConfigSnapshot?.selected_model,
+    ],
+  );
+
   const virtualizer = useVirtualizer({
     count: virtualRows.length,
     getScrollElement: () => (chatMessagesScrollRef ? chatMessagesScrollRef.current : null),
@@ -411,19 +433,10 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         if (b.type === 'text') lastTextBlockIdx = i;
       });
     }
-    const segmentTiny =
-      showTokenUsageInChat && usageByAssistantIdx[idx]
-        ? formatUsageTiny(usageByAssistantIdx[idx], { currencyMode: usageCurrencyDisplay })
-        : '';
-    const segmentUsageHoverBase =
-      showTokenUsageInChat && usageByAssistantIdx[idx]
-        ? formatUsageHoverDetail(usageByAssistantIdx[idx], {
-            currencyMode: usageCurrencyDisplay,
-            modelPriceReference: modelConfigSnapshot.model_price_reference,
-            selectedModelId: modelConfigSnapshot.selected_model,
-            scope: 'segment',
-          })
-        : '';
+    const segmentTiny = isLastAssistantInThread ? lastAssistantUsageDisplay.segmentTiny : '';
+    const segmentUsageHoverBase = isLastAssistantInThread
+      ? lastAssistantUsageDisplay.segmentUsageHoverBase
+      : '';
     const ccPl = contextCompressPlacement;
     const ccInside = ccPl?.kind === 'insideAssistantBlocks' && ccPl.assistantMessageIndex === idx;
     const ccBlockInsert =

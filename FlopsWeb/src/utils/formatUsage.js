@@ -125,6 +125,26 @@ export function formatUsageHoverDetail(u, options = {}) {
 }
 
 /**
+ * Compute segment usage badge & hover tooltip strings for the single assistant
+ * bubble that displays them (last assistant with visible toolbar).
+ */
+export function formatAssistantUsageDisplay(usage, options = {}) {
+  if (!usage || typeof usage !== 'object') {
+    return { segmentTiny: '', segmentUsageHoverBase: '' };
+  }
+  const currencyMode = options.currencyMode ?? 'both';
+  return {
+    segmentTiny: formatUsageTiny(usage, { currencyMode }),
+    segmentUsageHoverBase: formatUsageHoverDetail(usage, {
+      currencyMode,
+      modelPriceReference: options.modelPriceReference,
+      selectedModelId: options.selectedModelId,
+      scope: 'segment',
+    }),
+  };
+}
+
+/**
  * 当前会话若有 active 上下文摘要，返回「按服务端原始消息条数」计的已压缩比例 0–100（null 表示无摘要或未生效）。
  * 与后端语义一致：covers_exclusive_end = e 表示 messages[0..e-1] 已并入摘要，比例 ≈ e / len。
  */
