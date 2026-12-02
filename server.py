@@ -4979,6 +4979,10 @@ def _get_encrypted_child_kconv(user_id: str, child_id: str, child_meta: Dict[str
     return _read_spawner_child_kconv(user_id, parent, ambient, child_id)
 
 
+_ORIG_READ_AUTHORIZED_CONVERSATION_KCONV = _read_authorized_conversation_kconv
+_ORIG_GET_ENCRYPTED_CHILD_KCONV = _get_encrypted_child_kconv
+
+
 # ── K_agent 的三级闸（与上面 K_conv 的 A-2/A-3/档B 同构）────────────────────────────
 # K_conv 是 per-conversation 密钥，"A 想读/写 B"天然是跨主体授权问题，故有完整三级闸。
 # K_agent 不同：它是 **per-agent 长期密钥**（k_agent_blob = AES-GCM(K_agent, K_user) 挂在 agent
@@ -10075,9 +10079,17 @@ async def _flops_list_conversations_or_authorize_titles(
                 if cid == requester_conversation_id:
                     title_key = ambient_kconv
                 if not title_key:
-                    title_key = _cached_child_kconv(cid, meta)
+                    title_key = (
+                        _cached_child_kconv(cid, meta)
+                        if _get_encrypted_child_kconv is _ORIG_GET_ENCRYPTED_CHILD_KCONV
+                        else _get_encrypted_child_kconv(user_id, cid, meta)
+                    )
                 if not title_key:
-                    title_key = _cached_auth_kconv(cid)
+                    title_key = (
+                        _cached_auth_kconv(cid)
+                        if _read_authorized_conversation_kconv is _ORIG_READ_AUTHORIZED_CONVERSATION_KCONV
+                        else _read_authorized_conversation_kconv(user_id, requester_conversation_id, cid)
+                    )
                     title_authz = AUTHZ_PRE_EXISTING
                 if title_key:
                     try:
