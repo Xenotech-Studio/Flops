@@ -490,3 +490,321 @@ def test_windowed_write_concurrency_nested_mutation_and_bounded_db_apis(isolated
         assert reopened.get_message(str(sliced[0]["_msg_id"]))["content"] == "user turn 25"
     finally:
         crypto_context.clear_active_kconv(token)
+
+
+def test_long_windowed_finish_run_title_summary_and_remember_on_event_loop(isolated_redis, monkeypatch):
+    """Real long-session _finish_run & FlopsMemory.remember on asyncio event loop.
+
+    Reproduces the production perf/session-io regression where _finish_run iterated
+    windowed final_messages from index 0 for title_agent and smart_summary, and
+    FlopsMemory.remember iterated session.messages from index 0 on the event loop.
+    """
+    from unittest.mock import MagicMock
+    from agent.conversation_system import flops_memory, flops_runner, smart_summary, title_agent
+
+    r = isolated_redis
+    # 50 turns = 200 msgs, tail_turns=4 => window_start=184 > 100 (long summarized conversation).
+    seeded = _seed_summarized_conv(r, encrypted=True, n_turns=50, tail_turns=4)
+    uid, cid, keys, kconv = seeded["uid"], seeded["cid"], seeded["keys"], seeded["kconv"]
+
+    db = FlopsDatabase(r)
+    rt = Runtime(database=db, session_class=FlopsSession)
+    token = crypto_context.set_active_kconv(kconv)
+    try:
+        session = rt.load_session_sync(cid, owner_id=uid, keys=keys)
+        assert isinstance(session, FlopsSession)
+        assert isinstance(session.messages, MessageList)
+        assert session.messages.is_windowed
+        assert session.messages.window_start > 100
+
+        captured_title_inputs: list[list[dict[str, Any]]] = []
+        captured_summary_inputs: list[list[dict[str, Any]]] = []
+        captured_steward_inputs: list[list[dict[str, Any]]] = []
+
+        def fake_title_sync(cur_title, msgs, req_id, start_ts, model_id):
+            captured_title_inputs.append(list(msgs))
+            return (False, None, None)
+
+        async def fake_refresh_summary(redis_c, conv_key, msgs, model_id, req_id, notify, **kw):
+            captured_summary_inputs.append(list(msgs))
+            return True
+
+        async def fake_steward_bg(redis_c, u, ck, rid, aid, msgs, *args, **kw):
+            captured_steward_inputs.append(list(msgs))
+
+        monkeypatch.setattr(flops_runner, "_suggest_conversation_title_sync", fake_title_sync)
+        monkeypatch.setattr(flops_runner, "refresh_conversation_summary_after_turn", fake_refresh_summary)
+        monkeypatch.setattr(flops_memory, "_run_memory_steward_background_serialized", fake_steward_bg)
+        monkeypatch.setattr(flops_memory, "_steward_enabled", lambda: True)
+
+        # Track any prefix range loads during _finish_run & remember: must NEVER scan from index 0!
+        range_calls: list[tuple[int, int]] = []
+        orig_load_range = message_data.load_canonical_range
+
+        def spy_load_range(*args, **kwargs):
+            range_calls.append((kwargs.get("logical_start", 0), kwargs.get("limit", -1)))
+            return orig_load_range(*args, **kwargs)
+
+        monkeypatch.setattr(message_data, "load_canonical_range", spy_load_range)
+
+        runner = flops_runner.FlopsRunner.__new__(flops_runner.FlopsRunner)
+        runner._init_chat_state()
+        runner.runtime = rt
+        runner.session = session
+        runner.chat_messages = session.messages
+        runner.user_id = uid
+        runner.conversation_id = cid
+        runner.conv_key = seeded["conv_key"]
+        runner.request_id = "req-long-finish"
+        runner.request_start_time = 0.0
+        runner.chat_run_id = "run-long-finish"
+        runner.model_for_user = "gpt-5"
+        runner.keys = keys
+        runner.assistant_text = "Final long-session answer."
+        runner.reasoning_text = ""
+        runner.last_call_meta = None
+        runner.continue_agent = False
+        runner.regenerate = False
+        runner.request_body = {}
+        runner.usage_stats_at_request_start = {}
+        runner.usage_session = flops_runner.ConversationUsageTracker(flops_runner.MODEL_PRICE_REFERENCE)
+        runner.active_device_id = None
+
+        async def _run_finish_and_remember() -> None:
+            # Guardrail must remain active: direct full iteration on event loop MUST fail.
+            with pytest.raises(RuntimeError, match="Synchronous cache-miss I/O on asyncio event loop"):
+                _ = [m for m in session.messages]
+
+            await runner._finish_run()
+            await asyncio.sleep(0.05)
+
+            # Verify FlopsMemory.remember also runs cleanly on event loop without prefix scan.
+            session.meta["bound_agent_id"] = "agent-win-1"
+            mem = flops_memory.FlopsMemory(llm=MagicMock())
+            await mem.remember(session)
+
+        asyncio.run(_run_finish_and_remember())
+
+        full_after = db.load_messages(cid, owner_id=uid, keys=keys)
+        assert full_after[-1]["content"] == "Final long-session answer."
+
+        # 1. Title agent got the exact newest 12 user/assistant messages.
+        assert len(captured_title_inputs) == 1
+        expected_title = title_agent.build_title_agent_input(full_after)[-12:]
+        assert captured_title_inputs[0] == expected_title
+
+        # 2. Smart summary got a bounded tail yielding identical _latest_user_turns as full history.
+        assert len(captured_summary_inputs) == 1
+        assert smart_summary._latest_user_turns(captured_summary_inputs[0]) == smart_summary._latest_user_turns(full_after)
+        assert len(captured_summary_inputs[0]) < len(full_after)
+
+        # 3. Memory steward got the exact newest 14 non-encrypted user/assistant messages.
+        assert len(captured_steward_inputs) == 1
+        expected_steward = [
+            {"role": m["role"], "content": m["content"]}
+            for m in full_after
+            if m.get("role") in ("user", "assistant")
+            and not any(m.get(c) for _, c in flops_memory.ENCRYPTED_FIELDS)
+        ][-14:]
+        assert captured_steward_inputs[0] == expected_steward
+
+        # 4. Bounded reads only — never read from index 0!
+        for start_idx, _ in range_calls:
+            assert start_idx > 0
+    finally:
+        crypto_context.clear_active_kconv(token)
+
+
+def test_long_windowed_background_anchor_and_event_loop_tail_helpers(isolated_redis, monkeypatch):
+    """Reproduces 11:39 UTC _assemble_run_context crash & verifies event-loop tail helpers."""
+    from agent.conversation_system import flops_runner
+    from agent.conversation_system.llm_call_identity import tool_call_identity
+    from agent.conversation_system.task_origin import background_origin
+    from agent.conversation_system.tool_repeat_guard import repeated_tail_tool
+    from agent.conversation_system.request_intent import parse_chat_request
+
+    r = isolated_redis
+    seeded = _seed_summarized_conv(r, encrypted=True, n_turns=40, tail_turns=4)
+    uid, cid, keys, kconv = seeded["uid"], seeded["cid"], seeded["keys"], seeded["kconv"]
+
+    # Insert a quiet external_wait task_event deep in the unloaded prefix (before window_start):
+    # append quiet_card at tail, then append 20 more turns so quiet_card sits deep inside the summarized prefix.
+    quiet_id = "task-event-quiet-wait-1"
+    db = FlopsDatabase(r)
+    token = crypto_context.set_active_kconv(kconv)
+    try:
+        quiet_card = {
+            "_msg_id": quiet_id,
+            "role": "user",
+            "content": "quiet wait card",
+            "isMeta": True,
+            "kind": "task_event",
+            "arrival": "quiet",
+            "task_event": {"notification_id": "quiet-wait-1", "kind": "external_wait"},
+        }
+        db.append_messages(cid, [quiet_card], owner_id=uid, keys=keys)
+        extra_msgs: List[Dict[str, Any]] = []
+        for t in range(100, 115):
+            extra_msgs.append({"role": "user", "content": f"later turn {t}", "arrival": "trigger"})
+            extra_msgs.append({"role": "assistant", "content": f"later answer {t}"})
+        db.append_messages(cid, extra_msgs, owner_id=uid, keys=keys)
+
+        full_msgs = db.load_messages(cid, owner_id=uid, keys=keys)
+        quiet_idx = next(i for i, m in enumerate(full_msgs) if m.get("_msg_id") == quiet_id)
+        summary_end = len(full_msgs) - 10
+        assert quiet_idx < summary_end
+        cfg = compaction.ProjectionConfig()
+        policy = compaction.CompactionPolicy(enabled=True, reserved_tail_messages=8)
+        init_st = stable.initial_state(
+            cfg, policy, full_msgs[:summary_end], None,
+            format_metadata=format_message_metadata, identity_field="_msg_id",
+        )
+        rec = CompactionRecord(
+            id="cs-quiet-anchor",
+            covers_exclusive_end=summary_end,
+            summary_text="Summary covering quiet wait card " + ("ctx " * 30),
+            created_at=3.0,
+        )
+        st = stable.next_generation(
+            cfg, policy, full_msgs, init_st, rec,
+            format_metadata=format_message_metadata, target_tokens=80_000, fixed_overhead_tokens=100,
+        )
+        assert cp_data.compare_and_swap(uid, cid, seeded["state"]["projection_id"], st, rec)
+
+        rt = Runtime(database=db, session_class=FlopsSession)
+        session = rt.load_session_sync(cid, owner_id=uid, keys=keys)
+        assert isinstance(session, FlopsSession)
+        assert isinstance(session.messages, MessageList)
+        assert session.messages.window_start > quiet_idx
+
+        async def _verify_on_loop() -> None:
+            # 1. _assemble_run_context with non-external_wait drained event (empty wait_event_ids)
+            #    must NOT walk reversed(chat_messages) across window_start.
+            runner = flops_runner.FlopsRunner.__new__(flops_runner.FlopsRunner)
+            runner._init_chat_state()
+            runner.runtime = rt
+            runner.session = session
+            runner.chat_messages = session.messages
+            runner.user_id = uid
+            runner.conversation_id = cid
+            runner.conv_key = seeded["conv_key"]
+            runner.request_id = "req-bg-anchor"
+            runner.request_start_time = 0.0
+            runner.chat_run_id = "run-bg-anchor"
+            runner.model_for_user = "gpt-5"
+            runner.keys = keys
+            runner.background_trigger = True
+            runner.resume_user_interaction = False
+            runner.send_queue_trigger = False
+            runner.continue_agent = False
+            runner.regenerate = False
+            runner.request_body = {}
+            runner.context = parse_chat_request({"background_trigger": True}, device_header=None)
+
+            monkeypatch.setattr(runner, "_step_tool_facts", lambda: ([], [], [], [], None))
+
+            async def _fake_sys(*a, **kw) -> str:
+                return "sys"
+
+            monkeypatch.setattr(runner, "_build_system_prompt_content", _fake_sys)
+            monkeypatch.setattr(runner, "_identity_window_tokens", lambda: 0)
+            monkeypatch.setattr(runner, "mark_timing", lambda *a, **kw: None)
+
+            async def _noop_async(*a, **kw) -> None:
+                return None
+
+            monkeypatch.setattr(runner, "_await_compaction_pre_loop", _noop_async)
+            monkeypatch.setattr(runner, "_schedule_compaction_pre_loop", _noop_async)
+            monkeypatch.setattr(flops_runner, "_estimate_chat_tools_schema_l1_sizes", lambda *a, **kw: (0, 0))
+            monkeypatch.setattr(
+                flops_runner,
+                "_drain_pending_task_events_into_messages",
+                lambda *a, **kw: [{"kind": "subagent", "notification_id": "n-non-wait"}],
+            )
+            monkeypatch.setattr(runner, "_sync_messages_and_touch", _noop_async)
+
+            await runner._assemble_run_context()
+            assert runner.context.background_event_anchor == ""
+
+            # 2. Drained external_wait whose quiet card sits before window_start resolves off-loop!
+            runner.context = parse_chat_request({"background_trigger": True}, device_header=None)
+            monkeypatch.setattr(
+                flops_runner,
+                "_drain_pending_task_events_into_messages",
+                lambda *a, **kw: [{"kind": "external_wait", "notification_id": "quiet-wait-1"}],
+            )
+            await runner._assemble_run_context()
+            assert runner.context.background_event_anchor == quiet_id
+
+            # 3. tool_call_identity, background_origin, repeated_tail_tool never trigger sync miss.
+            assert tool_call_identity(session.messages, ["nonexistent-tc"]) is None
+            assert tool_call_identity(session.messages, []) is None
+            assert background_origin(session.messages, uid, cid) == ""
+            assert repeated_tail_tool(session.messages, "run-nonexistent") is None
+
+        asyncio.run(_verify_on_loop())
+    finally:
+        crypto_context.clear_active_kconv(token)
+
+
+def test_run_boundary_record_and_resolve_windowed_zero_decrypt(isolated_redis, monkeypatch):
+    """run_boundary.record & resolve_latest produce identical sha256 on windowed MessageList with 0 decrypts."""
+    from agent.conversation_system.data import run_boundary
+    from flops_agent.crypto import field_crypto
+
+    r = isolated_redis
+    seeded = _seed_summarized_conv(r, encrypted=True, n_turns=40, tail_turns=4)
+    uid, cid, keys, kconv = seeded["uid"], seeded["cid"], seeded["keys"], seeded["kconv"]
+
+    db = FlopsDatabase(r)
+    rt = Runtime(database=db, session_class=FlopsSession)
+    token = crypto_context.set_active_kconv(kconv)
+    try:
+        full_msgs = db.load_messages(cid, owner_id=uid, keys=keys)
+        ref = run_boundary.record(
+            user_id=uid,
+            conversation_id=cid,
+            run_id="run-ref-full",
+            messages=full_msgs,
+            start_exclusive_end=len(full_msgs),
+            trigger_kind="user",
+        )
+
+        session = rt.load_session_sync(cid, owner_id=uid, keys=keys)
+        assert isinstance(session, FlopsSession)
+        assert isinstance(session.messages, MessageList)
+        assert session.messages.window_start > 100
+
+        decrypt_calls = 0
+        orig_dec = field_crypto.aes_gcm_decrypt
+
+        def spy_dec(*args, **kwargs):
+            nonlocal decrypt_calls
+            decrypt_calls += 1
+            return orig_dec(*args, **kwargs)
+
+        monkeypatch.setattr(field_crypto, "aes_gcm_decrypt", spy_dec)
+
+        async def _record_off_loop():
+            return await asyncio.to_thread(
+                run_boundary.record,
+                user_id=uid,
+                conversation_id=cid,
+                run_id="run-windowed",
+                messages=session.messages,
+                start_exclusive_end=len(session.messages),
+                trigger_kind="user",
+            )
+
+        win_row = asyncio.run(_record_off_loop())
+        assert decrypt_calls == 0
+        assert win_row["prefix_history_sha256"] == ref["prefix_history_sha256"]
+        assert win_row["prefix_last_msg_id"] == ref["prefix_last_msg_id"]
+
+        resolved = run_boundary.resolve_latest(
+            user_id=uid, conversation_id=cid, messages=session.messages,
+        )
+        assert decrypt_calls == 0
+        assert resolved["run_id"] == "run-windowed"
+    finally:
+        crypto_context.clear_active_kconv(token)

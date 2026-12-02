@@ -1188,10 +1188,34 @@ class FlopsRunner(Runner):
                     }
                     # An event can already be in history as a quiet card.
                     # Preserve its identity and arrival; attach the anchor to the reply.
-                    self.context.background_event_anchor = next((
-                        str(message["_msg_id"]) for message in reversed(self.chat_messages)
-                        if message.get("_msg_id") in wait_event_ids
-                    ), "")
+                    if wait_event_ids:
+                        from .message_list import MessageList
+                        anchor_id = ""
+                        if isinstance(self.chat_messages, MessageList):
+                            hit = self.chat_messages.find_loaded_by_ids(wait_event_ids)
+                            if hit is not None:
+                                anchor_id = str(hit["_msg_id"])
+                            elif self.chat_messages.is_windowed:
+                                def _locate_latest_wait_anchor() -> str:
+                                    from flops_agent.entities.session import MessageNotFound
+                                    best_idx = -1
+                                    best_id = ""
+                                    for wid in wait_event_ids:
+                                        try:
+                                            pos = self.session.index_of(wid)
+                                        except MessageNotFound:
+                                            continue
+                                        if pos > best_idx:
+                                            best_idx = pos
+                                            best_id = wid
+                                    return best_id
+                                anchor_id = await asyncio.to_thread(_locate_latest_wait_anchor)
+                        else:
+                            anchor_id = next((
+                                str(message["_msg_id"]) for message in reversed(self.chat_messages)
+                                if message.get("_msg_id") in wait_event_ids
+                            ), "")
+                        self.context.background_event_anchor = anchor_id
 
 
 
@@ -1969,15 +1993,52 @@ class FlopsRunner(Runner):
         )
         # The sidebar title is public in an otherwise plaintext conversation.
         from .agent_run_crypto import message_scope
+        from .message_list import (
+            MessageList,
+            collect_recent_messages_async,
+            collect_recent_suffix_async,
+        )
+        from .smart_summary import is_substantive_user_message
 
         protected = active_agent_run_crypto.get()
-        title_messages = [
-            message for message in final_messages
-            if message_scope(message) is None and (
-                protected is None or not protected.owns(self.user_id, self.conversation_id, message)
+        if not final_conversation.get("title_user_set"):
+            def _is_public_title_msg(message: Dict[str, Any]) -> bool:
+                return (
+                    message.get("role") in ("user", "assistant")
+                    and message_scope(message) is None
+                    and (protected is None or not protected.owns(self.user_id, self.conversation_id, message))
+                )
+
+            title_messages = await collect_recent_messages_async(
+                final_messages, _is_public_title_msg, limit=12,
             )
-        ]
-        if should_run_title_agent(final_conversation, title_messages):
+            _title_user_count: Optional[int] = None
+            if (
+                isinstance(final_conversation.get("forked_from"), dict)
+                and isinstance(final_messages, MessageList)
+                and final_messages.is_windowed
+            ):
+                def _count_public_title_users() -> int:
+                    if protected is None and hasattr(self.session, "has_protected_history"):
+                        if not cast(Any, self.session).has_protected_history():
+                            return int(cast(Any, self.session)._count_user_turns_from(0))
+                    total = 0
+                    for batch in final_messages.iter_batches(start=0, batch_size=500):
+                        for msg in batch:
+                            if msg.get("role") == "user" and _is_public_title_msg(msg):
+                                total += 1
+                    return total
+
+                _title_user_count = await asyncio.to_thread(_count_public_title_users)
+            _should_title = (
+                should_run_title_agent(final_conversation, title_messages, user_message_count=_title_user_count)
+                if _title_user_count is not None
+                else should_run_title_agent(final_conversation, title_messages)
+            )
+        else:
+            title_messages = []
+            _should_title = False
+        if _should_title:
             _messages_for_title = build_title_agent_input(title_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
@@ -2012,7 +2073,11 @@ class FlopsRunner(Runner):
             asyncio.create_task(_k_title_bg(_messages_for_title, _cur_title))
         # 智能概括与标题同为收尾后的旁路：从已持久化的根 meta 读取最新印象，
         # 不占用 SSE / 交互收尾；调用失败时保留上一版概括（从未生成时才显示 preview）。
-        _summary_messages = [dict(m) for m in final_messages]
+        # smart_summary 只看最近 3 轮实质 user 及其末条 assistant，无需物化整段前缀。
+        _summary_tail = await collect_recent_suffix_async(
+            final_messages, is_substantive_user_message, count=3,
+        )
+        _summary_messages = [dict(m) for m in _summary_tail]
 
         async def _k_smart_summary_bg(_msgs: List[Dict[str, Any]]) -> None:
             try:

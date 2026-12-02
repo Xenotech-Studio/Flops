@@ -557,6 +557,185 @@ class MessageList(MutableSequence[Dict[str, Any]]):
             return self._window[index - self._window_start]
         return self._fetch_prefix_slot(index)
 
+    def find_loaded_by_ids(self, msg_ids: Set[str]) -> Optional[Dict[str, Any]]:
+        """Newest-first search strictly within loaded window and point cache (zero I/O)."""
+        if not msg_ids:
+            return None
+        for i in range(len(self._window) - 1, -1, -1):
+            msg = self._window[i]
+            if str(msg.get("_msg_id") or "") in msg_ids:
+                return msg
+        if self._point_cache:
+            for idx in sorted(self._point_cache.keys(), reverse=True):
+                msg = self._point_cache[idx]
+                if str(msg.get("_msg_id") or "") in msg_ids:
+                    return msg
+        return None
+
+    def try_recent_matching_loaded(
+        self,
+        predicate: Callable[[Dict[str, Any]], bool],
+        *,
+        limit: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Return up to ``limit`` newest matching messages if satisfied without I/O, else ``None``."""
+        if limit <= 0:
+            return []
+        collected: List[Dict[str, Any]] = []
+        for i in range(len(self._window) - 1, -1, -1):
+            msg = self._window[i]
+            if predicate(msg):
+                collected.append(msg)
+                if len(collected) >= limit:
+                    collected.reverse()
+                    return collected
+        if self._window_start == 0:
+            collected.reverse()
+            return collected
+        return None
+
+    def recent_matching(
+        self,
+        predicate: Callable[[Dict[str, Any]], bool],
+        *,
+        limit: int,
+        batch_size: int = 64,
+    ) -> List[Dict[str, Any]]:
+        """Collect up to ``limit`` newest matching messages in chronological order.
+
+        Scans the loaded window first; only when fewer than ``limit`` matches exist
+        and ``window_start > 0`` does it walk backward in bounded batches (guarded
+        off the asyncio event loop).
+        """
+        if limit <= 0:
+            return []
+        fast = self.try_recent_matching_loaded(predicate, limit=limit)
+        if fast is not None:
+            return fast
+        collected: List[Dict[str, Any]] = []
+        for i in range(len(self._window) - 1, -1, -1):
+            msg = self._window[i]
+            if predicate(msg):
+                collected.append(msg)
+                if len(collected) >= limit:
+                    collected.reverse()
+                    return collected
+        step = max(1, int(batch_size))
+        pos = self._window_start
+        while pos > 0 and len(collected) < limit:
+            lo = max(0, pos - step)
+            if all(i in self._point_cache for i in range(lo, pos)):
+                for i in range(pos - 1, lo - 1, -1):
+                    msg = self._point_cache[i]
+                    if predicate(msg):
+                        collected.append(msg)
+                        if len(collected) >= limit:
+                            break
+            else:
+                self._guard_sync_miss(pos - 1)
+                if self._range_loader is not None:
+                    fetched = self._range_loader(lo, pos)
+                    for off in range(len(fetched) - 1, -1, -1):
+                        idx = lo + off
+                        msg = self._point_cache.get(idx, fetched[off])
+                        if predicate(msg):
+                            collected.append(msg)
+                            if len(collected) >= limit:
+                                break
+                else:
+                    for i in range(pos - 1, lo - 1, -1):
+                        msg = self._fetch_prefix_slot(i)
+                        if predicate(msg):
+                            collected.append(msg)
+                            if len(collected) >= limit:
+                                break
+            pos = lo
+        collected.reverse()
+        return collected
+
+    def try_recent_suffix_loaded(
+        self,
+        stop_predicate: Callable[[Dict[str, Any]], bool],
+        *,
+        count: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Return suffix from the ``count``-th newest ``stop_predicate`` match if in loaded window."""
+        if count <= 0:
+            return []
+        hits = 0
+        for i in range(len(self._window) - 1, -1, -1):
+            if stop_predicate(self._window[i]):
+                hits += 1
+                if hits >= count:
+                    return list(self._window[i:])
+        if self._window_start == 0:
+            return list(self._window)
+        return None
+
+    def recent_suffix_covering(
+        self,
+        stop_predicate: Callable[[Dict[str, Any]], bool],
+        *,
+        count: int,
+        batch_size: int = 64,
+    ) -> List[Dict[str, Any]]:
+        """Return chronological tail suffix covering up to ``count`` newest ``stop_predicate`` matches.
+
+        Uses the loaded window with zero I/O when sufficient; otherwise walks backward
+        in bounded batches off the asyncio event loop and stops as soon as ``count``
+        matches are reached.
+        """
+        if count <= 0:
+            return []
+        fast = self.try_recent_suffix_loaded(stop_predicate, count=count)
+        if fast is not None:
+            return fast
+        hits = 0
+        rev_suffix: List[Dict[str, Any]] = []
+        for i in range(len(self._window) - 1, -1, -1):
+            msg = self._window[i]
+            rev_suffix.append(msg)
+            if stop_predicate(msg):
+                hits += 1
+                if hits >= count:
+                    rev_suffix.reverse()
+                    return rev_suffix
+        step = max(1, int(batch_size))
+        pos = self._window_start
+        while pos > 0 and hits < count:
+            lo = max(0, pos - step)
+            if all(i in self._point_cache for i in range(lo, pos)):
+                for i in range(pos - 1, lo - 1, -1):
+                    msg = self._point_cache[i]
+                    rev_suffix.append(msg)
+                    if stop_predicate(msg):
+                        hits += 1
+                        if hits >= count:
+                            break
+            else:
+                self._guard_sync_miss(pos - 1)
+                if self._range_loader is not None:
+                    fetched = self._range_loader(lo, pos)
+                    for off in range(len(fetched) - 1, -1, -1):
+                        idx = lo + off
+                        msg = self._point_cache.get(idx, fetched[off])
+                        rev_suffix.append(msg)
+                        if stop_predicate(msg):
+                            hits += 1
+                            if hits >= count:
+                                break
+                else:
+                    for i in range(pos - 1, lo - 1, -1):
+                        msg = self._fetch_prefix_slot(i)
+                        rev_suffix.append(msg)
+                        if stop_predicate(msg):
+                            hits += 1
+                            if hits >= count:
+                                break
+            pos = lo
+        rev_suffix.reverse()
+        return rev_suffix
+
     # ── Framework Compaction & Session Query Hooks ──────────────────────────
 
     def find_tool_call_message(
@@ -1147,4 +1326,63 @@ class MessageList(MutableSequence[Dict[str, Any]]):
         )
 
 
-__all__ = ["MessageDelta", "MessageList"]
+async def collect_recent_messages_async(
+    messages: Sequence[Dict[str, Any]],
+    predicate: Callable[[Dict[str, Any]], bool],
+    *,
+    limit: int,
+    batch_size: int = 64,
+) -> List[Dict[str, Any]]:
+    """Collect up to ``limit`` newest matching messages without blocking the event loop."""
+    if limit <= 0 or not messages:
+        return []
+    if isinstance(messages, MessageList):
+        fast = messages.try_recent_matching_loaded(predicate, limit=limit)
+        if fast is not None:
+            return fast
+        return await asyncio.to_thread(
+            messages.recent_matching, predicate, limit=limit, batch_size=batch_size,
+        )
+    collected: List[Dict[str, Any]] = []
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if predicate(msg):
+            collected.append(msg)
+            if len(collected) >= limit:
+                break
+    collected.reverse()
+    return collected
+
+
+async def collect_recent_suffix_async(
+    messages: Sequence[Dict[str, Any]],
+    stop_predicate: Callable[[Dict[str, Any]], bool],
+    *,
+    count: int,
+    batch_size: int = 64,
+) -> List[Dict[str, Any]]:
+    """Collect chronological tail suffix covering ``count`` newest ``stop_predicate`` matches."""
+    if count <= 0 or not messages:
+        return []
+    if isinstance(messages, MessageList):
+        fast = messages.try_recent_suffix_loaded(stop_predicate, count=count)
+        if fast is not None:
+            return fast
+        return await asyncio.to_thread(
+            messages.recent_suffix_covering, stop_predicate, count=count, batch_size=batch_size,
+        )
+    hits = 0
+    for i in range(len(messages) - 1, -1, -1):
+        if stop_predicate(messages[i]):
+            hits += 1
+            if hits >= count:
+                return list(messages[i:])
+    return list(messages)
+
+
+__all__ = [
+    "MessageDelta",
+    "MessageList",
+    "collect_recent_messages_async",
+    "collect_recent_suffix_async",
+]

@@ -23,11 +23,31 @@ def new_call_identity(run_id: str, step: int, previous: Any = None) -> Dict[str,
     return {"request_id": uuid.uuid4().hex, "run_id": run_id, "step": step, "attempt": attempt}
 
 
+def _llm_meta_of(message: Any) -> Any:
+    raw_meta = message.get("metadata")
+    return cast(Dict[str, Any], raw_meta).get("llm") if isinstance(raw_meta, dict) else None
+
+
 def tool_call_identity(messages: Any, tool_ids: Any) -> Optional[Dict[str, Any]]:
-    ids = set(tool_ids)
+    ids = {tid for tid in (tool_ids or ()) if tid}
+    if not ids:
+        return None
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+    if isinstance(messages, MessageList):
+        lo = messages.window_start
+        for i in range(len(messages) - 1, lo - 1, -1):
+            message = messages.raw_at(i)
+            if message.get("role") == "assistant" and any(t.get("id") in ids for t in (message.get("tool_calls") or ())):
+                return identity_from_meta(_llm_meta_of(message))
+        if messages.is_windowed and not _is_on_running_event_loop():
+            for tid in ids:
+                found = messages.find_tool_call_message(str(tid))
+                if found is not None:
+                    return identity_from_meta(_llm_meta_of(found))
+        return None
     for message in reversed(messages):
-        if message.get("role") == "assistant" and any(t.get("id") in ids for t in message.get("tool_calls", [])):
-            return identity_from_meta(message.get("metadata", {}).get("llm"))
+        if message.get("role") == "assistant" and any(t.get("id") in ids for t in (message.get("tool_calls") or ())):
+            return identity_from_meta(_llm_meta_of(message))
     return None
 
 

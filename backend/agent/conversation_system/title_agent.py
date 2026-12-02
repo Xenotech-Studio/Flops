@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 import litellm
 
@@ -39,7 +39,7 @@ get_time_offset: Optional[Callable[[float], str]] = None
 __all__ = ["_suggest_conversation_title_sync"]
 
 
-def build_title_agent_input(final_messages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+def build_title_agent_input(final_messages: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
     """标题 agent 的输入：只保留 user/assistant 的纯文本。"""
     return [
         {"role": m["role"], "content": _extract_text_from_message_content(m.get("content") or "")}
@@ -49,7 +49,10 @@ def build_title_agent_input(final_messages: List[Dict[str, Any]]) -> List[Dict[s
 
 
 def should_run_title_agent(
-    meta: Dict[str, Any], final_messages: List[Dict[str, Any]]
+    meta: Dict[str, Any],
+    final_messages: Sequence[Dict[str, Any]],
+    *,
+    user_message_count: Optional[int] = None,
 ) -> bool:
     """是否触发自动起名。
 
@@ -67,7 +70,11 @@ def should_run_title_agent(
     if isinstance(fork_meta, dict):
         fork_meta = cast(Dict[str, Any], fork_meta)
         base = int(fork_meta.get("user_msg_count_at_fork") or 0)
-        current = sum(1 for m in final_messages if m.get("role") == "user")
+        current = (
+            int(user_message_count)
+            if user_message_count is not None
+            else sum(1 for m in final_messages if m.get("role") == "user")
+        )
         if current - base < 3:
             return False
     return True

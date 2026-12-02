@@ -1397,6 +1397,56 @@ def iter_canonical_id_batches(
             break
 
 
+def iter_canonical_boundary_identities(
+    conversation_id: str,
+    *,
+    end_count: int,
+    batch_size: int = 2000,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Keyset-paginated identity metadata ``(_msg_id, _msg_index, role, run_id)`` (zero bodies)."""
+    _require_nonempty_str(conversation_id, "conversation_id")
+    limit_total = max(0, int(end_count))
+    if limit_total == 0:
+        return
+    size = max(1, int(batch_size))
+    conn = connection or get_conn()
+    last_pos: int | None = None
+    yielded = 0
+    while yielded < limit_total:
+        want = min(size, limit_total - yielded)
+        if last_pos is None:
+            rows = conn.execute(
+                "SELECT msg_id, msg_index, role, run_id FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+                "ORDER BY msg_index ASC LIMIT ?",
+                (conversation_id, owner_id, owner_id, want),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT msg_id, msg_index, role, run_id FROM messages "
+                "WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) AND msg_index > ? "
+                "ORDER BY msg_index ASC LIMIT ?",
+                (conversation_id, owner_id, owner_id, last_pos, want),
+            ).fetchall()
+        if not rows:
+            break
+        yield [
+            {
+                "_msg_id": r[0],
+                "_msg_index": int(r[1]),
+                "role": r[2],
+                "run_id": r[3],
+            }
+            for r in rows
+        ]
+        yielded += len(rows)
+        last_pos = int(rows[-1][1])
+        if len(rows) < want:
+            break
+
+
 def iter_canonical_message_batches(
     conversation_id: str,
     *,

@@ -16,9 +16,16 @@ def repeated_tail_tool(messages: Sequence[Dict[str, Any]], run_id: str) -> Optio
     """Return the tool name if this run's uninterrupted tail reaches the limit."""
     if not run_id:
         return None
+    from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
     signature: Optional[Tuple[str, str]] = None
     count = 0
-    for message in reversed(messages):
+    lo = (
+        messages.window_start
+        if (isinstance(messages, MessageList) and messages.is_windowed and _is_on_running_event_loop())
+        else 0
+    )
+    for idx in range(len(messages) - 1, lo - 1, -1):
+        message = messages.raw_at(idx) if isinstance(messages, MessageList) else messages[idx]
         if message.get("run_id") != run_id:
             break
         role = message.get("role")

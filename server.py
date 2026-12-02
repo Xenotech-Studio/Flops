@@ -19068,10 +19068,10 @@ async def protected_wait_turn(
                                         binding_revision=authorization.binding_revision) is None:
             raise HTTPException(403, "Receipt binding is no longer current")
         anchor = "task-event-" + eid
-        anchor_index = next((index for index, message in enumerate(session.messages)
-                             if message.get("_msg_id") == anchor), None)
-        if anchor_index is None:
-            raise HTTPException(404, "Receipt unavailable")
+        try:
+            anchor_index = await asyncio.to_thread(session.index_of, anchor)
+        except MessageNotFound:
+            raise HTTPException(404, "Receipt unavailable") from None
         request_context = parse_chat_request(
             {"background_trigger": True},
             device_header=http_request.headers.get("X-Flops-Device-Id"),
@@ -19079,7 +19079,8 @@ async def protected_wait_turn(
         request_context.background_event_anchor = anchor
         if not await asyncio.to_thread(xdata.claim_standard_receipt, eid, run_id, time.time()):
             return {"state": "pending"}
-        run_boundary.record(
+        await asyncio.to_thread(
+            run_boundary.record,
             user_id=user_id, conversation_id=conversation_id, run_id=run_id,
             messages=session.messages, start_exclusive_end=anchor_index, trigger_kind="background",
         )
@@ -19546,7 +19547,8 @@ async def _chat_stream(
         if not _req.internal_resume:
             try:
                 from agent.conversation_system.data import run_boundary as _run_boundary
-                _run_boundary.record(
+                await asyncio.to_thread(
+                    _run_boundary.record,
                     user_id=user_id,
                     conversation_id=conversation_id,
                     run_id=chat_run_id,

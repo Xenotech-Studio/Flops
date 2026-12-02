@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Sequence, cast
 
 from flops_agent.engine.stable_compaction import history_digest
 from infra.sqlite import get_conn, transaction
@@ -39,8 +39,39 @@ def init_schema() -> None:
         _schema_ready = True
 
 
-def _identity_prefix(messages: Sequence[dict[str, Any]], end: int) -> list[dict[str, Any]]:
+def _identity_prefix(
+    messages: Sequence[dict[str, Any]],
+    end: int,
+    *,
+    user_id: str = "",
+    conversation_id: str = "",
+) -> list[dict[str, Any]]:
     """Hash identities/order only; no body is persisted or returned."""
+    if end <= 0:
+        return []
+    win_start = int(getattr(messages, "window_start", 0) or 0)
+    if win_start > 0 and conversation_id:
+        from . import message as message_data
+
+        prefix_end = min(end, win_start)
+        identities: list[dict[str, Any]] = []
+        for batch in message_data.iter_canonical_boundary_identities(
+            conversation_id,
+            end_count=prefix_end,
+            owner_id=user_id,
+        ):
+            identities.extend(batch)
+        if end > win_start:
+            raw_at = getattr(messages, "raw_at", None)
+            for idx in range(win_start, end):
+                m: dict[str, Any] = cast(dict[str, Any], raw_at(idx)) if callable(raw_at) else messages[idx]
+                identities.append({
+                    "_msg_id": m.get("_msg_id"),
+                    "_msg_index": m.get("_msg_index"),
+                    "role": m.get("role"),
+                    "run_id": m.get("run_id"),
+                })
+        return identities
     return [{"_msg_id": m.get("_msg_id"), "_msg_index": m.get("_msg_index"),
              "role": m.get("role"), "run_id": m.get("run_id")} for m in messages[:end]]
 
@@ -52,8 +83,8 @@ def record(*, user_id: str, conversation_id: str, run_id: str,
     end = int(start_exclusive_end)
     if end < 0 or end > len(messages):
         raise ValueError("run_boundary_out_of_range")
-    prefix = _identity_prefix(messages, end)
-    last_id = str(messages[end - 1].get("_msg_id") or "") if end else None
+    prefix = _identity_prefix(messages, end, user_id=user_id, conversation_id=conversation_id)
+    last_id = str(prefix[-1].get("_msg_id") or "") if prefix else None
     digest = history_digest(prefix)
     with transaction() as conn:
         existing = conn.execute("SELECT * FROM conversation_run_boundaries WHERE run_id=?", (run_id,)).fetchone()
@@ -105,7 +136,8 @@ def resolve_latest(*, user_id: str, conversation_id: str,
     end = int(row["start_exclusive_end"])
     if end < 0 or end > len(messages):
         raise BoundaryUnavailable("extreme_run_boundary_stale")
-    last_id = str(messages[end - 1].get("_msg_id") or "") if end else None
-    if last_id != row["prefix_last_msg_id"] or history_digest(_identity_prefix(messages, end)) != row["prefix_history_sha256"]:
+    prefix = _identity_prefix(messages, end, user_id=user_id, conversation_id=conversation_id)
+    last_id = str(prefix[-1].get("_msg_id") or "") if prefix else None
+    if last_id != row["prefix_last_msg_id"] or history_digest(prefix) != row["prefix_history_sha256"]:
         raise BoundaryUnavailable("extreme_run_boundary_stale")
     return row
