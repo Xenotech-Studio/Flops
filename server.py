@@ -53,6 +53,9 @@ from weakref import WeakValueDictionary
 import subprocess
 import contextvars
 import logging
+from logging.handlers import RotatingFileHandler
+from queue import Full, Queue
+from threading import Thread
 import re
 from infra import redis_clients
 from infra.time_policy import get_user_time_zone, parse_instant
@@ -11836,6 +11839,79 @@ _executor_ws_connections: Dict[Tuple[str, str], WebSocket] = {}
 _executor_set_name_pending: Dict[str, "asyncio.Future[Any]"] = {}
 _portfwd_control_pending: Dict[str, Tuple[str, str, "asyncio.Future[Any]"]] = {}
 _executor_ws_lock = asyncio.Lock()
+_executor_ws_ids: Dict[Tuple[str, str], str] = {}
+_executor_ws_closers: Set[asyncio.Task[None]] = set()
+_executor_ws_log_queue: Optional[Queue[Optional[str]]] = None
+_executor_ws_log_thread: Optional[Thread] = None
+
+
+def _write_executor_ws_log(events: Queue[Optional[str]]) -> None:
+    test_root = os.environ.get("FLOPS_TEST_ROOT")
+    directory = Path(test_root) / "logs" if test_root else logs_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        directory / "executor-ws.jsonl", maxBytes=2_000_000, backupCount=3, encoding="utf-8", delay=True,
+    )
+    try:
+        while (line := events.get()) is not None:
+            handler.emit(logging.LogRecord("flops.executor_ws", logging.INFO, "", 0, line, (), None))
+    finally:
+        handler.close()
+
+
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— 沿用应用的启动钩子
+async def start_executor_ws_log() -> None:
+    global _executor_ws_log_queue, _executor_ws_log_thread
+    events: Queue[Optional[str]] = Queue(maxsize=1024)
+    _executor_ws_log_queue = events
+    _executor_ws_log_thread = Thread(target=_write_executor_ws_log, args=(events,), daemon=True)
+    _executor_ws_log_thread.start()
+
+
+@app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— 与启动钩子配对
+async def stop_executor_ws_log() -> None:
+    global _executor_ws_log_queue, _executor_ws_log_thread
+    if _executor_ws_closers:
+        await asyncio.gather(*_executor_ws_closers, return_exceptions=True)
+    events, writer = _executor_ws_log_queue, _executor_ws_log_thread
+    _executor_ws_log_queue = _executor_ws_log_thread = None
+    if events is not None and writer is not None and writer.is_alive():
+        try:
+            await asyncio.to_thread(events.put, None, True, 1)
+        except Full:
+            return
+        await asyncio.to_thread(writer.join, 1)
+
+
+def _log_executor_ws(
+    event: str, conn_id: str, started: float, *, previous_id: Optional[str] = None,
+    close_code: Optional[int] = None, error_kind: Optional[str] = None,
+) -> None:
+    events = _executor_ws_log_queue
+    if events is None:
+        return
+    try:
+        events.put_nowait(json.dumps({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "conn_id": conn_id,
+            "previous_id": previous_id,
+            "close_code": close_code,
+            "error_kind": error_kind,
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+        }))
+    except Full:
+        pass
+
+
+async def _close_executor_ws(ws: WebSocket, conn_id: str, event: str) -> None:
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(ws.close(), timeout=5)
+    except Exception as exc:
+        _log_executor_ws(event, conn_id, started, error_kind=type(exc).__name__)
+    else:
+        _log_executor_ws(event, conn_id, started, close_code=1000)
 
 # -------------------- Interactive Terminal: 浏览器 xterm.js ↔ 云端中继 ↔ 执行端 PTY --------------------
 # term_id -> {
@@ -12899,53 +12975,20 @@ def _inbox_snapshot_conv_pairs(
     return pairs
 
 
-@app.websocket("/api/ws/executor")
-async def ws_executor(websocket: WebSocket):
-    """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
-    await websocket.accept()
-    user_id: Optional[str] = None
-    device_id: Optional[str] = None
-    try:
-        raw = await websocket.receive_text()
-        msg: Dict[str, Any] = json.loads(raw) if isinstance(raw, str) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
-        if msg.get("type") != "auth":
-            await websocket.send_json({"type": "auth_fail", "error": "First message must be auth"})
-            return
-        token = (msg.get("access_token") or msg.get("token") or "").strip()
-        device_id = (msg.get("device_id") or "").strip()
-        device_name = (msg.get("device_name") or "").strip() or "UnknownDevice"
-        workspace_root = (msg.get("workspace_root") or "").strip()
-        capabilities: List[Any] = cast(List[Any], msg.get("capabilities"))
-        if not isinstance(capabilities, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：WS 载荷未必是 list
-            capabilities = []
-        if not token or not device_id:
-            await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
-            return
-        from subsystems.releasing_system.executor_compat import is_core_version_supported
-
-        core_raw = msg.get("core_version")
-        core_reported = None
-        if isinstance(core_raw, str):
-            core_reported = core_raw.strip() or None
-        elif core_raw is not None:
-            core_reported = str(core_raw).strip() or None
-        ok_cv, eff_core_ver, cv_err = is_core_version_supported(core_reported)
-        if not ok_cv:
-            await websocket.send_json({"type": "auth_fail", "error": cv_err})
-            return
-        user_id = get_user_id_from_token(token, websocket.app.state.redis_user)
-        if not user_id:
-            await websocket.send_json({"type": "auth_fail", "error": "Invalid token"})
-            return
-        async with _executor_ws_lock:
-            key = (user_id, device_id)
-            if key in _executor_ws_connections:
-                try:
-                    await _executor_ws_connections[key].close()
-                except Exception:
-                    pass
-                del _executor_ws_connections[key]
-            _executor_ws_connections[key] = websocket
+async def _register_executor_ws(
+    key: Tuple[str, str], websocket: WebSocket, conn_id: str, started: float,
+    msg: Dict[str, Any], core_version: str,
+) -> None:
+    user_id, device_id = key
+    device_name = (msg.get("device_name") or "").strip() or "UnknownDevice"
+    workspace_root = (msg.get("workspace_root") or "").strip()
+    capabilities: List[Any] = cast(List[Any], msg.get("capabilities"))
+    if not isinstance(capabilities, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— WS 载荷未必是 list
+        capabilities = []
+    # Redis 状态与连接表在同一临界区同步发布。网络关闭由独立任务负责。
+    async with _executor_ws_lock:
+        previous = _executor_ws_connections.get(key)
+        previous_id = _executor_ws_ids.get(key)
         now = datetime.now(timezone.utc).isoformat()
         executor_key = f"local_executor:{user_id}:{device_id}"
         prev_registered_at = None
@@ -12971,7 +13014,7 @@ async def ws_executor(websocket: WebSocket):
             "workspace_root": workspace_root,
             "capabilities": capabilities,
             "workspace_skills": workspace_skills,
-            "core_version": eff_core_ver,
+            "core_version": core_version,
             "status": "online",
             "ws_connected": True,
             "last_heartbeat_at": now,
@@ -12979,28 +13022,100 @@ async def ws_executor(websocket: WebSocket):
             "registered_at": (str(prev_registered_at).strip() if prev_registered_at else "") or now,
         }
         if redis_client_user:
-            redis_client_user.set(executor_key, json.dumps(executor_data))
             redis_client_user.sadd(f"local_executors:{user_id}", device_id)
+            redis_client_user.set(executor_key, json.dumps(executor_data))
             # 重连即撤销「掉线待对账」标记：宽限期内回来的设备不该被 sweeper 对账掉。
             # 死掉的任务由随后补发的 task_snapshot 差集精确剔除，不误杀仍在跑的。
             try:
                 clear_executor_pending_death(redis_client_user, user_id, device_id)
             except Exception as _e:
-                logger.warning(f"clear_executor_pending_death failed device={device_id}: {_e}")
-        await websocket.send_json({"type": "auth_ok", "device_id": device_id})
-        peer = websocket.client
-        peer_s = f"{peer[0]}:{peer[1]}" if peer and len(peer) >= 2 else "?"
-        logger.info(
-            "executor websocket auth_ok user_id=%s device_id=%s device_name=%s client=%s core_version=%s",
-            user_id,
-            device_id,
-            device_name,
-            peer_s,
-            eff_core_ver or "",
-        )
+                _log_executor_ws("clear_pending_failed", conn_id, started, error_kind=type(_e).__name__)
+        _executor_ws_connections[key] = websocket
+        _executor_ws_ids[key] = conn_id
+    if previous is not None:
+        _log_executor_ws("takeover", conn_id, started, previous_id=previous_id)
+        closer = asyncio.create_task(_close_executor_ws(previous, previous_id or conn_id, "takeover_close"))
+        _executor_ws_closers.add(closer)
+        closer.add_done_callback(_executor_ws_closers.discard)
 
-        while True:
+
+async def _unregister_executor_ws(
+    key: Tuple[str, str], websocket: WebSocket, conn_id: str, started: float,
+) -> bool:
+    user_id, device_id = key
+    async with _executor_ws_lock:
+        if _executor_ws_connections.get(key) is not websocket:
+            return False
+        del _executor_ws_connections[key]
+        _executor_ws_ids.pop(key, None)
+        if redis_client_user:
+            executor_key = f"local_executor:{user_id}:{device_id}"
+            try:
+                raw_record = redis_client_user.get(executor_key)
+                if raw_record:
+                    payload = json.loads(raw_record)
+                    payload["status"] = "offline"
+                    payload["ws_connected"] = False
+                    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    redis_client_user.set(executor_key, json.dumps(payload))
+            except Exception as exc:
+                _log_executor_ws("offline_write_failed", conn_id, started, error_kind=type(exc).__name__)
+            # 给网络抖动和热重载留出对账宽限期。
+            try:
+                mark_executor_pending_death(
+                    redis_client_user, user_id, device_id, pending_death_deadline(time.time()),
+                )
+            except Exception as exc:
+                _log_executor_ws("mark_pending_failed", conn_id, started, error_kind=type(exc).__name__)
+        return True
+
+
+@app.websocket("/api/ws/executor")
+async def ws_executor(websocket: WebSocket):
+    """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
+    conn_id = uuid.uuid4().hex
+    started = time.monotonic()
+    key: Optional[Tuple[str, str]] = None
+    close_code: Optional[int] = None
+    error_kind: Optional[str] = None
+    try:
+        await websocket.accept()
+        _log_executor_ws("accepted", conn_id, started)
+        raw = await websocket.receive_text()
+        msg: Dict[str, Any] = json.loads(raw) if isinstance(raw, str) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+        if msg.get("type") != "auth":
+            await websocket.send_json({"type": "auth_fail", "error": "First message must be auth"})
+            return
+        token = (msg.get("access_token") or msg.get("token") or "").strip()
+        device_id = (msg.get("device_id") or "").strip()
+        if not token or not device_id:
+            await websocket.send_json({"type": "auth_fail", "error": "access_token and device_id required"})
+            return
+        from subsystems.releasing_system.executor_compat import is_core_version_supported
+
+        core_raw = msg.get("core_version")
+        core_reported = None
+        if isinstance(core_raw, str):
+            core_reported = core_raw.strip() or None
+        elif core_raw is not None:
+            core_reported = str(core_raw).strip() or None
+        ok_cv, eff_core_ver, cv_err = is_core_version_supported(core_reported)
+        if not ok_cv:
+            await websocket.send_json({"type": "auth_fail", "error": cv_err})
+            return
+        user_id = get_user_id_from_token(token, websocket.app.state.redis_user)
+        if not user_id:
+            await websocket.send_json({"type": "auth_fail", "error": "Invalid token"})
+            return
+        await _register_executor_ws((user_id, device_id), websocket, conn_id, started, msg, eff_core_ver)
+        key = (user_id, device_id)
+        await websocket.send_json({"type": "auth_ok", "device_id": device_id})
+        _log_executor_ws("auth_ok", conn_id, started)
+
+        while _executor_ws_connections.get(key) is websocket:
             raw = await websocket.receive_text()
+            if _executor_ws_connections.get(key) is not websocket:
+                break
             data: Dict[str, Any] = json.loads(raw) if isinstance(raw, str) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
             if data.get("type") == "portfwd_control_result":
                 req_id = str(data.get("request_id") or "").strip()
@@ -13316,46 +13431,22 @@ async def ws_executor(websocket: WebSocket):
                     await websocket.send_json(_ack)
                 except Exception:
                     pass
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        logger.exception("executor ws: %s", e)
+    except WebSocketDisconnect as exc:
+        close_code = exc.code
+    except asyncio.CancelledError:
+        error_kind = "CancelledError"
+        raise
+    except Exception as exc:
+        error_kind = type(exc).__name__
     finally:
         _file_bridge.disconnect(websocket)
-        if user_id and device_id:
-            was_current = False
-            async with _executor_ws_lock:
-                key = (user_id, device_id)
-                if _executor_ws_connections.get(key) == websocket:
-                    del _executor_ws_connections[key]
-                    was_current = True
-            executor_key = f"local_executor:{user_id}:{device_id}"
-            if redis_client_user and redis_client_user.exists(executor_key):
-                try:
-                    payload = json.loads(redis_client_user.get(executor_key))
-                    payload["status"] = "offline"
-                    payload["ws_connected"] = False
-                    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-                    redis_client_user.set(executor_key, json.dumps(payload))
-                except Exception:
-                    pass
-            # 掉线登记待对账：宽限期后仍未重连，sweeper 把该设备名下僵尸后台任务熄灯。
-            # 仅当本 ws 仍是当前注册连接时才登记——被新连接顶替的旧连接 finally 不该重置标记
-            # （新连接 auth 时已 clear）。断线 ≠ 任务死，故不立即清，给 90s 覆盖网抖 / server reload。
-            if was_current and redis_client_user:
-                try:
-                    mark_executor_pending_death(
-                        redis_client_user,
-                        user_id,
-                        device_id,
-                        pending_death_deadline(time.time()),
-                    )
-                except Exception as _e:
-                    logger.warning(f"mark_executor_pending_death failed device={device_id}: {_e}")
-        try:
-            await websocket.close()
-        except Exception:
-            pass
+        superseded = key is not None and not await _unregister_executor_ws(key, websocket, conn_id, started)
+        _log_executor_ws(
+            "superseded" if superseded else "disconnect", conn_id, started,
+            close_code=close_code, error_kind=error_kind,
+        )
+        if not superseded:
+            await _close_executor_ws(websocket, conn_id, "close")
 
 
 async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
