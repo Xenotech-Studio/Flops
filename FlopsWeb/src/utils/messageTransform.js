@@ -1,5 +1,4 @@
-import { mergeProviderActivity } from './providerActivity.js';
-import { injectionBlock, upsertInjection } from "./injectionIdentity.mjs";
+import { injectionBlock, injectionKeys, injectionText } from "./injectionIdentity.mjs";
 import { mergeDocumentBlocks } from '../flops-chat-ui/utils/mergeDocumentBlocks.js';
 
 /** 从服务端存的 "Message metadata (not user speech): sent_at=...; ..." 系统消息里解析出 metadata，供下一条 user 使用 */
@@ -65,9 +64,82 @@ function rawUserMessageIsInjection(msg) {
   );
 }
 
-/** 穿插用户消息 → assistant turn 内 inline block（不另起独立用户气泡） */
-function userInjectionToBlock(msg) {
-  return injectionBlock(msg);
+/** 原地合并 provider_activity（语义与 providerActivity.mergeProviderActivity 一致，按 provider_key 索引避免 O(B) 扫描与整数组复制） */
+function appendOrMergeProviderActivityInPlace(blocks, providerIndex, event, scope = '') {
+  if (!event || (event.event !== 'hosted_tool' && event.event !== 'citations')) return false;
+  const id = `${scope}:${event.event}:${event.id || event.item_id || 'source'}`;
+  const existingIdx = providerIndex.get(id);
+  const prevActivity = existingIdx !== undefined ? blocks[existingIdx].activity : undefined;
+  const activity = {
+    ...(prevActivity || {}),
+    ...event,
+    provider_type:
+      event.provider_type ||
+      (event.type !== 'provider_activity' ? event.type : undefined) ||
+      prevActivity?.provider_type,
+  };
+  const next = { type: 'provider_activity', provider_key: id, activity };
+  if (existingIdx === undefined) {
+    providerIndex.set(id, blocks.length);
+    blocks.push(next);
+    return true;
+  }
+  blocks[existingIdx] = next;
+  return false;
+}
+
+/** 原地 upsert 穿插用户消息（语义与 injectionIdentity.upsertInjection 一致：命中最小下标并维护覆盖后键值变更） */
+function appendOrUpsertInjectionInPlace(blocks, injectionKeyIndex, msg) {
+  const block = injectionBlock(msg);
+  if (!injectionText(block)) return false;
+  const incomingKeys = injectionKeys(block);
+  let matchIdx = -1;
+  for (let k = 0; k < incomingKeys.length; k++) {
+    const indices = injectionKeyIndex.get(incomingKeys[k]);
+    if (!indices) continue;
+    for (const idx of indices) {
+      if (matchIdx === -1 || idx < matchIdx) matchIdx = idx;
+    }
+  }
+  if (matchIdx < 0) {
+    const newIdx = blocks.length;
+    blocks.push(block);
+    for (let k = 0; k < incomingKeys.length; k++) {
+      const key = incomingKeys[k];
+      let indices = injectionKeyIndex.get(key);
+      if (!indices) {
+        indices = new Set();
+        injectionKeyIndex.set(key, indices);
+      }
+      indices.add(newIdx);
+    }
+    return true;
+  }
+  const prev = blocks[matchIdx];
+  const prevKeys = injectionKeys(prev);
+  const merged = { ...prev, ...block };
+  blocks[matchIdx] = merged;
+  const nextKeys = injectionKeys(merged);
+  for (let k = 0; k < prevKeys.length; k++) {
+    const key = prevKeys[k];
+    if (!nextKeys.includes(key)) {
+      const indices = injectionKeyIndex.get(key);
+      if (indices) {
+        indices.delete(matchIdx);
+        if (indices.size === 0) injectionKeyIndex.delete(key);
+      }
+    }
+  }
+  for (let k = 0; k < nextKeys.length; k++) {
+    const key = nextKeys[k];
+    let indices = injectionKeyIndex.get(key);
+    if (!indices) {
+      indices = new Set();
+      injectionKeyIndex.set(key, indices);
+    }
+    indices.add(matchIdx);
+  }
+  return false;
 }
 
 export function serverMessageToLocal(msg, inheritedMetadata) {
@@ -91,8 +163,16 @@ export function serverMessageToLocal(msg, inheritedMetadata) {
   if (role === 'assistant') {
     const text = typeof rawContent === 'string' ? rawContent : '';
     const llm = msg.metadata && typeof msg.metadata.llm === 'object' ? msg.metadata.llm : null;
+    const blocks = [{ type: 'text', content: text }];
+    const displayEvents = msg.metadata?.responses_display;
+    if (displayEvents && displayEvents.length > 0) {
+      const providerIndex = new Map();
+      for (let i = 0; i < displayEvents.length; i++) {
+        appendOrMergeProviderActivityInPlace(blocks, providerIndex, displayEvents[i], msg._msg_id);
+      }
+    }
     return {
-      role: 'assistant', content: text, blocks: (msg.metadata?.responses_display || []).reduce((out, event) => mergeProviderActivity(out, event, msg._msg_id), [{ type: 'text', content: text }]),
+      role: 'assistant', content: text, blocks,
       _msg_id: msg._msg_id ?? null,
       run_id: msg.run_id ?? null,
       ...(llm ? { llmCalls: [llm] } : null),
@@ -118,6 +198,8 @@ export function parseToolMessageResult(msg) {
 export function coalesceAssistantTurn(messages) {
   if (!messages || messages.length === 0) return null;
   const blocks = [];
+  let providerIndex = null;
+  let injectionKeyIndex = null;
   let fullContent = '';
   let groupRunId = null;
   let groupAudio = null;   // 服务端 TTS 落库的音频（metadata.audio），挂在本 run 某条 assistant 上
@@ -152,8 +234,13 @@ export function coalesceAssistantTurn(messages) {
         if (seconds != null) block.seconds = seconds;
         blocks.push(block);
       }
-      for (const activity of msg.metadata?.responses_display || []) {
-        blocks.splice(0, blocks.length, ...mergeProviderActivity(blocks, activity, msg._msg_id || llmCalls.length));
+      const displayEvents = msg.metadata?.responses_display;
+      if (displayEvents && displayEvents.length > 0) {
+        if (!providerIndex) providerIndex = new Map();
+        const scope = msg._msg_id || llmCalls.length;
+        for (let k = 0; k < displayEvents.length; k++) {
+          appendOrMergeProviderActivityInPlace(blocks, providerIndex, displayEvents[k], scope);
+        }
       }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
@@ -195,7 +282,8 @@ export function coalesceAssistantTurn(messages) {
       i++;
     } else if (msg.role === 'user' && msg.arrival === 'injection') {
       // P2 用户「立刻穿插」：作为 inline block 嵌在当前 assistant 工作块里
-      blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
+      if (!injectionKeyIndex) injectionKeyIndex = new Map();
+      appendOrUpsertInjectionInPlace(blocks, injectionKeyIndex, msg);
       i++;
     } else {
       i++;
@@ -203,7 +291,14 @@ export function coalesceAssistantTurn(messages) {
   }
   if (blocks.length === 0) return null;
   const mergedBlocks = mergeDocumentBlocks(blocks);
-  const canonicalReply = [...messages].reverse().find(m => m.role === 'assistant' && m._msg_id);
+  let canonicalReply = null;
+  for (let k = messages.length - 1; k >= 0; k--) {
+    const m = messages[k];
+    if (m.role === 'assistant' && m._msg_id) {
+      canonicalReply = m;
+      break;
+    }
+  }
   const eventAnchor = canonicalReply?.metadata?.background_event_anchor;
   return {
     role: 'assistant',
@@ -229,6 +324,7 @@ export function rawMessagesToLocal(rawMessages) {
   // 每条本地消息的「起始 raw 下标」（窗口内）。配合 messageWindowMeta.viewStart 得到
   // 不随上滚 prepend / 追加 append 漂移的全局稳定 key，供虚拟列表保住滚动锚点（取经 FlopsMobile）。
   let groupStartRawIndex = -1;
+  let groupRunIdKey = null;
   function flushAssistantGroup() {
     const one = coalesceAssistantTurn(assistantGroup);
     if (one) {
@@ -237,6 +333,7 @@ export function rawMessagesToLocal(rawMessages) {
     }
     assistantGroup = [];
     groupStartRawIndex = -1;
+    groupRunIdKey = null;
   }
   const arr = rawMessages || [];
   for (let i = 0; i < arr.length; i++) {
@@ -286,11 +383,12 @@ export function rawMessagesToLocal(rawMessages) {
       // 保留挂起轮、砍除续起轮的未完成输出。视觉上的「一轮」由 VirtualMessageList 的
       // isContinuationAssistant（相邻 assistant 无 user/task_event 分隔）归并，互不影响。
       // 正常单 run 多 step 的 assistant 共享同一 run_id，仍合并成一条，行为不变。
-      if (msg.role === 'assistant' && assistantGroup.length > 0 && msg.run_id != null) {
-        const _gr = assistantGroup.find((m) => m.role === 'assistant' && m.run_id != null);
-        if (_gr && String(_gr.run_id) !== String(msg.run_id)) {
+      if (msg.role === 'assistant' && msg.run_id != null) {
+        const nextRunIdKey = String(msg.run_id);
+        if (groupRunIdKey !== null && groupRunIdKey !== nextRunIdKey) {
           flushAssistantGroup();
         }
+        if (groupRunIdKey === null) groupRunIdKey = nextRunIdKey;
       }
       if (assistantGroup.length === 0) groupStartRawIndex = i;
       assistantGroup.push(msg);
@@ -504,16 +602,13 @@ function insertBeforePreMergeToPostMerge(blocks, insertBeforePre) {
 
 /** 扫描原始列表，返回包含 raw 下标 e 的那一段 assistant+tool 连续组（与 rawMessagesToLocal 分组一致） */
 function extractAssistantGroupContainingRawIndex(arr, e) {
-  let pendingMetadata = null;
   let assistantGroup = [];
+  let groupContainsE = false;
   for (let i = 0; i < arr.length; i++) {
+    if (i > e && !groupContainsE) return null;
     const msg = arr[i];
     if (!msg || typeof msg.role !== 'string') continue;
-    if (msg.role === 'system') {
-      const parsed = parseMessageMetadataFromSystemContent(msg.content);
-      if (parsed) pendingMetadata = parsed;
-      continue;
-    }
+    if (msg.role === 'system') continue;
     if (msg.role === 'user') {
       // 穿插（task_event / 用户）并入当前组，不作边界（与 rawMessagesToLocal 一致）
       if (
@@ -521,19 +616,20 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
         assistantGroup.length > 0
       ) {
         assistantGroup.push({ msg, rawIndex: i });
+        if (i === e) groupContainsE = true;
         continue;
       }
-      if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+      if (groupContainsE) return assistantGroup;
       assistantGroup = [];
-      pendingMetadata = null;
       continue;
     }
     if (msg.role === 'assistant' || msg.role === 'tool') {
       assistantGroup.push({ msg, rawIndex: i });
+      if (i === e) groupContainsE = true;
       continue;
     }
   }
-  if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+  if (groupContainsE) return assistantGroup;
   return null;
 }
 
@@ -543,16 +639,23 @@ function extractAssistantGroupContainingRawIndex(arr, e) {
 function buildPreMergeBlocksWithRawStarts(group) {
   const blocks = [];
   const starts = [];
+  let providerIndex = null;
+  let injectionKeyIndex = null;
   const messages = group.map((x) => x.msg);
   let i = 0;
   while (i < messages.length) {
     const msg = messages[i];
     const rawIdx = group[i].rawIndex;
     if (msg.role === 'assistant') {
-      for (const activity of msg.metadata?.responses_display || []) {
-        const before = blocks.length;
-        blocks.splice(0, blocks.length, ...mergeProviderActivity(blocks, activity, msg._msg_id || rawIdx));
-        for (let b = before; b < blocks.length; b++) starts.push(rawIdx);
+      const displayEvents = msg.metadata?.responses_display;
+      if (displayEvents && displayEvents.length > 0) {
+        if (!providerIndex) providerIndex = new Map();
+        const scope = msg._msg_id || rawIdx;
+        for (let k = 0; k < displayEvents.length; k++) {
+          if (appendOrMergeProviderActivityInPlace(blocks, providerIndex, displayEvents[k], scope)) {
+            starts.push(rawIdx);
+          }
+        }
       }
       const raw = (msg.content != null ? String(msg.content) : '').trim();
       const text = raw || '';
@@ -599,7 +702,8 @@ function buildPreMergeBlocksWithRawStarts(group) {
       starts.push(rawIdx);
       i++;
     } else if (msg.role === 'user' && msg.arrival === 'injection') {
-      blocks.splice(0, blocks.length, ...upsertInjection(blocks, userInjectionToBlock(msg)));
+      if (!injectionKeyIndex) injectionKeyIndex = new Map();
+      appendOrUpsertInjectionInPlace(blocks, injectionKeyIndex, msg);
       starts.push(rawIdx);
       i++;
     } else {
