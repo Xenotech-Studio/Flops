@@ -142,6 +142,21 @@ def owner_control(context: CaptureContext) -> dict[str, Any] | None:
         return None
 
 
+def auxiliary_control(context: CaptureContext) -> dict[str, Any] | None:
+    control = owner_control(context)
+    if control is None:
+        return None
+    if context.agent_scope is not None:
+        from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
+
+        crypto = active_agent_run_crypto.get()
+        if crypto is None or crypto.marker != context.agent_scope:
+            return None
+    elif (context.force_encrypted or capture_encoding(context.user_id) != PLAINTEXT_ENCODING) and get_active_kconv() is None:
+        return None
+    return control
+
+
 def auxiliary_origin(user: str, conversation: str, run: str, request: str,
                      key_envelope: str | None = None, *, encrypted: bool = False) -> CaptureContext | None:
     from agent.conversation_system.agent_run_crypto import active_agent_run_crypto
@@ -579,9 +594,13 @@ def defer_auxiliary(task: Callable[[], None], size: int) -> bool:
     return _writer.submit("auxiliary", task, None, "auxiliary", size)
 
 
+def defer_auxiliary_metadata(task: Callable[[], None]) -> bool:
+    return _metadata_writer.submit("auxiliary", task, None, "auxiliary_metadata")
+
+
 class _Writer:
-    def __init__(self) -> None:
-        self.jobs: queue.Queue[tuple[str, Any, Any, str]] = queue.Queue(maxsize=8)
+    def __init__(self, *, max_jobs: int = 8) -> None:
+        self.jobs: queue.Queue[tuple[str, Any, Any, str]] = queue.Queue(maxsize=max_jobs)
         self.lock = threading.Lock()
         self.thread: threading.Thread | None = None
         self.bytes = 0
@@ -664,6 +683,7 @@ class _Writer:
 
 
 _writer = _Writer()
+_metadata_writer = _Writer(max_jobs=128)
 
 
 def counters(capture_id: str, user: str = "", conversation: str = "") -> dict[str, int]:

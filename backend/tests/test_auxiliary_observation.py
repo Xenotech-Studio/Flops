@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
@@ -28,12 +29,19 @@ def archive(tmp_path, monkeypatch):
     observer.install_httpx_observer()
     yield storage.CaptureStore(path)
     request_capture._writer.jobs.join()
+    request_capture._metadata_writer.jobs.join()
 
 
 @pytest.fixture
 def provider(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    with loopback_provider() as result:
+        yield result
+
+
+@contextmanager
+def loopback_provider(tls=None):
     bodies = []
     replies = []
 
@@ -57,10 +65,14 @@ def provider(monkeypatch):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    scheme = "http"
+    if tls is not None:
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
     thread = Thread(target=server.serve_forever)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", bodies, replies
+        yield f"{scheme}://127.0.0.1:{server.server_port}/v1", bodies, replies
     finally:
         server.shutdown()
         thread.join()
@@ -236,17 +248,22 @@ def test_agent_scope_archive_and_revocation(archive, provider, request, monkeypa
     assert auth is not None
     crypto = agent_run_crypto.AgentRunCrypto(auth, "main-protected", b"k" * 32)
     monkeypatch.setattr(request_capture_api, "get_conversation", lambda _: {"user_id": OWNER})
-    replies.extend([chat_reply("", usage_json(1, 1)), chat_reply("", usage_json(2, 1, 0))])
+    replies.extend([chat_reply("", usage_json(i, 1)) for i in (1, 2, 3)])
     assert archive.status(OWNER, CONVERSATION)["enabled"] is True
     token = agent_run_crypto.active_agent_run_crypto.set(crypto)
     auth_token = protected_reply.active_run_authorization.set(auth)
     try:
         origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-protected", "rq")
 
-        def send():
-            with observer.observe(origin, stage="memory_day", model="local", step=1), observer.endpoint(base + "/chat/completions", "chat_completions"):
+        def send(*, revoke_after=False):
+            with observer.observe(origin, stage="memory_day", model="local", step=1) as operation, observer.endpoint(base + "/chat/completions", "chat_completions"):
                 with httpx.Client(trust_env=False) as client:
                     client.post(base + "/chat/completions", content=b'{"token":"synthetic"}')
+                if revoke_after:
+                    assert operation.exchanges[0].request is not None
+                    isolated_redis.set(key, json.dumps({**meta, "agent_binding_revision": "revoked"}))
+                elif not auth.authorized(isolated_redis):
+                    assert operation.exchanges[0].request is None
 
         send()
         request_capture._writer.jobs.join()
@@ -255,9 +272,11 @@ def test_agent_scope_archive_and_revocation(archive, provider, request, monkeypa
         assert raw["payload_plaintext"] is None
         assert request_capture.read_record(raw, crypto.derive_key("request-capture"))[0] == bodies[0]
         assert len(request_capture_api.auxiliary_requests(CONVERSATION, 0, 20, OWNER)["records"]) == 1
-        isolated_redis.set(key, json.dumps({**meta, "agent_binding_revision": "revoked"}))
+        send(revoke_after=True)
         send()
         request_capture._writer.jobs.join()
+        observed = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=10)
+        assert [r["capture_requested"] for r in observed] == [1, 1, 0]
         assert len(archive.rows(OWNER, CONVERSATION, after=0, limit=5)) == 1
         assert request_capture_api.auxiliary_requests(CONVERSATION, 0, 20, OWNER)["records"] == []
         assert request_capture_api.records(CONVERSATION, 0, 5, OWNER)["records"] == []
@@ -436,7 +455,7 @@ from agent.llm_system.request_capture_store import CaptureStore
 store = CaptureStore(Path(sys.argv[1]))
 store.add_auxiliary([('owner', 'conv', sys.argv[2], None, 'batch', 'title', 1, 1,
     None, sys.argv[2], None, 0, 'local', None, 0, 1, None, 'unobserved', 'failed',
-    None, None, None, None, 'unconfirmed')])
+    None, None, None, None, 'unconfirmed', None)])
 """
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (root / "backend", root / "backend/flops_agent/src")))}
     processes = [subprocess.Popen([sys.executable, "-c", code, str(path), str(i)], env=env) for i in range(8)]
@@ -495,3 +514,249 @@ def test_proxy_connect_is_not_evidence_of_model_post(archive, provider):
     row, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
     assert row["outcome"] == "transport_error" and row["send_evidence"] == "unconfirmed"
     assert bodies == [] and archive.rows(OWNER, CONVERSATION) == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("setting", ["OPENAI_BASE_URL", "OPENAI_API_BASE", "sdk_base", "explicit"])
+def test_litellm_uses_configured_openai_endpoint(archive, provider, monkeypatch, setting, asynchronous):
+    import litellm
+
+    base, bodies, replies = provider
+    archive.enable(OWNER, CONVERSATION)
+    replies.append(chat_reply('{"need_update":false}', usage_json(9, 2, 0)))
+    monkeypatch.setattr(litellm, "api_base", base if setting == "sdk_base" else None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    if setting.startswith("OPENAI_"):
+        monkeypatch.setenv(setting, base)
+    # Prove precedence without allowing the negative endpoint to be contacted.
+    if setting != "OPENAI_API_BASE":
+        monkeypatch.setenv("OPENAI_API_BASE", "http://127.0.0.1:1")
+    if setting in {"sdk_base", "explicit"}:
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1")
+    route = {"api_base": base} if setting == "explicit" else {}
+    request = dict(model="openai/local", api_key="synthetic", num_retries=0,
+                   messages=[{"role": "user", "content": "configured endpoint"}], **route)
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-openai-base", "rq")
+
+    async def run():
+        await litellm.acompletion(**request)
+
+    with observer.observe(origin, stage="title", model="openai/local", step=1), observer.endpoint(
+        observer.chat_endpoint("openai/local", route.get("api_base")), "chat_completions",
+    ):
+        if asynchronous:
+            asyncio.run(run())
+        else:
+            litellm.completion(**request)
+
+    request_capture._writer.jobs.join()
+    meta, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    raw, = archive.rows(OWNER, CONVERSATION)
+    assert meta["capture_requested"] and meta["capture_checked_at"] >= meta["observed_at"]
+    assert raw["payload_plaintext"] == bodies[0]
+    assert meta["http_status"] == 200 and meta["cached_tokens"] == 0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("explicitly_disabled", [False, True])
+def test_disabled_body_never_retained_and_send_snapshot_survives_generation_change(archive, provider, asynchronous, explicitly_disabled):
+    base, bodies, replies = provider
+    target = base + "/chat/completions"
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-consent", "rq")
+    if explicitly_disabled:
+        archive.enable(OWNER, CONVERSATION)
+        archive.disable(OWNER, CONVERSATION)
+    replies.extend([chat_reply("", usage_json(1, 1)) for _ in range(2)])
+
+    async def send(stream):
+        with observer.observe(origin, stage="title", model="local", step=1) as operation, observer.endpoint(target, "chat_completions"):
+            if stream:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    response = await client.post(target, json={"capture": False})
+            else:
+                response = httpx.post(target, json={"capture": False})
+            assert response.status_code == 200
+            assert operation.exchanges[0].request is None
+            assert operation.exchanges[0].capture_generation is None
+            archive.enable(OWNER, CONVERSATION)
+        with observer.observe(origin, stage="title", model="local", step=2) as operation, observer.endpoint(target, "chat_completions"):
+            if stream:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    await client.post(target, json={"capture": True})
+            else:
+                httpx.post(target, json={"capture": True})
+            assert operation.exchanges[0].request.content == bodies[1]
+            archive.disable(OWNER, CONVERSATION)
+            archive.enable(OWNER, CONVERSATION)
+
+    asyncio.run(send(asynchronous))
+    request_capture._writer.jobs.join()
+    rows = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    assert [r["capture_requested"] for r in rows] == [0, 1]
+    assert all(row["capture_checked_at"] is not None for row in rows)
+    assert archive.rows(OWNER, CONVERSATION) == []
+    assert observer._retained_body_bytes == 0
+
+
+@pytest.mark.parametrize("metadata_full", [False, True])
+def test_live_body_budget_and_metadata_lane_under_saturation(archive, provider, monkeypatch, metadata_full):
+    from threading import Event
+
+    base, _, replies = provider
+    target = base + "/chat/completions"
+    archive.enable(OWNER, CONVERSATION)
+    replies.extend([chat_reply("", usage_json(1, 1)) for _ in range(2)])
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-budget", "rq")
+    monkeypatch.setattr(observer, "_BODY_BUDGET", 20)
+    monkeypatch.setattr(request_capture, "defer_auxiliary", lambda *_: False)
+    run_on_metadata_lane = Event()
+
+    def wrap_metadata_lane(job):
+        def run():
+            run_on_metadata_lane.set()
+            job()
+        return False if metadata_full else request_capture._metadata_writer.submit("auxiliary", run, None, "test")
+
+    monkeypatch.setattr(request_capture, "defer_auxiliary_metadata", wrap_metadata_lane)
+    with observer.observe(origin, stage="title", model="local", step=1) as operation, observer.endpoint(target, "chat_completions"):
+        for _ in range(2):
+            httpx.post(target, content=b'{"body":"0123456"}')
+        assert [exchange.request is not None for exchange in operation.exchanges] == [True, False]
+        assert 0 < observer._retained_body_bytes <= 20
+    request_capture._metadata_writer.jobs.join()
+    assert run_on_metadata_lane.is_set() is not metadata_full
+    assert len(archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)) == 2
+    assert archive.rows(OWNER, CONVERSATION) == []
+    assert observer._retained_body_bytes == 0
+
+
+@pytest.fixture
+def https_proxy(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from ipaddress import ip_address
+    import select
+    import socket
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                   .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(hours=1))
+                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+                   .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                   .sign(key, hashes.SHA256()))
+    cert_path, key_path = tmp_path / "tls.pem", tmp_path / "tls-key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_path, key_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
+
+    with loopback_provider(tls) as (base, bodies, replies):
+        target = httpx.URL(base)
+        tunnels = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                # A wrong SDK endpoint gets a local rejection. Never dial it.
+                if self.path != f"127.0.0.1:{target.port}":
+                    self.send_error(403)
+                    return
+                tunnels.append(self.path)
+                with socket.create_connection(("127.0.0.1", target.port), timeout=5) as upstream:
+                    self.send_response(200)
+                    self.end_headers()
+                    while True:
+                        ready, _, _ = select.select([self.connection, upstream], [], [], 5)
+                        if not ready:
+                            return
+                        for source in ready:
+                            data = source.recv(65536)
+                            if not data:
+                                return
+                            destination = upstream if source is self.connection else self.connection
+                            destination.sendall(data)
+
+            def log_message(self, *args):
+                pass
+
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        thread = Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            for variable in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+                monkeypatch.setenv(variable, f"http://127.0.0.1:{proxy.server_port}")
+            yield base, bodies, replies, tunnels
+        finally:
+            proxy.shutdown()
+            thread.join()
+            proxy.server_close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("model", "variable"), [
+    ("openai/local", "OPENAI_BASE_URL"),
+    ("openrouter/openai/gpt-4o-mini", "OPENROUTER_API_BASE"),
+    ("minimax/MiniMax-M2.1", "MINIMAX_API_BASE"),
+    ("minimax/MiniMax-M2.1", "sdk_base"),
+    ("minimax/MiniMax-M2.1", "minimax_root"),
+    ("dashscope/qwen-turbo", "DASHSCOPE_API_BASE"),
+])
+def test_litellm_provider_https_connect(archive, https_proxy, monkeypatch, model, variable, asynchronous):
+    import litellm
+
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    base, bodies, replies, tunnels = https_proxy
+    cache = LLMClientCache()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", cache)
+    monkeypatch.setattr(litellm, "api_base", base if variable == "sdk_base" else None)
+    if variable == "sdk_base":
+        monkeypatch.setenv("MINIMAX_API_BASE", "https://127.0.0.1:1/v1")
+    elif variable == "minimax_root":
+        monkeypatch.setenv("MINIMAX_API_BASE", base.removesuffix("/v1"))
+    else:
+        monkeypatch.setenv(variable, base)
+    archive.enable(OWNER, CONVERSATION)
+    replies.append(chat_reply("local reply", usage_json(15, 3, 0)))
+    origin = request_capture.auxiliary_origin(OWNER, CONVERSATION, "main-proxy-sdk", "rq")
+    request = dict(model=model, api_key="synthetic", num_retries=0, timeout=5,
+                   messages=[{"role": "user", "content": "local proxy regression"}])
+
+    async def run():
+        try:
+            await litellm.acompletion(**request)
+        finally:
+            for client in list(cache.cache_dict.values()):
+                close = getattr(client, "aclose", None) or getattr(client, "close", None)
+                if close is not None:
+                    result = close()
+                    if asyncio.iscoroutine(result):
+                        await result
+
+    with observer.observe(origin, stage="title", model=model, step=1), observer.endpoint(
+        observer.chat_endpoint(model, None), "chat_completions",
+    ):
+        if asynchronous:
+            asyncio.run(run())
+        else:
+            try:
+                litellm.completion(**request)
+            finally:
+                cache.flush_cache()
+    request_capture._writer.jobs.join()
+    assert len(bodies) == len(tunnels) == 1
+    meta, = archive.auxiliary_rows(OWNER, CONVERSATION, after=0, limit=20)
+    raw, = archive.rows(OWNER, CONVERSATION)
+    assert meta["send_evidence"] == ("aiohttp_body_sent" if asynchronous else "httpcore_body_sent")
+    assert raw["payload_plaintext"] == bodies[0]

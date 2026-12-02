@@ -342,17 +342,20 @@ class CaptureStore:
                 model TEXT NOT NULL, backend TEXT, observed_at REAL NOT NULL, finished_at REAL NOT NULL,
                 http_status INTEGER, outcome TEXT NOT NULL, operation_outcome TEXT,
                 input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, agent_scope TEXT,
-                send_evidence TEXT NOT NULL DEFAULT 'unconfirmed'
+                send_evidence TEXT NOT NULL DEFAULT 'unconfirmed', capture_checked_at REAL
             )""")
-            if not any(column[1] == "send_evidence" for column in conn.execute("PRAGMA table_info(auxiliary_requests)")):
+            columns = {column[1] for column in conn.execute("PRAGMA table_info(auxiliary_requests)")}
+            if "send_evidence" not in columns:
                 conn.execute("ALTER TABLE auxiliary_requests ADD COLUMN send_evidence TEXT NOT NULL DEFAULT 'unconfirmed'")
+            if "capture_checked_at" not in columns:
+                conn.execute("ALTER TABLE auxiliary_requests ADD COLUMN capture_checked_at REAL")
             conn.execute("""CREATE INDEX IF NOT EXISTS auxiliary_requests_owner
                 ON auxiliary_requests(user_id, conversation_id, seq)""")
             conn.executemany("""INSERT INTO auxiliary_requests (
                 user_id, conversation_id, run_id, request_id, batch_id, stage, step, attempt, http_attempt,
                 operation_id, capture_attempt_id, capture_requested, model, backend, observed_at, finished_at, http_status,
-                outcome, operation_outcome, input_tokens, output_tokens, cached_tokens, agent_scope, send_evidence
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
+                outcome, operation_outcome, input_tokens, output_tokens, cached_tokens, agent_scope, send_evidence, capture_checked_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
 
     def auxiliary_rows(self, user: str, conversation: str, *, after: int, limit: int) -> list[dict[str, Any]]:
         if not self.path.exists():
