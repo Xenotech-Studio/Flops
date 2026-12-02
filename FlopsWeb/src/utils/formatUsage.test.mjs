@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { formatUsdCnyHeaderMoney } from './usageDisplay.js';
 import {
   formatAssistantUsageDisplay,
+  formatConversationHeaderUsageDisplay,
+  formatConversationUsageHeaderLine,
   formatUsageHoverDetail,
   formatUsageTiny,
 } from './formatUsage.js';
@@ -124,6 +126,24 @@ test('formatUsageHoverDetail and formatAssistantUsageDisplay match legacy across
             })
           : '',
       );
+      const hdr = formatConversationHeaderUsageDisplay(u, {
+        currencyMode,
+        modelPriceReference: priceRef,
+        selectedModelId: 'flops/qwen3:8b',
+      });
+      if (!u) {
+        assert.equal(hdr, null);
+      } else {
+        assert.deepEqual(hdr, {
+          headerLine: formatConversationUsageHeaderLine(u, { currencyMode: currencyMode ?? 'both' }),
+          hoverDetail: legacyFormatUsageHoverDetail(u, {
+            currencyMode: currencyMode ?? 'both',
+            modelPriceReference: priceRef,
+            selectedModelId: 'flops/qwen3:8b',
+            scope: 'conversation',
+          }),
+        });
+      }
     }
   }
 });

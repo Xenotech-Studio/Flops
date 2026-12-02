@@ -145,6 +145,26 @@ export function formatAssistantUsageDisplay(usage, options = {}) {
 }
 
 /**
+ * Compute header conversation usage summary & hover tooltip strings once per
+ * immutable `conversation.usage_stats` / currency / model-config change.
+ */
+export function formatConversationHeaderUsageDisplay(usageStats, options = {}) {
+  if (!usageStats || typeof usageStats !== 'object') {
+    return null;
+  }
+  const currencyMode = options.currencyMode ?? 'both';
+  return {
+    headerLine: formatConversationUsageHeaderLine(usageStats, { currencyMode }),
+    hoverDetail: formatUsageHoverDetail(usageStats, {
+      currencyMode,
+      modelPriceReference: options.modelPriceReference,
+      selectedModelId: options.selectedModelId,
+      scope: 'conversation',
+    }),
+  };
+}
+
+/**
  * 当前会话若有 active 上下文摘要，返回「按服务端原始消息条数」计的已压缩比例 0–100（null 表示无摘要或未生效）。
  * 与后端语义一致：covers_exclusive_end = e 表示 messages[0..e-1] 已并入摘要，比例 ≈ e / len。
  */
