@@ -3737,6 +3737,20 @@ else:
 from subsystems.port_relay_system import install as _install_port_relay
 _install_port_relay(app)
 
+# 对话准入：本进程拥有哪些对话分片、每个对话同一时刻只放一个准入（设计与部署现状见 admission 模块文档）。
+from agent.conversation_system import admission as _admission
+_admission_gate = _admission.AdmissionGate(_admission.ShardConfig.from_env())
+
+
+@app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
+def _startup_claim_conversation_shard() -> None:  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+    """先于 recovery sweep 等一切启动步骤：拿到本分片的独占文件锁才继续，同一份数据第二个 worker 直接起不来。
+    锁文件与 SQLite 同目录，测试/harness 的隔离库自然落到隔离目录。"""
+    from infra.sqlite import DB_PATH as _sqlite_db_path
+    path = _admission.claim_shard(_sqlite_db_path.parent, _admission_gate.config)
+    logger.info("conversation shard claimed: %s", path)
+
+
 # 在 startup 事件中设置 redis_client_user 和导航工具的 Redis 客户端
 @app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
 def startup_event() -> None:
@@ -19109,7 +19123,7 @@ async def _chat_v2_clear_stale_active_marker(
 
 
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from agent.conversation_system import protected_wait as _protected_wait
 
 
@@ -19118,24 +19132,32 @@ def _chat_has_shared_run_store() -> bool:
 
 
 @asynccontextmanager
-async def _chat_start_gate(user_id: str, conversation_id: str, *, wait_for_slot: bool = True):
-    """Serialize run admission through the shared run store across service workers."""
+async def _chat_start_gate(
+    user_id: str, conversation_id: str, *, wait_for_slot: bool = True, wait_seconds: Optional[float] = 5.0,
+) -> AsyncGenerator[None, None]:
+    """Serialize run admission for one conversation inside the process that owns it.
+
+    In-process by design (see ``agent.conversation_system.admission``): the slot dies with
+    the process, so a reload can never leave a lock behind for the next worker to wait out.
+    ``wait_for_slot=False`` never waits; ``wait_seconds=None`` waits as long as the live
+    holder needs (internal resumes, which must not fail just because admission is busy)."""
     store = _chatv2_store
     if store is None or not _chat_has_shared_run_store():
         raise HTTPException(503, "Chat storage unavailable")
-    lock = store.r.lock(
-        f"chat-start:{user_id}:{conversation_id}", timeout=120, blocking_timeout=5, thread_local=False,
-    )
-    if not await asyncio.to_thread(lock.acquire, blocking=wait_for_slot):
-        raise HTTPException(409, "Chat admission busy")
-    try:
+    slot = AsyncExitStack()
+    try:  # only the acquire is translated; errors from the guarded block pass through untouched
+        await slot.enter_async_context(
+            _admission_gate.admit(
+                conversation_id, slot_key=f"{user_id}:{conversation_id}",
+                timeout=wait_seconds if wait_for_slot else 0,
+            )
+        )
+    except _admission.AdmissionBusy:
+        raise HTTPException(409, "Chat admission busy") from None
+    except _admission.NotOwner:
+        raise HTTPException(421, "Conversation is served by another shard") from None
+    async with slot:
         yield
-    finally:
-        # A lease expiry is handled by the next admission; never release another owner's lock.
-        try:
-            await asyncio.to_thread(lock.release)
-        except Exception:
-            logger.warning("Chat admission release failed conv=%s", conversation_id)
 
 
 @app.post("/api/conversations/{conversation_id}/protected-wait/{wait_id}/{phase}")
@@ -19321,7 +19343,10 @@ async def chat_stream(
         "internal_resume_run_id", "background_trigger", "resume_user_interaction", "send_queue_trigger",
     ))):
         return await _chat_stream(conversation_id, request, http_request, user_id, x_flops_device_id)
-    async with _chat_start_gate(user_id, conversation_id):
+    # Recovery resumes wait out a live holder instead of failing the interrupted run.
+    internal_resume = http_request is None and bool(request.get("internal_resume_run_id"))  # pyright: ignore[reportUnnecessaryComparison] —— 内部自调用传 None（见 _chat_stream docstring）
+    resume_wait: Optional[float] = None if internal_resume else 5.0
+    async with _chat_start_gate(user_id, conversation_id, wait_seconds=resume_wait):
         return await _chat_stream(conversation_id, request, http_request, user_id, x_flops_device_id)
 
 

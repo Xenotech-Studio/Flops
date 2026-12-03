@@ -4,6 +4,7 @@ Flops 对框架的实现：`flops_runner.py`（Runner 覆写：开场、每步�
 `flops_session.py`（Session）、`flops_database.py`（Database）、`flops_memory.py`（Memory / Agent）。
 会话操作（`session_ops.py` `regenerate_prep.py` `request_intent.py` `request_keys.py` `fork.py`）、上下文压缩（`compress.py`）、
 消息投影（`message_normalize.py`）、run 的 Redis 持久化与框架承载（`chatv2_state_impl.py` `kernel_chatv2.py`）、
+run 准入（`admission.py`：对话按分片归属进程、进程内逐对话准入，锁随进程消亡，不留孤儿锁）、
 后台任务事件（`task_events.py`）、挂起交互的决策翻译（`interrupt_helpers.py`）、起标题（`title_agent.py`）。
 `data/`：会话 / 消息 / 压缩摘要的 SQLite canonical + Redis 缓存（`hybrid_store.py`）。
 
