@@ -251,7 +251,7 @@ def save_recommendation(uid: str, cid: str, rid: str, mid: str, version: int, en
            AND m.role='assistant' AND m.is_canonical=1 AND COALESCE(v.version,0)=?
         ON CONFLICT(user_id,conversation_id,run_id) DO UPDATE SET
             details=excluded.details, option_count=excluded.option_count, options=excluded.options
-        WHERE json_extract(conversation_reply_recommendations.details, '$.outcome')='scheduled'
+        WHERE json_extract(conversation_reply_recommendations.details, '$.outcome') IN ('scheduled', 'publish_failed')
           AND conversation_reply_recommendations.message_id=excluded.message_id
           AND conversation_reply_recommendations.message_version=excluded.message_version
           AND conversation_reply_recommendations.agent_scope IS excluded.agent_scope

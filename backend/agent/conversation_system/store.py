@@ -1667,6 +1667,15 @@ def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict
     return _decode_subagent_session(raw)
 
 
+KNOWN_SUBAGENT_KINDS: frozenset[str] = frozenset({"flops", "grok", "claude", "cursor", "codex", "agy"})
+RUNNING_SUBAGENT_STATUSES: frozenset[str] = frozenset({"spawned", "running", "awaiting_input"})
+TERMINAL_SUBAGENT_STATUSES: frozenset[str] = frozenset({
+    "done", "completed", "failed", "partial", "cancelled", "canceled",
+    "interrupted", "stopped", "archived", "killed", "exited", "error", "timeout",
+})
+KNOWN_SUBAGENT_STATUSES: frozenset[str] = RUNNING_SUBAGENT_STATUSES | TERMINAL_SUBAGENT_STATUSES
+
+
 def _decode_subagent_session(raw: Any, *, raise_on_error: bool = False) -> Optional[Dict[str, Any]]:
     if raw is None:
         return None
@@ -1682,9 +1691,14 @@ def _decode_subagent_session(raw: Any, *, raise_on_error: bool = False) -> Optio
         return None
     rec = cast(Dict[str, Any], d)
     if raise_on_error:
+        kind = rec.get("kind")
         status = rec.get("status")
-        if not rec or not isinstance(status, str) or not status.strip():
-            raise ValueError("incomplete subagent session record")
+        if (
+            not rec
+            or not isinstance(kind, str) or kind not in KNOWN_SUBAGENT_KINDS
+            or not isinstance(status, str) or status not in KNOWN_SUBAGENT_STATUSES
+        ):
+            raise ValueError("incomplete or unknown subagent session record")
     return rec
 
 

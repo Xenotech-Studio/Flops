@@ -317,6 +317,8 @@ def _validate_cached_result(
         scope = protected_reply.parse_scope(record["scope"], uid, cid)
         if scope is None or not protected_reply.authorized(redis, scope):
             return None
+        if not protected_reply.offer_published(scope, identity[0]):
+            return None
         offer = protected_reply.store().read_offer(
             scope, identity[0], lambda value: protected_reply.authorized(redis, value),
         )
@@ -728,6 +730,9 @@ async def _generate(
                     scope, agent_key, rid, options, history,
                     protected_replies.NO_EXPIRY, model,
                     authorized=is_still_authorized,
+                    can_replace_unpublished=lambda value: not protected_reply.offer_published(
+                        value, rid, allow_legacy_unexpired=False,
+                    ),
                 )
                 if not inserted:
                     return None
@@ -777,6 +782,7 @@ async def _generate(
                     verify=lambda: source_authorized() and _current(redis, uid, cid) == identity,
                 )
             except Exception as exc:
+                outcome = "publish_failed"
                 logger.warning("reply_recommendation_durable_publish run=%s error_type=%s", rid, type(exc).__name__)
             if durable_ok:
                 archived_final = True

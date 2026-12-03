@@ -52,16 +52,36 @@ class ProtectedReplyStore:
 
     def publish(self, scope: ReplyScope, key: bytes, identifier: str, options: list[str],
                 messages: list[dict[str, Any]], expires: float, model: str,
-                *, authorized: Callable[[ReplyScope], bool] | None = None) -> bool:
+                *, authorized: Callable[[ReplyScope], bool] | None = None,
+                can_replace_unpublished: Callable[[ReplyScope], bool] | None = None) -> bool:
         encoded = self._scope(scope)
-        values = (identifier, encoded, expires,
-                  seal(key, scope, "options", identifier, options),
-                  seal(key, scope, "model-context", identifier, {"messages": messages, "model": model}))
+        options_ct = seal(key, scope, "options", identifier, options)
+        context_ct = seal(key, scope, "model-context", identifier, {"messages": messages, "model": model})
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if authorized is not None and not authorized(scope):
                 return False
-            db.execute("INSERT INTO offers VALUES (?, ?, ?, ?, ?)", values)
+            existing = db.execute(
+                "SELECT 1 FROM offers WHERE scope=? AND id=? LIMIT 1",
+                (encoded, identifier),
+            ).fetchone()
+            if existing is not None:
+                has_turns = db.execute(
+                    "SELECT 1 FROM turns WHERE scope=? AND offer_id=? LIMIT 1",
+                    (encoded, identifier),
+                ).fetchone() is not None
+                if has_turns or can_replace_unpublished is None or not can_replace_unpublished(scope):
+                    return False
+                db.execute(
+                    "UPDATE offers SET expires=?, options_ciphertext=?, context_ciphertext=? "
+                    "WHERE scope=? AND id=?",
+                    (expires, options_ct, context_ct, encoded, identifier),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO offers VALUES (?, ?, ?, ?, ?)",
+                    (identifier, encoded, expires, options_ct, context_ct),
+                )
             if authorized is not None:
                 # We just verified under BEGIN IMMEDIATE that (encoded, identifier) is the
                 # current authorized tail for (account_id, conversation_id), so any other
@@ -81,6 +101,16 @@ class ProtectedReplyStore:
                     (scope.account_id, scope.conversation_id, encoded, identifier),
                 )
             return True
+
+    def has_unexpired_finite_offer(self, scope: ReplyScope, identifier: str) -> bool:
+        """True only for pre-patch offers carrying a finite unexpired TTL (> now)."""
+        with self._connect() as db:
+            found = db.execute(
+                "SELECT 1 FROM offers "
+                "WHERE scope=? AND id=? AND options_ciphertext!='' AND expires>0 AND expires>? LIMIT 1",
+                (self._scope(scope), identifier, time.time()),
+            ).fetchone()
+        return found is not None
 
     def has_active_offers(self, uid: str, cid: str) -> bool:
         with self._connect() as db:

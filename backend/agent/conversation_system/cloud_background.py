@@ -108,13 +108,24 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
                                       raise_on_error=raise_on_error):
         if rec.get('kind') not in ('flops', 'grok'):
             continue
-        waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}
         if 'notification_waits' in rec:
+            raw_waits = rec.get('notification_waits')
+            if not isinstance(raw_waits, dict):
+                if raise_on_error:
+                    raise ValueError('invalid cloud subagent notification_waits')
+                continue
+            waits: dict[str, dict[str, Any]] = cast(dict[str, dict[str, Any]], raw_waits)
             if not waits:
                 continue
             if first_match_for is not None and first_match_for not in waits:
                 continue
-        elif rec.get('track') != 'notify':
+        elif rec.get('track') == 'notify':
+            waits = {}
+        elif rec.get('track') in ('none', 'sync'):
+            continue
+        else:
+            if raise_on_error:
+                raise ValueError('incomplete cloud subagent tracking metadata')
             continue
         child = str(rec.get('session_id') or '').strip()
         if not child:

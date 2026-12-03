@@ -17490,7 +17490,11 @@ async def submit_protected_reply(
             state = "busy"
         elif len(key) != 32 or await asyncio.to_thread(
             reply_recommendations._current, redis_client_user, user_id, conversation_id,  # pyright: ignore[reportPrivateUsage] — same gate as publishing
-        ) != ordinary or not await asyncio.to_thread(protected_reply.authorized, redis_client_user, scope):
+        ) != ordinary or not await asyncio.to_thread(
+            protected_reply.authorized, redis_client_user, scope,
+        ) or not await asyncio.to_thread(
+            protected_reply.offer_published, scope, options_id,
+        ):
             state = "revoked"
         else:
             session = await runtime.load_session(conversation_id, owner_id=user_id, create_if_missing=False)
@@ -17504,6 +17508,7 @@ async def submit_protected_reply(
                     return (
                         run is not None and not run.stop_requested
                         and protected_reply.authorized(redis_client_user, scope)
+                        and protected_reply.offer_published(scope, options_id)
                         and not _get_live_pending_user_interaction(user_id, conversation_id)
                         and not send_queue_count(user_id, conversation_id)
                     )
@@ -19555,6 +19560,9 @@ async def _chat_stream(
                             or await asyncio.to_thread(
                                 reply_recommendations._current, redis_client_user, user_id, conversation_id,  # pyright: ignore[reportPrivateUsage] — same gate as publishing
                             ) != _ordinary
+                            or not await asyncio.to_thread(
+                                protected_reply.offer_published, _ad_scope, _ad_options_id,
+                            )
                             or await asyncio.to_thread(
                                 lambda: protected_reply.store().read_offer(
                                     _ad_scope,

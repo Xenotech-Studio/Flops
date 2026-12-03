@@ -212,6 +212,40 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
     }
 
 
+def offer_published(scope: ReplyScope, options_id: str, *, allow_legacy_unexpired: bool = True) -> bool:
+    """Confirm the protected offer completed durable publication in the main DB.
+
+    Post-patch persistent offers (`expires == 0`) require a matching published+persistent
+    record in `conversation_reply_recommendations` with the exact same `agent_scope`.
+    Pre-patch in-flight offers with a finite unexpired TTL (`expires > now`) remain
+    compatible during rolling upgrades while still valid in `ProtectedReplyStore`.
+    """
+    if options_id != scope.source_run_id:
+        return False
+    try:
+        row = completions.recommendation_for_tail(
+            scope.account_id, scope.conversation_id,
+            scope.source_run_id, scope.source_message_id, scope.source_message_version, False,
+        )
+    except Exception:
+        return False
+    if row is not None and row.get("agent_scope"):
+        try:
+            archived_scope = parse_scope(
+                json.loads(row["agent_scope"]), scope.account_id, scope.conversation_id,
+            )
+        except (TypeError, ValueError):
+            archived_scope = None
+        if archived_scope == scope:
+            return True
+    if not allow_legacy_unexpired:
+        return False
+    try:
+        return store().has_unexpired_finite_offer(scope, options_id)
+    except Exception:
+        return False
+
+
 def authorized(redis: Any, scope: ReplyScope, *, tail: bool = True) -> bool:
     if binding(redis, scope.account_id, scope.conversation_id) != (
         scope.agent_id, scope.binding_revision, scope.agent_key_revision,

@@ -462,12 +462,20 @@ def test_real_http_and_sse_report_unknown_background_tasks_on_redis_failure(
     assert snap_none_sess["type"] == "inbox_snapshot" and snap_none_sess["cloud_tasks"] is None
     assert bcast_none_sess["type"] == "cloud_background" and bcast_none_sess["cloud_tasks"] is None
 
-    # 6c. Session key is empty JSON `{}` while in index -> unknown (None), NEVER `{}` / idle!
-    backing.set(sess_key, "{}")
-    assert tc.get(f"/api/conversations/{parent_cid}", headers=headers).json()["has_running_tasks"] is None
-    snap_empty_sess, bcast_empty_sess = asyncio.run(_check_sse_and_live_broadcast())
-    assert snap_empty_sess["type"] == "inbox_snapshot" and snap_empty_sess["cloud_tasks"] is None
-    assert bcast_empty_sess["type"] == "cloud_background" and bcast_empty_sess["cloud_tasks"] is None
+    # 6c. Incomplete / malformed session records (`{}`, `{"status":"running"}` missing kind,
+    #     unknown status, unknown kind, missing waits/track) -> unknown (None), NEVER `{}` / idle!
+    for bad_payload in (
+        "{}",
+        json.dumps({"status": "running"}),
+        json.dumps({"kind": "flops", "status": "mystery_state"}),
+        json.dumps({"kind": "unknown_kind", "status": "running"}),
+        json.dumps({"kind": "flops", "status": "running", "session_id": child_cid}),
+    ):
+        backing.set(sess_key, bad_payload)
+        assert tc.get(f"/api/conversations/{parent_cid}", headers=headers).json()["has_running_tasks"] is None
+        snap_bad, bcast_bad = asyncio.run(_check_sse_and_live_broadcast())
+        assert snap_bad["type"] == "inbox_snapshot" and snap_bad["cloud_tasks"] is None
+        assert bcast_bad["type"] == "cloud_background" and bcast_bad["cloud_tasks"] is None
 
     # 6d. Session record recovers as completed -> real HTTP, SSE snapshot, and live broadcast recover as confirmed idle!
     backing.set(sess_key, json.dumps({
@@ -535,7 +543,7 @@ def test_unpublished_ready_archive_and_prepatch_legacy_archives_are_never_promot
     assert backing.get(reply_recommendations._key(uid, cid, rid1b, mid1b, ver1b)) is None
     assert reply_recommendations.get_result(backing, uid, cid) is None
     hist1b = reply_recommendations.read_history(backing, uid, cid, rid1b)
-    assert len(hist1b["records"]) == 1 and hist1b["records"][0]["outcome"] == "ready"
+    assert len(hist1b["records"]) == 1 and hist1b["records"][0]["outcome"] == "publish_failed"
     assert hist1b["records"][0].get("published") is not True
 
     # 1c. Crash window eliminated: SQLite durable truth commits BEFORE redis.set;
@@ -770,3 +778,217 @@ def test_interleaved_protected_publish_race_never_deletes_newer_offer_and_revoca
         assert row == ("", "")
         turns_count = db.execute("SELECT COUNT(*) FROM turns WHERE offer_id=?", (rid3,)).fetchone()[0]
         assert turns_count == 1
+
+
+def test_protected_offer_two_db_commit_fault_blocks_both_adoptions_and_retries_idempotently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If ProtectedReplyStore.publish commits but main SQLite publish_recommendation fails/crashes:
+    - snapshot MUST NOT surface the unpublished offer (and MUST NOT delete it prematurely while tail matches),
+    - BOTH standard chat_v2 adoption AND legacy POST /protected-replies MUST reject it,
+    - retrying generation for the same run MUST idempotently resume without IntegrityError and succeed,
+    - pre-patch finite-TTL offers remain compatible until their TTL expires."""
+    uid = "synthetic-split-commit-user"
+    aid = "synthetic-split-commit-agent"
+    agent_key = b"s" * 32
+
+    class _ChatAndRecModel:
+        async def acompletion(self, **request: Any) -> Any:
+            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request and request.get("tools"):
+                async def rec() -> Any:
+                    yield ToolCallStreamChunk(
+                        index=0, id="s1", name=reply_recommendations.TOOL_NAME,
+                        arguments_delta=json.dumps({"common_ids": [], "custom_reply": "仅在双库提交后可采纳"}, ensure_ascii=False),
+                    )
+                    yield FinishStreamChunk("tool_calls", {})
+                return rec()
+
+            async def chat() -> Any:
+                yield TextStreamChunk("Protected assistant reply")
+                yield FinishStreamChunk("stop", {})
+            return chat()
+
+    server, backing = _setup_http_server(monkeypatch, uid, _ChatAndRecModel())
+    headers = {"X-Flops-Device-Id": "synthetic-split-dev"}
+    # Suppress auto-scheduling from chat_v2 so we control the exact fault-injected _generate call.
+    monkeypatch.setattr(reply_recommendations, "schedule", lambda *_a, **_kw: None)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://testserver",
+        ) as client:
+            cid = (await client.post("/api/conversations", json={"encrypted": False}, headers=headers)).json()["id"]
+            backing.set(
+                _agent_record_key(uid, aid),
+                json.dumps({
+                    "encrypted": True, "k_agent_blob": "synthetic-blob-split",
+                    "key_revision": "rev-s1", "created_at": "synthetic",
+                }),
+            )
+            assert patch_conversation_root_meta(
+                backing, f"conversation:{uid}:{cid}",
+                {"bound_agent_id": aid, "agent_binding_revision": "bind-s1"},
+            )
+            init = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                headers=headers,
+                json={
+                    "message": "seed split commit",
+                    "client_msg_id": "cmid-split-seed",
+                    "device_id": headers["X-Flops-Device-Id"],
+                    "k_agent_wire": server._wrap_kconv_wire(agent_key),
+                },
+            )
+            init.raise_for_status()
+
+            tail = completions.recommendation_tail(uid, cid)
+            assert tail is not None
+            rid, mid, ver, enc = tail
+            assert enc is False
+            binding = protected_reply.binding(backing, uid, cid)
+            assert binding is not None
+            scope = ReplyScope(uid, cid, *binding, rid, mid, ver)
+
+            # 1. Fault-inject main SQLite commit failure AFTER ProtectedReplyStore.publish commits!
+            orig_pub = completions.publish_recommendation
+
+            def _fail_main_db(*_a: Any, **_kw: Any) -> bool:
+                raise sqlite.sqlite3.OperationalError("simulated crash/failure between two SQLite DBs")
+
+            monkeypatch.setattr(completions, "publish_recommendation", _fail_main_db)
+            await reply_recommendations._generate(
+                _SingleOptionModel("未完成主库提交不应可采纳"),
+                backing, uid, cid, rid, mid, False, None,
+                _fake_main_request(), {"role": "assistant", "content": "Protected assistant reply"},
+                "deepseek/synthetic", 0,
+                agent_binding=binding, agent_key=agent_key,
+            )
+            monkeypatch.setattr(completions, "publish_recommendation", orig_pub)
+
+            # Verify Commit 1 wrote the sealed offer (expires=0) while main SQLite recorded publish_failed.
+            storage = protected_reply.store()
+            with storage._connect() as db:
+                row = db.execute("SELECT expires, options_ciphertext FROM offers WHERE id=?", (rid,)).fetchone()
+                assert row is not None and row[0] == 0.0 and row[1] != ""
+            hist = reply_recommendations.read_history(backing, uid, cid, rid)
+            assert len(hist["records"]) == 1 and hist["records"][0]["outcome"] == "publish_failed"
+
+            # Snapshot MUST NOT expose the unpublished offer AND MUST NOT wipe it prematurely while tail matches!
+            snap_unpub = (await client.get(f"/api/conversations/{cid}/protected-replies/snapshot")).json()
+            assert snap_unpub.get("offer") is None
+            with storage._connect() as db:
+                row_after_snap = db.execute("SELECT options_ciphertext FROM offers WHERE id=?", (rid,)).fetchone()
+                assert row_after_snap is not None and row_after_snap[0] != ""
+
+            # 2a. Standard chat_v2 adoption MUST reject (409) and write zero messages!
+            msg_count_before = sqlite.get_conn().execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_canonical=1", (cid,),
+            ).fetchone()[0]
+            adopt_fail = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                headers=headers,
+                json={
+                    "message": "未完成主库提交不应可采纳",
+                    "client_msg_id": "cmid-split-adopt-fail",
+                    "device_id": headers["X-Flops-Device-Id"],
+                    "k_agent_wire": server._wrap_kconv_wire(agent_key),
+                    "protected_recommendation_adoption": {
+                        "scope": {
+                            "account_id": scope.account_id, "conversation_id": scope.conversation_id,
+                            "agent_id": scope.agent_id, "binding_revision": scope.binding_revision,
+                            "agent_key_revision": scope.agent_key_revision,
+                            "source_run_id": scope.source_run_id, "source_message_id": scope.source_message_id,
+                            "source_message_version": scope.source_message_version,
+                        },
+                        "options_id": rid,
+                    },
+                },
+            )
+            assert adopt_fail.status_code == 409
+            assert sqlite.get_conn().execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_canonical=1", (cid,),
+            ).fetchone()[0] == msg_count_before
+
+            # 2b. Legacy POST /protected-replies MUST ALSO reject (state='revoked') and write zero turns!
+            scope_dict = {
+                "account_id": scope.account_id, "conversation_id": scope.conversation_id,
+                "agent_id": scope.agent_id, "binding_revision": scope.binding_revision,
+                "agent_key_revision": scope.agent_key_revision,
+                "source_run_id": scope.source_run_id, "source_message_id": scope.source_message_id,
+                "source_message_version": scope.source_message_version,
+            }
+            legacy_fail = await client.post(
+                f"/api/conversations/{cid}/protected-replies",
+                headers=headers,
+                json={
+                    "scope": scope_dict,
+                    "options_id": rid,
+                    "turn_id": "legacy-unpub-turn-1",
+                    "ciphertext": seal(
+                        agent_key, scope, "edited-input", "legacy-unpub-turn-1",
+                        {"text": "未完成主库提交不应可采纳", "options_id": rid},
+                    ),
+                    "key_wire": server._wrap_kconv_wire(agent_key),
+                },
+            )
+            assert legacy_fail.status_code == 200
+            assert legacy_fail.json()["state"] == "revoked"
+            with storage._connect() as db:
+                assert db.execute("SELECT COUNT(*) FROM turns WHERE offer_id=?", (rid,)).fetchone()[0] == 0
+
+            # 3. Retry _generate for the SAME run after DB recovers -> NO IntegrityError, completes publication!
+            await reply_recommendations._generate(
+                _SingleOptionModel("重试幂等恢复成功"),
+                backing, uid, cid, rid, mid, False, None,
+                _fake_main_request(), {"role": "assistant", "content": "Protected assistant reply"},
+                "deepseek/synthetic", 0,
+                agent_binding=binding, agent_key=agent_key,
+            )
+            snap_ok = (await client.get(f"/api/conversations/{cid}/protected-replies/snapshot")).json()
+            assert snap_ok.get("offer") is not None and snap_ok["offer"]["options_id"] == rid
+            assert open_envelope(agent_key, scope, "options", rid, snap_ok["offer"]["ciphertext"]) == ["重试幂等恢复成功"]
+
+            # Duplicate publish after completion is rejected idempotently (does NOT overwrite published offer).
+            assert storage.publish(
+                scope, agent_key, rid, ["不得覆盖已发布"],
+                [{"role": "user", "content": "x"}], protected_replies.NO_EXPIRY, "deepseek/synthetic",
+                authorized=lambda s: protected_reply.authorized(backing, s),
+                can_replace_unpublished=lambda s: not protected_reply.offer_published(
+                    s, rid, allow_legacy_unexpired=False,
+                ),
+            ) is False
+
+            # Standard chat_v2 adoption NOW succeeds (200)!
+            adopt_ok = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                headers=headers,
+                json={
+                    "message": "重试幂等恢复成功",
+                    "client_msg_id": "cmid-split-adopt-ok",
+                    "device_id": headers["X-Flops-Device-Id"],
+                    "k_agent_wire": server._wrap_kconv_wire(agent_key),
+                    "protected_recommendation_adoption": {"scope": scope_dict, "options_id": rid},
+                },
+            )
+            assert adopt_ok.status_code == 200
+
+            # 4. Pre-patch historical compatibility: unexpired finite-TTL offer without main DB `published=1`
+            #    remains adoptable during rolling upgrade, and stops being eligible once expired.
+            cid_leg = "synthetic-c-prepatch-prot"
+            _seed_conv(backing, uid, cid_leg, encrypted=False, bound_agent_id=aid, binding_rev="bind-s1", key_rev="rev-s1")
+            rid_leg, mid_leg = "run-prepatch-prot", "msg-prepatch-prot"
+            ver_leg = _seed_tail_turn(uid, cid_leg, rid_leg, mid_leg, msg_index=1, encrypted=False)
+            binding_leg = protected_reply.binding(backing, uid, cid_leg)
+            assert binding_leg is not None
+            scope_leg = ReplyScope(uid, cid_leg, *binding_leg, rid_leg, mid_leg, ver_leg)
+            assert storage.publish(
+                scope_leg, agent_key, rid_leg, ["旧版有限期受保护建议"],
+                [{"role": "user", "content": "hi"}], time.time() + 300.0, "deepseek/synthetic",
+                authorized=lambda s: protected_reply.authorized(backing, s),
+            ) is True
+            assert protected_reply.offer_published(scope_leg, rid_leg) is True
+            with storage._connect() as db:
+                db.execute("UPDATE offers SET expires=? WHERE id=?", (time.time() - 5.0, rid_leg))
+            assert protected_reply.offer_published(scope_leg, rid_leg) is False
+
+    asyncio.run(scenario())
