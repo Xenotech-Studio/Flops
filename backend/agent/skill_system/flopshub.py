@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
 _MAX_SKILL_MD_BYTES = 512 * 1024  # 512 KB per skill
+_MGET_BATCH_SIZE = 500
 
 # ── Key 工厂 ────────────────────────────────────────────────────────────────
 
@@ -129,10 +130,7 @@ def get_skill_meta(r: SyncRedisLike, slug: str) -> Optional[Dict[str, Any]]:
     if not validate_slug(slug):
         return None
     try:
-        raw = r.get(_meta_key(slug))
-        if not raw:
-            return None
-        return cast(Dict[str, Any], json.loads(raw))
+        return _decode_skill_meta(slug, r.get(_meta_key(slug)))
     except Exception as e:
         logger.error("flopshub get_skill_meta failed slug=%s err=%s", slug, e)
         return None
@@ -151,6 +149,47 @@ def get_skill_md_body(r: SyncRedisLike, slug: str) -> Optional[str]:
         return None
 
 
+def _decode_skill_meta(slug: Any, raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    try:
+        parsed: Any = json.loads(raw)
+        return cast(Dict[str, Any], parsed) if isinstance(parsed, dict) else None
+    except Exception as e:
+        logger.error("flopshub get_skill_meta failed slug=%s err=%s", slug, e)
+        return None
+
+
+def _get_skill_metas_batch(r: SyncRedisLike, slugs: List[Any]) -> Dict[Any, Optional[Dict[str, Any]]]:
+    """按批 MGET 读取多个技能元数据；客户端无 mget 或单批异常时回退逐键 get_skill_meta。"""
+    unique_valid: List[Any] = []
+    seen: set[Any] = set()
+    for slug in slugs:
+        if not validate_slug(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        unique_valid.append(slug)
+    if not unique_valid:
+        return {}
+
+    out: Dict[Any, Optional[Dict[str, Any]]] = {}
+    has_mget = hasattr(r, "mget")
+    for offset in range(0, len(unique_valid), _MGET_BATCH_SIZE):
+        batch = unique_valid[offset : offset + _MGET_BATCH_SIZE]
+        if has_mget:
+            try:
+                raw_batch = r.mget([_meta_key(s) for s in batch])
+                if raw_batch is not None:
+                    for slug, raw in zip(batch, cast(List[Any], list(raw_batch))):
+                        out[slug] = _decode_skill_meta(slug, raw)
+                    continue
+            except Exception:
+                pass
+        for slug in batch:
+            out[slug] = get_skill_meta(r, slug)
+    return out
+
+
 # ── 列表 ─────────────────────────────────────────────────────────────────────
 
 def list_skills(r: SyncRedisLike, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
@@ -161,9 +200,10 @@ def list_skills(r: SyncRedisLike, limit: int = 50, offset: int = 0) -> Dict[str,
         slugs: List[str] = cast(List[str], slugs_any) if isinstance(slugs_any, list) else []
         total = len(slugs)
         page = slugs[offset: offset + limit]
+        metas = _get_skill_metas_batch(r, page)
         items: List[Dict[str, Any]] = []
         for slug in page:
-            meta = get_skill_meta(r, slug)
+            meta = metas.get(slug)
             if meta:
                 items.append({
                     "slug": slug,

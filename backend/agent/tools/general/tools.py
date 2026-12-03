@@ -1,17 +1,58 @@
 """
 通用工具实现（时间、月相等、天气等）
 """
+import asyncio
 import json
+import ssl
 import urllib.parse
-import urllib.request
 from datetime import date, datetime as dt
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
+
+import httpx
 
 from agent.tools.output_truncate import truncate_tool_output
 from infra.time_policy import DEFAULT_USER_TIME_ZONE, utc_now, zone_for
 
-# ip-api / open-meteo 等地理天气 API 直连可达：显式空 ProxyHandler 强制不走代理，免被进程 proxy env 污染
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# ip-api / open-meteo 等地理天气 API 直连可达：trust_env=False 强制不走代理，免被进程 proxy env 污染
+# （等价于原 ProxyHandler({})）；follow_redirects=True 对齐 urllib.request 默认重定向行为。
+# 复用一次构建好的 SSLContext，避免每次请求在事件循环上同步加载 CA 证书。
+_WEATHER_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+
+
+async def _get_weather_ssl_context() -> ssl.SSLContext:
+    global _WEATHER_SSL_CONTEXT
+    ctx = _WEATHER_SSL_CONTEXT
+    if ctx is None:
+        ctx = await asyncio.to_thread(httpx.create_ssl_context, trust_env=False)
+        _WEATHER_SSL_CONTEXT = ctx
+    return ctx
+
+
+async def _create_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=True,
+        verify=await _get_weather_ssl_context(),
+    )
+
+
+async def _http_get_json(
+    url: str,
+    *,
+    timeout: float,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[Dict[str, Any]]:
+    try:
+        if client is not None:
+            resp = await client.get(url, timeout=timeout)
+        else:
+            async with await _create_http_client() as local_client:
+                resp = await local_client.get(url, timeout=timeout)
+        resp.raise_for_status()
+        data: Any = json.loads(resp.content.decode())
+        return cast(Dict[str, Any], data) if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 # 农历库（可选依赖）：pip install zhdate
 ZhDate: Any = None
@@ -60,36 +101,41 @@ def _is_private_or_local_ip(ip: Optional[str]) -> bool:
     return False
 
 
-def _geo_by_ip(client_ip: str) -> Optional[Dict[str, Any]]:
+async def _geo_by_ip(
+    client_ip: str,
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[Dict[str, Any]]:
     """通过 ip-api.com 根据公网 IP 获取经纬度与城市（免费、无需 key）。"""
     url = f"http://ip-api.com/json/{urllib.parse.quote(client_ip)}?fields=status,lat,lon,city,regionName,country"
-    try:
-        with _NO_PROXY_OPENER.open(url, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            if data.get("status") != "success":
-                return None
-            return {
-                "latitude": data.get("lat"),
-                "longitude": data.get("lon"),
-                "city": data.get("city") or "",
-                "region": data.get("regionName") or "",
-                "country": data.get("country") or "",
-            }
-    except Exception:
+    data = await _http_get_json(url, timeout=5, client=client)
+    if not data or data.get("status") != "success":
         return None
+    return {
+        "latitude": data.get("lat"),
+        "longitude": data.get("lon"),
+        "city": data.get("city") or "",
+        "region": data.get("regionName") or "",
+        "country": data.get("country") or "",
+    }
 
 
-def _geo_by_city(city: str) -> Optional[Tuple[float, float]]:
+async def _geo_by_city(
+    city: str,
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[Tuple[float, float]]:
     """通过 Open-Meteo 地理编码根据城市名解析经纬度。"""
     url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode({"name": city, "count": 1})
+    data = await _http_get_json(url, timeout=5, client=client)
+    if not data:
+        return None
     try:
-        with _NO_PROXY_OPENER.open(url, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            results: list[Any] = data.get("results") or []
-            if not results:
-                return None
-            r = results[0]
-            return (float(r["latitude"]), float(r["longitude"]))
+        results: list[Any] = data.get("results") or []
+        if not results:
+            return None
+        r = results[0]
+        return (float(r["latitude"]), float(r["longitude"]))
     except Exception:
         return None
 
@@ -129,7 +175,12 @@ _DEFAULT_DAILY = "temperature_2m_max,temperature_2m_min,temperature_2m_mean,prec
 _DEFAULT_HOURLY = "temperature_2m,precipitation,weather_code"
 
 
-def _fetch_current(lat: float, lon: float) -> Optional[Dict[str, Any]]:
+async def _fetch_current(
+    lat: float,
+    lon: float,
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[Dict[str, Any]]:
     """Open-Meteo 当前天气（forecast API current 段）。"""
     params = {
         "latitude": lat,
@@ -138,26 +189,27 @@ def _fetch_current(lat: float, lon: float) -> Optional[Dict[str, Any]]:
         "timezone": "auto",
     }
     url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
+    data = await _http_get_json(url, timeout=10, client=client)
+    if not data:
+        return None
     try:
-        with _NO_PROXY_OPENER.open(url, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            cur: Dict[str, Any] = data.get("current") or {}
-            code = cur.get("weather_code", 0)
-            return {
-                "temperature_2m": cur.get("temperature_2m"),
-                "relative_humidity_2m": cur.get("relative_humidity_2m"),
-                "weather_code": code,
-                "weather_desc": _WEATHER_CODE_MAP.get(code, "未知"),
-                "wind_speed_10m": cur.get("wind_speed_10m"),
-                "precipitation": cur.get("precipitation"),
-                "time": cur.get("time"),
-                "timezone": data.get("timezone"),
-            }
+        cur: Dict[str, Any] = data.get("current") or {}
+        code = cur.get("weather_code", 0)
+        return {
+            "temperature_2m": cur.get("temperature_2m"),
+            "relative_humidity_2m": cur.get("relative_humidity_2m"),
+            "weather_code": code,
+            "weather_desc": _WEATHER_CODE_MAP.get(code, "未知"),
+            "wind_speed_10m": cur.get("wind_speed_10m"),
+            "precipitation": cur.get("precipitation"),
+            "time": cur.get("time"),
+            "timezone": data.get("timezone"),
+        }
     except Exception:
         return None
 
 
-def _fetch_forecast_range(
+async def _fetch_forecast_range(
     lat: float,
     lon: float,
     *,
@@ -166,6 +218,7 @@ def _fetch_forecast_range(
     include_current: bool = True,
     daily_vars: Optional[str] = None,
     hourly_vars: Optional[str] = None,
+    client: Optional[httpx.AsyncClient] = None,
 ) -> Optional[Dict[str, Any]]:
     """Open-Meteo 预报 API：当前 + 可选日期区间（含过去几天与未来预报）。"""
     params = {
@@ -187,14 +240,10 @@ def _fetch_forecast_range(
     if hourly_vars:
         params["hourly"] = hourly_vars
     url = "https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params)
-    try:
-        with _NO_PROXY_OPENER.open(url, timeout=12) as resp:
-            return json.loads(resp.read().decode())
-    except Exception:
-        return None
+    return await _http_get_json(url, timeout=12, client=client)
 
 
-def _fetch_archive(
+async def _fetch_archive(
     lat: float,
     lon: float,
     start_date: str,
@@ -202,6 +251,7 @@ def _fetch_archive(
     *,
     daily_vars: Optional[str] = None,
     hourly_vars: Optional[str] = None,
+    client: Optional[httpx.AsyncClient] = None,
 ) -> Optional[Dict[str, Any]]:
     """Open-Meteo 历史天气 API（1940 年至今）。"""
     daily_vars = (daily_vars or _DEFAULT_DAILY).strip() or None
@@ -218,11 +268,7 @@ def _fetch_archive(
     if hourly_vars:
         params["hourly"] = hourly_vars
     url = "https://archive-api.open-meteo.com/v1/archive?" + urllib.parse.urlencode(params)
-    try:
-        with _NO_PROXY_OPENER.open(url, timeout=15) as resp:
-            return json.loads(resp.read().decode())
-    except Exception:
-        return None
+    return await _http_get_json(url, timeout=15, client=client)
 
 def calculate_moon_phase(
     year: Optional[int] = None,
@@ -462,17 +508,19 @@ async def get_lunar_calendar_handler(
     })
 
 
-def _resolve_location(
+async def _resolve_location(
     city: Optional[str] = None,
     latitude: Optional[float] = None,
     longitude: Optional[float] = None,
     client_ip: Optional[str] = None,
+    *,
+    client: Optional[httpx.AsyncClient] = None,
 ) -> Tuple[Optional[float], Optional[float], str]:
     """解析位置，返回 (lat, lon, location_label)。无法解析时 raise 或返回 (None, None, '')，由调用方返回错误。"""
     lat, lon = None, None
     location_label = ""
     if city and city.strip():
-        coords = _geo_by_city(city.strip())
+        coords = await _geo_by_city(city.strip(), client=client)
         if coords:
             lat, lon = coords
             location_label = city.strip()
@@ -486,7 +534,7 @@ def _resolve_location(
         except (TypeError, ValueError):
             return None, None, ""
     elif client_ip and not _is_private_or_local_ip(client_ip):
-        geo = _geo_by_ip(client_ip)
+        geo = await _geo_by_ip(client_ip, client=client)
         if geo and geo.get("latitude") is not None and geo.get("longitude") is not None:
             lat = geo["latitude"]
             lon = geo["longitude"]
@@ -514,70 +562,79 @@ async def get_weather_handler(
     不指定 start_date/end_date 时仅返回当前天气；指定区间时使用历史 API（纯过去）或预报 API（含今天/未来），
     可按日(daily)或按小时(hourly)返回，变量可自定义或使用默认（温度、降水、天气现象等）。
     """
-    lat, lon, location_label = _resolve_location(city=city, latitude=latitude, longitude=longitude, client_ip=client_ip)
-    if lat is None or lon is None:
-        if location_label == "" and (city or latitude is not None or longitude is not None):
+    async with await _create_http_client() as client:
+        lat, lon, location_label = await _resolve_location(
+            city=city,
+            latitude=latitude,
+            longitude=longitude,
+            client_ip=client_ip,
+            client=client,
+        )
+        if lat is None or lon is None:
+            if location_label == "" and (city or latitude is not None or longitude is not None):
+                return truncate_tool_output({
+                    "success": False,
+                    "error": f"未找到城市「{city or ''}」对应的坐标或经纬度无效，请检查或改用经纬度。" if city else "经纬度格式无效。",
+                })
             return truncate_tool_output({
                 "success": False,
-                "error": f"未找到城市「{city or ''}」对应的坐标或经纬度无效，请检查或改用经纬度。" if city else "经纬度格式无效。",
+                "error": "未提供城市或经纬度，且当前无法根据网络位置定位。请指定 city 或 latitude/longitude。",
             })
-        return truncate_tool_output({
-            "success": False,
-            "error": "未提供城市或经纬度，且当前无法根据网络位置定位。请指定 city 或 latitude/longitude。",
-        })
 
-    today = utc_now().astimezone(zone_for(time_zone)).date().isoformat()
-    has_range = start_date and end_date and start_date.strip() and end_date.strip()
+        today = utc_now().astimezone(zone_for(time_zone)).date().isoformat()
+        has_range = start_date and end_date and start_date.strip() and end_date.strip()
 
-    if not has_range:
-        # 仅当前
-        weather = _fetch_current(lat, lon)
-        if not weather:
+        if not has_range:
+            # 仅当前
+            weather = await _fetch_current(lat, lon, client=client)
+            if not weather:
+                return truncate_tool_output({
+                    "success": False,
+                    "error": f"获取「{location_label}」当前天气失败，请稍后重试。",
+                })
+            desc = weather.get("weather_desc", "")
+            temp = weather.get("temperature_2m")
+            hum = weather.get("relative_humidity_2m")
+            wind = weather.get("wind_speed_10m")
+            msg = f"{location_label} 当前天气: {desc}"
+            if temp is not None:
+                msg += f"，气温 {temp}°C"
+            if hum is not None:
+                msg += f"，湿度 {hum}%"
+            if wind is not None:
+                msg += f"，风速 {wind} km/h"
             return truncate_tool_output({
-                "success": False,
-                "error": f"获取「{location_label}」当前天气失败，请稍后重试。",
+                "success": True,
+                "result": {"location": location_label, "current": weather},
+                "message": msg,
             })
-        desc = weather.get("weather_desc", "")
-        temp = weather.get("temperature_2m")
-        hum = weather.get("relative_humidity_2m")
-        wind = weather.get("wind_speed_10m")
-        msg = f"{location_label} 当前天气: {desc}"
-        if temp is not None:
-            msg += f"，气温 {temp}°C"
-        if hum is not None:
-            msg += f"，湿度 {hum}%"
-        if wind is not None:
-            msg += f"，风速 {wind} km/h"
-        return truncate_tool_output({
-            "success": True,
-            "result": {"location": location_label, "current": weather},
-            "message": msg,
-        })
 
-    assert start_date is not None and end_date is not None
-    start_date = start_date.strip()
-    end_date = end_date.strip()
-    request_daily = daily if daily is not None else True
-    request_hourly = hourly if hourly is not None else False
-    if not request_daily and not request_hourly:
-        request_daily = True
-    use_archive = end_date < today
+        assert start_date is not None and end_date is not None
+        start_date = start_date.strip()
+        end_date = end_date.strip()
+        request_daily = daily if daily is not None else True
+        request_hourly = hourly if hourly is not None else False
+        if not request_daily and not request_hourly:
+            request_daily = True
+        use_archive = end_date < today
 
-    if use_archive:
-        data = _fetch_archive(
-            lat, lon, start_date, end_date,
-            daily_vars=daily_variables if request_daily else None,
-            hourly_vars=hourly_variables if request_hourly else None,
-        )
-    else:
-        data = _fetch_forecast_range(
-            lat, lon,
-            start_date=start_date,
-            end_date=end_date,
-            include_current=include_current if include_current is not None else False,
-            daily_vars=daily_variables if request_daily else None,
-            hourly_vars=hourly_variables if request_hourly else None,
-        )
+        if use_archive:
+            data = await _fetch_archive(
+                lat, lon, start_date, end_date,
+                daily_vars=daily_variables if request_daily else None,
+                hourly_vars=hourly_variables if request_hourly else None,
+                client=client,
+            )
+        else:
+            data = await _fetch_forecast_range(
+                lat, lon,
+                start_date=start_date,
+                end_date=end_date,
+                include_current=include_current if include_current is not None else False,
+                daily_vars=daily_variables if request_daily else None,
+                hourly_vars=hourly_variables if request_hourly else None,
+                client=client,
+            )
 
     if not data:
         return truncate_tool_output({
