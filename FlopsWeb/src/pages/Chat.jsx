@@ -16,8 +16,7 @@ import { flopsRefsUnavailable, FLOPS_REFS_UNAVAILABLE_TEXT } from '../flops-chat
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import {
   formatContextComposerHoverDetail,
-  formatConversationUsageHeaderLine,
-  formatUsageHoverDetail,
+  formatConversationHeaderUsageDisplay,
   getComposerContextRingPercent,
   chooseContextUsageSnapshot,
   getConversationContextCompressMessagePercent,
@@ -8391,6 +8390,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   slashMenuFilteredRef.current = slashMenuFiltered;
   const slashMenuRef = useRef(null); // 菜单容器，用于 active 项自动滚动
 
+  const headerUsageStats =
+    showTokenUsageInChat &&
+    conversation?.usage_stats &&
+    !conversationFetchLoading &&
+    conversationId
+      ? conversation.usage_stats
+      : null;
+
+  const headerUsageDisplay = useMemo(
+    () =>
+      formatConversationHeaderUsageDisplay(headerUsageStats, {
+        currencyMode: usageCurrencyDisplay,
+        modelPriceReference: modelConfigSnapshot.model_price_reference,
+        selectedModelId: effectiveSelectedModel,
+      }),
+    [
+      headerUsageStats,
+      usageCurrencyDisplay,
+      modelConfigSnapshot.model_price_reference,
+      effectiveSelectedModel,
+    ],
+  );
+
   const composerContextMeter = useMemo(() => {
     if (!showTokenUsageInChat || !conversationId || conversationFetchLoading || !conversation) {
       return null;
@@ -8958,24 +8980,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 );
               })()}
               {/* 明文对话升级为加密的入口现在挪到右上角 ⋯ 菜单里。 */}
-              {showTokenUsageInChat &&
-              conversation?.usage_stats &&
-              !conversationFetchLoading &&
-              conversationId ? (
+              {headerUsageDisplay ? (
                 <UsageHoverTooltip
                   className={USAGE_HINT_INLINE_ELLIPSIS_CLASS}
-                  content={formatUsageHoverDetail(conversation.usage_stats, {
-                    currencyMode: usageCurrencyDisplay,
-                    modelPriceReference: modelConfigSnapshot.model_price_reference,
-                    selectedModelId: effectiveSelectedModel,
-                    scope: 'conversation',
-                  })}
+                  content={headerUsageDisplay.hoverDetail}
                   placement="below"
                   align="start"
                 >
-                  {formatConversationUsageHeaderLine(conversation.usage_stats, {
-                    currencyMode: usageCurrencyDisplay,
-                  })}
+                  {headerUsageDisplay.headerLine}
                 </UsageHoverTooltip>
               ) : null}
             </div>

@@ -313,14 +313,42 @@ async def run_scheduled_hot_crawl_if_stale(redis_client: Any) -> None:
             logger.warning("clawhub hot cache: scheduled crawl not started: %s", r.get("error"))
 
 
+def _decode_json_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    text = _redis_decode(raw)
+    if not text:
+        return None
+    try:
+        d: Any = json.loads(text)
+        return cast(Dict[str, Any], d) if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
 def admin_status_payload(redis_client: Any, site: Optional[str] = None) -> Dict[str, Any]:
     site_resolved = (site or "").strip() or agent.skill_system.clawhub.client.DEFAULT_CLAWHUB_SITE
     site_key = normalize_site_key(site_resolved)
-    meta = read_meta(redis_client, site_key) if redis_client else None
+    meta: Optional[Dict[str, Any]] = None
+    sort_records: List[Optional[Dict[str, Any]]] = [None] * len(CANONICAL_SORTS)
+    if redis_client:
+        batched = False
+        if hasattr(redis_client, "mget"):
+            keys = [_meta_key(site_key), *(_sort_key(site_key, cs) for cs in CANONICAL_SORTS)]
+            try:
+                raw_batch = redis_client.mget(keys)
+                if raw_batch is not None:
+                    raw_list = cast(List[Any], list(raw_batch))
+                    if len(raw_list) == len(keys):
+                        meta = _decode_json_dict(raw_list[0])
+                        sort_records = [_decode_json_dict(raw) for raw in raw_list[1:]]
+                        batched = True
+            except Exception:
+                pass
+        if not batched:
+            meta = read_meta(redis_client, site_key)
+            sort_records = [read_sort_record(redis_client, site_key, cs) for cs in CANONICAL_SORTS]
     busy = is_crawl_locked(redis_client, site_key) if redis_client else False
     sorts_out: List[Dict[str, Any]] = []
-    for cs in CANONICAL_SORTS:
-        rec = read_sort_record(redis_client, site_key, cs) if redis_client else None
+    for cs, rec in zip(CANONICAL_SORTS, sort_records):
         if not rec:
             sorts_out.append({"sort": cs, "cached": False})
             continue

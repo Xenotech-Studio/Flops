@@ -41,6 +41,18 @@ _LAYER_PATHS: Tuple[Tuple[str, str], ...] = (
     ("history", "tool_results"), ("history", "summary"), ("history", "images"),
     ("root", "wire_overhead_estimate"),
 )
+_SYSTEM_LAYER_KEYS: Tuple[Tuple[str, str], ...] = tuple(
+    (name, f"{group}.{name}") for group, name in _LAYER_PATHS if group == "system"
+)
+_HISTORY_LAYER_KEYS: Tuple[Tuple[str, str], ...] = tuple(
+    (name, f"{group}.{name}") for group, name in _LAYER_PATHS if group == "history"
+)
+_ROOT_LAYER_KEYS: Tuple[Tuple[str, str], ...] = tuple(
+    (name, f"{group}.{name}") for group, name in _LAYER_PATHS if group == "root"
+)
+_ALL_LAYER_KEYS: Tuple[str, ...] = tuple(f"{group}.{name}" for group, name in _LAYER_PATHS)
+_LEGACY_NAIVE_ZONE = zone_for(DEFAULT_USER_TIME_ZONE)
+_JsonDict = Dict[str, Any]
 _cache_lock = threading.Lock()
 _cache: Dict[Tuple[int, str, str], Tuple[float, Dict[str, Any]]] = {}
 
@@ -179,6 +191,11 @@ def get_llm_analytics_progress(
 
 
 def _number(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        answer = float(value)
+        return answer if math.isfinite(answer) else None
     try:
         answer = float(value)
     except (TypeError, ValueError):
@@ -186,35 +203,64 @@ def _number(value: Any) -> Optional[float]:
     return answer if math.isfinite(answer) else None
 
 
-def _percentile(values: Iterable[float], fraction: float) -> Optional[float]:
-    ordered = sorted(values)
+def _percentile_sorted(ordered: List[float], fraction: float) -> Optional[float]:
     if not ordered:
         return None
     return ordered[min(len(ordered) - 1, max(0, math.ceil(len(ordered) * fraction) - 1))]
+
+
+def _percentile(values: Iterable[float], fraction: float) -> Optional[float]:
+    return _percentile_sorted(sorted(values), fraction)
 
 
 def _round(value: Optional[float], digits: int = 2) -> Optional[float]:
     return None if value is None else round(value, digits)
 
 
-def _message_timestamp(message: Dict[str, Any]) -> Optional[float]:
-    """Read the legacy message timestamp without relying on message content."""
-    for key in ("created_at", "timestamp", "updated_at"):
-        value = message.get(key)
-        numeric = _number(value)
+def _created_at_timestamp(value: Any) -> Optional[float]:
+    """Parse SQLite ``created_at`` value directly without JSON re-wrapping or redundant float throws."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if len(text) >= 10 and text[4] == "-":
+            try:
+                if text[-1] in ("Z", "z"):
+                    return datetime.fromisoformat(text[:-1] + "+00:00").timestamp()
+                dt = datetime.fromisoformat(text)
+                if dt.tzinfo is not None and dt.utcoffset() is not None:
+                    return dt.timestamp()
+                return dt.replace(tzinfo=_LEGACY_NAIVE_ZONE).timestamp()
+            except (ValueError, OSError, OverflowError):
+                return None
+        numeric = _number(text)
         if numeric is not None and numeric > 1_000_000_000:
             try:
                 return parse_instant(numeric).timestamp()
             except (ValueError, OSError, OverflowError):
                 pass
-        if isinstance(value, str):
+        try:
+            return parse_instant(text).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return None
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if math.isfinite(numeric) and numeric > 1_000_000_000:
             try:
-                # Old offset-free product records follow the Shanghai legacy
-                # contract instead of being interpreted in the admin process's
-                # timezone.  Explicit offsets and epochs remain absolute.
-                return parse_instant(value).timestamp()
+                return parse_instant(numeric).timestamp()
             except (ValueError, OSError, OverflowError):
                 pass
+    return None
+
+
+def _message_timestamp(message: Dict[str, Any]) -> Optional[float]:
+    """Read the legacy message timestamp without relying on message content."""
+    for key in ("created_at", "timestamp", "updated_at"):
+        ts = _created_at_timestamp(message.get(key))
+        if ts is not None:
+            return ts
     return None
 
 
@@ -271,61 +317,61 @@ def _aggregate(
     ttft_values: List[float] = []
     residuals: List[float] = []
     relative_errors: List[float] = []
-    layer_totals: DefaultDict[str, float] = defaultdict(float)
+    layer_totals: Dict[str, float] = {k: 0.0 for k in _ALL_LAYER_KEYS}
     daily: DefaultDict[str, DefaultDict[str, float]] = defaultdict(lambda: defaultdict(float))
     model_rows: DefaultDict[str, Dict[str, Any]] = defaultdict(_new_model_row)
     # This is deliberately collected before applying model_filter.  The UI
     # selector must remain stable after selecting one model.
     available_models: set[str] = set()
 
-    try:
-        # 数据源改为 SQLite（SoT）——message:* body 已退役，不再扫 Redis。
-        scan_total_estimate = int(get_conn().execute(
-            "SELECT COUNT(*) FROM messages WHERE is_canonical = 1 AND metadata_json LIKE '%\"llm\"%'"
-        ).fetchone()[0])
-    except Exception:
-        scan_total_estimate = None
+    scan_total_estimate: Optional[int] = None
+    if progress_callback:
+        try:
+            # 数据源改为 SQLite（SoT）——message:* body 已退役，不再扫 Redis。
+            scan_total_estimate = int(get_conn().execute(
+                "SELECT COUNT(*) FROM messages WHERE is_canonical = 1 AND metadata_json LIKE '%\"llm\"%'"
+            ).fetchone()[0])
+        except Exception:
+            scan_total_estimate = None
     scanned_keys = 0
     if progress_callback:
         progress_callback(scanned_keys, scan_total_estimate, all_llm, in_range_llm, False)
 
     # 数据源：SQLite messages.metadata_json（SoT）。message:* body 已退役。
     # 只计 is_canonical=1（有效轮）；orphan（regenerate/截断丢弃的旧轮）不计，避免 token 重复累计。
-    # 把每行 (metadata_json, created_at) 重组成 legacy message blob 形态的 JSON 串喂给原聚合逻辑，
-    # 保持下方聚合体与进度回调完全不变（只换数据来源）。
     _cur = get_conn().execute(
         "SELECT metadata_json, created_at FROM messages "
         "WHERE is_canonical = 1 AND metadata_json LIKE '%\"llm\"%'"
     )
+    loads_json = json.loads
+    parse_ts = _created_at_timestamp
+    to_num = _number
+    from_ts = datetime.fromtimestamp
+    sys_keys = _SYSTEM_LAYER_KEYS
+    hist_keys = _HISTORY_LAYER_KEYS
+    root_keys = _ROOT_LAYER_KEYS
     while True:
         _rows = _cur.fetchmany(_SCAN_COUNT)
         if not _rows:
             break
         for offset in range(0, len(_rows), _MGET_BATCH):
             batch = _rows[offset:offset + _MGET_BATCH]
-            for raw in (
-                '{"metadata":' + (mj or "null") + ',"created_at":' + json.dumps(ca) + "}"
-                for (mj, ca) in batch
-            ):
-                if not raw:
+            for mj, ca in batch:
+                if not mj:
                     continue
                 try:
-                    decoded = json.loads(raw)
+                    metadata_raw = loads_json(mj)
                 except (TypeError, ValueError):
                     continue
-                if not isinstance(decoded, dict):
-                    continue
-                record = cast(Dict[str, Any], decoded)
-                metadata_raw = record.get("metadata")
                 if not isinstance(metadata_raw, dict):
                     continue
-                metadata = cast(Dict[str, Any], metadata_raw)
+                metadata = cast(_JsonDict, metadata_raw)
                 llm_raw = metadata.get("llm")
                 if not isinstance(llm_raw, dict):
                     continue
-                llm = cast(Dict[str, Any], llm_raw)
+                llm = cast(_JsonDict, llm_raw)
                 all_llm += 1
-                timestamp = _message_timestamp(record)
+                timestamp = parse_ts(ca)
                 if timestamp is None or timestamp < start_ts:
                     continue
                 model = _market_model(llm.get("model"))
@@ -333,35 +379,52 @@ def _aggregate(
                 if model_filter and model != model_filter:
                     continue
                 in_range_llm += 1
-                day = datetime.fromtimestamp(timestamp, local_zone).strftime("%Y-%m-%d")
+                day = from_ts(timestamp, local_zone).strftime("%Y-%m-%d")
                 row = model_rows[model]
+                day_row = daily[day]
                 row["requests"] += 1
-                daily[day]["requests"] += 1
-                prompt = _number(llm.get("prompt_tokens")) or 0.0
-                cached = _number(llm.get("cached_tokens")) or 0.0
+                day_row["requests"] += 1
+                prompt = to_num(llm.get("prompt_tokens")) or 0.0
+                cached = to_num(llm.get("cached_tokens")) or 0.0
                 prompt_total += prompt
                 cached_total += cached
                 row["prompt"] += prompt
                 row["cached"] += cached
-                daily[day]["prompt_tokens"] += prompt
-                daily[day]["cached_tokens"] += cached
-                ttft = _number(llm.get("time_to_first_token_ms"))
+                day_row["prompt_tokens"] += prompt
+                day_row["cached_tokens"] += cached
+                ttft = to_num(llm.get("time_to_first_token_ms"))
                 if ttft is not None:
                     ttft_values.append(ttft)
                     row["ttft"].append(ttft)
-                    daily[day]["ttft_sum"] += ttft
-                    daily[day]["ttft_count"] += 1
+                    day_row["ttft_sum"] += ttft
+                    day_row["ttft_count"] += 1
 
                 estimate_raw = llm.get("context_token_estimate_v1")
                 if not isinstance(estimate_raw, dict):
                     continue
-                estimate = cast(Dict[str, Any], estimate_raw)
+                estimate = cast(_JsonDict, estimate_raw)
                 telemetry_count += 1
                 row["telemetry_requests"] += 1
-                daily[day]["telemetry_requests"] += 1
-                for group, name in _LAYER_PATHS:
-                    layer_totals[f"{group}.{name}"] += _layer_value(estimate, group, name)
-                total = _number(estimate.get("estimate_total"))
+                day_row["telemetry_requests"] += 1
+                sys_raw = estimate.get("system")
+                if isinstance(sys_raw, dict):
+                    sys_est = cast(_JsonDict, sys_raw)
+                    for name, key in sys_keys:
+                        val = to_num(sys_est.get(name))
+                        if val:
+                            layer_totals[key] += val
+                hist_raw = estimate.get("history")
+                if isinstance(hist_raw, dict):
+                    hist_est = cast(_JsonDict, hist_raw)
+                    for name, key in hist_keys:
+                        val = to_num(hist_est.get(name))
+                        if val:
+                            layer_totals[key] += val
+                for name, key in root_keys:
+                    val = to_num(estimate.get(name))
+                    if val:
+                        layer_totals[key] += val
+                total = to_num(estimate.get("estimate_total"))
                 if prompt > 0 and total is not None:
                     residual = prompt - total
                     relative = (total - prompt) / prompt
@@ -369,8 +432,8 @@ def _aggregate(
                     relative_errors.append(relative)
                     row["residuals"].append(residual)
                     row["relative_errors"].append(relative)
-                    daily[day]["residual_sum"] += residual
-                    daily[day]["residual_count"] += 1
+                    day_row["residual_sum"] += residual
+                    day_row["residual_count"] += 1
             scanned_keys += len(batch)
             if progress_callback:
                 progress_callback(scanned_keys, scan_total_estimate, all_llm, in_range_llm, False)
@@ -404,19 +467,32 @@ def _aggregate(
     models: List[Dict[str, Any]] = []
     for model, row in model_rows.items():
         requests = row["requests"]
+        row_ttft = cast(List[float], row["ttft"])
+        row_rel = cast(List[float], row["relative_errors"])
+        row_res = cast(List[float], row["residuals"])
+        row_ttft.sort()
+        row_rel.sort()
+        row_res.sort()
         models.append({
             "model": model, "family": _family(model), "requests": requests,
             "telemetry_requests": row["telemetry_requests"],
             "avg_prompt_tokens": _round(row["prompt"] / requests if requests else 0),
             "cache_hit_rate": _round(row["cached"] / row["prompt"] if row["prompt"] else 0),
-            "ttft_p50_ms": _round(_percentile(row["ttft"], .5)),
-            "ttft_p90_ms": _round(_percentile(row["ttft"], .9)),
-            "relative_error_p50": _round(_percentile(row["relative_errors"], .5), 5),
-            "relative_error_p90": _round(_percentile(row["relative_errors"], .9), 5),
-            "provider_minus_estimate_p50": _round(_percentile(row["residuals"], .5)),
+            "ttft_p50_ms": _round(_percentile_sorted(row_ttft, .5)),
+            "ttft_p90_ms": _round(_percentile_sorted(row_ttft, .9)),
+            "relative_error_p50": _round(_percentile_sorted(row_rel, .5), 5),
+            "relative_error_p90": _round(_percentile_sorted(row_rel, .9), 5),
+            "provider_minus_estimate_p50": _round(_percentile_sorted(row_res, .5)),
         })
     # Sort by prompt volume (the most useful cost proxy), not by an identifier.
     models.sort(key=lambda item: (-item["avg_prompt_tokens"] * item["requests"], item["model"]))
+    # Compute sums in original insertion order before sorting for exact ULP parity.
+    ttft_avg = sum(ttft_values) / len(ttft_values) if ttft_values else None
+    residual_mean = sum(residuals) / len(residuals) if residuals else None
+    relative_error_mean = sum(relative_errors) / len(relative_errors) if relative_errors else None
+    ttft_values.sort()
+    residuals.sort()
+    relative_errors.sort()
     return {
         "range": {
             "days": days,
@@ -430,17 +506,17 @@ def _aggregate(
             "telemetry_coverage": _round(telemetry_count / in_range_llm if in_range_llm else 0.0, 5),
             "prompt_tokens": round(prompt_total), "cached_tokens": round(cached_total),
             "cache_hit_rate": _round(cached_total / prompt_total if prompt_total else 0.0, 5),
-            "ttft_avg_ms": _round(sum(ttft_values) / len(ttft_values) if ttft_values else None),
-            "ttft_p50_ms": _round(_percentile(ttft_values, .5)), "ttft_p90_ms": _round(_percentile(ttft_values, .9)),
+            "ttft_avg_ms": _round(ttft_avg),
+            "ttft_p50_ms": _round(_percentile_sorted(ttft_values, .5)), "ttft_p90_ms": _round(_percentile_sorted(ttft_values, .9)),
         },
         "accuracy": {
             "samples": len(relative_errors),
-            "provider_minus_estimate_mean": _round(sum(residuals) / len(residuals) if residuals else None),
-            "provider_minus_estimate_p50": _round(_percentile(residuals, .5)),
-            "provider_minus_estimate_p90": _round(_percentile(residuals, .9)),
-            "relative_error_mean": _round(sum(relative_errors) / len(relative_errors) if relative_errors else None, 5),
-            "relative_error_p50": _round(_percentile(relative_errors, .5), 5),
-            "relative_error_p90": _round(_percentile(relative_errors, .9), 5),
+            "provider_minus_estimate_mean": _round(residual_mean),
+            "provider_minus_estimate_p50": _round(_percentile_sorted(residuals, .5)),
+            "provider_minus_estimate_p90": _round(_percentile_sorted(residuals, .9)),
+            "relative_error_mean": _round(relative_error_mean, 5),
+            "relative_error_p50": _round(_percentile_sorted(relative_errors, .5), 5),
+            "relative_error_p90": _round(_percentile_sorted(relative_errors, .9), 5),
         },
         "budget": budget, "trends": trends, "models": models,
         "available_models": sorted(available_models),
