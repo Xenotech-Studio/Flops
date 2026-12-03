@@ -2287,16 +2287,30 @@ class FlopsRunner(Runner):
         candidate_ids = task_event_message_ids(events)
         from .flops_session import FlopsSession
         from .message_list import MessageList
-        if isinstance(self.session, FlopsSession) and self.session.messages is self.chat_messages:
-            existing: Set[str] = await self.session.existing_message_ids_async(candidate_ids)
-        elif isinstance(self.chat_messages, MessageList):
-            existing = await self.chat_messages.existing_ids_async(candidate_ids)
+        target_messages = self.chat_messages
+        sess = getattr(self, "session", None)
+        if sess is not None and getattr(sess, "messages", target_messages) is not target_messages:
+            return None
+        if isinstance(sess, FlopsSession) and sess.messages is target_messages:
+            existing: Set[str] = await sess.existing_message_ids_async(candidate_ids)
+        elif isinstance(target_messages, MessageList):
+            existing = await target_messages.existing_ids_async(candidate_ids)
         else:
-            existing = {str(m.get("_msg_id") or "") for m in self.chat_messages}
+            existing = {str(m.get("_msg_id") or "") for m in target_messages}
+        # Immediately after the read await (with zero suspension points before
+        # splicing), abort with zero side effects if chat_messages or session.messages
+        # identity diverged. Receipts stay in Redis for retry once realigned.
+        if self.chat_messages is not target_messages:
+            return None
+        if sess is not None and (
+            getattr(self, "session", None) is not sess
+            or getattr(sess, "messages", None) is not target_messages
+        ):
+            return None
         drained = apply_drained_task_events_into_messages(
             self.user_id,
             self.conversation_id,
-            self.chat_messages,
+            target_messages,
             events,
             existing_ids=existing,
         )

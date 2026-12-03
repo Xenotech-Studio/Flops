@@ -635,3 +635,113 @@ def test_turn_end_drain_sync_failure_retry_is_idempotent_with_baseline_write_sem
         assert prefix_loads == []
     finally:
         crypto_context.clear_active_kconv(tok)
+
+
+def test_turn_end_drain_aborts_on_session_messages_replacement_and_retries_after_realign(
+    isolated_redis: redis.Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If ``session.messages`` is replaced during the real off-loop prefix lookup await,
+    ``_drain_task_events_at_turn_end`` MUST abort with zero side effects (no splice into
+    either old ``chat_messages`` or new ``session.messages``, no SQLite write, no Redis
+    ack, returning ``None``). Once ``chat_messages`` is realigned with ``session.messages``,
+    retrying drains and commits the event exactly once.
+    """
+    monkeypatch.setattr(redis_clients, "redis_client_user", isolated_redis)
+    seeded = _seed_windowed_encrypted_conv(isolated_redis, n_turns=25, tail_turns=3)
+    uid, cid, kconv = seeded["uid"], seeded["cid"], seeded["kconv"]
+
+    tok = crypto_context.set_active_kconv(kconv)
+    try:
+        runner, _emitted, prefix_loads = _make_runner(isolated_redis, seeded)
+        old_messages = runner.chat_messages
+        assert isinstance(old_messages, MessageList)
+        orig_len = len(old_messages)
+        orig_head = message_data.load_head_state(cid, owner_id=uid)
+        assert orig_head is not None
+
+        # Open a second independent windowed MessageList to serve as the replacement.
+        db = runner.runtime.database
+        assert isinstance(db, FlopsDatabase)
+        new_messages = db.open_session_messages(
+            cid, owner_id=uid, keys=runner.keys, meta=runner.session.meta,
+        )
+        assert isinstance(new_messages, MessageList)
+        assert new_messages is not old_messages
+        assert new_messages.is_windowed and len(new_messages) == orig_len
+        orig_new_loader = new_messages._slot_loader  # pyright: ignore[reportPrivateUsage]
+
+        def _spy_new_loader(idx: int) -> Dict[str, Any]:
+            prefix_loads.append(idx)
+            assert orig_new_loader is not None
+            return orig_new_loader(idx)
+
+        new_messages._slot_loader = _spy_new_loader  # pyright: ignore[reportPrivateUsage]
+
+        _enqueue_task_event(isolated_redis, uid, cid, "replace-abort-1", wake=True)
+
+        sync_calls = {"n": 0}
+        orig_sync = runner._sync_messages_and_touch  # pyright: ignore[reportPrivateUsage]
+
+        async def _spy_sync() -> None:
+            sync_calls["n"] += 1
+            await orig_sync()
+
+        runner._sync_messages_and_touch = _spy_sync  # type: ignore[method-assign]
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_cpm = message_data.canonical_prefix_membership
+        block_once = {"flag": True}
+
+        def _blocked_cpm(*args: Any, **kwargs: Any) -> Any:
+            if block_once["flag"]:
+                block_once["flag"] = False
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return orig_cpm(*args, **kwargs)
+
+        monkeypatch.setattr(ml_mod, "canonical_prefix_membership", _blocked_cpm)
+
+        async def _verify() -> None:
+            task = asyncio.create_task(runner._drain_task_events_at_turn_end())  # pyright: ignore[reportPrivateUsage]
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            # Replace session.messages while real off-loop prefix lookup is awaiting!
+            runner.session.messages = new_messages
+            release.set()
+            result = await task
+
+            # Aborted cleanly with zero side effects anywhere!
+            assert result is None
+            assert sync_calls["n"] == 0
+            assert len(old_messages) == orig_len
+            assert not old_messages.has_pending_changes
+            assert len(new_messages) == orig_len
+            assert not new_messages.has_pending_changes
+            assert message_data.load_head_state(cid, owner_id=uid) == orig_head
+            assert message_data.canonical_message_slot(cid, "task-event-replace-abort-1", owner_id=uid) is None
+            assert isolated_redis.llen(pending_task_events_key(uid, cid)) == 1
+
+            # Calling again while still diverged also aborts immediately with zero side effects.
+            assert await runner._drain_task_events_at_turn_end() is None  # pyright: ignore[reportPrivateUsage]
+            assert sync_calls["n"] == 0
+            assert isolated_redis.llen(pending_task_events_key(uid, cid)) == 1
+
+            # Realign chat_messages with session.messages -> retry commits exactly once!
+            runner.chat_messages = runner.session.messages
+            drained = await runner._drain_task_events_at_turn_end()  # pyright: ignore[reportPrivateUsage]
+            assert drained is not None and len(drained) == 1
+            assert sync_calls["n"] == 1
+            assert len(old_messages) == orig_len
+            assert len(new_messages) == orig_len + 1
+            assert new_messages[-1]["_msg_id"] == "task-event-replace-abort-1"
+            db_head = message_data.load_head_state(cid, owner_id=uid)
+            assert db_head is not None and db_head.canonical_count == orig_len + 1
+            assert message_data.canonical_message_slot(cid, "task-event-replace-abort-1", owner_id=uid) is not None
+            assert isolated_redis.llen(pending_task_events_key(uid, cid)) == 0
+
+        asyncio.run(_verify())
+        assert prefix_loads == []
+    finally:
+        crypto_context.clear_active_kconv(tok)
