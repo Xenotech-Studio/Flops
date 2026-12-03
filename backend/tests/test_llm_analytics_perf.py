@@ -428,4 +428,3 @@ def test_llm_analytics_submicrosecond_boundary_and_corrupt_json_robustness(monke
     bad_res = llm_analytics._aggregate(None, 2, "", time_zone="UTC", now=now)
     assert bad_res["scan"]["all_llm_records_seen"] == 0
     assert bad_res["overview"]["requests"] == 0
-
