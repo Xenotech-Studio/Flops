@@ -3,6 +3,7 @@
 Only explicit screenshot review uses the optional version-checked DOM renderer.
 No client or browser service is needed for placement, queries or previews.
 """
+import asyncio
 import json
 import hashlib
 import subprocess
@@ -34,13 +35,11 @@ def load_renderer() -> tuple[str, str, dict[str, Any]]:
     return js, css, manifest
 
 
-async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
-    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges', 'previewProjectCanvasChanges', 'prepareCanvasScreenshot'}:
-        raise ValueError('Unsupported geometry method')
-    if method != 'prepareCanvasScreenshot':
-        from .layout_model import evaluate
-        return evaluate(method, payload)
-    from agent.tools.browser_service.client import get_client
+def _prepare_renderer_steps(
+    method: str,
+    payload: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run blocking renderer disk/hash/git verification and step encoding as one unit."""
     js, css, manifest = load_renderer()
     encoded = json.dumps(payload, ensure_ascii=True)
     steps: list[dict[str, Any]] = [
@@ -49,9 +48,20 @@ async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, A
         {'action': 'evaluate', 'js': '() => { ' + js + '; window.__placement = FlowtaskPlacement; }'},
         {'action': 'evaluate', 'js': 'async () => window.__placement.' + method + '(' + encoded + ')'},
     ]
+    if method == 'prepareCanvasScreenshot':
+        steps.append({'action': 'screenshot', 'quality': 85})
+    return steps, manifest
+
+
+async def evaluate_geometry(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if method not in {'planMeasuredPlacement', 'getCanvasLayout', 'previewCanvasChanges', 'previewProjectCanvasChanges', 'prepareCanvasScreenshot'}:
+        raise ValueError('Unsupported geometry method')
+    if method != 'prepareCanvasScreenshot':
+        from .layout_model import evaluate
+        return evaluate(method, payload)
+    from agent.tools.browser_service.client import get_client
+    steps, manifest = await asyncio.to_thread(_prepare_renderer_steps, method, payload)
     screenshot = method == 'prepareCanvasScreenshot'
-    if screenshot:
-        steps.append({'action':'screenshot', 'quality':85})
     response = await get_client().session(steps, opts={'locale':'zh-CN', 'timeout_ms':30000,
         'offline':True, 'viewport':{'width':1440,'height':900}}, timeout=60)
     raw_rows: Any = response.get('results')

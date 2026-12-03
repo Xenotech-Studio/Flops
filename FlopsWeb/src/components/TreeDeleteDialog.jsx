@@ -1,13 +1,12 @@
 import React, { useRef, useState } from "react";
 import ConfirmDialog from "./ConfirmDialog.jsx";
-import { selectionRoots } from "./useTreeSelection.js";
+import { resolveTreeSelection } from "./treeSelectionModel.js";
 import "./treeSelection.css";
 
 /** One confirmation, one batch request. Keep this outside the context-menu lifetime. */
 export default function TreeDeleteDialog({ request, flat, treeManager, onClose, onChanged }) {
   // Freeze the confirmed scope while background tree refreshes continue.
-  const [items] = useState(() => request.ids.map(id => flat.find(node => String(node.id) === String(id))).filter(Boolean));
-  const [roots] = useState(() => selectionRoots(flat, items.map(node => String(node.id))));
+  const [{ items, roots }] = useState(() => resolveTreeSelection(flat, request.ids));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const inFlight = useRef(false);

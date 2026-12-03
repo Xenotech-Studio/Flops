@@ -31,11 +31,109 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from html import escape as html_escape
 from html.parser import HTMLParser
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, cast
 
 from typing_extensions import override
+
+_T = TypeVar("_T")
+
+
+class _BundleCancelled(BaseException):
+    """Internal sentinel raised inside the bundler worker thread on asyncio cancellation."""
+
+
+def _consume_cancelled_future(fut: asyncio.Future[Any]) -> None:
+    if not fut.cancelled():
+        fut.exception()
+
+
+async def _run_cancellable_in_thread(
+    fn: Callable[..., _T], *args: Any,
+) -> _T:
+    """Run a single-owner workspace lifecycle in one worker thread.
+
+    All file writes, esbuild subprocess calls, output reads, and rmtree cleanup
+    stay serialized on that owner thread so asyncio cancellation can never race
+    with directory deletion or leave an orphaned subprocess/tempdir behind.
+    """
+    cancel_event = threading.Event()
+
+    def _worker() -> Any:
+        try:
+            return fn(*args, cancel_event)
+        except _BundleCancelled:
+            return None
+
+    fut = asyncio.get_running_loop().run_in_executor(None, _worker)
+    try:
+        return cast(_T, await asyncio.shield(fut))
+    except asyncio.CancelledError:
+        cancel_event.set()
+        try:
+            await asyncio.shield(fut)
+        except BaseException:
+            fut.add_done_callback(_consume_cancelled_future)
+        raise
+
+
+def _run_esbuild_subprocess_sync(
+    argv: List[str], *, cwd: str, timeout: float,
+    cancel_event: threading.Event,
+) -> Tuple[int, bytes]:
+    """Run esbuild in the worker thread with responsive cancellation & clean reaping."""
+    if cancel_event.is_set():
+        raise _BundleCancelled()
+    proc = subprocess.Popen(
+        argv, cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if cancel_event.is_set():
+                proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.wait()
+                raise _BundleCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                try:
+                    _, err = proc.communicate(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.wait()
+                    err = b""
+                raise subprocess.TimeoutExpired(argv, timeout, stderr=err or b"")
+            try:
+                _, err = proc.communicate(timeout=min(remaining, 0.05))
+                return (proc.returncode if proc.returncode is not None else -1), (err or b"")
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
+
+
+def _materialize_sources(
+    tmp: str, src_map: Dict[str, str], cancel_event: threading.Event,
+) -> None:
+    for rel, content in src_map.items():
+        if cancel_event.is_set():
+            raise _BundleCancelled()
+        dest = os.path.join(tmp, rel)
+        os.makedirs(os.path.dirname(dest) or tmp, exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(content)
 
 
 async def run_subprocess(
@@ -345,15 +443,14 @@ def _assert_metafile_in_jail(
     return cast(Dict[str, Any], meta)
 
 
-async def _run_esbuild(
-    entry_rel: str, workdir: str, *, fmt: str,
-    runtime: str = "html", vendor_root: Optional[str] = None,
+def _run_esbuild_sync(
+    entry_rel: str, workdir: str, fmt: str,
+    runtime: str, vendor_root: Optional[str],
+    cancel_event: threading.Event,
 ) -> Tuple[str, List[str]]:
-    """Return the entry output and accompanying CSS outputs, in output order.
-    Runs with cwd=workdir + a relative entry so esbuild's messages/comments carry
-    clean in-app paths (``index.js:3:1``) rather than temp-dir noise. See the import
-    jail note above: ``--metafile`` (success) + ``_clean_esbuild_err`` (failure)
-    keep esbuild's own ``import`` resolution from escaping the app tree."""
+    """Synchronous esbuild invocation + metafile/output validation + cleanup on the owner thread."""
+    if cancel_event.is_set():
+        raise _BundleCancelled()
     if not _ESBUILD_BIN:
         raise BundleError(
             "打包器不可用：未找到 esbuild 二进制（检查 vendor/esbuild 或 ESBUILD_BIN）"
@@ -389,13 +486,15 @@ async def _run_esbuild(
         ])
     try:
         try:
-            returncode, err = await run_subprocess(
-                argv, cwd=workdir, timeout=_ESBUILD_TIMEOUT,
+            returncode, err = _run_esbuild_subprocess_sync(
+                argv, cwd=workdir, timeout=_ESBUILD_TIMEOUT, cancel_event=cancel_event,
             )
         except subprocess.TimeoutExpired:
             raise BundleError(f"打包超时（>{_ESBUILD_TIMEOUT:.0f}s）：{entry_rel}")
         except OSError as e:
             raise BundleError(f"无法启动打包器：{e}")
+        if cancel_event.is_set():
+            raise _BundleCancelled()
         if returncode != 0:
             detail = _clean_esbuild_err(err.decode("utf-8", "replace"), workdir)
             if "Could not resolve" in detail:
@@ -408,6 +507,8 @@ async def _run_esbuild(
         entry: Optional[str] = None
         outputs: Dict[str, Any] = meta.get("outputs") or {}
         for output in outputs:
+            if cancel_event.is_set():
+                raise _BundleCancelled()
             path = os.path.realpath(os.path.join(workdir, output))
             if os.path.dirname(path) != os.path.realpath(out_dir):
                 raise BundleError("打包输出越出临时目录")
@@ -424,6 +525,20 @@ async def _run_esbuild(
         return entry, css
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+
+
+async def _run_esbuild(
+    entry_rel: str, workdir: str, *, fmt: str,
+    runtime: str = "html", vendor_root: Optional[str] = None,
+) -> Tuple[str, List[str]]:
+    """Return the entry output and accompanying CSS outputs, in output order.
+    Runs with cwd=workdir + a relative entry so esbuild's messages/comments carry
+    clean in-app paths (``index.js:3:1``) rather than temp-dir noise. See the import
+    jail note above: ``--metafile`` (success) + ``_clean_esbuild_err`` (failure)
+    keep esbuild's own ``import`` resolution from escaping the app tree."""
+    return await _run_cancellable_in_thread(
+        _run_esbuild_sync, entry_rel, workdir, fmt, runtime, vendor_root,
+    )
 
 
 # esbuild prints an error location as an indented ``<path>:line:col:`` line (the
@@ -467,18 +582,17 @@ def _insert_css(html: str, css_outputs: List[str]) -> str:
     return html[:position] + style + html[position:]
 
 
-async def _bundle_react(src_map: Dict[str, str], *, name: str) -> str:
-    _assert_react_imports(src_map)
+def _bundle_react_sync(
+    src_map: Dict[str, str], name: str, cancel_event: threading.Event,
+) -> str:
+    if cancel_event.is_set():
+        raise _BundleCancelled()
     tmp = tempfile.mkdtemp(prefix="flowbase_react_app_")
     vendor_root = os.path.join(os.path.dirname(__file__), "vendor", REACT_RUNTIME)
     try:
-        for rel, content in src_map.items():
-            dest = os.path.join(tmp, rel)
-            os.makedirs(os.path.dirname(dest) or tmp, exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
-                f.write(content)
-        code, css_outputs = await _run_esbuild(
-            REACT_ENTRY, tmp, fmt="iife", runtime=REACT_RUNTIME, vendor_root=vendor_root,
+        _materialize_sources(tmp, src_map, cancel_event)
+        code, css_outputs = _run_esbuild_sync(
+            REACT_ENTRY, tmp, "iife", REACT_RUNTIME, vendor_root, cancel_event,
         )
         code = _neutralize_close(code, "script")
         html = (
@@ -493,28 +607,23 @@ async def _bundle_react(src_map: Dict[str, str], *, name: str) -> str:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-async def bundle_app(sources: object, *, runtime: str = "html", name: str = "") -> str:
-    """Bundle a validated/raw ``sources`` map into one self-contained HTML string
-    (the derived ``config.source``). Raises BundleError on any failure so the
-    caller can reject the write and pass the message straight to the Agent.
+async def _bundle_react(src_map: Dict[str, str], *, name: str) -> str:
+    _assert_react_imports(src_map)
+    return await _run_cancellable_in_thread(_bundle_react_sync, src_map, name)
 
-    Accepts either an already-``normalize_sources``'d dict or a raw one (it
-    re-normalizes idempotently)."""
-    src_map = normalize_sources(sources, runtime=runtime)
-    if runtime == REACT_RUNTIME:
-        return await _bundle_react(src_map, name=name)
-    html = src_map[ENTRY_HTML]
-    # Check user HTML before building or injecting generated styles.
-    parsed_html = _parse_app_html(html)
 
+def _bundle_html_sync(
+    src_map: Dict[str, str],
+    html: str,
+    parsed_html: _AppHTMLParser,
+    cancel_event: threading.Event,
+) -> str:
+    if cancel_event.is_set():
+        raise _BundleCancelled()
     tmp = tempfile.mkdtemp(prefix="flowbase_app_")
     try:
         # materialize every file (create parent dirs for nested paths)
-        for rel, content in src_map.items():
-            dest = os.path.join(tmp, rel)
-            os.makedirs(os.path.dirname(dest) or tmp, exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
-                f.write(content)
+        _materialize_sources(tmp, src_map, cancel_event)
 
         # collect replacements as (start, end, new_text); apply right-to-left so
         # earlier spans keep their offsets.
@@ -536,7 +645,7 @@ async def bundle_app(sources: object, *, runtime: str = "html", name: str = "") 
             attrs = _parse_attrs((m.group(1) or "") + " " + (m.group(5) or ""))
             is_module = attrs.get("type", "").strip().lower() == "module"
             fmt = "esm" if is_module else "iife"
-            code, css_outputs = await _run_esbuild(key, tmp, fmt=fmt)
+            code, css_outputs = _run_esbuild_sync(key, tmp, fmt, "html", None, cancel_event)
             imported_css.extend(css_outputs)
             code = _neutralize_close(code, "script")
             type_attr = ' type="module"' if is_module else ""
@@ -555,7 +664,7 @@ async def bundle_app(sources: object, *, runtime: str = "html", name: str = "") 
                 continue  # external stylesheet — leave as-is
             if key not in src_map:
                 raise BundleError(f"{ENTRY_HTML} 引用了不存在的样式文件：{href!r}")
-            css, css_outputs = await _run_esbuild(key, tmp, fmt="esm")
+            css, css_outputs = _run_esbuild_sync(key, tmp, "esm", "html", None, cancel_event)
             imported_css.extend(css_outputs)
             css = _neutralize_close(css, "style")
             repls.append((m.start(), m.end(), f"<style>\n{css}</style>"))
@@ -569,6 +678,22 @@ async def bundle_app(sources: object, *, runtime: str = "html", name: str = "") 
         return html
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def bundle_app(sources: object, *, runtime: str = "html", name: str = "") -> str:
+    """Bundle a validated/raw ``sources`` map into one self-contained HTML string
+    (the derived ``config.source``). Raises BundleError on any failure so the
+    caller can reject the write and pass the message straight to the Agent.
+
+    Accepts either an already-``normalize_sources``'d dict or a raw one (it
+    re-normalizes idempotently)."""
+    src_map = normalize_sources(sources, runtime=runtime)
+    if runtime == REACT_RUNTIME:
+        return await _bundle_react(src_map, name=name)
+    html = src_map[ENTRY_HTML]
+    # Check user HTML before building or injecting generated styles.
+    parsed_html = _parse_app_html(html)
+    return await _run_cancellable_in_thread(_bundle_html_sync, src_map, html, parsed_html)
 
 
 def _assert_no_local_refs(html: str, src_map: Dict[str, str]) -> None:

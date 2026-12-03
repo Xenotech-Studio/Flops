@@ -1,22 +1,5 @@
 import { useMemo, useState } from "react";
-
-// Selected descendants are already covered by their selected ancestor. Follow
-// parent links (not just currently expanded rows), with a guard for malformed data.
-export function selectionRoots(flat, ids) {
-  const byId = new Map(flat.map(node => [String(node.id), node]));
-  const selected = new Set(ids.map(String).filter(id => byId.has(id)));
-  return [...selected].filter(id => {
-    let parent = byId.get(id)?.parentId;
-    const seen = new Set([id]);
-    while (parent != null && !seen.has(String(parent))) {
-      const key = String(parent);
-      if (selected.has(key)) return false;
-      seen.add(key);
-      parent = byId.get(key)?.parentId;
-    }
-    return true;
-  });
-}
+export { selectionRoots } from "./treeSelectionModel.js";
 
 export function useTreeSelection({ flat, treeListRef, scope, cancelReveal }) {
   const [stored, setStored] = useState({ ids: [], anchor: null, scope, flat });

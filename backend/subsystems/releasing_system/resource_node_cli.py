@@ -7,6 +7,7 @@ FlopsResourceNode CLI（Headless 压缩包）分发：COS + Redis，流程对齐
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,85 @@ def _public_api_base(request: Request) -> str:
     return "https://flops.xenotech.studio"
 
 
+def _mget_values(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
+    """Batch-fetch Redis string values in 1 MGET (fallback for minimal test fakes)."""
+    if not keys:
+        return []
+    if hasattr(redis_client, "mget"):
+        raw = redis_client.mget(keys)
+        return list(cast(List[Any], raw)) if raw is not None else []
+    return [redis_client.get(k) if redis_client.exists(k) else None for k in keys]
+
+
+def _get_cli_record(
+    redis_client: "SyncRedisLike", key: str
+) -> Optional[Dict[str, Any]]:
+    raw = redis_client.get(key)
+    if raw is None:
+        return None
+    return cast(Dict[str, Any], json.loads(raw))
+
+
+def _load_cli_release_entries(
+    redis_client: "SyncRedisLike",
+    *,
+    variant_filter: Optional[str] = None,
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Load ResourceNode CLI release payloads in 1 SMEMBERS + 1 MGET, skipping missing keys."""
+    entries: List[Tuple[str, str, str]] = []
+    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
+        comp = _decode_str(raw)
+        if ":" not in comp:
+            continue
+        ver, vrt = comp.split(":", 1)
+        if variant_filter is not None and vrt != variant_filter:
+            continue
+        entries.append((ver, vrt, _cli_key(ver, vrt)))
+    if not entries:
+        return []
+    raw_payloads = _mget_values(redis_client, [key for _, _, key in entries])
+    loaded: List[Tuple[str, str, Dict[str, Any]]] = []
+    for (ver, vrt, _key), raw_payload in zip(entries, raw_payloads):
+        if raw_payload is None:
+            continue
+        data = cast(Dict[str, Any], json.loads(raw_payload))
+        loaded.append((ver, vrt, data))
+    return loaded
+
+
+def _parse_artifact_changelog(data: Dict[str, Any]) -> Any:
+    acj = data.get("artifact_changelog_json") or ""
+    try:
+        return json.loads(acj) if str(acj).strip() else None
+    except Exception:
+        return None
+
+
+def _load_core_changelogs(
+    redis_client: "SyncRedisLike", core_versions: List[str]
+) -> Dict[str, List[Any]]:
+    """Batch-load unique bundled Core changelogs in 1 MGET."""
+    from subsystems.releasing_system.catalog import core_meta_key, parse_changelog_json_array
+
+    unique_versions: List[str] = list(dict.fromkeys(v for v in core_versions if v))
+    if not unique_versions:
+        return {}
+    raw_metas = _mget_values(redis_client, [core_meta_key(v) for v in unique_versions])
+    out: Dict[str, List[Any]] = {}
+    for ver, raw_meta in zip(unique_versions, raw_metas):
+        if raw_meta is None:
+            continue
+        try:
+            meta: Any = json.loads(raw_meta)
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        meta_dict = cast(Dict[str, Any], meta)
+        out[ver] = parse_changelog_json_array(meta_dict.get("changelog_json"))
+    return out
+
+
 def get_latest_published_record(
     redis_client: "Optional[SyncRedisLike]", variant: str
 ) -> Optional[Dict[str, Any]]:
@@ -87,17 +167,7 @@ def get_latest_published_record(
     if not redis_client:
         return None
     best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
-    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
-        comp = _decode_str(raw)
-        if ":" not in comp:
-            continue
-        ver, vrt = comp.split(":", 1)
-        if vrt != variant:
-            continue
-        key = _cli_key(ver, variant)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for ver, _vrt, data in _load_cli_release_entries(redis_client, variant_filter=variant):
         if data.get("closed") is True:
             continue
         if not data.get("published"):
@@ -123,15 +193,7 @@ def get_download_url_for_filename(
     best: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
     fallback: Optional[Tuple[Tuple[int, ...], Dict[str, Any]]] = None
     closed_hit: Optional[Tuple[str, str]] = None
-    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
-        comp = _decode_str(raw)
-        if ":" not in comp:
-            continue
-        version, variant = comp.split(":", 1)
-        key = _cli_key(version, variant)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for version, variant, data in _load_cli_release_entries(redis_client):
         if (data.get("filename") or "").strip() != fn:
             continue
         if data.get("closed") is True:
@@ -159,22 +221,20 @@ def get_download_url_for_filename(
 def list_cli_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str, Any]]:
     if not redis_client:
         return []
+    loaded = _load_cli_release_entries(redis_client)
+    core_versions = [
+        str(data.get("bundled_core_version") or "").strip()
+        for _, _, data in loaded
+    ]
+    core_changelogs = _load_core_changelogs(redis_client, core_versions)
     out: List[Dict[str, Any]] = []
-    for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
-        comp = _decode_str(raw)
-        if ":" not in comp:
-            continue
-        version, variant = comp.split(":", 1)
-        key = _cli_key(version, variant)
-        if not redis_client.exists(key):
-            continue
-        data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+    for version, variant, data in loaded:
         data["published"] = data.get("published") is True
         data["closed"] = data.get("closed") is True
         data["close_reason"] = data.get("close_reason") or ""
         data["version"] = version
         data["variant"] = variant
-        out.append(_decorate_cli_release_row(redis_client, data))
+        out.append(_decorate_cli_release_row(redis_client, data, core_changelogs=core_changelogs))
     out.sort(key=lambda r: (r.get("uploaded_at") or "", r.get("version") or ""), reverse=True)
     return out
 
@@ -248,16 +308,20 @@ fi
 
 
 def _decorate_cli_release_row(
-    redis_client: "Optional[SyncRedisLike]", data: Dict[str, Any]
+    redis_client: "Optional[SyncRedisLike]",
+    data: Dict[str, Any],
+    *,
+    core_changelogs: Optional[Dict[str, List[Any]]] = None,
 ) -> Dict[str, Any]:
     from subsystems.releasing_system.catalog import enrich_record_with_core_meta
 
     row = dict(data)
-    acj = row.get("artifact_changelog_json") or ""
-    try:
-        row["artifact_changelog"] = json.loads(acj) if str(acj).strip() else None
-    except Exception:
-        row["artifact_changelog"] = None
+    row["artifact_changelog"] = _parse_artifact_changelog(row)
+    if core_changelogs is not None:
+        bcv = (row.get("bundled_core_version") or "").strip()
+        if bcv and bcv in core_changelogs:
+            row["core_changelog"] = list(core_changelogs[bcv])
+        return row
     return enrich_record_with_core_meta(redis_client, row)
 
 
@@ -371,22 +435,9 @@ def register_resource_node_cli_release_routes(
 ) -> None:
     redis_dep = Depends(_get_redis_user)
 
-    @app.get("/api/resource-node-cli/info")
-    async def cli_info(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
-        request: Request, redis_client: "SyncRedisLike" = redis_dep
-    ) -> Dict[str, Any]:
-        """登录用户可读的安装说明（也允许匿名读，便于分享链接）。"""
-        base = _public_api_base(request)
+    def _build_rn_cli_info(redis_client: "SyncRedisLike", base: str) -> Dict[str, Any]:
         published_rows: List[Dict[str, Any]] = []
-        for raw in redis_client.smembers(RN_CLI_RELEASES_SET):
-            comp = _decode_str(raw)
-            if ":" not in comp:
-                continue
-            version, variant = comp.split(":", 1)
-            key = _cli_key(version, variant)
-            if not redis_client.exists(key):
-                continue
-            data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
+        for version, variant, data in _load_cli_release_entries(redis_client):
             if data.get("closed") is True:
                 continue
             if not data.get("published"):
@@ -398,7 +449,7 @@ def register_resource_node_cli_release_routes(
                     "archive_ext": data.get("archive_ext") or "",
                     "filename": data.get("filename") or "",
                     "bundled_core_version": data.get("bundled_core_version") or "",
-                    "artifact_changelog": _decorate_cli_release_row(redis_client, data).get("artifact_changelog"),
+                    "artifact_changelog": _parse_artifact_changelog(data),
                 }
             )
         install_one_liner = f"curl -fsSL '{base}/api/resource-node-cli/install' | bash"
@@ -408,6 +459,14 @@ def register_resource_node_cli_release_routes(
             "published": published_rows,
             "note": "安装脚本仅对已发布且为 .tar.gz/.tgz 的包自动解压；.zip 请下载后手动解压。",
         }
+
+    @app.get("/api/resource-node-cli/info")
+    async def cli_info(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
+        request: Request, redis_client: "SyncRedisLike" = redis_dep
+    ) -> Dict[str, Any]:
+        """登录用户可读的安装说明（也允许匿名读，便于分享链接）。"""
+        base = _public_api_base(request)
+        return await asyncio.to_thread(_build_rn_cli_info, redis_client, base)
 
     @app.get("/api/resource-node-cli/install")
     async def cli_install_script(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
@@ -434,9 +493,9 @@ def register_resource_node_cli_release_routes(
             if not vrt:
                 raise HTTPException(status_code=400, detail="invalid variant")
             key = _cli_key(v_raw, vrt)
-            if not redis_client.exists(key):
+            data = await asyncio.to_thread(_get_cli_record, redis_client, key)
+            if data is None:
                 raise HTTPException(status_code=404, detail="CLI release not found")
-            data = cast(Dict[str, Any], json.loads(redis_client.get(key)))
             if data.get("closed") is True:
                 raise HTTPException(
                     status_code=410,
@@ -452,7 +511,7 @@ def register_resource_node_cli_release_routes(
                 str(data.get("archive_ext") or ""),
             )
             return PlainTextResponse(body, media_type="text/x-shellscript; charset=utf-8")
-        body = _install_bash_script(base)
+        body = await asyncio.to_thread(_install_bash_script, base)
         return PlainTextResponse(body, media_type="text/x-shellscript; charset=utf-8")
 
     @app.get("/api/resource-node-cli/meta/{variant}")
@@ -463,7 +522,7 @@ def register_resource_node_cli_release_routes(
         vrt = _normalize_variant(variant)
         if not vrt:
             raise HTTPException(status_code=400, detail="invalid variant")
-        data = get_latest_published_record(redis_client, vrt)
+        data = await asyncio.to_thread(get_latest_published_record, redis_client, vrt)
         if not data:
             raise HTTPException(status_code=404, detail="No published CLI release for this variant")
         return {
@@ -481,7 +540,7 @@ def register_resource_node_cli_release_routes(
         vrt = _normalize_variant(variant)
         if not vrt:
             raise HTTPException(status_code=400, detail="invalid variant")
-        data = get_latest_published_record(redis_client, vrt)
+        data = await asyncio.to_thread(get_latest_published_record, redis_client, vrt)
         if not data or not data.get("cos_url"):
             raise HTTPException(status_code=404, detail="No published CLI release for this variant")
         return RedirectResponse(url=data["cos_url"], status_code=302)
@@ -491,7 +550,7 @@ def register_resource_node_cli_release_routes(
         filename: str, redis_client: "SyncRedisLike" = redis_dep
     ) -> RedirectResponse:
         """按文件名重定向到 COS（与桌面端下载类似）。"""
-        url = get_download_url_for_filename(redis_client, filename)
+        url = await asyncio.to_thread(get_download_url_for_filename, redis_client, filename)
         if not url:
             raise HTTPException(status_code=404, detail="Not found")
         return RedirectResponse(url=url, status_code=302)

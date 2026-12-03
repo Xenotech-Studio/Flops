@@ -1,7 +1,26 @@
+function injectionClientId(value) {
+  return value?.client_msg_id || value?.metadata?.client_msg_id || value?.id;
+}
+
+function addInjectionKeys(target, value) {
+  const client = injectionClientId(value);
+  const message = value?._msg_id;
+  if (client) target.add(`input:${client}`);
+  if (message) target.add(`message:${message}`);
+}
+
+function hasAnyInjectionKey(value, keySet) {
+  const client = injectionClientId(value);
+  if (client && keySet.has(`input:${client}`)) return true;
+  const message = value?._msg_id;
+  if (message && keySet.has(`message:${message}`)) return true;
+  return false;
+}
+
 /** Durable input identity survives encryption, multimodal content and replay. */
 export function injectionKeys(value) {
   const keys = [];
-  const client = value?.client_msg_id || value?.metadata?.client_msg_id || value?.id;
+  const client = injectionClientId(value);
   const message = value?._msg_id;
   if (client) keys.push(`input:${client}`);
   if (message) keys.push(`message:${message}`);
@@ -9,8 +28,17 @@ export function injectionKeys(value) {
 }
 
 export function sameInjection(a, b) {
-  const keys = new Set(injectionKeys(a));
-  return injectionKeys(b).some(key => keys.has(key));
+  const clientA = injectionClientId(a);
+  if (clientA) {
+    const clientB = injectionClientId(b);
+    if (clientB && String(clientA) === String(clientB)) return true;
+  }
+  const msgA = a?._msg_id;
+  if (msgA) {
+    const msgB = b?._msg_id;
+    if (msgB && String(msgA) === String(msgB)) return true;
+  }
+  return false;
 }
 
 export function injectionText(value) {
@@ -40,18 +68,55 @@ export function upsertInjection(blocks, value) {
 }
 
 export function injectionBlocks(messages) {
-  return messages.flatMap(m => Array.isArray(m?.blocks) ? m.blocks.filter(b => b?.type === 'user_injection') : []);
+  const out = [];
+  for (let i = 0; i < messages.length; i++) {
+    const blocks = messages[i]?.blocks;
+    if (!Array.isArray(blocks)) continue;
+    for (let j = 0; j < blocks.length; j++) {
+      const b = blocks[j];
+      if (b?.type === 'user_injection') out.push(b);
+    }
+  }
+  return out;
 }
 
 export function reconcileInjections(pending, blocks) {
-  const next = pending.filter(item => !blocks.some(block => injectionText(block) && sameInjection(item, block)));
+  if (!pending.length || !blocks.length) return pending;
+  const activeKeys = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (injectionText(block)) addInjectionKeys(activeKeys, block);
+  }
+  if (activeKeys.size === 0) return pending;
+  const next = pending.filter(item => !hasAnyInjectionKey(item, activeKeys));
   return next.length === pending.length ? pending : next;
 }
 
 
 export function withoutPersistedInjections(blocks, messages) {
-  const persisted = injectionBlocks(messages);
-  const next = blocks.filter(block => block?.type !== 'user_injection' ||
-    !persisted.some(saved => injectionText(saved) && sameInjection(block, saved)));
+  if (!blocks.length) return blocks;
+  let hasUserInjection = false;
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i]?.type === 'user_injection') {
+      hasUserInjection = true;
+      break;
+    }
+  }
+  if (!hasUserInjection) return blocks;
+  const persistedKeys = new Set();
+  for (let i = 0; i < messages.length; i++) {
+    const msgBlocks = messages[i]?.blocks;
+    if (!Array.isArray(msgBlocks)) continue;
+    for (let j = 0; j < msgBlocks.length; j++) {
+      const saved = msgBlocks[j];
+      if (saved?.type === 'user_injection' && injectionText(saved)) {
+        addInjectionKeys(persistedKeys, saved);
+      }
+    }
+  }
+  if (persistedKeys.size === 0) return blocks;
+  const next = blocks.filter(
+    block => block?.type !== 'user_injection' || !hasAnyInjectionKey(block, persistedKeys),
+  );
   return next.length === blocks.length ? blocks : next;
 }
