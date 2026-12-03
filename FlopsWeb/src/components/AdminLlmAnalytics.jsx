@@ -1,36 +1,50 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import './AdminLlmAnalytics.css';
 import AdminMobileDisclosure from './AdminMobileDisclosure.jsx';
+import {
+  buildAdminLlmChartOptions,
+  COLORS,
+  formatTokenCount as token,
+  LAYER_LABELS,
+} from './adminLlmAnalyticsCharts.js';
 
 const API_BASE = '/api';
-const LAYER_LABELS = {
-  'system.soul': 'SOUL', 'system.memory': '记忆', 'system.platform': '平台规则',
-  'system.runtime': '运行时', 'system.skills': 'Skills', 'root.tools_schema': '工具 schema',
-  'history.user': '用户', 'history.assistant_text': '助手正文', 'history.assistant_reasoning': '思考',
-  'history.tool_calls': '工具调用', 'history.tool_results': '工具结果', 'history.summary': '摘要',
-  'history.images': '图片', 'root.wire_overhead_estimate': 'wire 开销',
-};
-const COLORS = ['#4263eb', '#0b7285', '#2b8a3e', '#e67700', '#c2255c', '#6741d9', '#495057'];
-const integer = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 });
-const token = (value) => integer.format(Number(value || 0));
 const pct = (value) => `${(Number(value || 0) * 100).toFixed(1)}%`;
 const milliseconds = (value) => value == null ? '—' : `${(Number(value) / 1000).toFixed(2)} s`;
 
-function Chart({ option }) {
-  const host = useRef(null);
-  useEffect(() => {
-    if (!host.current || !option) return undefined;
-    const chart = echarts.init(host.current, null, { renderer: 'canvas' });
-    chart.setOption(option);
-    const observer = new ResizeObserver(() => chart.resize());
-    observer.observe(host.current);
-    return () => { observer.disconnect(); chart.dispose(); };
-  }, [option]);
-  return <div className="llm-analytics-chart" ref={host} />;
-}
+const Chart = memo(function Chart({ option }) {
+  const hostRef = useRef(null);
+  const chartRef = useRef(null);
 
-function BudgetTable({ budget }) {
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return undefined;
+    const chart = echarts.init(host, null, { renderer: 'canvas' });
+    chartRef.current = chart;
+    const observer = new ResizeObserver(() => chart.resize());
+    observer.observe(host);
+    return () => {
+      observer.disconnect();
+      chart.dispose();
+      chartRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    if (!option) {
+      chart.clear();
+      return;
+    }
+    chart.setOption(option, { notMerge: true });
+  }, [option]);
+
+  return <div className="llm-analytics-chart" ref={hostRef} />;
+});
+
+const BudgetTable = memo(function BudgetTable({ budget }) {
   return <div className="llm-analytics-budget-table">
     {budget.map((item, index) => (
       <div className="llm-analytics-budget-row" key={item.key}>
@@ -41,7 +55,7 @@ function BudgetTable({ budget }) {
       </div>
     ))}
   </div>;
-}
+});
 
 export default function AdminLlmAnalytics({ getAuthHeaders }) {
   const [days, setDays] = useState(7);
@@ -116,32 +130,10 @@ export default function AdminLlmAnalytics({ getAuthHeaders }) {
     return () => { disposed = true; window.clearInterval(timer); };
   }, [days, getAuthHeaders, loading, model]);
 
-  const chartText = darkTheme ? '#a3a3a3' : '#525252';
-  const chartLine = darkTheme ? '#404040' : '#e5e5e5';
-  const chartTooltipBg = darkTheme ? '#262626' : '#ffffff';
-  const chartBase = { textStyle: { color: chartText }, tooltip: { trigger: 'axis', backgroundColor: chartTooltipBg, borderColor: chartLine, textStyle: { color: darkTheme ? '#e5e5e5' : '#262626' } } };
-  const trendOption = data ? {
-    ...chartBase, color: COLORS, grid: { left: 52, right: 48, top: 26, bottom: 40 },
-    xAxis: { type: 'category', data: data.trends.map((v) => v.date.slice(5)), axisTick: { show: false }, axisLine: { lineStyle: { color: chartLine } }, axisLabel: { color: chartText } },
-    yAxis: [{ type: 'value', name: '请求', nameTextStyle: { color: chartText }, axisLine: { lineStyle: { color: chartLine } }, axisLabel: { color: chartText }, splitLine: { lineStyle: { color: chartLine } } }, { type: 'value', name: 'Token', nameTextStyle: { color: chartText }, axisLabel: { color: chartText, formatter: (v) => `${Math.round(v / 1000)}k` }, splitLine: { show: false } }],
-    series: [
-      { name: '请求数', type: 'line', smooth: true, data: data.trends.map((v) => v.requests) },
-      { name: 'Prompt token', type: 'line', smooth: true, yAxisIndex: 1, data: data.trends.map((v) => v.prompt_tokens) },
-    ],
-  } : null;
-  const qualityOption = data ? {
-    ...chartBase, color: ['#0b7285', '#c92a2a'], grid: { left: 52, right: 48, top: 26, bottom: 40 },
-    xAxis: { type: 'category', data: data.trends.map((v) => v.date.slice(5)), axisTick: { show: false }, axisLine: { lineStyle: { color: chartLine } }, axisLabel: { color: chartText } },
-    yAxis: [{ type: 'value', name: '缓存率', nameTextStyle: { color: chartText }, axisLine: { lineStyle: { color: chartLine } }, axisLabel: { color: chartText, formatter: (v) => `${Math.round(v * 100)}%` }, splitLine: { lineStyle: { color: chartLine } } }, { type: 'value', name: 'TTFT (s)', nameTextStyle: { color: chartText }, axisLabel: { color: chartText, formatter: (v) => `${(v / 1000).toFixed(0)}s` }, splitLine: { show: false } }],
-    series: [
-      { name: '缓存命中率', type: 'line', smooth: true, data: data.trends.map((v) => v.cache_hit_rate) },
-      { name: '平均 TTFT', type: 'line', smooth: true, yAxisIndex: 1, data: data.trends.map((v) => v.avg_ttft_ms) },
-    ],
-  } : null;
-  const budgetOption = data ? {
-    ...chartBase, color: COLORS, tooltip: { ...chartBase.tooltip, trigger: 'item', valueFormatter: (v) => token(v) },
-    series: [{ type: 'pie', radius: ['52%', '74%'], label: { show: false }, data: data.budget.filter((v) => v.tokens > 0).map((v) => ({ name: LAYER_LABELS[v.key] || v.key, value: v.tokens })) }],
-  } : null;
+  const { trendOption, qualityOption, budgetOption } = useMemo(
+    () => buildAdminLlmChartOptions(data, darkTheme),
+    [data, darkTheme],
+  );
   const overview = data?.overview;
   const progressPercent = Math.max(0, Math.min(100, Number(progress?.percent || 0)));
   const isRecalculating = loading && Boolean(data);

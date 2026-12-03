@@ -161,36 +161,22 @@ def build_doc_tree_lines(
         if nid is not None:
             by_id[str(nid)] = n
 
-    id_set = set(by_id.keys())
-    if not id_set:
+    if not by_id:
         return (["FlowDoc 文档树", "（无节点）"], {"node_count": 0, "root_count": 0})
 
-    def parent_in_tree(n: Dict[str, Any]) -> Optional[str]:
-        p = n.get("parentId")
-        if p is None or p == "":
-            return None
-        ps = str(p)
-        return ps if ps in id_set else None
-
     children_of: Dict[str, List[str]] = defaultdict(list)
+    root_ids: List[str] = []
     for nid, n in by_id.items():
-        p = parent_in_tree(n)
-        if p is not None:
-            children_of[p].append(nid)
-
-    def order_children(parent_id: str, child_ids: List[str]) -> List[str]:
-        parent = by_id.get(parent_id)
-        raw = parent.get("children") if parent and isinstance(parent.get("children"), list) else None
-        if not raw:
-            return sorted(child_ids)
-        order_map = {str(c): i for i, c in enumerate(raw)}
-        return sorted(child_ids, key=lambda cid: (order_map.get(cid, 10**9), cid))
-
-    for pid in list(children_of.keys()):
-        children_of[pid] = order_children(pid, children_of[pid])
+        p = n.get("parentId")
+        if p is not None and p != "":
+            ps = str(p)
+            if ps in by_id:
+                children_of[ps].append(nid)
+                continue
+        root_ids.append(nid)
 
     roots = sorted(
-        [nid for nid in id_set if parent_in_tree(by_id[nid]) is None],
+        root_ids,
         key=lambda i: (_sanitize_one_line(by_id[i].get("name") or ""), i),
     )
 
@@ -205,77 +191,156 @@ def build_doc_tree_lines(
         "root_count": len(roots),
     }
 
-    # 每节点后代数（折叠标注用）；visited 防 parentId 环
+    # 按需排序子节点：大树折叠或浅 max_depth 时跳过深层未展开目录的排序开销。
+    sorted_parents: Set[str] = set()
+
+    def get_ordered_children(pid: str) -> Optional[List[str]]:
+        child_ids = children_of.get(pid)
+        if not child_ids:
+            return None
+        if len(child_ids) > 1 and pid not in sorted_parents:
+            sorted_parents.add(pid)
+            parent = by_id[pid]
+            raw = parent.get("children")
+            if isinstance(raw, list) and raw:
+                order_map = {str(c): i for i, c in enumerate(raw)}
+                child_ids.sort(key=lambda cid: (order_map.get(cid, 10**9), cid))
+            else:
+                child_ids.sort()
+        return child_ids
+
+    # 单次纯结构遍历同时计算 subtree_size（折叠标注用）与全树最大层深（零字符串/时区格式化）。
     subtree_size: Dict[str, int] = {}
+    max_seen_full = 0
+    seen_measure: Set[str] = set()
+    stack_m: List[Tuple[str, int, bool]] = [(r, 0, False) for r in reversed(roots)]
+    while stack_m:
+        nid, d, expanded = stack_m.pop()
+        if expanded:
+            total = 0
+            for c in children_of.get(nid, ()):
+                total += 1 + subtree_size.get(c, 0)
+            subtree_size[nid] = total
+            continue
+        if nid in seen_measure:
+            continue
+        seen_measure.add(nid)
+        if d > max_seen_full:
+            max_seen_full = d
+        subs = children_of.get(nid)
+        if subs:
+            stack_m.append((nid, d, True))
+            for c in reversed(subs):
+                stack_m.append((c, d + 1, False))
+        else:
+            subtree_size[nid] = 0
 
-    def _count_desc(nid: str, seen: Set[str]) -> int:
-        if nid in subtree_size:
-            return subtree_size[nid]
-        if nid in seen:
-            return 0
-        seen.add(nid)
-        total = 0
-        for c in children_of.get(nid, []):
-            total += 1 + _count_desc(c, seen)
-        subtree_size[nid] = total
-        return total
+    # 时区解析提前至树级一次；节点标签按需懒算并跨回退深度复用，避免超预算逐层重算。
+    tz_obj = zone_for(normalize_time_zone(time_zone))
+    label_cache: Dict[str, str] = {}
 
-    for r in roots:
-        _count_desc(r, set())
+    def get_label(nid: str, node: Dict[str, Any]) -> str:
+        cached = label_cache.get(nid)
+        if cached is not None:
+            return cached
+        nid_disp = _format_item_id(node.get("id"))
+        t = str(node.get("type") or "node").strip()
+        t_cn = _DOC_TYPE_CN.get(t, t)
+        name = _sanitize_one_line(node.get("name") or "(未命名)")
+        extras: List[str] = []
+        if t == "document" and node.get("isEmpty") is True:
+            extras.append("空")
+        raw_ms = node.get("updatedAt")
+        if raw_ms is not None:
+            try:
+                ms = int(cast(Any, raw_ms))
+                dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(tz_obj)
+                extras.append(f"更新 {dt.isoformat(timespec='minutes')}")
+            except (TypeError, ValueError, OSError, OverflowError):
+                pass
+        extra_s = (" | " + " | ".join(extras)) if extras else ""
+        lbl = f"[{t_cn}] {name} ({nid_disp}){extra_s}"
+        label_cache[nid] = lbl
+        return lbl
 
-    def render(depth_limit: Optional[int]) -> Tuple[List[str], int, int]:
-        """按层深上限渲染；返回 (lines, folded_descendants, max_seen_depth)。"""
+    def render(depth_limit: Optional[int], budget_abort: Optional[int] = None) -> Optional[Tuple[List[str], int]]:
+        """按层深上限渲染；超 budget_abort 立即早停返回 None，否则返回 (lines, folded_descendants)。"""
         lines: List[str] = [title]
+        running_len = len(title) + 1
+        if budget_abort is not None and running_len > budget_abort:
+            return None
         placed: Set[str] = set()
         folded = 0
-        max_seen = 0
-
-        def walk_children(parent_ids: List[str], prefix: str, d: int) -> None:
-            nonlocal folded, max_seen
-            max_seen = max(max_seen, d)
-            visible = [pid for pid in parent_ids if pid in by_id]
-            for i, nid in enumerate(visible):
-                node = by_id[nid]
-                is_last = i == len(visible) - 1
-                branch = "└── " if is_last else "├── "
-                next_prefix = prefix + ("    " if is_last else "│   ")
-                if nid in placed:
-                    lines.append(
-                        f"{prefix}{branch}↪ 已在树中: {_doc_node_label(node, time_zone)}",
-                    )
-                    continue
-                placed.add(nid)
-                subs = children_of.get(nid, [])
-                if subs and depth_limit is not None and d >= depth_limit:
-                    n_desc = subtree_size.get(nid) or len(subs)
-                    folded += n_desc
-                    lines.append(
-                        f"{prefix}{branch}{_doc_node_label(node, time_zone)}"
-                        f' (+{n_desc} 子节点已折叠, 传 root_id="{nid}" 展开)'
-                    )
-                    continue
-                lines.append(f"{prefix}{branch}{_doc_node_label(node, time_zone)}")
-                if subs:
-                    walk_children(subs, next_prefix, d + 1)
-
-        walk_children(roots, "", 0)
-        return lines, folded, max_seen
+        stack: List[Tuple[List[str], str, int, int]] = [(roots, "", 0, 0)]
+        while stack:
+            parent_ids, prefix, d, idx = stack.pop()
+            if idx >= len(parent_ids):
+                continue
+            if idx + 1 < len(parent_ids):
+                stack.append((parent_ids, prefix, d, idx + 1))
+            nid = parent_ids[idx]
+            node = by_id[nid]
+            is_last = idx == len(parent_ids) - 1
+            branch = "└── " if is_last else "├── "
+            if nid in placed:
+                line = f"{prefix}{branch}↪ 已在树中: {get_label(nid, node)}"
+                lines.append(line)
+                running_len += len(line) + 1
+                if budget_abort is not None and running_len > budget_abort:
+                    return None
+                continue
+            placed.add(nid)
+            subs = children_of.get(nid)
+            if subs and depth_limit is not None and d >= depth_limit:
+                n_desc = subtree_size.get(nid) or len(subs)
+                folded += n_desc
+                line = f'{prefix}{branch}{get_label(nid, node)} (+{n_desc} 子节点已折叠, 传 root_id="{nid}" 展开)'
+                lines.append(line)
+                running_len += len(line) + 1
+                if budget_abort is not None and running_len > budget_abort:
+                    return None
+                continue
+            line = f"{prefix}{branch}{get_label(nid, node)}"
+            lines.append(line)
+            running_len += len(line) + 1
+            if budget_abort is not None and running_len > budget_abort:
+                return None
+            if subs:
+                ordered_subs = get_ordered_children(nid)
+                if ordered_subs:
+                    next_prefix = prefix + ("    " if is_last else "│   ")
+                    stack.append((ordered_subs, next_prefix, d + 1, 0))
+        return lines, folded
 
     def _text_len(ls: List[str]) -> int:
         return sum(len(l) + 1 for l in ls)
 
     applied_depth: Optional[int] = None
     if max_depth is not None:
-        lines, folded, _ = render(max(0, int(max_depth)))
+        res = render(max(0, int(max_depth)))
+        assert res is not None
+        lines, folded = res
         applied_depth = max(0, int(max_depth))
     else:
-        lines, folded, max_seen = render(None)
-        if char_budget is not None and _text_len(lines) > char_budget:
-            for d in range(max(max_seen - 1, 0), -1, -1):
-                lines, folded, _ = render(d)
+        res = render(None, budget_abort=char_budget)
+        if res is not None:
+            lines, folded = res
+        else:
+            lines = []
+            folded = 0
+            found = False
+            for d in range(max(max_seen_full - 1, 0), -1, -1):
                 applied_depth = d
-                if _text_len(lines) <= char_budget:
+                res_d = render(d, budget_abort=char_budget if d > 0 else None)
+                if res_d is not None:
+                    lines, folded = res_d
+                    found = True
                     break
+            if not found:
+                res_0 = render(0, budget_abort=None)
+                assert res_0 is not None
+                lines, folded = res_0
+                applied_depth = 0
 
     clipped = 0
     if char_budget is not None and _text_len(lines) > char_budget:

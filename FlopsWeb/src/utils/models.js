@@ -33,28 +33,34 @@ export function modelSupportsVision(capabilitiesMap, modelId) {
   return Boolean(iu || tr);
 }
 
+const KNOWN_MARKET_PROVIDERS = new Set([
+  'openrouter',
+  'minimax',
+  'dashscope',
+  'deepseek',
+  'boundlessai',
+  'aiprimetech',
+  'kimicode',
+  'zhipu-coding',
+  'zhipu',
+  'compshare-coding',
+  'compshare',
+  'suanli',
+  'suanli-guochan',
+  'codex',
+  'siwc',
+]);
+
 /** 与服务器 _get_allowlist_provider_key 一致：资源节点 flops/→flops；官方 owner→official；其余按 market 路由首段。 */
 export function getAllowlistProviderKeyFromModelId(modelId) {
   if (!modelId || typeof modelId !== 'string') return 'other';
   const owner = ownerOf(modelId);
   const market = marketIdOf(modelId);
-  if (market.startsWith('flops/')) return 'flops';
+  const slash = market.indexOf('/');
+  const prefix = slash > 0 ? market.slice(0, slash) : '';
+  if (prefix === 'flops') return 'flops';
   if (owner === OFFICIAL_OWNER) return 'official';
-  if (market.startsWith('openrouter/')) return 'openrouter';
-  if (market.startsWith('minimax/')) return 'minimax';
-  if (market.startsWith('dashscope/')) return 'dashscope';
-  if (market.startsWith('deepseek/')) return 'deepseek';
-  if (market.startsWith('boundlessai/')) return 'boundlessai';
-  if (market.startsWith('aiprimetech/')) return 'aiprimetech';
-  if (market.startsWith('kimicode/')) return 'kimicode';
-  if (market.startsWith('zhipu-coding/')) return 'zhipu-coding';
-  if (market.startsWith('zhipu/')) return 'zhipu';
-  if (market.startsWith('compshare-coding/')) return 'compshare-coding';
-  if (market.startsWith('compshare/')) return 'compshare';
-  if (market.startsWith('suanli/')) return 'suanli';
-  if (market.startsWith('suanli-guochan/')) return 'suanli-guochan';
-  if (market.startsWith('codex/')) return 'codex';
-  if (market.startsWith('siwc/')) return 'siwc'; // 用户自己登录的 ChatGPT 订阅
+  if (prefix && KNOWN_MARKET_PROVIDERS.has(prefix)) return prefix;
   return 'other';
 }
 

@@ -1,20 +1,17 @@
 import { Children, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeSlug from 'rehype-slug';
 import PublicHeader from '../components/PublicHeader.jsx';
 import PublicDrawer from '../components/PublicDrawer.jsx';
 import { CopyMarkdown, DocsOutline, DocsSearch } from '../components/DocsTools.jsx';
 import { List, Menu, Search } from 'lucide-react';
 import { DOC_GROUPS, DOC_PAGES } from '../content/docs/index.js';
 import { DOC_GROUPS as EN_GROUPS, DOC_PAGES as EN_PAGES } from '../content/docs-en/index.js';
-import remarkDocsCallouts, { normalizeDocsContainers } from '../utils/remarkDocsCallouts.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import './Docs.css';
 import useLang from '../hooks/useLang.js';
 import { languagePath } from '../utils/publicLanguage.js';
 import { buildLocalizedDocsCatalog, mergeLocalizedDocIndex } from './docsCatalogModel.js';
+import { DocsMarkdownArticle } from './docsMarkdownArticle.js';
 
 function DocsNavigation({ activeSlug, groups, lang, onNavigate }) {
   return (
@@ -166,7 +163,6 @@ export default function Docs({ section: routeSection = 'use' }) {
   const homeHref = currentSection?.href || base;
   const homeLabel = en ? 'Back to documentation' : section !== 'use' && currentSection ? `返回${currentSection.title}首页` : '返回文档首页';
   const pageTitle = doc?.title || (isSectionHome ? currentSection?.title || t('文档', 'Docs') : t('文档不存在', 'Page not found'));
-  const markdown = normalizeDocsContainers(doc?.markdown || '');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -304,16 +300,11 @@ export default function Docs({ section: routeSection = 'use' }) {
             <>
               <div className="docs-article">
                 <CopyMarkdown key={`${lang}-${doc.slug}`} lang={lang} url={pageMetadata?.markdown_url || `/docs-source/${en && !doc.untranslated ? 'en/' : ''}${doc.slug}.md`} />
-                <article className="docs-markdown" lang={doc.untranslated || !en ? 'zh-CN' : 'en'}>
-                <ReactMarkdown
-                  skipHtml
-                  remarkPlugins={[remarkGfm, remarkDocsCallouts]}
-                  rehypePlugins={[[rehypeSlug, { prefix: 'docs-' }]]}
+                <DocsMarkdownArticle
+                  rawMarkdown={doc.markdown || ''}
+                  articleLang={doc.untranslated || !en ? 'zh-CN' : 'en'}
                   components={markdownComponents}
-                >
-                  {markdown}
-                </ReactMarkdown>
-                </article>
+                />
               </div>
               <nav className="docs-pagination" aria-label={t('文档翻页', 'Pagination')}>
                 {previous ? (

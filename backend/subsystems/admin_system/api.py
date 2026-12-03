@@ -37,7 +37,16 @@ from flops_agent.seams.llm_client import LLMStreamClient
 from agent.llm_system.model_config import build_user_catalog_map
 from agent.llm_system.context_window import default_context_window_info, model_context_window_info
 from agent.llm_system import siwc_tokens
-from agent.llm_system.platform_context_windows import get_platform_context_record, refresh_platform_context_windows
+from agent.llm_system.platform_context_windows import (
+    get_platform_context_record,
+    get_platform_context_record as _default_get_platform_context_record,
+    get_platform_context_records_batch,
+    refresh_platform_context_windows,
+)
+from agent.llm_system.vision_caps import (
+    get_model_vision_capabilities as _default_get_model_vision_capabilities,
+    get_model_vision_capabilities_batch,
+)
 from agent.llm_system.thinking_config import thinking_kwargs_smart
 from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner
 from subsystems.admin_system.llm_probe import ProbeCompletion, collect_completion, safe_error, safe_parameters
@@ -1152,22 +1161,27 @@ async def admin_list_model_runtime_params(user_id: str = Depends(get_current_use
     if user.get("id") not in ADMIN_USER_IDS:
         raise HTTPException(status_code=403, detail="Access denied. Admin only.")
     from agent.llm_system import model_runtime_params as mrp
-
-    params = mrp.list_model_runtime_params()
-    # 在线 flops 模型 + 各自的「节点上报窗口」与「生效窗口」，让运维看得见改之前/之后的差别
-    from agent.conversation_system.compress import model_max_input_tokens_for
     from agent.llm_system.model_config import node_reported_context_window
 
-    rows: List[Dict[str, Any]] = []
-    for mid in resource_node_hub.get_flops_model_union():
-        rows.append(
-            {
-                "market_id": mid,
-                "node_reported_context_length": node_reported_context_window(mid),
-                "effective_max_input_tokens": model_max_input_tokens_for(mid),
-                "params": params.get(mid) or mrp.normalize_runtime_params({}),
-            }
-        )
+    def _sync_load_model_runtime_params() -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+        params = mrp.list_model_runtime_params()
+        # 在线 flops 模型 + 各自的「节点上报窗口」与「生效窗口」，让运维看得见改之前/之后的差别
+        # 复用已 HGETALL 拉回的 params 表，避免循环内对 flops:model_runtime_params 做 N 次重复 HGET。
+        rows: List[Dict[str, Any]] = []
+        for mid in resource_node_hub.get_flops_model_union():
+            rows.append(
+                {
+                    "market_id": mid,
+                    "node_reported_context_length": node_reported_context_window(mid),
+                    "effective_max_input_tokens": model_context_window_info(
+                        mid, runtime_params_map=params
+                    )["tokens"],
+                    "params": params.get(mid) or mrp.normalize_runtime_params({}),
+                }
+            )
+        return params, rows
+
+    params, rows = await asyncio.to_thread(_sync_load_model_runtime_params)
     return {
         "models": rows,
         "params": params,
@@ -1896,49 +1910,77 @@ async def admin_vision_test_catalog(user_id: str = Depends(get_current_user_id))
             n += 1
         catalog[label] = mid
     catalog = filter_ui_hidden_models(catalog)
-    models: List[Dict[str, Any]] = []
     # 按 model_id 排序，使同一供应商（id 前缀）在列表中相邻；次键 label 仅作稳定排序
-    for lab, mid in sorted(
+    sorted_entries = sorted(
         catalog.items(),
         key=lambda x: (market_id_of(str(x[1])).lower(), str(x[0]).lower()),
-    ):
-        caps = _get_model_vision_capabilities(mid)
-        iu = caps["image_understanding"]
-        tr = caps["text_reading"]
-        th = caps["thinking"]
-        ta = caps["thinking_adaptive"]
-        td = caps["thinking_disabled"]
-        bt = caps["basic_text"]
-        models.append(
-            {
-                "label": lab,
-                "model_id": mid,
-                "platform_context_window": get_platform_context_record(mid),
-                "context_window_info": model_context_window_info(mid),
-                "supports_image_understanding": bool(iu.get("supports")),
-                "image_understanding_updated_at": iu.get("updated_at"),
-                "image_understanding_last_run_id": iu.get("last_run_id"),
-                "supports_text_reading": bool(tr.get("supports")),
-                "text_reading_updated_at": tr.get("updated_at"),
-                "text_reading_last_run_id": tr.get("last_run_id"),
-                "supports_thinking": bool(th.get("supports")),
-                "thinking_updated_at": th.get("updated_at"),
-                "thinking_last_run_id": th.get("last_run_id"),
-                "thinking_evidence": th.get("evidence"),
-                "supports_thinking_adaptive": bool(ta.get("supports")),
-                "thinking_adaptive_updated_at": ta.get("updated_at"),
-                "thinking_adaptive_last_run_id": ta.get("last_run_id"),
-                "thinking_adaptive_unsupported": bool(ta.get("unsupported")),
-                "supports_thinking_disabled": bool(td.get("supports")),
-                "thinking_disabled_updated_at": td.get("updated_at"),
-                "thinking_disabled_last_run_id": td.get("last_run_id"),
-                "supports_basic_text": bool(bt.get("supports")),
-                "basic_text_updated_at": bt.get("updated_at"),
-                "basic_text_last_run_id": bt.get("last_run_id"),
-                # 本 (供应商, 模型) 在 thinking 维度可下发的强度档；前端 hover 思考图标时显示。
-                "supported_thinking_strengths": supported_strengths_for_model(mid),
-            }
-        )
+    )
+
+    def _sync_build_vision_catalog_models() -> List[Dict[str, Any]]:
+        from agent.llm_system import model_runtime_params as mrp
+
+        mids = [mid for _, mid in sorted_entries]
+        use_batched_caps = _get_model_vision_capabilities is _default_get_model_vision_capabilities
+        caps_by_market = get_model_vision_capabilities_batch(mids) if use_batched_caps else None
+        use_batched_platform = get_platform_context_record is _default_get_platform_context_record
+        platform_by_market = get_platform_context_records_batch(mids) if use_batched_platform else None
+        runtime_params_by_market = mrp.get_model_runtime_params_batch(mids)
+
+        out_models: List[Dict[str, Any]] = []
+        for lab, mid in sorted_entries:
+            market = market_id_of((mid or "").strip())
+            if caps_by_market is not None:
+                caps = caps_by_market[market]
+            else:
+                caps = _get_model_vision_capabilities(mid)
+            if platform_by_market is not None:
+                raw_pcw = platform_by_market.get(market_id_of(mid))
+                pcw_rec = dict(raw_pcw) if raw_pcw is not None else None
+            else:
+                pcw_rec = get_platform_context_record(mid)
+            iu = caps["image_understanding"]
+            tr = caps["text_reading"]
+            th = caps["thinking"]
+            ta = caps["thinking_adaptive"]
+            td = caps["thinking_disabled"]
+            bt = caps["basic_text"]
+            out_models.append(
+                {
+                    "label": lab,
+                    "model_id": mid,
+                    "platform_context_window": pcw_rec,
+                    "context_window_info": model_context_window_info(
+                        mid,
+                        runtime_params_map=runtime_params_by_market,
+                        platform_records_map=platform_by_market,
+                    ),
+                    "supports_image_understanding": bool(iu.get("supports")),
+                    "image_understanding_updated_at": iu.get("updated_at"),
+                    "image_understanding_last_run_id": iu.get("last_run_id"),
+                    "supports_text_reading": bool(tr.get("supports")),
+                    "text_reading_updated_at": tr.get("updated_at"),
+                    "text_reading_last_run_id": tr.get("last_run_id"),
+                    "supports_thinking": bool(th.get("supports")),
+                    "thinking_updated_at": th.get("updated_at"),
+                    "thinking_last_run_id": th.get("last_run_id"),
+                    "thinking_evidence": th.get("evidence"),
+                    "supports_thinking_adaptive": bool(ta.get("supports")),
+                    "thinking_adaptive_updated_at": ta.get("updated_at"),
+                    "thinking_adaptive_last_run_id": ta.get("last_run_id"),
+                    "thinking_adaptive_unsupported": bool(ta.get("unsupported")),
+                    "supports_thinking_disabled": bool(td.get("supports")),
+                    "thinking_disabled_updated_at": td.get("updated_at"),
+                    "thinking_disabled_last_run_id": td.get("last_run_id"),
+                    "supports_basic_text": bool(bt.get("supports")),
+                    "basic_text_updated_at": bt.get("updated_at"),
+                    "basic_text_last_run_id": bt.get("last_run_id"),
+                    # 本 (供应商, 模型) 在 thinking 维度可下发的强度档；前端 hover 思考图标时显示。
+                    "supported_thinking_strengths": supported_strengths_for_model(mid),
+                }
+            )
+        return out_models
+
+    models = await asyncio.to_thread(_sync_build_vision_catalog_models)
     return {
         "models": models,
         "context_window_default_info": default_context_window_info(),

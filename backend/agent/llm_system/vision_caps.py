@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
 
 from infra import redis_clients
 from agent.llm_system.model_identity import market_id_of
@@ -95,30 +95,72 @@ def normalize_vision_caps_stored(d: Dict[str, Any], model_id: str = "") -> Dict[
     return out
 
 
-def get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
-    """返回归一化 capabilities（无 Redis 记录则各分支均为不支持）。"""
+def _empty_vision_caps(mid: str) -> Dict[str, Any]:
     empty = {
         br: {"supports": False, "updated_at": None, "last_run_id": None}
         for br in VISION_CAP_BRANCHES
     }
+    return normalize_vision_caps_stored(empty, mid)
+
+
+def _decode_vision_caps_raw(raw: Any, mid: str) -> Dict[str, Any]:
+    if not raw:
+        return _empty_vision_caps(mid)
+    try:
+        d = json.loads(_redis_str(raw))
+        if not isinstance(d, dict):
+            return _empty_vision_caps(mid)
+        return normalize_vision_caps_stored(cast(Dict[str, Any], d), mid)
+    except Exception:
+        return _empty_vision_caps(mid)
+
+
+def get_model_vision_capabilities(model_id: str) -> Dict[str, Any]:
+    """返回归一化 capabilities（无 Redis 记录则各分支均为不支持）。"""
     # 能力表以 **market_id** 为键（owner 无关：视觉是 market 模型固有属性，跟谁付钱的 key 无关）。
     # 运行时传进来的多是 owner 命名空间全 id（如 flops_official:dashscope/qwen3.6-plus），
     # 须先剥 owner 再查，否则精确 hget miss → 误判非视觉 → 剥图。与管理端 catalog / 设置页显示同口径。
     mid = market_id_of((model_id or "").strip())
     redis_client_user = redis_clients.redis_client_user
-    empty = normalize_vision_caps_stored(empty, mid)
     if not redis_client_user or not mid:
-        return empty
+        return _empty_vision_caps(mid)
     raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, mid)
-    if not raw:
-        return empty
-    try:
-        d = json.loads(_redis_str(raw))
-        if not isinstance(d, dict):
-            return empty
-        return normalize_vision_caps_stored(cast(Dict[str, Any], d), mid)
-    except Exception:
-        return empty
+    return _decode_vision_caps_raw(raw, mid)
+
+
+def get_model_vision_capabilities_batch(model_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """批量读取多个模型的归一化视觉/思考能力（按去重后的 market_id 单次 HMGET）。"""
+    unique_mids: List[str] = []
+    seen: set[str] = set()
+    has_empty = False
+    for raw_id in model_ids:
+        mid = market_id_of((raw_id or "").strip())
+        if not mid:
+            has_empty = True
+            continue
+        if mid not in seen:
+            seen.add(mid)
+            unique_mids.append(mid)
+    out: Dict[str, Dict[str, Any]] = {}
+    if has_empty:
+        out[""] = _empty_vision_caps("")
+    if not unique_mids:
+        return out
+    redis_client_user = redis_clients.redis_client_user
+    if not redis_client_user:
+        for mid in unique_mids:
+            out[mid] = _empty_vision_caps(mid)
+        return out
+    if hasattr(redis_client_user, "hmget"):
+        raws = redis_client_user.hmget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, unique_mids)
+        if isinstance(raws, (list, tuple)) and len(raws) == len(unique_mids):
+            for mid, raw in zip(unique_mids, raws):
+                out[mid] = _decode_vision_caps_raw(raw, mid)
+            return out
+    for mid in unique_mids:
+        raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, mid)
+        out[mid] = _decode_vision_caps_raw(raw, mid)
+    return out
 
 
 def persist_vision_capability(
@@ -161,5 +203,5 @@ def persist_vision_capability(
 __all__ = [
     "FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH",
     "VISION_CAP_BRANCHES", "VISION_CAP_RESPONSE_KEY", "VISION_CAP_SUPPORTS_KEY",
-    "get_model_vision_capabilities", "normalize_vision_caps_stored", "persist_vision_capability",
+    "get_model_vision_capabilities", "get_model_vision_capabilities_batch", "normalize_vision_caps_stored", "persist_vision_capability",
 ]

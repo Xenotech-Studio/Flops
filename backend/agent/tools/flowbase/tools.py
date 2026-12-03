@@ -224,11 +224,62 @@ async def flowbase_content_list_handler(
     base = await _require_owned_base(str(args.get("base_id") or ""), owner_user_id, base_url, auth_header)
     base_id = base["id"]
 
-    tables, dashboards, apps = await asyncio.gather(
-        client.list_tables(base_url, auth_header, base_id),
-        client.list_dashboards(base_url, auth_header, base_id),
-        client.list_apps(base_url, auth_header, base_id),
-    )
+    base_cfg: Dict[str, Any] = base.get("config") or {}
+    entry_order: List[Any] = base_cfg.get("entry_order") or []
+    subdoc_ids: List[Any] = []
+    for e in entry_order:
+        if isinstance(e, dict):
+            e = cast(Dict[str, Any], e)
+            if e.get("kind") == "subdoc" and e.get("id"):
+                subdoc_ids.append(e["id"])
+
+    async def _gather_cancellable(*coros: Any) -> List[Any]:
+        tasks: List[asyncio.Task[Any]] = [asyncio.create_task(c) for c in coros]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    subdoc_entries: List[Dict[str, Any]] = []
+    subdocs_degraded = False
+    if subdoc_ids and base_url and auth_header:
+        from agent.tools.flowdoc.client import get_item
+
+        async def _fetch_subdoc(sid: str) -> Dict[str, Any]:
+            try:
+                it = await get_item(base_url, auth_header, sid)
+                return {
+                    "kind": "subdoc", "id": sid,
+                    "name": it.get("name") or it.get("title"),
+                    "subtype": it.get("type"),
+                }
+            except Exception:
+                return {"kind": "subdoc", "id": sid, "name": None}
+
+        gathered = await _gather_cancellable(
+            client.list_tables(base_url, auth_header, base_id),
+            client.list_dashboards(base_url, auth_header, base_id),
+            client.list_apps(base_url, auth_header, base_id),
+            *[_fetch_subdoc(s) for s in subdoc_ids],
+        )
+        tables, dashboards, apps = gathered[0], gathered[1], gathered[2]
+        subdoc_entries = list(gathered[3:])
+        subdocs_degraded = any(e.get("name") is None for e in subdoc_entries)
+    else:
+        gathered = await _gather_cancellable(
+            client.list_tables(base_url, auth_header, base_id),
+            client.list_dashboards(base_url, auth_header, base_id),
+            client.list_apps(base_url, auth_header, base_id),
+        )
+        tables, dashboards, apps = gathered[0], gathered[1], gathered[2]
+        if subdoc_ids:
+            subdoc_entries = [{"kind": "subdoc", "id": s, "name": None} for s in subdoc_ids]
+            subdocs_degraded = True
+
     table_entries: List[Dict[str, Any]] = [
         {
             "kind": "table",
@@ -257,37 +308,6 @@ async def flowbase_content_list_handler(
             "name": a["name"],
             "source_preview": (a_cfg.get("source") or "")[:200],
         })
-
-    base_cfg: Dict[str, Any] = base.get("config") or {}
-    entry_order: List[Any] = base_cfg.get("entry_order") or []
-    subdoc_ids: List[Any] = []
-    for e in entry_order:
-        if isinstance(e, dict):
-            e = cast(Dict[str, Any], e)
-            if e.get("kind") == "subdoc" and e.get("id"):
-                subdoc_ids.append(e["id"])
-    subdoc_entries: List[Dict[str, Any]] = []
-    subdocs_degraded = False
-    if subdoc_ids:
-        if base_url and auth_header:
-            from agent.tools.flowdoc.client import get_item
-
-            async def _fetch(sid: str) -> Dict[str, Any]:
-                try:
-                    it = await get_item(base_url, auth_header, sid)
-                    return {
-                        "kind": "subdoc", "id": sid,
-                        "name": it.get("name") or it.get("title"),
-                        "subtype": it.get("type"),
-                    }
-                except Exception:
-                    return {"kind": "subdoc", "id": sid, "name": None}
-
-            subdoc_entries = list(await asyncio.gather(*[_fetch(s) for s in subdoc_ids]))
-            subdocs_degraded = any(e.get("name") is None for e in subdoc_entries)
-        else:
-            subdoc_entries = [{"kind": "subdoc", "id": s, "name": None} for s in subdoc_ids]
-            subdocs_degraded = True
 
     # order like the sidebar: by entry_order position, unregistered ones stable-appended
     order_pos: Dict[Any, int] = {}
