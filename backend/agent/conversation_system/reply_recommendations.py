@@ -23,7 +23,7 @@ from flops_agent.engine.runtime import LLMStreamRetryPolicy
 from flops_agent.engine.stream import StreamAccumulator
 from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChunk, TextStreamChunk, ToolCallStreamChunk
 
-from .data import completions
+from .data import completions, protected_replies
 from .protected_reply_envelope import ReplyScope, seal
 from .agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
 from .store import get_subagent_session, get_subagent_task_assoc, pending_user_injection_key
@@ -50,7 +50,12 @@ CATALOG = {
     PROGRESS_ID: ("进展如何", "How is it going?"),
     "retry": ("重试", "Retry"),
 }
-TTL = 600
+# Compatibility envelope lifetime for older desktop clients whose setTimeout does not
+# clamp >24.85-day delays. New clients treat persistent=True as non-expiring while
+# SQLite remains the durable source of truth across Redis eviction/restart.
+COMPAT_TTL = 14 * 24 * 3600
+REDIS_CACHE_TTL = COMPAT_TTL
+TTL = COMPAT_TTL
 _tasks: dict[tuple[str, str, str], asyncio.Task[None]] = {}
 notify_ready: Callable[[str, str, bool], Coroutine[Any, Any, None]] | None = None
 # Han ideographs, compatibility forms, extensions and the ideographic zero.
@@ -266,32 +271,157 @@ def _current(redis: Any, uid: str, cid: str) -> tuple[str, str, int, bool] | Non
     return identity
 
 
-def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
+def _validate_cached_result(
+    redis: Any, uid: str, cid: str, identity: tuple[str, str, int, bool], result: Any,
+) -> dict[str, Any] | None:
     from . import protected_reply
 
+    if not isinstance(result, dict):
+        return None
+    record = cast(dict[str, Any], result)
+    if record.get("conversation_id") != cid:
+        return None
+    if identity != (
+        record.get("run_id"), record.get("assistant_msg_id"), record.get("message_version"),
+        "ciphertext" in record and "scope" not in record,
+    ):
+        return None
+    now = time.time()
+    persistent = record.get("persistent") is True
+    raw_exp = record.get("expires_at")
+    exp = float(raw_exp) if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) else None
+    if not persistent and (exp is None or exp <= now):
+        return None
+    if "scope" in record:
+        scope = protected_reply.parse_scope(record["scope"], uid, cid)
+        if scope is None or not protected_reply.authorized(redis, scope):
+            return None
+        offer = protected_reply.store().read_offer(
+            scope, identity[0], lambda value: protected_reply.authorized(redis, value),
+        )
+        if offer is None:
+            return None
+        if persistent:
+            record = {**record, "expires_at": None}
+    elif not identity[3]:
+        if protected_reply.binding(redis, uid, cid) is not None:
+            return None
+        if persistent and (exp is None or exp < now + 3600):
+            record = {**record, "expires_at": now + COMPAT_TTL}
+    elif persistent and exp is not None and exp <= now:
+        record = {**record, "expires_at": None}
+    return record
+
+
+def _recover_from_archive(
+    redis: Any, uid: str, cid: str, identity: tuple[str, str, int, bool],
+) -> dict[str, Any] | None:
+    from . import protected_reply
+
+    rid, mid, version, encrypted = identity
+    row = completions.recommendation_for_tail(uid, cid, rid, mid, version, encrypted)
+    if row is None:
+        return None
+    try:
+        details_raw = json.loads(row["details"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(details_raw, dict):
+        return None
+    details = cast(dict[str, Any], details_raw)
+    if details.get("outcome") != "ready":
+        return None
+    options_blob = row.get("options")
+    if not isinstance(options_blob, str) or not options_blob:
+        return None
+
+    now = time.time()
+    scope: ReplyScope | None = None
+    if row.get("agent_scope"):
+        if encrypted:
+            return None
+        try:
+            scope = protected_reply.parse_scope(json.loads(row["agent_scope"]), uid, cid)
+        except (TypeError, ValueError):
+            return None
+        if scope is None or not protected_reply.authorized(redis, scope, tail=True):
+            return None
+        offer = protected_reply.store().read_offer(
+            scope, rid, lambda value: protected_reply.authorized(redis, value, tail=True),
+        )
+        if offer is None:
+            return None
+        result: dict[str, Any] = {
+            "conversation_id": cid,
+            "run_id": rid,
+            "assistant_msg_id": mid,
+            "message_version": version,
+            "persistent": True,
+            "expires_at": None,
+            **offer,
+        }
+    elif encrypted:
+        compat_exp = details.get("compat_expires_at")
+        outer_expires: float | None = (
+            float(compat_exp)
+            if isinstance(compat_exp, (int, float)) and not isinstance(compat_exp, bool) and compat_exp > now
+            else None
+        )
+        result = {
+            "conversation_id": cid,
+            "run_id": rid,
+            "assistant_msg_id": mid,
+            "message_version": version,
+            "persistent": True,
+            "expires_at": outer_expires,
+            "ciphertext": options_blob,
+        }
+    else:
+        if protected_reply.binding(redis, uid, cid) is not None:
+            return None
+        try:
+            parsed = json.loads(options_blob)
+        except (TypeError, ValueError):
+            return None
+        if (not isinstance(parsed, list) or not 1 <= len(cast(list[Any], parsed)) <= 3
+                or not all(isinstance(item, str) and item.strip() for item in cast(list[Any], parsed))):
+            return None
+        result = {
+            "conversation_id": cid,
+            "run_id": rid,
+            "assistant_msg_id": mid,
+            "message_version": version,
+            "persistent": True,
+            "expires_at": now + COMPAT_TTL,
+            "options": cast(list[str], parsed),
+        }
+
+    if _current(redis, uid, cid) != identity:
+        return None
+    if scope is not None and not protected_reply.authorized(redis, scope, tail=True):
+        return None
+    try:
+        redis.set(_key(uid, cid, rid, mid, version), json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
+    except Exception as exc:
+        logger.warning("reply_recommendation_rehydrate run=%s error_type=%s", rid, type(exc).__name__)
+    return result
+
+
+def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
     if redis is None:
         return None
     identity = _current(redis, uid, cid)
     if identity is None:
         return None
     raw = redis.get(_key(uid, cid, *identity[:3]))
-    if not raw:
-        return None
-    result = json.loads(raw)
-    if result["conversation_id"] != cid or result["expires_at"] <= time.time():
-        return None
-    if "scope" in result:
-        scope = protected_reply.parse_scope(result["scope"], uid, cid)
-        if scope is None or not protected_reply.authorized(redis, scope):
-            return None
-    elif not identity[3] and protected_reply.binding(redis, uid, cid) is not None:
-        return None
-    if identity != (
-        result["run_id"], result["assistant_msg_id"], result["message_version"],
-        "ciphertext" in result and "scope" not in result,
-    ):
-        return None
-    return result if _current(redis, uid, cid) == identity else None
+    if raw:
+        try:
+            cached = _validate_cached_result(redis, uid, cid, identity, json.loads(raw))
+        except (TypeError, ValueError):
+            cached = None
+        if cached is not None:
+            return cached if _current(redis, uid, cid) == identity else None
+    return _recover_from_archive(redis, uid, cid, identity)
 
 
 def read_history(redis: Any, uid: str, cid: str, rid: str | None, after: str = "",
@@ -307,9 +437,11 @@ def read_history(redis: Any, uid: str, cid: str, rid: str | None, after: str = "
             scope = protected_reply.parse_scope(json.loads(row["agent_scope"]), uid, cid)
             if scope is None or not protected_reply.authorized(redis, scope, tail=False):
                 continue
+        details_data = cast(dict[str, Any], json.loads(row["details"]))
+        details_data.pop("compat_expires_at", None)
         record = {"run_id": row["run_id"], "assistant_msg_id": row["message_id"],
                   "message_version": row["message_version"], "option_count": row["option_count"],
-                  **json.loads(row["details"])}
+                  **details_data}
         if include_options and row["options"] is not None:
             if scope:
                 record.update(scope=asdict(scope), ciphertext=row["options"])
@@ -453,6 +585,7 @@ async def _generate(
     call_started = 0.0
     count = 0
     archived_options: str | None = None
+    archive_extra: dict[str, Any] = {}
     async def archive(details: dict[str, Any]) -> None:
         if version is not None:
             await asyncio.to_thread(
@@ -524,13 +657,14 @@ async def _generate(
         if not await asyncio.to_thread(source_authorized):
             return
         live = await asyncio.to_thread(_current, redis, uid, cid) == identity
-        expires_at = time.time() + TTL
+        compat_expires_at = time.time() + COMPAT_TTL
         result: dict[str, Any] = {
             "conversation_id": cid,
             "run_id": rid,
             "assistant_msg_id": mid,
             "message_version": version,
-            "expires_at": expires_at,
+            "persistent": True,
+            "expires_at": compat_expires_at,
             "options": options,
         }
         if scope and agent_key:
@@ -544,7 +678,7 @@ async def _generate(
                 history = [{k: v for k, v in message.items() if k != "_responses_history"}
                            for message in request["messages"][:-1]]
                 storage.publish(scope, agent_key, rid, options, history,
-                                expires_at, model)
+                                protected_replies.NO_EXPIRY, model)
                 return storage.read_offer(scope, rid, lambda value: protected_reply.authorized(redis, value))
             protected = None
             if live:
@@ -556,6 +690,7 @@ async def _generate(
             live = protected is not None
             if protected:
                 result.pop("options")
+                result["expires_at"] = None
                 result.update(protected)
         elif encrypted:
             if key is None:
@@ -569,12 +704,15 @@ async def _generate(
             return
         outcome = "ready"
         count = len(options)
+        archive_extra["persistent"] = True
+        if encrypted and not scope:
+            archive_extra["compat_expires_at"] = compat_expires_at
         if not scope:
             archived_options = result["ciphertext"] if encrypted else json.dumps(options, ensure_ascii=False)
         if live and await asyncio.to_thread(_current, redis, uid, cid) == identity:
             try:
                 await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
-                                        json.dumps(result, ensure_ascii=False), ex=TTL)
+                                        json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
             except Exception as exc:
                 logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
     except InvalidRecommendation:
@@ -593,7 +731,11 @@ async def _generate(
             try:
                 if "total_tokens" not in usage and "prompt_tokens" in usage and "completion_tokens" in usage:
                     call["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-                await archive({"outcome": outcome.partition(":")[0], "call": {**call, **usage} if call_started else None})
+                await archive({
+                    "outcome": outcome.partition(":")[0],
+                    **archive_extra,
+                    "call": {**call, **usage} if call_started else None,
+                })
             except Exception as exc:
                 logger.warning("reply_recommendation_archive run=%s error_type=%s", rid, type(exc).__name__)
         if collect is not None:

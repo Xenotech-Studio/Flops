@@ -279,6 +279,29 @@ def recommendation_rows(uid: str, cid: str, rid: str | None, after: str, limit: 
     return [dict(row) for row in rows]
 
 
+def recommendation_for_tail(
+    uid: str, cid: str, rid: str, mid: str, version: int, encrypted: bool,
+) -> dict[str, Any] | None:
+    """Return the durable ready recommendation matching the current tail identity."""
+    conn = get_conn()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='conversation_reply_recommendations'").fetchone() is None:
+        return None
+    row = conn.execute("""
+        SELECT r.run_id, r.message_id, r.message_version, r.encrypted, r.agent_scope,
+               r.details, r.option_count, r.options
+          FROM conversation_reply_recommendations r
+          JOIN conversations c ON c.id=r.conversation_id AND c.user_id=r.user_id AND c.encrypted=r.encrypted
+          JOIN messages m ON m.conversation_id=c.id AND m.user_id=c.user_id AND m.msg_id=r.message_id
+             AND m.run_id=r.run_id AND m.role='assistant' AND m.is_canonical=1
+          LEFT JOIN completion_message_versions v ON v.conversation_id=c.id AND v.msg_id=m.msg_id
+         WHERE r.user_id=? AND r.conversation_id=? AND r.run_id=? AND r.message_id=?
+           AND r.message_version=? AND r.encrypted=? AND COALESCE(v.version,0)=r.message_version
+           AND json_extract(r.details, '$.outcome')='ready' AND r.options IS NOT NULL
+         LIMIT 1
+    """, (uid, cid, rid, mid, version, encrypted)).fetchone()
+    return dict(row) if row is not None else None
+
+
 def route_pending(uid: str | None = None, cid: str | None = None, rid: str | None = None) -> list[tuple[str, str]]:
     """Retry fan-out after crash; each recipient's existing inbox owns deduplication."""
     from . import inbound

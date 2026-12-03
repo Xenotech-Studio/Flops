@@ -13,6 +13,7 @@ from typing import Any, Callable, Coroutine, cast
 from ..protected_reply_envelope import Purpose, ReplyScope, open_envelope, seal
 
 TIMEOUT = 8.0
+NO_EXPIRY = 0.0
 
 
 class ProtectedReplyStore:
@@ -51,10 +52,23 @@ class ProtectedReplyStore:
 
     def publish(self, scope: ReplyScope, key: bytes, identifier: str, options: list[str],
                 messages: list[dict[str, Any]], expires: float, model: str) -> None:
-        values = (identifier, self._scope(scope), expires,
+        encoded = self._scope(scope)
+        values = (identifier, encoded, expires,
                   seal(key, scope, "options", identifier, options),
                   seal(key, scope, "model-context", identifier, {"messages": messages, "model": model}))
         with self._connect() as db:
+            db.execute(
+                "DELETE FROM offers WHERE json_extract(scope,'$.account_id')=? "
+                "AND json_extract(scope,'$.conversation_id')=? AND NOT (scope=? AND id=?) "
+                "AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.scope=offers.scope AND t.offer_id=offers.id)",
+                (scope.account_id, scope.conversation_id, encoded, identifier),
+            )
+            db.execute(
+                "UPDATE offers SET options_ciphertext='',context_ciphertext='' "
+                "WHERE json_extract(scope,'$.account_id')=? AND json_extract(scope,'$.conversation_id')=? "
+                "AND NOT (scope=? AND id=?) AND (options_ciphertext!='' OR context_ciphertext!='')",
+                (scope.account_id, scope.conversation_id, encoded, identifier),
+            )
             db.execute("INSERT INTO offers VALUES (?, ?, ?, ?, ?)", values)
 
     def read_offer(self, scope: ReplyScope, identifier: str,
@@ -62,8 +76,11 @@ class ProtectedReplyStore:
         if not authorized(scope):
             return None
         with self._connect() as db:
-            found = db.execute("SELECT options_ciphertext FROM offers WHERE scope=? AND id=? AND expires>?",
-                               (self._scope(scope), identifier, time.time())).fetchone()
+            found = db.execute(
+                "SELECT options_ciphertext FROM offers "
+                "WHERE scope=? AND id=? AND options_ciphertext!='' AND (expires=0 OR expires>?)",
+                (self._scope(scope), identifier, time.time()),
+            ).fetchone()
         if found is None or not authorized(scope):
             return None
         return {"scope": asdict(scope), "options_id": identifier, "ciphertext": found[0]}
@@ -96,10 +113,10 @@ class ProtectedReplyStore:
     def expire_offers(self, now: float) -> None:
         """Drop an expired offer's options and source context, retaining sealed turn history."""
         with self._connect() as db:
-            db.execute("DELETE FROM offers WHERE expires<=? AND NOT EXISTS (SELECT 1 FROM turns t "
+            db.execute("DELETE FROM offers WHERE expires>0 AND expires<=? AND NOT EXISTS (SELECT 1 FROM turns t "
                        "WHERE t.scope=offers.scope AND t.offer_id=offers.id)", (now,))
-            db.execute("UPDATE offers SET options_ciphertext='',context_ciphertext='' WHERE expires<=? "
-                       "AND context_ciphertext!=''", (now,))
+            db.execute("UPDATE offers SET options_ciphertext='',context_ciphertext='' WHERE expires>0 AND expires<=? "
+                       "AND (options_ciphertext!='' OR context_ciphertext!='')", (now,))
 
     async def submit(self, scope: ReplyScope, key: bytes, offer_id: str, turn_id: str, ciphertext: str,
                      authorized: Callable[[ReplyScope], bool],
@@ -125,8 +142,11 @@ class ProtectedReplyStore:
                 return known[1] if prior == input_payload else "invalid"
             if db.execute("SELECT 1 FROM turns WHERE scope=? AND state='pending'", (encoded,)).fetchone():
                 return "busy"
-            offer = db.execute("SELECT context_ciphertext FROM offers WHERE scope=? AND id=? AND expires>?",
-                               (encoded, offer_id, time.time())).fetchone()
+            offer = db.execute(
+                "SELECT context_ciphertext FROM offers "
+                "WHERE scope=? AND id=? AND context_ciphertext!='' AND (expires=0 OR expires>?)",
+                (encoded, offer_id, time.time()),
+            ).fetchone()
             if offer is None or not authorized(scope):
                 return "revoked"
             prior_context = open_envelope(key, scope, "model-context", offer_id, offer[0])
