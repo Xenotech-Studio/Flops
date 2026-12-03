@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
 
 from agent.usage_system.metering import merge_usage_stats
 from infra.time_policy import get_user_time_zone, parse_instant, utc_now, zone_for
@@ -18,6 +18,16 @@ from infra.time_policy import get_user_time_zone, parse_instant, utc_now, zone_f
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
 
+# Optional fast JSON decoder (matches agent.conversation_system.data.conversation):
+# falls back to stdlib json.loads on ImportError or strict-JSON errors (e.g. NaN, invalid UTF-8 bytes).
+try:  # pragma: no cover - depends on deployment optional orjson
+    import orjson as _orjson
+
+    _fast_json_loads: Optional[Callable[[Any], Any]] = _orjson.loads
+except ImportError:  # pragma: no cover
+    _fast_json_loads = None
+
+_fromisoformat = datetime.fromisoformat
 _JsonDict = Dict[str, Any]
 _ModelMap = Dict[str, Dict[str, Any]]
 
@@ -37,13 +47,25 @@ def _event_key(user_id: str) -> str:
 def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8", errors="replace")
-    try:
-        value = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    return cast(_JsonDict, value) if isinstance(value, dict) else None
+    fast_loads = _fast_json_loads
+    if fast_loads is not None:
+        try:
+            value = fast_loads(raw)
+        except (TypeError, ValueError):
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            try:
+                value = json.loads(raw)
+            except (TypeError, ValueError):
+                return None
+    else:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    return value if isinstance(value, dict) else None
 
 
 def _accumulate_stored_usage_in_place(
@@ -59,27 +81,47 @@ def _accumulate_stored_usage_in_place(
     """
     if not isinstance(delta, dict):
         return
-    target["prompt_tokens"] += int(delta.get("prompt_tokens") or 0)
-    target["completion_tokens"] += int(delta.get("completion_tokens") or 0)
-    target["total_tokens"] += int(delta.get("total_tokens") or 0)
-    total_cost = float(target["estimated_cost_usd"]) + float(delta.get("estimated_cost_usd") or 0)
+    dget = delta.get
+    pt = dget("prompt_tokens")
+    if pt:
+        target["prompt_tokens"] += pt if type(pt) is int else int(pt)
+    ct = dget("completion_tokens")
+    if ct:
+        target["completion_tokens"] += ct if type(ct) is int else int(ct)
+    tt = dget("total_tokens")
+    if tt:
+        target["total_tokens"] += tt if type(tt) is int else int(tt)
+    ec = dget("estimated_cost_usd")
+    base_cost = target["estimated_cost_usd"]
+    total_cost = (base_cost if type(base_cost) is float else float(base_cost)) + (
+        ec if type(ec) is float else float(ec or 0)
+    )
     target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
-    by_model = delta.get("by_model")
+    by_model = dget("by_model")
     if not isinstance(by_model, dict):
         return
-    target_by_model = cast(_ModelMap, target["by_model"])
-    for model_id, raw_model in cast(_JsonDict, by_model).items():
-        if not isinstance(raw_model, dict):
+    target_by_model: _ModelMap = target["by_model"]
+    tbm_get = target_by_model.get
+    for model_id, model_usage in by_model.items():
+        if not isinstance(model_usage, dict):
             continue
-        model_usage = cast(_JsonDict, raw_model)
-        key = str(model_id)
-        model = target_by_model.get(key)
+        key = model_id if type(model_id) is str else str(model_id)
+        model = tbm_get(key)
         if model is None:
             model = {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
             target_by_model[key] = model
-        model["prompt_tokens"] += int(model_usage.get("prompt_tokens") or 0)
-        model["completion_tokens"] += int(model_usage.get("completion_tokens") or 0)
-        model_cost = float(model["estimated_cost_usd"]) + float(model_usage.get("estimated_cost_usd") or 0)
+        mget = model_usage.get
+        mpt = mget("prompt_tokens")
+        if mpt:
+            model["prompt_tokens"] += mpt if type(mpt) is int else int(mpt)
+        mct = mget("completion_tokens")
+        if mct:
+            model["completion_tokens"] += mct if type(mct) is int else int(mct)
+        mec = mget("estimated_cost_usd")
+        m_base = model["estimated_cost_usd"]
+        model_cost = (m_base if type(m_base) is float else float(m_base)) + (
+            mec if type(mec) is float else float(mec or 0)
+        )
         model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
 
 
@@ -201,18 +243,80 @@ def fetch_user_usage_summary(
         raw_events = cast(List[Any], redis_client.zrangebyscore(_event_key(user_id), lower, upper))
     except Exception:
         raw_events = []
+
+    rows_get = rows_by_day.get
+    fast_loads = _fast_json_loads
+    fromiso = _fromisoformat
+    round_fn = round
     for raw_event in raw_events:
-        event = _decode_json(raw_event)
-        if not event or not isinstance(event.get("usage"), dict):
+        if not raw_event:
             continue
+        if fast_loads is not None:
+            try:
+                event = fast_loads(raw_event)
+            except (TypeError, ValueError):
+                event = _decode_json(raw_event)
+        else:
+            event = _decode_json(raw_event)
+        if not isinstance(event, dict):
+            continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        at = event.get("at")
         try:
-            event_day = parse_instant(event.get("at")).astimezone(zone).date()
+            # Canonical UTC ISO-8601 written by accumulate_user_usage_for_request:
+            # convert directly into viewer zone in one astimezone() call, falling back
+            # to parse_instant for whitespace, lowercase z, offsets, naive strings, or epochs.
+            if type(at) is str and len(at) >= 19 and at[-1] == "Z":
+                try:
+                    event_day = fromiso(at[:-1] + "+00:00").astimezone(zone).date()
+                except ValueError:
+                    event_day = parse_instant(at).astimezone(zone).date()
+            else:
+                event_day = parse_instant(at).astimezone(zone).date()
         except (TypeError, ValueError, OSError, OverflowError):
             continue
-        event_row = rows_by_day.get(event_day)
+        event_row = rows_get(event_day)
         if event_row is None:
             continue
-        _accumulate_stored_usage_in_place(event_row, cast(_JsonDict, event["usage"]), round_step=True)
+        uget = usage.get
+        pt = uget("prompt_tokens")
+        if pt:
+            event_row["prompt_tokens"] += pt if type(pt) is int else int(pt)
+        ct = uget("completion_tokens")
+        if ct:
+            event_row["completion_tokens"] += ct if type(ct) is int else int(ct)
+        tt = uget("total_tokens")
+        if tt:
+            event_row["total_tokens"] += tt if type(tt) is int else int(tt)
+        ec = uget("estimated_cost_usd")
+        event_row["estimated_cost_usd"] = round_fn(
+            event_row["estimated_cost_usd"] + (ec if type(ec) is float else float(ec or 0)), 8
+        )
+        by_model = uget("by_model")
+        if isinstance(by_model, dict):
+            target_by_model: _ModelMap = event_row["by_model"]
+            tbm_get = target_by_model.get
+            for model_id, model_usage in by_model.items():
+                if not isinstance(model_usage, dict):
+                    continue
+                key = model_id if type(model_id) is str else str(model_id)
+                model = tbm_get(key)
+                if model is None:
+                    model = {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
+                    target_by_model[key] = model
+                mget = model_usage.get
+                mpt = mget("prompt_tokens")
+                if mpt:
+                    model["prompt_tokens"] += mpt if type(mpt) is int else int(mpt)
+                mct = mget("completion_tokens")
+                if mct:
+                    model["completion_tokens"] += mct if type(mct) is int else int(mct)
+                mec = mget("estimated_cost_usd")
+                model["estimated_cost_usd"] = round_fn(
+                    model["estimated_cost_usd"] + (mec if type(mec) is float else float(mec or 0)), 8
+                )
         event_row["has_data"] = True
 
     # v1 had only UTC-day totals, so its precise local-day allocation is

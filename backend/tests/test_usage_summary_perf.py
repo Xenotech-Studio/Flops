@@ -387,3 +387,72 @@ def test_fetch_usage_summary_per_event_rounding_matches_original_merge():
         assert act["total_tokens"] == exp["total_tokens"]
         assert act["estimated_cost_usd"] == exp["estimated_cost_usd"]
         assert act["by_model"] == exp["by_model"]
+
+
+def test_usage_summary_fast_decode_dst_timezones_and_stdlib_fallback(monkeypatch):
+    """Verify exact parity across DST/non-hour IANA zones, timestamp variants,
+    bytes/invalid UTF-8/NaN JSON fallback, and stdlib-only mode (_fast_json_loads=None).
+    """
+    from agent.usage_system import aggregation as agg
+
+    def _assert_repr_equal(a: Any, b: Any) -> None:
+        assert type(a) is type(b)
+        if isinstance(a, dict):
+            assert set(a.keys()) == set(b.keys())
+            for k in a:
+                _assert_repr_equal(a[k], b[k])
+        elif isinstance(a, list):
+            assert len(a) == len(b)
+            for x, y in zip(a, b):
+                _assert_repr_equal(x, y)
+        elif isinstance(a, float):
+            assert repr(a) == repr(b)
+        else:
+            assert a == b
+
+    # Spring-forward & fall-back DST boundaries + half-hour / 30-min DST zones
+    now = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+    uid = "test_usage_edge_parity"
+    tz_cases = ["America/Los_Angeles", "Asia/Kolkata", "Australia/Lord_Howe", "Asia/Shanghai"]
+
+    mixed_events: List[tuple[float, Any]] = [
+        # Canonical UTC Z (fast path)
+        (now.timestamp() - 3600, _make_event("2026-11-01T08:30:00Z", "m/a", 120, 40, 0.000123456)),
+        # Fractional seconds UTC Z as bytes (fast orjson bytes path)
+        (now.timestamp() - 3500, _make_event("2026-11-01T09:15:00.123456Z", "m/b", 80, 20, 0.000654321).encode("utf-8")),
+        # Leading/trailing whitespace UTC Z (triggers fallback to parse_instant)
+        (now.timestamp() - 3400, _make_event("  2026-11-01T10:00:00Z  ", "m/a", 50, 10, 0.000000006)),
+        # Lowercase z (fallback to parse_instant)
+        (now.timestamp() - 3300, _make_event("2026-11-01T11:00:00z", "m/a", 30, 10, 0.000000006)),
+        # Explicit offset +05:30 (fallback to parse_instant)
+        (now.timestamp() - 3200, _make_event("2026-11-01T23:45:00+05:30", "m/b", 40, 15, 0.001111115)),
+        # Legacy naive Shanghai timestamp (fallback to parse_instant)
+        (now.timestamp() - 3100, _make_event("2026-11-02T00:10:00", "m/c", 25, 5, 0.000222224)),
+        # Numeric Unix epoch seconds & milliseconds (fallback to parse_instant)
+        (now.timestamp() - 3000, json.dumps({"at": int(now.timestamp()) - 3000, "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "estimated_cost_usd": 0.0001, "by_model": {"m/e": {"prompt_tokens": 10, "completion_tokens": 5, "estimated_cost_usd": 0.0001}}}})),
+        (now.timestamp() - 2900, json.dumps({"at": (int(now.timestamp()) - 2900) * 1000, "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "estimated_cost_usd": 0.0002, "by_model": {"m/e": {"prompt_tokens": 12, "completion_tokens": 3, "estimated_cost_usd": 0.0002}}}})),
+        # Invalid UTF-8 bytes in id (orjson rejects -> stdlib decode("utf-8", errors="replace") succeeds!)
+        (now.timestamp() - 2800, b'{"id":"bad-\xff","at":"2026-11-01T12:00:00Z","usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"estimated_cost_usd":0.0003,"by_model":{"m/u":{"prompt_tokens":7,"completion_tokens":3,"estimated_cost_usd":0.0003}}}}'),
+        # Non-dict JSON, corrupt JSON, invalid dates, bool timestamp -> all silently skipped
+        (now.timestamp() - 2700, "[1, 2, 3]"),
+        (now.timestamp() - 2600, "{corrupt"),
+        (now.timestamp() - 2500, ""),
+        (now.timestamp() - 2400, b""),
+        (now.timestamp() - 2300, json.dumps({"at": "not-a-dateZ", "usage": {"prompt_tokens": 99}})),
+        (now.timestamp() - 2200, json.dumps({"at": True, "usage": {"prompt_tokens": 99}})),
+    ]
+
+    for tz_name in tz_cases:
+        fake = _CountingFakeRedis()
+        fake.kv[f"user_timezone:{uid}"] = tz_name
+        fake.zsets[_event_key(uid)] = list(mixed_events)
+
+        out_fast = fetch_user_usage_summary(fake, uid, 5, now=now)
+        # Force stdlib-only path (_fast_json_loads = None) and verify bit-for-bit repr parity
+        with monkeypatch.context() as mp:
+            mp.setattr(agg, "_fast_json_loads", None)
+            out_stdlib = fetch_user_usage_summary(fake, uid, 5, now=now)
+        _assert_repr_equal(out_fast, out_stdlib)
+        # Confirm invalid UTF-8 bytes event was preserved on both paths
+        models_seen = {m for row in out_fast["daily"] for m in row["by_model"]}
+        assert {"m/a", "m/b", "m/c", "m/e", "m/u"}.issubset(models_seen)
