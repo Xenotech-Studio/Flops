@@ -236,6 +236,25 @@ html[data-theme="dark"] .sidebar-mode-switcher__seg--active {
   max-width: 84px;
 }
 
+/* 全 icon 档位（SidebarModeSwitcher labels="none"）：各格仅保留图标（激活项也不带文字），
+   用于窄屏隐藏外置目录列时的左区顶栏标签轨道组合胶囊，与 Desktop 保持一致。 */
+.sidebar-mode-switcher--icons-all .sidebar-mode-switcher__seg {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: var(--cowriter-doc-tab-capsule-height, 30px);
+  height: var(--cowriter-doc-tab-capsule-height, 30px);
+  min-width: var(--cowriter-doc-tab-capsule-height, 30px);
+  max-width: none;
+  padding: 0;
+}
+
+.cowriter-doc-catalog-in-track--capsule .sidebar-mode-switcher,
+html[data-theme="dark"] .cowriter-doc-catalog-in-track--capsule .sidebar-mode-switcher {
+  background: transparent;
+  position: relative;
+  z-index: 1;
+}
+
 /* ====================== Coplanner / Cocoder 占位面板 ====================== */
 
 .left-pane-placeholder__body {

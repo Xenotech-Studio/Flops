@@ -1116,6 +1116,35 @@ html[data-theme='dark'] .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-cat
   );
 }
 
+.cowriter-doc-tabs-scroll--overflowing .cowriter-doc-catalog-in-track--capsule::before {
+  background: linear-gradient(
+    to right,
+    var(--color-bg-muted, #f3f4f6) 0,
+    var(--color-bg-muted, #f3f4f6) calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px)),
+    color-mix(in srgb, var(--color-bg-muted, #f3f4f6) 42%, transparent)
+      calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px) + 10px),
+    transparent 100%
+  );
+}
+
+html[data-theme='dark']
+  .cowriter-doc-tabs-scroll--overflowing
+  .cowriter-doc-catalog-in-track--capsule::before {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--color-bg) 72%, var(--color-border)) 0,
+    color-mix(in srgb, var(--color-bg) 72%, var(--color-border))
+      calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px)),
+    color-mix(
+        in srgb,
+        color-mix(in srgb, var(--color-bg) 72%, var(--color-border)) 42%,
+        transparent
+      )
+      calc(100% - var(--cowriter-doc-catalog-fade-past-edge, 28px) + 10px),
+    transparent 100%
+  );
+}
+
 .cowriter-doc-tabs-scroll--overflowing .cowriter-doc-catalog-inline-btn {
   position: relative;
   z-index: 1;
@@ -4937,7 +4966,7 @@ html[data-theme="dark"] .cowriter-doc-mode-menu-item--active {
   background: color-mix(in srgb, var(--color-bg) 78%, var(--color-border));
 }
 
-/* 组合胶囊（模式下拉 + 分隔 + 树开关）：覆盖 .cowriter-doc-catalog-in-track 的单图标定宽，
+/* 组合胶囊（模式切换 + 分隔 + 树开关）：覆盖 .cowriter-doc-catalog-in-track 的单图标定宽，
    由内容决定宽度、按钮横向正常排布（照 Desktop cowriter-desktop.css 的 --combo 规则）。 */
 .cowriter-doc-catalog-in-track--combo {
   flex: 0 0 auto;
@@ -4946,6 +4975,26 @@ html[data-theme="dark"] .cowriter-doc-mode-menu-item--active {
   max-width: none;
   gap: 0;
   overflow: visible;
+}
+
+.cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing) .cowriter-doc-catalog-in-track--combo,
+html[data-theme='dark']
+  .cowriter-doc-tabs-scroll:not(.cowriter-doc-tabs-scroll--overflowing)
+  .cowriter-doc-catalog-in-track--combo {
+  background: transparent;
+}
+
+.cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-segment)) .cowriter-doc-catalog-in-track--combo {
+  position: static;
+  z-index: auto;
+  background: var(--color-bg-muted, #f3f4f6);
+  border-radius: 999px;
+}
+
+html[data-theme='dark']
+  .cowriter-doc-tabs-scroll:not(:has(.cowriter-doc-tab-segment))
+  .cowriter-doc-catalog-in-track--combo {
+  background: color-mix(in srgb, var(--color-bg) 72%, var(--color-border));
 }
 
 /* wide-tree 外置目录列 header 的模式切换器槽（照 Desktop cowriter-desktop.css）：

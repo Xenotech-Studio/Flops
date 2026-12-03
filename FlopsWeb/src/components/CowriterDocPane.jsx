@@ -3,7 +3,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { Link2, ListTree, Quote, X } from 'lucide-react';
 import * as Y from 'yjs';
-import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
+import SidebarModeSwitcher from './SidebarModeSwitcher.jsx';
+import { SIDEBAR_MODES } from './sidebarModes.js';
 import RichEditor from '../flowdoc-editor-core/Editor.jsx';
 import EditorSkeleton from '../flowdoc-editor-core/Editor/components/EditorSkeleton.jsx';
 import FloatingOutline from '../flowdoc-editor-core/Editor/components/FloatingOutline.jsx';
@@ -1781,16 +1782,26 @@ export default function CowriterDocPane({
     return () => el.removeEventListener('wheel', onWheel);
   }, [ids.length, tabsScrollOverflowing]);
 
+  const visibleModeCount = Array.isArray(activeLayoutModes)
+    ? SIDEBAR_MODES.filter((m) => activeLayoutModes.includes(m.key)).length
+    : SIDEBAR_MODES.length;
+  const inlineCatalogWidth = hideInlineTreeUI
+    ? '0px'
+    : visibleModeCount > 0
+      ? `calc(${visibleModeCount + 1} * var(--cowriter-doc-tab-capsule-height) + ${Math.max(0, visibleModeCount - 1) * 2}px + 1px)`
+      : 'var(--cowriter-doc-tab-capsule-height)';
+
   const docTabsTrack = (
     <div className="cowriter-doc-tabs-track" ref={tabsTrackRef}>
       {!hideInlineTreeUI ? (
-        <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
-          <LeftPaneModeMenu
+        <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo cowriter-doc-catalog-in-track--capsule">
+          <SidebarModeSwitcher
             mode={layoutMode}
             onSelectMode={onSelectLayoutMode}
             activeModes={activeLayoutModes}
+            labels="none"
           />
-          <span className="cowriter-doc-lead-divider" aria-hidden />
+          {visibleModeCount > 0 ? <span className="cowriter-doc-lead-divider" aria-hidden /> : null}
           <button
             type="button"
             className="cowriter-doc-catalog-inline-btn"
@@ -1866,9 +1877,7 @@ export default function CowriterDocPane({
                 ref={tabsScrollRef}
                 style={{
                   '--tab-count': ids.length > 1 ? ids.length : 0,
-                  '--tab-catalog-w': hideInlineTreeUI
-                    ? '0px'
-                    : 'calc(2 * var(--cowriter-doc-tab-capsule-height) + 1px)',
+                  '--tab-catalog-w': inlineCatalogWidth,
                 }}
               >
                 {docTabsTrack}
@@ -1880,9 +1889,7 @@ export default function CowriterDocPane({
               ref={tabsScrollRef}
               style={{
                 '--tab-count': ids.length > 1 ? ids.length : 0,
-                '--tab-catalog-w': hideInlineTreeUI
-                    ? '0px'
-                    : 'calc(2 * var(--cowriter-doc-tab-capsule-height) + 1px)',
+                '--tab-catalog-w': inlineCatalogWidth,
               }}
             >
               {docTabsTrack}

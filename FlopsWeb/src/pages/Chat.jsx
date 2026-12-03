@@ -146,7 +146,7 @@ import CoplannerPane from '../components/CoplannerPane.jsx';
 import CoplannerProjectTreeSidebar from '../components/CoplannerProjectTreeSidebar.jsx';
 import FlowtaskCreateProjectModal from '../components/FlowtaskCreateProjectModal.jsx';
 import SidebarModeSwitcher from '../components/SidebarModeSwitcher.jsx';
-import LeftPaneModeMenu from '../components/LeftPaneModeMenu.jsx';
+import { SIDEBAR_MODES } from '../components/sidebarModes.js';
 import './coplanner.css';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
 import { peekFlowdocTxItemName } from '../flowdoc/txItemSharedFetch.js';
@@ -787,10 +787,12 @@ function CocoderTreeLeadControls({
   treeOpen = false,
   treeAriaControls,
 }) {
+  const hasVisibleModes = !Array.isArray(activeModes)
+    || SIDEBAR_MODES.some((m) => activeModes.includes(m.key));
   return (
-    <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
-      <LeftPaneModeMenu mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} />
-      <span className="cowriter-doc-lead-divider" aria-hidden />
+    <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo cowriter-doc-catalog-in-track--capsule">
+      <SidebarModeSwitcher mode={mode} onSelectMode={onSelectMode} activeModes={activeModes} labels="none" />
+      {hasVisibleModes ? <span className="cowriter-doc-lead-divider" aria-hidden /> : null}
       <button
         type="button"
         className="cowriter-doc-catalog-inline-btn"

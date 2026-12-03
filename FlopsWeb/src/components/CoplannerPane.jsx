@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import './AccountMenu.css';
 import { X, Folder, ListTree, Settings, ExternalLink, Quote } from 'lucide-react';
 import CoplannerProjectTreeSidebar from './CoplannerProjectTreeSidebar.jsx';
-import LeftPaneModeMenu from './LeftPaneModeMenu.jsx';
+import SidebarModeSwitcher from './SidebarModeSwitcher.jsx';
+import { SIDEBAR_MODES } from './sidebarModes.js';
 import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import { fetchUserProjects } from '../flowtaskCoreInit.js';
 import { EditProjectModal } from '../flowtask-core';
@@ -276,17 +277,36 @@ export default function CoplannerPane({
       ) : null}
       <div className="cowriter-doc-floating-bar">
         <div className="cowriter-doc-tabs" role="tablist" aria-label="已打开的项目">
-          <div className="cowriter-doc-tabs-scroll">
+          <div
+            className="cowriter-doc-tabs-scroll"
+            style={(() => {
+              const visibleModeCount = Array.isArray(activeLayoutModes)
+                ? SIDEBAR_MODES.filter((m) => activeLayoutModes.includes(m.key)).length
+                : SIDEBAR_MODES.length;
+              return {
+                '--tab-count': ids.length,
+                '--tab-catalog-w': !showInlineTree
+                  ? '0px'
+                  : visibleModeCount > 0
+                    ? `calc(${visibleModeCount + 1} * var(--cowriter-doc-tab-capsule-height) + ${Math.max(0, visibleModeCount - 1) * 2}px + 1px)`
+                    : 'var(--cowriter-doc-tab-capsule-height)',
+              };
+            })()}
+          >
             <div className="cowriter-doc-tabs-track">
               {/* wide-tree 下侧栏 header 已有切换器，这里隐藏目录图标 + 内联切换器，避免并存 */}
               {showInlineTree ? (
-                <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo">
-                  <LeftPaneModeMenu
+                <div className="cowriter-doc-catalog-in-track cowriter-doc-catalog-in-track--combo cowriter-doc-catalog-in-track--capsule">
+                  <SidebarModeSwitcher
                     mode={layoutMode}
                     onSelectMode={onSelectLayoutMode}
                     activeModes={activeLayoutModes}
+                    labels="none"
                   />
-                  <span className="cowriter-doc-lead-divider" aria-hidden />
+                  {(!Array.isArray(activeLayoutModes) ||
+                    SIDEBAR_MODES.some((m) => activeLayoutModes.includes(m.key))) ? (
+                    <span className="cowriter-doc-lead-divider" aria-hidden />
+                  ) : null}
                   <button
                     type="button"
                     className="cowriter-doc-catalog-inline-btn"
