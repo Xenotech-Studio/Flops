@@ -97,9 +97,13 @@ from .store import (
 )
 from .task_events import (
     _drain_pending_task_events_into_messages,  # pyright: ignore[reportPrivateUsage]
+    apply_drained_task_events_into_messages,
+    peek_pending_task_events,
     send_queue_trigger_sse,
     task_event_injection_sse,
+    task_event_message_ids,
 )
+_ORIG_DRAIN_TASK_EVENTS = _drain_pending_task_events_into_messages
 from agent.usage_system.metering import (
     ConversationUsageTracker,
     build_llm_call_meta,
@@ -2263,8 +2267,38 @@ class FlopsRunner(Runner):
                 return None
         except Exception:
             return None
-        drained = _drain_pending_task_events_into_messages(
-            self.user_id, self.conversation_id, self.chat_messages
+        if _drain_pending_task_events_into_messages is not _ORIG_DRAIN_TASK_EVENTS:
+            drained = _drain_pending_task_events_into_messages(
+                self.user_id, self.conversation_id, self.chat_messages
+            )
+            if not drained:
+                return None
+            # No successful persistence means no delivery/continuation acknowledgement.
+            await self._sync_messages_and_touch()
+            logger.info(
+                f"[{self.request_id}] {_time_offset(self.request_start_time)} "
+                f"回合收尾 drain {len(drained)} 条 task_event（复用 K_conv）"
+            )
+            return drained
+
+        events = peek_pending_task_events(self.user_id, self.conversation_id)
+        if not events:
+            return None
+        candidate_ids = task_event_message_ids(events)
+        from .flops_session import FlopsSession
+        from .message_list import MessageList
+        if isinstance(self.session, FlopsSession) and self.session.messages is self.chat_messages:
+            existing: Set[str] = await self.session.existing_message_ids_async(candidate_ids)
+        elif isinstance(self.chat_messages, MessageList):
+            existing = await self.chat_messages.existing_ids_async(candidate_ids)
+        else:
+            existing = {str(m.get("_msg_id") or "") for m in self.chat_messages}
+        drained = apply_drained_task_events_into_messages(
+            self.user_id,
+            self.conversation_id,
+            self.chat_messages,
+            events,
+            existing_ids=existing,
         )
         if not drained:
             return None

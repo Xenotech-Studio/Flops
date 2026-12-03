@@ -40,7 +40,7 @@ from typing import (
 import weakref
 from typing_extensions import override
 
-from .data.message import HistoryHead, canonical_message_slot
+from .data.message import HistoryHead, canonical_prefix_membership
 
 
 @dataclass(frozen=True)
@@ -841,27 +841,157 @@ class MessageList(MutableSequence[Dict[str, Any]]):
         for item in self._point_cache.values():
             if isinstance(item, dict) and item.get("_msg_id") == msg_id:  # pyright: ignore[reportUnnecessaryIsInstance]
                 return True
-        # 4. Check persisted prefix via SQLite PK when bound.
+        # 4. Check persisted prefix via SQLite PK when an unloaded prefix exists.
         if self._base_head is not None and self._conversation_id:
-            if self._tail_cut == 0 or self._base_head.canonical_count == 0:
+            if (
+                self._window_start == 0
+                or self._tail_cut == 0
+                or self._base_head.canonical_count == 0
+            ):
                 return False
             self._guard_sync_miss(0)
-            slot = canonical_message_slot(
-                self._conversation_id, msg_id, owner_id=self._owner_id,
-            )
-            if slot is None:
-                return False
-            if self._tail_cut >= self._tracked_base_count:
-                return slot <= self._base_head.leaf_storage_index
-            anchor = self.raw_at(self._tail_cut - 1)
-            anchor_id = anchor.get("_msg_id") if isinstance(anchor, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance]
-            if isinstance(anchor_id, str) and anchor_id:
-                anchor_slot = canonical_message_slot(
-                    self._conversation_id, anchor_id, owner_id=self._owner_id,
-                )
-                if anchor_slot is not None:
-                    return slot <= anchor_slot
+            lookup = self.prefix_lookup_snapshot((msg_id,))
+            return bool(lookup and msg_id in lookup())
         return False
+
+    def loaded_existing_ids(self, msg_ids: Sequence[str]) -> Tuple[Set[str], List[str]]:
+        """Classify ``msg_ids`` against live in-memory window/point-cache with zero I/O.
+
+        Reads each message dict's current ``_msg_id`` directly (catching in-place
+        dict mutations) and short-circuits ``missing`` to ``[]`` whenever there is
+        no unloaded persisted prefix (``window_start == 0`` or unbound list).
+        """
+        wanted: List[str] = list(dict.fromkeys(mid for mid in msg_ids if mid))
+        if not wanted:
+            return set(), []
+        wanted_set: Set[str] = set(wanted)
+        found: Set[str] = set()
+        for item in self._window:
+            if isinstance(item, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
+                mid = item.get("_msg_id")
+                if isinstance(mid, str) and mid in wanted_set:
+                    found.add(mid)
+                    if len(found) == len(wanted_set):
+                        return found, []
+        for item in self._point_cache.values():
+            if isinstance(item, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
+                mid = item.get("_msg_id")
+                if isinstance(mid, str) and mid in wanted_set:
+                    found.add(mid)
+                    if len(found) == len(wanted_set):
+                        return found, []
+        if (
+            self._window_start == 0
+            or self._base_head is None
+            or not self._conversation_id
+            or self._tail_cut == 0
+            or self._base_head.canonical_count == 0
+        ):
+            return found, []
+        return found, [mid for mid in wanted if mid not in found]
+
+    def _truncation_anchor(self) -> Tuple[Optional[str], Optional[int]]:
+        """Return ``(anchor_msg_id, anchor_logical_index)`` when truncated below base count."""
+        if self._tail_cut >= self._tracked_base_count or self._tail_cut <= 0:
+            return None, None
+        anchor_idx = self._tail_cut - 1
+        anchor: Any = None
+        if anchor_idx >= self._window_start:
+            widx = anchor_idx - self._window_start
+            if 0 <= widx < len(self._window):
+                anchor = self._window[widx]
+        elif anchor_idx in self._point_cache:
+            anchor = self._point_cache[anchor_idx]
+        if isinstance(anchor, dict):
+            raw_aid = cast(Dict[str, Any], anchor).get("_msg_id")
+            if isinstance(raw_aid, str) and raw_aid:
+                return raw_aid, None
+        return None, anchor_idx
+
+    def prefix_boundary_snapshot(
+        self,
+    ) -> Tuple[Optional[HistoryHead], int, int, int, Optional[str], Optional[int]]:
+        """Immutable persisted-prefix boundary snapshot (including live anchor ``_msg_id``)."""
+        anchor_id, anchor_logical_idx = self._truncation_anchor()
+        return (
+            self._base_head,
+            self._window_start,
+            self._tail_cut,
+            self._tracked_base_count,
+            anchor_id,
+            anchor_logical_idx,
+        )
+
+    def prefix_lookup_snapshot(self, missing_ids: Sequence[str]) -> Optional[Callable[[], Set[str]]]:
+        """Build a pure read-only SQLite PK lookup closure for unloaded prefix IDs.
+
+        Captures only immutable scalars on the caller's thread so an async caller
+        can run the closure via ``asyncio.to_thread`` with zero side effects, zero
+        cross-thread access to ``MessageList``, and zero body reads.
+        """
+        ids_tuple: Tuple[str, ...] = tuple(dict.fromkeys(mid for mid in missing_ids if mid))
+        if (
+            not ids_tuple
+            or self._window_start == 0
+            or self._base_head is None
+            or not self._conversation_id
+            or self._tail_cut == 0
+            or self._base_head.canonical_count == 0
+        ):
+            return None
+        cid = self._conversation_id
+        owner_id = self._owner_id
+        tail_cut = self._tail_cut
+        tracked_base_count = self._tracked_base_count
+        leaf_storage_index = self._base_head.leaf_storage_index
+        base_canonical_count = self._base_head.canonical_count
+        anchor_id, anchor_logical_idx = self._truncation_anchor()
+
+        def _query_prefix() -> Set[str]:
+            return canonical_prefix_membership(
+                cid,
+                ids_tuple,
+                owner_id=owner_id,
+                leaf_storage_index=leaf_storage_index if tail_cut >= tracked_base_count else None,
+                anchor_msg_id=anchor_id,
+                anchor_logical_index=anchor_logical_idx,
+                fallback_canonical_count=base_canonical_count,
+            )
+
+        return _query_prefix
+
+    async def existing_ids_async(self, msg_ids: Sequence[str]) -> Set[str]:
+        """Bounded async membership check offloading ONLY read-only prefix PK lookup.
+
+        After ``await asyncio.to_thread(...)`` returns to the coroutine, ALWAYS
+        re-verifies live in-memory IDs (catching in-place dict ``_msg_id`` edits,
+        appends, and pops) as well as the persisted prefix boundary snapshot.
+        """
+        if not msg_ids:
+            return set()
+        for _attempt in range(3):
+            prefix_before = self.prefix_boundary_snapshot()
+            found, missing = self.loaded_existing_ids(msg_ids)
+            if not missing:
+                return found
+            lookup = self.prefix_lookup_snapshot(missing)
+            if lookup is None:
+                return found
+            prefix_found = await asyncio.to_thread(lookup)
+            if self.prefix_boundary_snapshot() != prefix_before:
+                continue
+            loaded_now, _ = self.loaded_existing_ids(msg_ids)
+            if not loaded_now.issuperset(found):
+                # An ID that was in memory before await vanished (e.g. in-place
+                # dict edit or pop); retry so cold-prefix membership is exact.
+                continue
+            return loaded_now | prefix_found
+        loaded_final, missing_final = self.loaded_existing_ids(msg_ids)
+        if not missing_final:
+            return loaded_final
+        raise RuntimeError(
+            "session messages mutated concurrently during bounded prefix ID lookup"
+        )
 
     # ── Commit & External Writer Coordination ───────────────────────────────
 
