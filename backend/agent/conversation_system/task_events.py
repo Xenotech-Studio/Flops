@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 
-from typing import Any, Callable, Dict, List, MutableSequence, Optional, cast
+from typing import AbstractSet, Any, Callable, Dict, List, MutableSequence, Optional, cast
 
 from infra import redis_clients
 from agent.conversation_system.store import drain_pending_task_events, drain_user_injections
@@ -609,8 +609,14 @@ def acknowledge_persisted_task_events(
             r.lrem(pending_task_events_key(user_id, conversation_id), 0, event["_queue_receipt"])
 
 
-def _delivery_messages(user_id: str, conversation_id: str, events: List[Dict[str, Any]],
-                       arrival: str) -> List[Dict[str, Any]]:
+def _delivery_messages(
+    user_id: str,
+    conversation_id: str,
+    events: List[Dict[str, Any]],
+    arrival: str,
+    *,
+    skip_canonical_body_ids: AbstractSet[str] = frozenset(),
+) -> List[Dict[str, Any]]:
     from .data.message import get_message, message_canonical_state
     from .message_crypto import decrypt_message_for_use
     from agent.crypto_system.crypto_context import get_active_kconv
@@ -644,6 +650,9 @@ def _delivery_messages(user_id: str, conversation_id: str, events: List[Dict[str
                 pending_task_events_key(user_id, conversation_id), 0, event["_queue_receipt"])
             continue
         if canonical:
+            if mid in skip_canonical_body_ids:
+                output.append(message)
+                continue
             stored = get_message(conversation_id, mid)
             if stored is None:
                 raise ValueError("completion disappeared during delivery")
@@ -670,6 +679,44 @@ def poll_task_events(user_id: str, conversation_id: str, arrival: str = "injecti
         return []
     events = drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id, consume=False) or []
     return _delivery_messages(user_id, conversation_id, events, arrival) if events else []
+
+
+def peek_pending_task_events(user_id: str, conversation_id: str) -> List[Dict[str, Any]]:
+    """Non-destructive peek of pending task events from Redis."""
+    if not redis_clients.redis_client_user:
+        return []
+    return drain_pending_task_events(redis_clients.redis_client_user, user_id, conversation_id, consume=False) or []
+
+
+def task_event_message_ids(events: List[Dict[str, Any]]) -> List[str]:
+    """Compute stable ``_msg_id`` values for raw pending task events without DB/crypto I/O."""
+    return [str(m["_msg_id"]) for m in render_task_events_as_messages(events)]
+
+
+def apply_drained_task_events_into_messages(
+    user_id: str,
+    conversation_id: str,
+    messages: MutableSequence[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    *,
+    existing_ids: AbstractSet[str],
+    arrival: str = "injection",
+) -> List[Dict[str, Any]]:
+    """Render and splice peeked task events using pre-resolved ``existing_ids`` (zero cold-prefix reads)."""
+    if not events:
+        return []
+    meta_msgs = _delivery_messages(
+        user_id,
+        conversation_id,
+        events,
+        arrival,
+        skip_canonical_body_ids=existing_ids,
+    )
+    insert_idx = _task_event_insert_index(messages, events)
+    to_insert = [m for m in meta_msgs if str(m["_msg_id"]) not in existing_ids]
+    if to_insert:
+        messages[insert_idx:insert_idx] = to_insert
+    return events
 
 
 def _drain_pending_task_events_into_messages(
@@ -737,6 +784,10 @@ def _task_event_insert_index(messages: MutableSequence[Dict[str, Any]], events: 
     n = len(messages)
     if n == 0:
         return 0
+    from .message_list import MessageList
+    if isinstance(messages, MessageList) and not messages.is_loaded(n - 1):
+        # An unloaded cold-prefix tail cannot be a newly appended user message from this run.
+        return n
     last = messages[-1]
     _is_meta = last.get("isMeta") in (True, 1, "true", "True")
     is_real_user = (

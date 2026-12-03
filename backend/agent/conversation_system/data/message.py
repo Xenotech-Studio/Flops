@@ -1235,6 +1235,89 @@ def canonical_message_slot(
     return int(row[0]) if row is not None else None
 
 
+def canonical_message_slots(
+    conversation_id: str,
+    msg_ids: Sequence[str],
+    *,
+    owner_id: str = "",
+    connection: sqlite3.Connection | None = None,
+) -> dict[str, int]:
+    """Bounded PK batch lookup mapping each canonical ``msg_id`` in ``msg_ids`` to ``msg_index``.
+
+    Hits ``PRIMARY KEY (conversation_id, msg_id)`` directly without reading or
+    decrypting message bodies.
+    """
+    if not conversation_id or not msg_ids:
+        return {}
+    unique_ids: list[str] = list(dict.fromkeys(mid for mid in msg_ids if mid))
+    if not unique_ids:
+        return {}
+    conn = connection or get_conn()
+    found: dict[str, int] = {}
+    for start in range(0, len(unique_ids), 500):
+        chunk = unique_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT msg_id, msg_index FROM messages "
+            f"WHERE conversation_id=? AND is_canonical=1 AND (?='' OR user_id=?) "
+            f"AND msg_id IN ({placeholders})",
+            (conversation_id, owner_id, owner_id, *chunk),
+        ).fetchall()
+        for row in rows:
+            found[str(row[0])] = int(row[1])
+    return found
+
+
+def canonical_prefix_membership(
+    conversation_id: str,
+    msg_ids: Sequence[str],
+    *,
+    owner_id: str = "",
+    leaf_storage_index: int | None = None,
+    anchor_msg_id: str | None = None,
+    anchor_logical_index: int | None = None,
+    fallback_canonical_count: int | None = None,
+    connection: sqlite3.Connection | None = None,
+) -> set[str]:
+    """Read-only canonical prefix ID membership check inside a single SQLite read snapshot."""
+    if not conversation_id or not msg_ids:
+        return set()
+    unique_ids: list[str] = list(dict.fromkeys(mid for mid in msg_ids if mid))
+    if not unique_ids:
+        return set()
+    ctx = nullcontext(connection) if connection is not None else transaction(immediate=False)
+    with ctx as conn:
+        slots = canonical_message_slots(
+            conversation_id, unique_ids, owner_id=owner_id, connection=conn,
+        )
+        if not slots:
+            return set()
+        if anchor_msg_id is not None:
+            max_slot = canonical_message_slot(
+                conversation_id, anchor_msg_id, owner_id=owner_id, connection=conn,
+            )
+        elif anchor_logical_index is not None:
+            snap_head = load_head_state(conversation_id, owner_id=owner_id, connection=conn)
+            snap_count = (
+                snap_head.canonical_count
+                if snap_head is not None
+                else fallback_canonical_count
+            )
+            resolved = canonical_slot_at_logical_index(
+                conversation_id,
+                anchor_logical_index,
+                owner_id=owner_id,
+                canonical_count=snap_count,
+                connection=conn,
+            )
+            max_slot = resolved[1] if resolved is not None else None
+        else:
+            max_slot = leaf_storage_index
+        if max_slot is None:
+            return set()
+        return {mid for mid, slot in slots.items() if slot <= max_slot}
+
+
 def canonical_slot_at_logical_index(
     conversation_id: str,
     logical_index: int,

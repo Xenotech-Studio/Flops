@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from typing_extensions import override
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 from flops_agent import Session
 from flops_agent.entities.session import MessageNotFound
@@ -118,6 +118,36 @@ class FlopsSession(Session):
         if isinstance(self.messages, MessageList):
             return self.messages.contains_id(message_id)
         return any(self.message_id(m) == message_id for m in self.messages)
+
+    async def existing_message_ids_async(self, message_ids: Sequence[str]) -> Set[str]:
+        """Bounded async membership check offloading only read-only prefix PK lookup."""
+        if not message_ids:
+            return set()
+        for _attempt in range(3):
+            msgs = self.messages
+            if isinstance(msgs, MessageList):
+                found = await msgs.existing_ids_async(message_ids)
+                if self.messages is msgs:
+                    return found
+                continue
+            wanted = {mid for mid in message_ids if mid}
+            return {
+                mid
+                for m in msgs
+                if (mid := self.message_id(m)) is not None and mid in wanted
+            }
+        msgs_final = self.messages
+        if isinstance(msgs_final, MessageList):
+            loaded_final, missing_final = msgs_final.loaded_existing_ids(message_ids)
+            if not missing_final:
+                return loaded_final
+            raise RuntimeError("session.messages was replaced concurrently during ID lookup")
+        wanted = {mid for mid in message_ids if mid}
+        return {
+            mid
+            for m in msgs_final
+            if (mid := self.message_id(m)) is not None and mid in wanted
+        }
 
     @override
     def _is_first_user_turn(self) -> bool:
