@@ -22,12 +22,8 @@ import {
 } from 'lucide-react';
 import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
 import { FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
-import {
-  groupModelsByProvider,
-  getAllowlistProviderKeyFromModelId,
-  providerKeyLabel,
-  marketIdOf,
-} from '../utils/models.js';
+import { providerKeyLabel } from '../utils/models.js';
+import { buildAllowlistCatalogModel } from './settingsAllowlistModel.js';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
@@ -449,6 +445,18 @@ export default function Settings({ onClose }) {
   }
   const [allowlistSelectedIds, setAllowlistSelectedIds] = useState([]);
   const [allowlistProviderKeys, setAllowlistProviderKeys] = useState(() => []);
+  const allowlistCatalogModel = useMemo(
+    () => buildAllowlistCatalogModel(modelConfigForSettings),
+    [modelConfigForSettings],
+  );
+  const allowlistSelectedSet = useMemo(
+    () => new Set(allowlistSelectedIds),
+    [allowlistSelectedIds],
+  );
+  const allowlistProviderKeySet = useMemo(
+    () => new Set(allowlistProviderKeys || []),
+    [allowlistProviderKeys],
+  );
   const [allowlistSaveError, setAllowlistSaveError] = useState('');
   const [allowlistProvidersExpanded, setAllowlistProvidersExpanded] = useState(() => ({}));
   const [modelAllowlistLoading, setModelAllowlistLoading] = useState(false);
@@ -2248,37 +2256,27 @@ export default function Settings({ onClose }) {
                 {!modelAllowlistLoading && modelConfigForSettings == null ? (
                   <p className="settings-card-desc">无法加载模型目录，请检查登录状态或稍后重试。</p>
                 ) : null}
-                {modelConfigForSettings != null ? (
+                {modelConfigForSettings != null && allowlistCatalogModel != null ? (
                   <>
                     <p className="settings-card-desc">以下为各模型是否在目录中勾选（可先于启用供应商预勾选）。</p>
                     {(() => {
-                      const allModels = modelConfigForSettings.all_models || {};
-                      const groups = groupModelsByProvider(allModels);
-                      const catalog = modelConfigForSettings.allowlist_provider_catalog || [];
-                      const orderKeys =
-                        catalog.length > 0
-                          ? catalog.map((e) => e && e.key).filter(Boolean)
-                          : [...new Set(Object.keys(groups))].sort();
-                      // BYOK 供应商：允许用户自行配置 key（排除官方/资源节点/其他；
-                      // siwc 走 ChatGPT 登录而非填 key，单独处理）
-                      const byokProviderKeys = orderKeys.filter(
-                        (k) => k !== 'official' && k !== 'flops' && k !== 'other' && k !== 'siwc' && k !== 'codex',
-                      );
-                      // ChatGPT 订阅（SIWC）状态：/models/config 的 siwc 块（无令牌）
-                      const siwcInfo = modelConfigForSettings.siwc || {};
-                      const siwcConnected = !!siwcInfo.connected;
+                      const {
+                        groups,
+                        providerLabelsByKey,
+                        byokProviderKeySet,
+                        visibleKeys,
+                        addableProviders,
+                        siwcInfo,
+                        siwcConnected,
+                        codexConnected,
+                      } = allowlistCatalogModel;
                       const priceRefMap = modelConfigForSettings.model_price_reference || {};
                       const capsMap = modelConfigForSettings.model_capabilities || {};
                       const strengthsMap =
                         modelConfigForSettings.model_thinking_strengths || {};
-                      const providerKeyStatus = modelConfigForSettings.provider_key_status || {};
                       const officialInfo = modelConfigForSettings.official_subscription || {};
-                      const renderRow = (label, mid) => {
-                        const market = marketIdOf(mid);
-                        const checked = allowlistSelectedIds.includes(mid);
-                        const vendorAllowed = (allowlistProviderKeys || []).includes(
-                          getAllowlistProviderKeyFromModelId(mid),
-                        );
+                      const renderRow = (label, mid, market, vendorAllowed) => {
+                        const checked = allowlistSelectedSet.has(mid);
                         const priceRef = priceRefMap[market];
                         const isFree = priceRef === 0;
                         const priceObj =
@@ -2318,32 +2316,15 @@ export default function Settings({ onClose }) {
                           </label>
                         );
                       };
-                      // 用户的 BYOK 列表：已配 key 的供应商（provider_key_status）
-                      const configuredProviders = Object.keys(providerKeyStatus);
-                      const shownByok = byokProviderKeys.filter((p) => configuredProviders.includes(p));
-                      // 默认只展示订阅 + 在线资源节点 + 用户已添加（已配 key）的 BYOK 供应商
-                      // + 已登录的 ChatGPT 订阅
-                      const visibleKeys = orderKeys.filter(
-                        (pk) =>
-                          pk === 'official' ||
-                          pk === 'flops' ||
-                          shownByok.includes(pk) ||
-                          (pk === 'siwc' && siwcConnected) || (pk === 'codex' && modelConfigForSettings.codex?.connected),
-                      );
-                      const addableProviders = [
-                        ...byokProviderKeys.filter((p) => !shownByok.includes(p)),
-                        // 没登录 ChatGPT（或登录了但模型清单空、分组渲染不出来）时，入口放在「添加订阅」里
-                        ...(siwcConnected && (groups.siwc || []).length > 0 ? [] : ['siwc']),
-                      ];
                       const renderProviderSection = (providerKey) => {
                         if (providerKey === 'xai') return <XResearchProviderCard key={providerKey} config={modelConfigForSettings.specialist_configs?.x_research} onManage={() => openManageProvider('xai')} />;
                         const entries = groups[providerKey] || [];
                         const connectedSubscription = (providerKey === 'siwc' && siwcConnected) ||
-                          (providerKey === 'codex' && modelConfigForSettings.codex?.connected);
+                          (providerKey === 'codex' && codexConnected);
                         if (entries.length === 0 && !connectedSubscription) return null;
                         const isExpanded = allowlistProvidersExpanded[providerKey] !== false;
-                        const providerTitle = providerKeyLabel(catalog, providerKey);
-                        const vendorChecked = (allowlistProviderKeys || []).includes(providerKey);
+                        const providerTitle = providerLabelsByKey.get(providerKey) || providerKey;
+                        const vendorChecked = allowlistProviderKeySet.has(providerKey);
                         return (
                           <div key={providerKey} className="allowlist-provider-section">
                             <div className="allowlist-provider-header">
@@ -2384,7 +2365,7 @@ export default function Settings({ onClose }) {
                                 ) : null}
                                 <span className="allowlist-provider-count">{entries.length}</span>
                               </button>
-                              {byokProviderKeys.includes(providerKey) ? (
+                              {byokProviderKeySet.has(providerKey) ? (
                                 <button
                                   type="button"
                                   className="allowlist-provider-config-btn"
@@ -2427,7 +2408,7 @@ export default function Settings({ onClose }) {
                                 {connectedSubscription && entries.length === 0 ? (
                                   <p className="settings-card-desc">模型目录暂不可用，连接已保留。可在“账号”详情刷新目录，无需重新登录。</p>
                                 ) : null}
-                                {entries.map(([lbl, mid]) => renderRow(lbl, mid))}
+                                {entries.map(([lbl, mid, market]) => renderRow(lbl, mid, market, vendorChecked))}
                               </div>
                             ) : null}
                           </div>
