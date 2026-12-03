@@ -323,8 +323,6 @@ def _aggregate(
     # This is deliberately collected before applying model_filter.  The UI
     # selector must remain stable after selecting one model.
     available_models: set[str] = set()
-    # Every modern IANA timezone offset & DST transition aligns to 15-minute (900s) boundaries.
-    day_cache: Dict[int, str] = {}
 
     scan_total_estimate: Optional[int] = None
     if progress_callback:
@@ -381,14 +379,7 @@ def _aggregate(
                 if model_filter and model != model_filter:
                     continue
                 in_range_llm += 1
-                if timestamp >= 1_000_000_000:
-                    bucket = int(timestamp // 900)
-                    day = day_cache.get(bucket)
-                    if day is None:
-                        day = from_ts(timestamp, local_zone).strftime("%Y-%m-%d")
-                        day_cache[bucket] = day
-                else:
-                    day = from_ts(timestamp, local_zone).strftime("%Y-%m-%d")
+                day = from_ts(timestamp, local_zone).strftime("%Y-%m-%d")
                 row = model_rows[model]
                 day_row = daily[day]
                 row["requests"] += 1

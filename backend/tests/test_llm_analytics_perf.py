@@ -385,3 +385,47 @@ def test_llm_analytics_seeded_fuzz_parity(monkeypatch):
         assert llm_analytics._aggregate(None, days, filt, time_zone=tz, now=now) == _legacy_aggregate(
             conn, days, filt, time_zone=tz, now=now
         ), f"fuzz trial {trial} failed"
+
+
+def test_llm_analytics_submicrosecond_boundary_and_corrupt_json_robustness(monkeypatch):
+    # Counterexample that broke 15-minute floor bucketing:
+    # 1700006399.9999998 rounds UP to 2023-11-15T00:00:00Z in datetime.fromtimestamp,
+    # whereas 1700006000.0 is 2023-11-14T23:53:20Z (both had int(ts // 900) == 1888895).
+    now = datetime(2023, 11, 15, 12, 0, 0, tzinfo=timezone.utc)
+    meta_a = json.dumps({"llm": {"model": "openai/gpt-5", "prompt_tokens": 100}})
+    meta_b = json.dumps({"llm": {"model": "openai/gpt-5", "prompt_tokens": 200}})
+    for pair in (
+        [(1, meta_a, 1700006399.9999998), (1, meta_b, 1700006000.0)],
+        [(1, meta_b, 1700006000.0), (1, meta_a, 1700006399.9999998)],
+    ):
+        conn = _make_memory_db(pair)
+        monkeypatch.setattr(llm_analytics, "get_conn", lambda c=conn: c)
+        actual = llm_analytics._aggregate(None, 2, "", time_zone="UTC", now=now)
+        expected = _legacy_aggregate(conn, 2, "", time_zone="UTC", now=now)
+        assert actual == expected
+        by_date = {t["date"]: t["prompt_tokens"] for t in actual["trends"]}
+        assert by_date["2023-11-14"] == 200
+        assert by_date["2023-11-15"] == 100
+
+    # Historical Shanghai DST gap/fold (1986) & comprehensive _created_at_timestamp parity
+    ts_cases = [
+        True, False, 0, -1, 1e9, 1e9 + 1, 1_700_000_000, 1_700_000_000.5, 1_700_000_000_123,
+        100_000_000_000 - 1, 100_000_000_000, 1e20, 1e30, float("nan"), float("inf"), float("-inf"),
+        "nan", "inf", "-inf", "1e10", "1.7e+9", "1.70e+0009", "1.5e-10000", "1700000000",
+        "+1700000000", " 1700000000 ", "1700000000.9999998", "1700000000000", "-1700000000",
+        "2026-12-02", "2026-12-02 10:00:00", "2026-12-02T10:00:00Z", "2026-12-02T10:00:00z",
+        "2026-12-02T10:00:00+00:00", "2026-12-02T10:00:00+08:00", "2026-12-02T10:00:00-05:30",
+        "2026-12-02T10:00:00+00:00Z", "1986-05-04T02:30:00", "1986-09-14T01:30:00",
+        "0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "2026-02-30T00:00:00Z",
+        "1234-567890", "", "   ", None, [], {},
+    ]
+    for val in ts_cases:
+        assert llm_analytics._created_at_timestamp(val) == _legacy_message_timestamp({"created_at": val})
+
+    # Malformed trailing-fragment metadata_json is strictly rejected by direct json.loads
+    bad_conn = _make_memory_db([(1, '{"llm":{"model":"m1"}}, "injected": 1', now.isoformat())])
+    monkeypatch.setattr(llm_analytics, "get_conn", lambda: bad_conn)
+    bad_res = llm_analytics._aggregate(None, 2, "", time_zone="UTC", now=now)
+    assert bad_res["scan"]["all_llm_records_seen"] == 0
+    assert bad_res["overview"]["requests"] == 0
+
