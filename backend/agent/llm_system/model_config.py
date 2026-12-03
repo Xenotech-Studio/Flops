@@ -28,7 +28,11 @@ from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, 
 from agent.llm_system import x_research
 from agent.llm_system.vision_caps import normalize_vision_caps_stored
 from agent.llm_system.context_window import (
-    ContextWindowInfo, default_context_window_info, model_context_window_info, window_info,
+    ContextWindowInfo,
+    default_context_window_info,
+    model_context_window_info,
+    model_context_window_info as _default_model_context_window_info,
+    window_info,
 )
 
 try:
@@ -1348,7 +1352,23 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         {**e, "label": (_official_group_label if e["key"] == "official" else e["label"])}
         for e in PROVIDER_ALLOWLIST_CATALOG
     ]
-    context_windows = {mid: model_context_window_info(mid) for mid in set(catalog.values())}
+    unique_catalog_mids = list(dict.fromkeys(catalog.values()))
+    if model_context_window_info is _default_model_context_window_info:
+        from agent.llm_system import model_runtime_params as _mrp
+        from agent.llm_system import platform_context_windows as _pcw
+
+        runtime_params_by_market = _mrp.get_model_runtime_params_batch(unique_catalog_mids)
+        platform_records_by_market = _pcw.get_platform_context_records_batch(unique_catalog_mids)
+        context_windows = {
+            mid: model_context_window_info(
+                mid,
+                runtime_params_map=runtime_params_by_market,
+                platform_records_map=platform_records_by_market,
+            )
+            for mid in unique_catalog_mids
+        }
+    else:
+        context_windows = {mid: model_context_window_info(mid) for mid in unique_catalog_mids}
     return {
         "available_models": enabled_map,
         "all_models": catalog,

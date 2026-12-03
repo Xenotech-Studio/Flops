@@ -18,6 +18,7 @@ from infra.time_policy import get_user_time_zone, parse_instant, utc_now, zone_f
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
 
+_fromisoformat = datetime.fromisoformat
 _JsonDict = Dict[str, Any]
 _ModelMap = Dict[str, Dict[str, Any]]
 
@@ -43,7 +44,7 @@ def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
         value = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    return cast(_JsonDict, value) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else None
 
 
 def _accumulate_stored_usage_in_place(
@@ -59,27 +60,47 @@ def _accumulate_stored_usage_in_place(
     """
     if not isinstance(delta, dict):
         return
-    target["prompt_tokens"] += int(delta.get("prompt_tokens") or 0)
-    target["completion_tokens"] += int(delta.get("completion_tokens") or 0)
-    target["total_tokens"] += int(delta.get("total_tokens") or 0)
-    total_cost = float(target["estimated_cost_usd"]) + float(delta.get("estimated_cost_usd") or 0)
+    dget = delta.get
+    pt = dget("prompt_tokens")
+    if pt:
+        target["prompt_tokens"] += pt if type(pt) is int else int(pt)
+    ct = dget("completion_tokens")
+    if ct:
+        target["completion_tokens"] += ct if type(ct) is int else int(ct)
+    tt = dget("total_tokens")
+    if tt:
+        target["total_tokens"] += tt if type(tt) is int else int(tt)
+    ec = dget("estimated_cost_usd")
+    base_cost = target["estimated_cost_usd"]
+    total_cost = (base_cost if type(base_cost) is float else float(base_cost)) + (
+        ec if (ec and type(ec) is float) else float(ec or 0)
+    )
     target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
-    by_model = delta.get("by_model")
+    by_model = dget("by_model")
     if not isinstance(by_model, dict):
         return
-    target_by_model = cast(_ModelMap, target["by_model"])
-    for model_id, raw_model in cast(_JsonDict, by_model).items():
-        if not isinstance(raw_model, dict):
+    target_by_model: _ModelMap = target["by_model"]
+    tbm_get = target_by_model.get
+    for model_id, model_usage in by_model.items():
+        if not isinstance(model_usage, dict):
             continue
-        model_usage = cast(_JsonDict, raw_model)
-        key = str(model_id)
-        model = target_by_model.get(key)
+        key = model_id if type(model_id) is str else str(model_id)
+        model = tbm_get(key)
         if model is None:
             model = {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
             target_by_model[key] = model
-        model["prompt_tokens"] += int(model_usage.get("prompt_tokens") or 0)
-        model["completion_tokens"] += int(model_usage.get("completion_tokens") or 0)
-        model_cost = float(model["estimated_cost_usd"]) + float(model_usage.get("estimated_cost_usd") or 0)
+        mget = model_usage.get
+        mpt = mget("prompt_tokens")
+        if mpt:
+            model["prompt_tokens"] += mpt if type(mpt) is int else int(mpt)
+        mct = mget("completion_tokens")
+        if mct:
+            model["completion_tokens"] += mct if type(mct) is int else int(mct)
+        mec = mget("estimated_cost_usd")
+        m_base = model["estimated_cost_usd"]
+        model_cost = (m_base if type(m_base) is float else float(m_base)) + (
+            mec if (mec and type(mec) is float) else float(mec or 0)
+        )
         model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
 
 
@@ -201,18 +222,34 @@ def fetch_user_usage_summary(
         raw_events = cast(List[Any], redis_client.zrangebyscore(_event_key(user_id), lower, upper))
     except Exception:
         raw_events = []
+
+    rows_get = rows_by_day.get
+    fromiso = _fromisoformat
     for raw_event in raw_events:
         event = _decode_json(raw_event)
-        if not event or not isinstance(event.get("usage"), dict):
+        if not event:
             continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        at = event.get("at")
         try:
-            event_day = parse_instant(event.get("at")).astimezone(zone).date()
+            # Canonical UTC ISO-8601 written by accumulate_user_usage_for_request:
+            # convert directly into viewer zone in one astimezone() call, falling back
+            # to parse_instant for whitespace, lowercase z, offsets, naive strings, or epochs.
+            if type(at) is str and len(at) >= 19 and at[-1] == "Z":
+                try:
+                    event_day = fromiso(at[:-1] + "+00:00").astimezone(zone).date()
+                except ValueError:
+                    event_day = parse_instant(at).astimezone(zone).date()
+            else:
+                event_day = parse_instant(at).astimezone(zone).date()
         except (TypeError, ValueError, OSError, OverflowError):
             continue
-        event_row = rows_by_day.get(event_day)
+        event_row = rows_get(event_day)
         if event_row is None:
             continue
-        _accumulate_stored_usage_in_place(event_row, cast(_JsonDict, event["usage"]), round_step=True)
+        _accumulate_stored_usage_in_place(event_row, usage, round_step=True)
         event_row["has_data"] = True
 
     # v1 had only UTC-day totals, so its precise local-day allocation is
@@ -231,22 +268,24 @@ def fetch_user_usage_summary(
     monthly_map: Dict[str, Dict[str, Any]] = {}
     for row in daily:
         m = str(row["date"])[:7]
-        if m not in monthly_map:
-            monthly_map[m] = {
+        entry = monthly_map.get(m)
+        if entry is None:
+            entry = {
                 "month": m,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "total_tokens": 0,
                 "estimated_cost_usd": 0.0,
             }
-        monthly_map[m]["prompt_tokens"] += int(row.get("prompt_tokens") or 0)
-        monthly_map[m]["completion_tokens"] += int(row.get("completion_tokens") or 0)
-        monthly_map[m]["total_tokens"] += int(row.get("total_tokens") or 0)
-        monthly_map[m]["estimated_cost_usd"] += float(row.get("estimated_cost_usd") or 0)
+            monthly_map[m] = entry
+        entry["prompt_tokens"] += row["prompt_tokens"]
+        entry["completion_tokens"] += row["completion_tokens"]
+        entry["total_tokens"] += row["total_tokens"]
+        entry["estimated_cost_usd"] += row["estimated_cost_usd"]
 
     monthly_totals = sorted(monthly_map.values(), key=lambda x: x["month"])
     for row in monthly_totals:
-        row["estimated_cost_usd"] = round(float(row.get("estimated_cost_usd") or 0), 8)
+        row["estimated_cost_usd"] = round(row["estimated_cost_usd"], 8)
 
     return {
         "time_zone": time_zone,

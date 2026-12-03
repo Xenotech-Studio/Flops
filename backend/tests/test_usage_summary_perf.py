@@ -387,3 +387,147 @@ def test_fetch_usage_summary_per_event_rounding_matches_original_merge():
         assert act["total_tokens"] == exp["total_tokens"]
         assert act["estimated_cost_usd"] == exp["estimated_cost_usd"]
         assert act["by_model"] == exp["by_model"]
+
+
+def test_usage_summary_dst_timezones_iso_z_and_bytes_parity():
+    """Verify ISO-Z fast path and stdlib JSON decode match parse_instant + _merge_stored_usage
+    bit-for-bit across DST/non-hour IANA zones, timestamp variants, bytes, and invalid UTF-8.
+    """
+    from infra.time_policy import parse_instant, zone_for
+
+    # Spring-forward & fall-back DST boundaries + half-hour / 30-min DST zones
+    now = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
+    uid = "test_usage_edge_parity"
+    tz_cases = ["America/Los_Angeles", "Asia/Kolkata", "Australia/Lord_Howe", "Asia/Shanghai"]
+
+    mixed_events: List[tuple[float, Any]] = [
+        # Canonical UTC Z (fast path)
+        (now.timestamp() - 3600, _make_event("2026-11-01T08:30:00Z", "m/a", 120, 40, 0.000123456)),
+        # Fractional seconds UTC Z as bytes
+        (now.timestamp() - 3500, _make_event("2026-11-01T09:15:00.123456Z", "m/b", 80, 20, 0.000654321).encode("utf-8")),
+        # Leading/trailing whitespace UTC Z (fallback to parse_instant)
+        (now.timestamp() - 3400, _make_event("  2026-11-01T10:00:00Z  ", "m/a", 50, 10, 0.000000006)),
+        # Lowercase z (fallback to parse_instant)
+        (now.timestamp() - 3300, _make_event("2026-11-01T11:00:00z", "m/a", 30, 10, 0.000000006)),
+        # Explicit offset +05:30 (fallback to parse_instant)
+        (now.timestamp() - 3200, _make_event("2026-11-01T23:45:00+05:30", "m/b", 40, 15, 0.001111115)),
+        # Legacy naive Shanghai timestamp (fallback to parse_instant)
+        (now.timestamp() - 3100, _make_event("2026-11-02T00:10:00", "m/c", 25, 5, 0.000222224)),
+        # Numeric Unix epoch seconds & milliseconds (fallback to parse_instant)
+        (now.timestamp() - 3000, json.dumps({"at": int(now.timestamp()) - 3000, "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "estimated_cost_usd": 0.0001, "by_model": {"m/e": {"prompt_tokens": 10, "completion_tokens": 5, "estimated_cost_usd": 0.0001}}}})),
+        (now.timestamp() - 2900, json.dumps({"at": (int(now.timestamp()) - 2900) * 1000, "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "estimated_cost_usd": 0.0002, "by_model": {"m/e": {"prompt_tokens": 12, "completion_tokens": 3, "estimated_cost_usd": 0.0002}}}})),
+        # Invalid UTF-8 bytes in id (stdlib decode("utf-8", errors="replace") preserves record)
+        (now.timestamp() - 2800, b'{"id":"bad-\xff","at":"2026-11-01T12:00:00Z","usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"estimated_cost_usd":0.0003,"by_model":{"m/u":{"prompt_tokens":7,"completion_tokens":3,"estimated_cost_usd":0.0003}}}}'),
+        # Non-dict JSON, corrupt JSON, invalid dates, bool timestamp -> all silently skipped
+        (now.timestamp() - 2700, "[1, 2, 3]"),
+        (now.timestamp() - 2600, "{corrupt"),
+        (now.timestamp() - 2500, ""),
+        (now.timestamp() - 2400, b""),
+        (now.timestamp() - 2300, json.dumps({"at": "not-a-dateZ", "usage": {"prompt_tokens": 99}})),
+        (now.timestamp() - 2200, json.dumps({"at": True, "usage": {"prompt_tokens": 99}})),
+    ]
+
+    for tz_name in tz_cases:
+        zone = zone_for(tz_name)
+        fake = _CountingFakeRedis()
+        fake.kv[f"user_timezone:{uid}"] = tz_name
+        fake.zsets[_event_key(uid)] = list(mixed_events)
+
+        summary = fetch_user_usage_summary(fake, uid, 5, now=now)
+        # Reference oracle using parse_instant + _merge_stored_usage directly
+        expected_by_date: Dict[str, Dict[str, Any]] = {}
+        for _, raw in mixed_events:
+            if not raw:
+                continue
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("usage"), dict):
+                continue
+            try:
+                ds = parse_instant(parsed.get("at")).astimezone(zone).date().isoformat()
+            except (TypeError, ValueError, OSError, OverflowError):
+                continue
+            expected_by_date[ds] = _merge_stored_usage(expected_by_date.get(ds), parsed["usage"])
+
+        for row in summary["daily"]:
+            exp = expected_by_date.get(row["date"])
+            if exp is None:
+                assert row["has_data"] is False
+            else:
+                assert row["has_data"] is True
+                assert row["prompt_tokens"] == exp["prompt_tokens"]
+                assert row["completion_tokens"] == exp["completion_tokens"]
+                assert row["total_tokens"] == exp["total_tokens"]
+                assert repr(row["estimated_cost_usd"]) == repr(exp["estimated_cost_usd"])
+                assert row["by_model"] == exp["by_model"]
+        models_seen = {m for row in summary["daily"] for m in row["by_model"]}
+        assert {"m/a", "m/b", "m/c", "m/e", "m/u"}.issubset(models_seen)
+
+
+def test_usage_summary_huge_integers_extreme_dates_memoryview_and_neg_zero():
+    """Verify exact arbitrary-precision ints, extreme dates (0001/9999), memoryview
+    rejection, -0.0 sign-bit normalization, and deep JSON nesting under stdlib JSON.
+    """
+    import math
+    from agent.usage_system import aggregation as agg
+
+    now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
+    uid = "test_usage_boundary_cases"
+    huge_pos = (1 << 64) + 17       # > uint64 max
+    huge_neg = -(1 << 63) - 9       # < int64 min
+    huge_big = 10**25 + 123456789
+
+    events: List[tuple[float, Any]] = [
+        (now.timestamp() - 7200, json.dumps({
+            "id": "h1", "at": "2026-12-02T10:00:00Z",
+            "usage": {
+                "prompt_tokens": huge_pos, "completion_tokens": 5, "total_tokens": huge_pos + 5,
+                "estimated_cost_usd": 0.123456785,
+                "by_model": {"m/huge1": {"prompt_tokens": huge_pos, "completion_tokens": 5, "estimated_cost_usd": 0.123456785}},
+            },
+        })),
+        (now.timestamp() - 7000, json.dumps({
+            "id": "h2", "at": "2026-12-02T11:00:00Z",
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "estimated_cost_usd": 6e-9,
+                "by_model": {
+                    "m/ok": {"prompt_tokens": 10, "completion_tokens": 2, "estimated_cost_usd": 6e-9},
+                    "m/huge2": {"prompt_tokens": huge_big, "completion_tokens": huge_neg, "estimated_cost_usd": 5e-324},
+                },
+            },
+        })),
+        # Extreme boundary dates (0001-01-01 & 9999-12-31 OverflowError in non-UTC zones -> skipped)
+        (now.timestamp() - 6900, json.dumps({"id": "e1", "at": "0001-01-01T00:00:00Z", "usage": {"prompt_tokens": 1, "estimated_cost_usd": 0.1}})),
+        (now.timestamp() - 6800, json.dumps({"id": "e2", "at": "9999-12-31T23:59:59.999999Z", "usage": {"prompt_tokens": 1, "estimated_cost_usd": 0.1}})),
+        # memoryview rejected just like stdlib json.loads
+        (now.timestamp() - 6700, memoryview(b'{"at":"2026-12-02T10:00:00Z","usage":{"prompt_tokens":99,"estimated_cost_usd":0.1}}')),
+    ]
+
+    for tz_name in ("Asia/Shanghai", "America/Los_Angeles", "Pacific/Chatham", "Etc/GMT+12"):
+        fake = _CountingFakeRedis()
+        fake.kv[f"user_timezone:{uid}"] = tz_name
+        fake.kv[_day_key(uid, "2026-12-01")] = json.dumps({
+            "prompt_tokens": huge_big, "completion_tokens": 1, "total_tokens": huge_big + 1,
+            "estimated_cost_usd": 0.000000015,
+            "by_model": {"m/leg": {"prompt_tokens": huge_big, "completion_tokens": 1, "estimated_cost_usd": 0.000000015}},
+        })
+        fake.zsets[_event_key(uid)] = list(events)
+
+        summary = fetch_user_usage_summary(fake, uid, 5, now=now)
+        all_models = {m: v for row in summary["daily"] for m, v in row["by_model"].items()}
+        assert all_models["m/leg"]["prompt_tokens"] == huge_big
+        assert all_models["m/huge1"]["prompt_tokens"] == huge_pos
+        assert all_models["m/huge2"]["prompt_tokens"] == huge_big
+        assert all_models["m/huge2"]["completion_tokens"] == huge_neg
+
+    assert agg._decode_json(memoryview(b'{"a":1}')) is None
+    row = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": -0.0, "by_model": {}}
+    agg._accumulate_stored_usage_in_place(row, {"estimated_cost_usd": -0.0}, round_step=False)
+    assert math.copysign(1.0, row["estimated_cost_usd"]) == 1.0
+    deep_raw = '{"extra":' + "[" * 950 + "1" + "]" * 950 + ',"prompt_tokens":4,"estimated_cost_usd":0.01}'
+    decoded_deep = agg._decode_json(deep_raw)
+    assert decoded_deep is not None and decoded_deep["prompt_tokens"] == 4
