@@ -40,7 +40,7 @@ _BYOK_PROVIDERS = frozenset(
 @router.get("/api/models/config")
 async def get_model_config(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
     """获取当前用户可用模型列表与已选择模型"""
-    return await asyncio.to_thread(get_model_config_payload, user_id)
+    return get_model_config_payload(user_id)
 
 
 @router.post("/api/models/select")
