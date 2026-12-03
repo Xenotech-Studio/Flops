@@ -21,7 +21,6 @@ import json
 from typing import Any, Callable, Dict, List, Optional, cast
 
 DEVICE_NAME_MAX_LEN = 128
-_MGET_BATCH_SIZE = 500
 
 
 def devices_set_key(user_id: str) -> str:
@@ -66,45 +65,6 @@ def save_device(r: Any, user_id: str, device_id: str, payload: Dict[str, Any]) -
         pass
 
 
-def _decode_device_payload(raw: Any) -> Optional[Dict[str, Any]]:
-    if not raw:
-        return None
-    try:
-        payload = json.loads(raw)
-    except Exception:
-        return None
-    return cast(Dict[str, Any], payload) if isinstance(payload, dict) else None
-
-
-def _load_owned_devices_batch(
-    r: Any, user_id: str, device_ids: List[str]
-) -> Dict[str, Optional[Dict[str, Any]]]:
-    """按批 MGET 读取已确认在 ``devices_set_key(user_id)`` 内的设备元数据；
-    无 ``mget`` 或单批异常/长度不符时按批回退 ``load_owned_device``。
-    """
-    unique_ids = [did for did in dict.fromkeys(device_ids) if did]
-    if not unique_ids:
-        return {}
-    out: Dict[str, Optional[Dict[str, Any]]] = {}
-    has_mget = hasattr(r, "mget")
-    for offset in range(0, len(unique_ids), _MGET_BATCH_SIZE):
-        batch = unique_ids[offset : offset + _MGET_BATCH_SIZE]
-        if has_mget:
-            try:
-                raw_batch = r.mget([device_key(user_id, did) for did in batch])
-                if raw_batch is not None:
-                    raw_list = cast(List[Any], list(raw_batch))
-                    if len(raw_list) == len(batch):
-                        for did, raw in zip(batch, raw_list):
-                            out[did] = _decode_device_payload(raw)
-                        continue
-            except Exception:
-                pass
-        for did in batch:
-            out[did] = load_owned_device(r, user_id, did)
-    return out
-
-
 def list_owned_devices(
     r: Any, user_id: str, online_state: Callable[[Dict[str, Any]], Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
@@ -119,17 +79,10 @@ def list_owned_devices(
         members = r.smembers(devices_set_key(user_id)) or ()
     except Exception:
         return []
-    device_ids: List[str] = []
+    out: List[Dict[str, Any]] = []
     for raw_id in members:
         device_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
-        if device_id:
-            device_ids.append(device_id)
-    if not device_ids:
-        return []
-    payloads = _load_owned_devices_batch(r, user_id, device_ids)
-    out: List[Dict[str, Any]] = []
-    for device_id in device_ids:
-        payload = payloads.get(device_id)
+        payload = load_owned_device(r, user_id, device_id)
         if payload is None:
             continue
         merged = dict(payload)
