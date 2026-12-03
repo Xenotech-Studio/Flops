@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any, cast
@@ -65,12 +66,17 @@ def binding_state(
         return "unbound", None
     redis_aid = str(meta.get("bound_agent_id") or "").strip()
     sql_aid = str(sql_state.get("bound_agent_id") or "").strip() if sql_state is not None else ""
-    if sql_aid and redis_aid != sql_aid:
+    if sql_state is not None and redis_aid != sql_aid:
         return "unknown", None
     if not redis_aid:
         return "unbound", None
     if not is_valid_bound_agent_id(redis_aid):
         return "unknown", None
+    redis_bind_rev = str(meta.get("agent_binding_revision") or "initial")
+    if sql_state is not None:
+        sql_bind_rev = str(sql_state.get("agent_binding_revision") or "initial")
+        if redis_bind_rev != sql_bind_rev:
+            return "unknown", None
     try:
         facts = agent_record_access_facts(redis, uid, redis_aid)
     except Exception:
@@ -85,7 +91,7 @@ def binding_state(
         return "unknown", None
     if not revision:
         return "unknown", None
-    return "bound", (redis_aid, str(meta.get("agent_binding_revision") or "initial"), revision)
+    return "bound", (redis_aid, redis_bind_rev, revision)
 
 
 def binding(redis: Any, uid: str, cid: str) -> tuple[str, str, str] | None:
@@ -99,34 +105,42 @@ def ordinary_allowed(redis: Any, uid: str, cid: str) -> bool:
 
 
 def prune_stale_offers(redis: Any, uid: str, cid: str) -> int:
-    """Reclaim only provably superseded/revoked offers; never delete on unknown Redis state."""
-    state, current_binding = binding_state(redis, uid, cid)
-    try:
-        tail = completions.recommendation_tail(uid, cid)
-    except Exception:
-        tail = None
-
-    def is_provably_stale(scope: ReplyScope) -> bool:
+    """Reclaim only provably superseded/revoked offers; sample live state INSIDE BEGIN IMMEDIATE."""
+    def make_predicate() -> Callable[[ReplyScope], bool] | None:
+        state, current_binding = binding_state(redis, uid, cid)
+        if state == "unknown":
+            return None
         try:
-            current_versions = completions.versions(uid, cid, scope.source_run_id)
+            tail = completions.recommendation_tail(uid, cid)
         except Exception:
+            tail = None
+
+        def is_provably_stale(scope: ReplyScope) -> bool:
+            try:
+                current_versions = completions.versions(uid, cid, scope.source_run_id)
+            except Exception:
+                return False
+            if [scope.source_message_id, scope.source_message_version] not in current_versions:
+                return True
+            if tail is not None and tail != (
+                scope.source_run_id, scope.source_message_id, scope.source_message_version, False,
+            ):
+                return True
+            if state == "unbound":
+                return True
+            if state == "bound" and current_binding != (
+                scope.agent_id, scope.binding_revision, scope.agent_key_revision,
+            ):
+                return True
             return False
-        if [scope.source_message_id, scope.source_message_version] not in current_versions:
-            return True
-        if tail is not None and tail != (
-            scope.source_run_id, scope.source_message_id, scope.source_message_version, False,
-        ):
-            return True
-        if state == "unbound":
-            return True
-        if state == "bound" and current_binding != (
-            scope.agent_id, scope.binding_revision, scope.agent_key_revision,
-        ):
-            return True
-        return False
+
+        return is_provably_stale
 
     try:
-        return store().prune_stale_offers(uid, cid, is_provably_stale)
+        storage = store()
+        if not storage.has_active_offers(uid, cid):
+            return 0
+        return storage.prune_stale_offers(uid, cid, make_predicate)
     except Exception:
         return 0
 
@@ -157,9 +171,11 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
     from . import reply_recommendations
 
     state, revision = binding_state(redis, uid, cid)
-    if state != "unknown":
-        prune_stale_offers(redis, uid, cid)
+    if state == "unknown":
+        return {}
     if revision is None or not conversation.allows_protected_reply_snapshot(uid, cid):
+        if state == "unbound":
+            prune_stale_offers(redis, uid, cid)
         return {}
     agent_id, binding_revision, key_revision = revision
     profile = get_agent_profile(redis, uid, agent_id)
@@ -174,6 +190,8 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
         scope = parse_scope(offer.get("scope"), uid, cid)
         if scope is None or not matches(scope):
             offer = None
+    if offer is None:
+        prune_stale_offers(redis, uid, cid)
 
     def allowed(scope: ReplyScope) -> bool:
         return matches(scope) and [scope.source_message_id, scope.source_message_version] in completions.versions(

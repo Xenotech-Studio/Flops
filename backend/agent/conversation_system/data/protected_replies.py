@@ -62,10 +62,41 @@ class ProtectedReplyStore:
             if authorized is not None and not authorized(scope):
                 return False
             db.execute("INSERT INTO offers VALUES (?, ?, ?, ?, ?)", values)
+            if authorized is not None:
+                # We just verified under BEGIN IMMEDIATE that (encoded, identifier) is the
+                # current authorized tail for (account_id, conversation_id), so any other
+                # offer for this conversation is strictly older and superseded.
+                db.execute(
+                    "DELETE FROM offers "
+                    "WHERE json_extract(scope,'$.account_id')=? AND json_extract(scope,'$.conversation_id')=? "
+                    "AND NOT (scope=? AND id=?) "
+                    "AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.scope=offers.scope AND t.offer_id=offers.id)",
+                    (scope.account_id, scope.conversation_id, encoded, identifier),
+                )
+                db.execute(
+                    "UPDATE offers SET options_ciphertext='',context_ciphertext='' "
+                    "WHERE json_extract(scope,'$.account_id')=? AND json_extract(scope,'$.conversation_id')=? "
+                    "AND NOT (scope=? AND id=?) "
+                    "AND (options_ciphertext!='' OR context_ciphertext!='')",
+                    (scope.account_id, scope.conversation_id, encoded, identifier),
+                )
             return True
 
-    def prune_stale_offers(self, uid: str, cid: str, is_stale: Callable[[ReplyScope], bool]) -> int:
-        """Scrub only offers that the caller positively proves are superseded or revoked."""
+    def has_active_offers(self, uid: str, cid: str) -> bool:
+        with self._connect() as db:
+            found = db.execute(
+                "SELECT 1 FROM offers "
+                "WHERE json_extract(scope,'$.account_id')=? AND json_extract(scope,'$.conversation_id')=? "
+                "AND (options_ciphertext!='' OR context_ciphertext!='') LIMIT 1",
+                (uid, cid),
+            ).fetchone()
+        return found is not None
+
+    def prune_stale_offers(
+        self, uid: str, cid: str,
+        make_predicate: Callable[[], Callable[[ReplyScope], bool] | None],
+    ) -> int:
+        """Scrub only offers positively proven stale using live state read inside BEGIN IMMEDIATE."""
         pruned = 0
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -75,6 +106,11 @@ class ProtectedReplyStore:
                 "AND (options_ciphertext!='' OR context_ciphertext!='')",
                 (uid, cid),
             ).fetchall()
+            if not rows:
+                return 0
+            is_stale = make_predicate()
+            if is_stale is None:
+                return 0
             for encoded, offer_id in rows:
                 try:
                     parsed_scope = ReplyScope(**json.loads(encoded))

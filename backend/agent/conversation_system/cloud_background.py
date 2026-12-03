@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from redis.exceptions import WatchError
 from .store import (
@@ -122,11 +122,27 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
         return out
     child_keys = [f'conversation:{user}:{child}' for _, _, child in candidates]
     raw_metas: list[Any] = list(r.mget(child_keys) or []) if len(child_keys) > 1 else [r.get(child_keys[0])]
+    if raise_on_error and len(raw_metas) != len(child_keys):
+        raise RuntimeError('cloud background child metadata count mismatch')
     parent_exists_cache: dict[str, bool] = {}
     for idx, (rec, waits, child) in enumerate(candidates):
         raw_m = raw_metas[idx] if idx < len(raw_metas) else None
-        meta: dict[str, Any] = json.loads(raw_m) if raw_m else {}
-        if not meta or (is_busy is not None and not is_busy(child, meta)):
+        if raw_m is None:
+            if raise_on_error:
+                raise RuntimeError(f'missing child conversation metadata: {child}')
+            continue
+        try:
+            parsed_m = json.loads(raw_m)
+        except (TypeError, ValueError):
+            if raise_on_error:
+                raise
+            continue
+        if not isinstance(parsed_m, dict) or not parsed_m:
+            if raise_on_error:
+                raise RuntimeError(f'invalid child conversation metadata: {child}')
+            continue
+        meta = cast(dict[str, Any], parsed_m)
+        if is_busy is not None and not is_busy(child, meta):
             continue
         state = work_state(child, meta) if work_state else {'status': 'waiting_notification'}
         if not state:

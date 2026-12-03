@@ -1667,14 +1667,18 @@ def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict
     return _decode_subagent_session(raw)
 
 
-def _decode_subagent_session(raw: Any) -> Optional[Dict[str, Any]]:
+def _decode_subagent_session(raw: Any, *, raise_on_error: bool = False) -> Optional[Dict[str, Any]]:
     if raw is None:
         return None
     try:
         d = json.loads(_decode_redis(raw) or "{}")
     except json.JSONDecodeError:
+        if raise_on_error:
+            raise
         return None
     if not isinstance(d, dict):
+        if raise_on_error:
+            raise ValueError("invalid subagent session payload")
         return None
     return cast(Dict[str, Any], d)
 
@@ -1691,7 +1695,10 @@ def _read_subagent_session_batches(
                 raise
             yield from (get_subagent_session(r, user_id, sid) for sid in batch)
         else:
-            yield from (_decode_subagent_session(raw) for raw in values)
+            if raise_on_error and (not isinstance(values, list) or len(cast(List[Any], values)) != len(batch)):
+                raise RuntimeError("subagent session batch read mismatch")
+            rows = cast(Iterable[Any], values)
+            yield from (_decode_subagent_session(raw, raise_on_error=raise_on_error) for raw in rows)
 
 
 def list_subagent_sessions(

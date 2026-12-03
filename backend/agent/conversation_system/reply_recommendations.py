@@ -432,11 +432,8 @@ def _recover_from_archive(
 
 
 def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
-    from . import protected_reply
-
     if redis is None:
         return None
-    protected_reply.prune_stale_offers(redis, uid, cid)
     identity = _current(redis, uid, cid)
     if identity is None:
         return None
@@ -727,7 +724,6 @@ async def _generate(
                 )
                 if not inserted:
                     return None
-                protected_reply.prune_stale_offers(redis, uid, cid)
                 return storage.read_offer(scope, rid, is_still_authorized)
             protected = None
             if live:
@@ -757,25 +753,19 @@ async def _generate(
             archived_options = result["ciphertext"] if encrypted else json.dumps(options, ensure_ascii=False)
         published = False
         if live and await asyncio.to_thread(_current, redis, uid, cid) == identity:
-            published = True
+            try:
+                await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
+                                        json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
+                published = True
+            except Exception as exc:
+                logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
+        if published:
+            # SQLite archive is strictly a durable recovery mirror of recommendations that
+            # succeeded in live publish (never a first-publish channel after live publish failure).
             archive_extra["published"] = True
             archive_extra["persistent"] = True
             if encrypted and not scope:
                 archive_extra["compat_expires_at"] = compat_expires_at
-            try:
-                await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
-                                        json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
-            except Exception as exc:
-                logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
-        if not published and scope:
-            # Ensure a non-published protected recommendation never advertises persistence.
-            archive_extra.pop("published", None)
-            archive_extra.pop("persistent", None)
-            if protected is not None:
-                try:
-                    await asyncio.to_thread(protected_reply.prune_stale_offers, redis, uid, cid)
-                except Exception:
-                    pass
     except InvalidRecommendation:
         outcome = "invalid_output"
     except asyncio.CancelledError:

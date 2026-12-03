@@ -1245,7 +1245,12 @@ async def _publish_cloud_background(user_id: str) -> None:
     lock = _cloud_background_publish_locks.setdefault(user_id, asyncio.Lock())
     async with lock:
         revision = str(time.time_ns())
-        tasks = await asyncio.to_thread(_cloud_background_projection, user_id)
+        try:
+            tasks: Optional[Dict[str, Dict[str, Any]]] = await asyncio.to_thread(
+                _cloud_background_projection, user_id, raise_on_error=True,
+            )
+        except Exception:
+            tasks = None
         await _inbox_sse_broadcast_line(user_id, "data: " + json.dumps(
             {"type": "cloud_background", "cloud_tasks": tasks, "cloud_revision": revision}, ensure_ascii=False) + "\n\n")
 

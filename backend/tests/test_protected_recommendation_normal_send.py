@@ -254,7 +254,7 @@ def test_core_to_server_adopted_protected_recommendation_e2e_over_8s_and_storage
 
     class SyntheticModel:
         async def acompletion(self, **request: Any):
-            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request:
+            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request and request.get("tools"):
                 suggestion = second_suggestion if len(chat_calls) >= 2 else secret_suggestion
 
                 async def rec_stream():
@@ -462,7 +462,7 @@ def test_protected_adoption_rejects_pre_enqueue_revocation_rebind_expiry_and_sen
 
     class SimpleModel:
         async def acompletion(self, **request: Any):
-            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request:
+            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request and request.get("tools"):
                 async def rec():
                     yield ToolCallStreamChunk(
                         index=0, id="s", name=reply_recommendations.TOOL_NAME,
@@ -780,7 +780,7 @@ def test_concurrent_duplicate_adoption_and_legacy_protected_reply_serialization(
     class SlowOnceModel:
         async def acompletion(self, **request: Any):
             nonlocal chat_calls
-            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request:
+            if reply_recommendations.RECOMMENDATION_MODEL_KWARG in request and request.get("tools"):
                 async def rec():
                     yield ToolCallStreamChunk(
                         index=0, id="s", name=reply_recommendations.TOOL_NAME,

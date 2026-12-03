@@ -471,10 +471,19 @@ def agent_record_access_facts(
         d = json.loads(s)
     except json.JSONDecodeError:
         return None
-    if not isinstance(d, dict):
+    if not isinstance(d, dict) or not d:
         return None
     rec = cast(Dict[str, Any], d)
-    return bool(rec.get("encrypted")), str(rec.get("created_at") or "")
+    if "encrypted" in rec:
+        if not isinstance(rec["encrypted"], bool):
+            return None
+        encrypted = rec["encrypted"]
+    else:
+        created_at = rec.get("created_at")
+        if not isinstance(created_at, str) or not created_at.strip():
+            return None
+        encrypted = False
+    return encrypted, str(rec.get("created_at") or "")
 
 
 def get_agent_memory_recall_corpus_blocks(

@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+import httpx
 import pytest
 import redis
 from fastapi.testclient import TestClient
@@ -136,6 +137,7 @@ def _setup_http_server(monkeypatch: pytest.MonkeyPatch, uid: str, model: Any):
     monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: uid)
     monkeypatch.setitem(server.app.dependency_overrides, get_current_user_id, lambda: uid)
     server.startup_event()
+    monkeypatch.setattr(server, "redis_client_user", backing)
     monkeypatch.setattr(chat_dispatch, "_llm_stream_client", model)
     user_provider_keys.set_user_provider_key(uid, "deepseek", "sk-synthetic-persist")
     return server, backing
@@ -165,44 +167,49 @@ def test_real_http_ordinary_recommendation_persists_recovers_after_cache_loss_an
     server, backing = _setup_http_server(monkeypatch, uid, _ChatAndRecModel())
     headers = {"X-Flops-Device-Id": "synthetic-http-dev"}
 
-    with TestClient(server.app) as tc:
-        cid = tc.post("/api/conversations", json={"encrypted": False}, headers=headers).json()["id"]
-        resp = tc.post(
-            f"/api/conversations/{cid}/chat_v2",
-            headers=headers,
-            json={"message": "hello", "client_msg_id": "cmid-http-ord-1", "device_id": headers["X-Flops-Device-Id"]},
-        )
-        assert resp.status_code == 200
+    async def scenario() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://testserver",
+        ) as client:
+            cid = (await client.post("/api/conversations", json={"encrypted": False}, headers=headers)).json()["id"]
+            resp = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                headers=headers,
+                json={"message": "hello", "client_msg_id": "cmid-http-ord-1", "device_id": headers["X-Flops-Device-Id"]},
+            )
+            assert resp.status_code == 200
 
-        rec: dict[str, Any] | None = None
-        for _ in range(80):
-            rec = tc.get(f"/api/chat/v2/reply-recommendations?conversation_id={cid}").json()
-            if rec:
-                break
-            time.sleep(0.05)
-        assert rec is not None
-        assert rec["persistent"] is True
-        assert rec["options"] == ["继续核对下一步"]
-        rid, mid, ver = rec["run_id"], rec["assistant_msg_id"], rec["message_version"]
+            rec: dict[str, Any] | None = None
+            for _ in range(80):
+                rec = (await client.get(f"/api/chat/v2/reply-recommendations?conversation_id={cid}")).json()
+                if rec:
+                    break
+                await asyncio.sleep(0.05)
+            assert rec is not None
+            assert rec["persistent"] is True
+            assert rec["options"] == ["继续核对下一步"]
+            rid, mid, ver = rec["run_id"], rec["assistant_msg_id"], rec["message_version"]
 
-        # Simulate >10m and >30d wall-clock passage + Redis recommendation cache eviction.
-        future = time.time() + 30 * 24 * 3600.0
-        monkeypatch.setattr(reply_recommendations.time, "time", lambda: future)
-        backing.delete(reply_recommendations._key(uid, cid, rid, mid, ver))
-        assert backing.get(reply_recommendations._key(uid, cid, rid, mid, ver)) is None
+            # Simulate >10m and >30d wall-clock passage + Redis recommendation cache eviction.
+            future = time.time() + 30 * 24 * 3600.0
+            monkeypatch.setattr(reply_recommendations.time, "time", lambda: future)
+            backing.delete(reply_recommendations._key(uid, cid, rid, mid, ver))
+            assert backing.get(reply_recommendations._key(uid, cid, rid, mid, ver)) is None
 
-        recovered = tc.get(f"/api/chat/v2/reply-recommendations?conversation_id={cid}").json()
-        assert recovered is not None
-        assert recovered["persistent"] is True
-        assert recovered["options"] == ["继续核对下一步"]
-        assert future < recovered["expires_at"] <= future + reply_recommendations.COMPAT_TTL + 1.0
+            recovered = (await client.get(f"/api/chat/v2/reply-recommendations?conversation_id={cid}")).json()
+            assert recovered is not None
+            assert recovered["persistent"] is True
+            assert recovered["options"] == ["继续核对下一步"]
+            assert future < recovered["expires_at"] <= future + reply_recommendations.COMPAT_TTL + 1.0
 
-        # Editing source message content bumps completion_message_versions -> invalidates via HTTP.
-        sqlite.get_conn().execute(
-            "UPDATE messages SET content=? WHERE conversation_id=? AND msg_id=?",
-            ("edited reply", cid, mid),
-        )
-        assert tc.get(f"/api/chat/v2/reply-recommendations?conversation_id={cid}").json() is None
+            # Editing source message content bumps completion_message_versions -> invalidates via HTTP.
+            sqlite.get_conn().execute(
+                "UPDATE messages SET content=? WHERE conversation_id=? AND msg_id=?",
+                ("edited reply", cid, mid),
+            )
+            assert (await client.get(f"/api/chat/v2/reply-recommendations?conversation_id={cid}")).json() is None
+
+    asyncio.run(scenario())
 
 
 def test_redis_missing_root_or_agent_keys_and_redis_errors_fail_closed_without_bypass_or_deletion(
@@ -262,6 +269,14 @@ def test_redis_missing_root_or_agent_keys_and_redis_errors_fail_closed_without_b
     assert protected_reply.binding_state(backing, uid, cid) == ("unknown", None)
     assert reply_recommendations.get_result(backing, uid, cid) is None
 
+    # 6b. Empty Agent JSON `{}` in Redis -> MUST fail closed (NEVER treat `{}` as unencrypted ordinary conversation!).
+    backing.set(f"conversation:{uid}:{cid}", root_with_agent)
+    backing.set(_agent_record_key(uid, aid), "{}")
+    assert protected_reply.binding_state(backing, uid, cid) == ("unknown", None)
+    assert protected_reply.ordinary_allowed(backing, uid, cid) is False
+    assert reply_recommendations.get_result(backing, uid, cid) is None
+    backing.set(_agent_record_key(uid, aid), saved_agent)
+
     # 7. Protected offer under transient Redis failure -> read fails closed, AND offer is NOT deleted from SQLite!
     backing.set(f"conversation:{uid}:{cid}", root_with_agent)
     rid2, mid2 = "run-fc-prot", "msg-fc-prot"
@@ -275,6 +290,26 @@ def test_redis_missing_root_or_agent_keys_and_redis_errors_fail_closed_without_b
         _fake_main_request(), {"role": "assistant", "content": "done 2"}, "synthetic-model", 0,
         agent_binding=binding, agent_key=agent_key,
     ))
+    assert reply_recommendations.get_result(backing, uid, cid) is not None
+
+    # 7b. Same bound_agent_id rebind in SQLite (bind-2) while stale Redis replays bind-1 -> MUST fail closed!
+    # Neither old bind-1 protected offer/history nor ordinary fallback may pass, and offer is NOT deleted.
+    assert patch_conversation_root_meta(
+        backing, f"conversation:{uid}:{cid}", {"bound_agent_id": aid, "agent_binding_revision": "bind-2"},
+    )
+    root_bind2 = backing.get(f"conversation:{uid}:{cid}")
+    assert root_bind2 is not None
+    backing.set(f"conversation:{uid}:{cid}", root_with_agent)  # stale Redis replay of bind-1
+    assert protected_reply.binding_state(backing, uid, cid) == ("unknown", None)
+    assert protected_reply.binding(backing, uid, cid) is None
+    assert protected_reply.ordinary_allowed(backing, uid, cid) is False
+    assert reply_recommendations.get_result(backing, uid, cid) is None
+    assert protected_reply.read_snapshot(backing, uid, cid, include_history=True) == {}
+    # Restore bind-1 in both stores to verify the offer was NOT deleted during unknown mismatch.
+    backing.set(f"conversation:{uid}:{cid}", root_bind2)
+    assert patch_conversation_root_meta(
+        backing, f"conversation:{uid}:{cid}", {"bound_agent_id": aid, "agent_binding_revision": "bind-1"},
+    )
     assert reply_recommendations.get_result(backing, uid, cid) is not None
 
     class _BrokenRedis:
@@ -304,62 +339,127 @@ def test_real_http_and_sse_report_unknown_background_tasks_on_redis_failure(
     server, backing = _setup_http_server(monkeypatch, uid, _DummyModel())
     headers = {"X-Flops-Device-Id": "synthetic-bg-dev"}
 
-    with TestClient(server.app) as tc:
-        cid = tc.post("/api/conversations", json={"encrypted": False}, headers=headers).json()["id"]
-        backing.sadd(f"conversations:{uid}", cid)
+    tc = TestClient(server.app)
+    cid = tc.post("/api/conversations", json={"encrypted": False}, headers=headers).json()["id"]
+    backing.sadd(f"conversations:{uid}", cid)
 
-        # 1. Normal healthy Redis: GET /api/conversations/{cid} reports has_running_tasks=False (confirmed idle).
-        ok_conv = tc.get(f"/api/conversations/{cid}", headers=headers).json()
-        assert ok_conv["has_running_tasks"] is False
+    # 1. Normal healthy Redis: GET /api/conversations/{cid} reports has_running_tasks=False (confirmed idle).
+    ok_conv = tc.get(f"/api/conversations/{cid}", headers=headers).json()
+    assert ok_conv["has_running_tasks"] is False
 
-        # 2. Executor background-task Redis query fails -> has_running_tasks MUST be None (unknown), NEVER False!
-        monkeypatch.setattr(server, "running_bg_tasks_state", lambda *_a, **_kw: None)
-        err_conv = tc.get(f"/api/conversations/{cid}", headers=headers).json()
-        assert err_conv["has_running_tasks"] is None
+    # 2. Executor background-task Redis query fails -> has_running_tasks MUST be None (unknown), NEVER False!
+    monkeypatch.setattr(server, "running_bg_tasks_state", lambda *_a, **_kw: None)
+    err_conv = tc.get(f"/api/conversations/{cid}", headers=headers).json()
+    assert err_conv["has_running_tasks"] is None
 
-        # 3. Cloud background projection raises -> has_running_tasks MUST be None (unknown), NEVER False!
-        monkeypatch.setattr(server, "running_bg_tasks_state", lambda *_a, **_kw: False)
-        monkeypatch.setattr(
-            server,
-            "_cloud_background_projection",
-            lambda *_a, **_kw: (_ for _ in ()).throw(redis.ConnectionError("cloud bg down")),
-        )
-        err_cloud_conv = tc.get(f"/api/conversations/{cid}", headers=headers).json()
-        assert err_cloud_conv["has_running_tasks"] is None
+    # 3. Cloud background projection raises -> has_running_tasks MUST be None (unknown), NEVER False!
+    monkeypatch.setattr(server, "running_bg_tasks_state", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        server,
+        "_cloud_background_projection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(redis.ConnectionError("cloud bg down")),
+    )
+    err_cloud_conv = tc.get(f"/api/conversations/{cid}", headers=headers).json()
+    assert err_cloud_conv["has_running_tasks"] is None
 
-        # 4. SSE /api/conversations/inbox/stream when tasks pipeline fails -> inbox_snapshot emits tasks=None!
-        async def _first_sse_frame() -> dict[str, Any]:
-            resp = await server.conversations_inbox_stream(user_id=uid)
-            it = resp.body_iterator.__aiter__()
-            try:
-                raw_chunk = await it.__anext__()
-                text = raw_chunk.decode("utf-8") if isinstance(raw_chunk, (bytes, bytearray)) else str(raw_chunk)
-                for line in text.splitlines():
-                    if line.startswith("data:"):
-                        return json.loads(line[5:].strip())
-                raise AssertionError(f"no data line in {text!r}")
-            finally:
-                aclose = getattr(it, "aclose", None)
-                if callable(aclose):
-                    await aclose()
+    # 4. SSE /api/conversations/inbox/stream when tasks pipeline fails -> inbox_snapshot emits tasks=None!
+    async def _first_sse_frame() -> dict[str, Any]:
+        resp = await server.conversations_inbox_stream(user_id=uid)
+        it = resp.body_iterator.__aiter__()
+        try:
+            raw_chunk = await it.__anext__()
+            text = raw_chunk.decode("utf-8") if isinstance(raw_chunk, (bytes, bytearray)) else str(raw_chunk)
+            for line in text.splitlines():
+                if line.startswith("data:"):
+                    return json.loads(line[5:].strip())
+            raise AssertionError(f"no data line in {text!r}")
+        finally:
+            aclose = getattr(it, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
-        monkeypatch.setattr(server, "running_bg_task_ids_by_conversation_checked", lambda *_a, **_kw: None)
-        monkeypatch.setattr(server, "_cloud_background_projection", lambda *_a, **_kw: {})
-        first_frame = asyncio.run(_first_sse_frame())
-        assert first_frame["type"] == "inbox_snapshot"
-        assert first_frame["tasks"] is None
-        assert isinstance(first_frame["cloud_tasks"], dict)
+    monkeypatch.setattr(server, "running_bg_task_ids_by_conversation_checked", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server, "_cloud_background_projection", lambda *_a, **_kw: {})
+    first_frame = asyncio.run(_first_sse_frame())
+    assert first_frame["type"] == "inbox_snapshot"
+    assert first_frame["tasks"] is None
+    assert isinstance(first_frame["cloud_tasks"], dict)
 
-        # 5. SSE when cloud projection fails -> inbox_snapshot emits cloud_tasks=None!
-        monkeypatch.setattr(server, "running_bg_task_ids_by_conversation_checked", lambda *_a, **_kw: {})
-        monkeypatch.setattr(
-            server,
-            "_cloud_background_projection",
-            lambda *_a, **_kw: (_ for _ in ()).throw(redis.ConnectionError("cloud down")),
-        )
-        second_frame = asyncio.run(_first_sse_frame())
-        assert second_frame["type"] == "inbox_snapshot"
-        assert second_frame["cloud_tasks"] is None
+    # 5. SSE when cloud projection fails -> inbox_snapshot emits cloud_tasks=None!
+    monkeypatch.setattr(server, "running_bg_task_ids_by_conversation_checked", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        server,
+        "_cloud_background_projection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(redis.ConnectionError("cloud down")),
+    )
+    second_frame = asyncio.run(_first_sse_frame())
+    assert second_frame["type"] == "inbox_snapshot"
+    assert second_frame["cloud_tasks"] is None
+
+    # 6. Real cloud_background projection + real _publish_cloud_background (no projection stubbing!):
+    #    - missing child conversation root key -> has_running_tasks=None, inbox_snapshot cloud_tasks=None,
+    #      AND live _publish_cloud_background broadcasts cloud_tasks=None (NEVER `{}`).
+    #    - subagent index Redis read error -> live _publish_cloud_background broadcasts cloud_tasks=None.
+    monkeypatch.undo()
+    server, backing = _setup_http_server(monkeypatch, uid, _DummyModel())
+    from agent.conversation_system import cloud_background
+    from agent.conversation_system.store import subagent_sessions_index_key
+
+    tc = TestClient(server.app)
+    parent_cid = tc.post("/api/conversations", json={"encrypted": False}, headers=headers).json()["id"]
+    child_cid = tc.post("/api/conversations", json={"encrypted": False}, headers=headers).json()["id"]
+    backing.sadd(f"conversations:{uid}", parent_cid, child_cid)
+    assert patch_conversation_root_meta(
+        backing, f"conversation:{uid}:{child_cid}",
+        {"subagent_spawner_conversation_id": parent_cid, "subagent_track": "notify"},
+    )
+    cloud_background.begin_wait(backing, uid, child_cid, parent_cid, "notify", kind="flops")
+
+    # Delete child conversation root key while active wait still exists -> unknown, NOT idle!
+    saved_child = backing.get(f"conversation:{uid}:{child_cid}")
+    backing.delete(f"conversation:{uid}:{child_cid}")
+    missing_child_conv = tc.get(f"/api/conversations/{parent_cid}", headers=headers).json()
+    assert missing_child_conv["has_running_tasks"] is None
+
+    async def _check_sse_and_live_broadcast() -> tuple[dict[str, Any], dict[str, Any]]:
+        resp = await server.conversations_inbox_stream(user_id=uid)
+        it = resp.body_iterator.__aiter__()
+        try:
+            raw_chunk = await it.__anext__()
+            text = raw_chunk.decode("utf-8") if isinstance(raw_chunk, (bytes, bytearray)) else str(raw_chunk)
+            snap = json.loads([line[5:].strip() for line in text.splitlines() if line.startswith("data:")][0])
+        finally:
+            aclose = getattr(it, "aclose", None)
+            if callable(aclose):
+                await aclose()
+
+        q = await server._inbox_sse_register(uid)
+        try:
+            await server._publish_cloud_background(uid)
+            raw_bcast = q.get_nowait()
+            bcast = json.loads(raw_bcast.split("data:", 1)[1].strip())
+        finally:
+            await server._inbox_sse_unregister(uid, q)
+        return snap, bcast
+
+    snap_missing, bcast_missing = asyncio.run(_check_sse_and_live_broadcast())
+    assert snap_missing["type"] == "inbox_snapshot" and snap_missing["cloud_tasks"] is None
+    assert bcast_missing["type"] == "cloud_background" and bcast_missing["cloud_tasks"] is None
+
+    # Restore child key, then inject Redis smembers error on subagent_sessions_index_key -> live broadcast emits None!
+    assert saved_child is not None
+    backing.set(f"conversation:{uid}:{child_cid}", saved_child)
+    orig_smembers = backing.smembers
+    idx_key = subagent_sessions_index_key(uid)
+
+    def _failing_smembers(key: Any) -> Any:
+        if key == idx_key:
+            raise redis.ConnectionError("subagent index down")
+        return orig_smembers(key)
+
+    monkeypatch.setattr(backing, "smembers", _failing_smembers)
+    _, bcast_err = asyncio.run(_check_sse_and_live_broadcast())
+    assert bcast_err["type"] == "cloud_background" and bcast_err["cloud_tasks"] is None
 
 
 def test_unpublished_ready_archive_and_prepatch_legacy_archives_are_never_promoted_to_live(
@@ -387,9 +487,36 @@ def test_unpublished_ready_archive_and_prepatch_legacy_archives_are_never_promot
     assert len(hist["records"]) == 1 and hist["records"][0]["outcome"] == "ready"
     assert hist["records"][0].get("published") is not True
 
+    # 1b. Live publish fails at redis.set -> MUST NOT mark published=True and MUST NOT surface later from SQLite archive!
+    rid1b, mid1b = "run-unpub-setfail", "msg-unpub-setfail"
+    _seed_tail_turn(uid, cid, rid1b, mid1b, msg_index=2, encrypted=False)
+
+    class _FailSetRedis:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def get(self, key: Any) -> Any:
+            return self._inner.get(key)
+
+        def llen(self, key: Any) -> Any:
+            return self._inner.llen(key)
+
+        def set(self, *_a: Any, **_kw: Any) -> Any:
+            raise redis.ConnectionError("redis write down")
+
+    asyncio.run(reply_recommendations._generate(
+        _SingleOptionModel("写入失败不应经归档首次发布"),
+        _FailSetRedis(backing), uid, cid, rid1b, mid1b, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done 1b"}, "synthetic-model", 0,
+    ))
+    assert reply_recommendations.get_result(backing, uid, cid) is None
+    hist1b = reply_recommendations.read_history(backing, uid, cid, rid1b)
+    assert len(hist1b["records"]) == 1 and hist1b["records"][0]["outcome"] == "ready"
+    assert hist1b["records"][0].get("published") is not True
+
     # 2. Pre-patch ordinary archive (no published/persistent flags) -> never promoted to live.
     rid2, mid2 = "run-legacy-ord", "msg-legacy-ord"
-    ver2 = _seed_tail_turn(uid, cid, rid2, mid2, msg_index=2, encrypted=False)
+    ver2 = _seed_tail_turn(uid, cid, rid2, mid2, msg_index=3, encrypted=False)
     completions.save_recommendation(
         uid, cid, rid2, mid2, ver2, False, None,
         {"outcome": "ready", "call": {"model": "synthetic-model"}}, 1, json.dumps(["旧普通归档"], ensure_ascii=False),
@@ -497,23 +624,70 @@ def test_interleaved_protected_publish_race_never_deletes_newer_offer_and_revoca
     scope2 = ReplyScope(**live_res["scope"])
     assert open_envelope(agent_key, scope2, "options", rid2, live_res["ciphertext"]) == ["新轮受保护建议"]
 
-    # Seed a completed historical sealed turn on rid2, then revoke (unbind) WITHOUT any next protected publish.
+    # Interleaved prune_stale_offers vs new publish (Turn 3):
+    # Pause a prune caller started while tail is rid2 RIGHT BEFORE BEGIN IMMEDIATE;
+    # meanwhile Turn 3 becomes the current tail and publishes its valid offer;
+    # resume prune -> MUST sample live tail INSIDE BEGIN IMMEDIATE and NEVER delete Turn 3's offer!
+    prune_ready = threading.Event()
+    turn3_published = threading.Event()
+    prune_count: dict[str, int] = {}
+    orig_store_prune = protected_replies.ProtectedReplyStore.prune_stale_offers
+
+    def _paused_once_prune(self_store: Any, p_uid: str, p_cid: str, make_pred: Any) -> int:
+        if not prune_ready.is_set():
+            prune_ready.set()
+            turn3_published.wait(timeout=5.0)
+        return orig_store_prune(self_store, p_uid, p_cid, make_pred)
+
+    monkeypatch.setattr(protected_replies.ProtectedReplyStore, "prune_stale_offers", _paused_once_prune)
+
+    def _run_interleaved_prune() -> None:
+        prune_count["pruned"] = protected_reply.prune_stale_offers(backing, uid, cid)
+
+    t_prune = threading.Thread(target=_run_interleaved_prune)
+    t_prune.start()
+    assert prune_ready.wait(timeout=5.0)
+
+    rid3, mid3 = "run-race-3", "msg-race-3"
+    _seed_tail_turn(uid, cid, rid3, mid3, msg_index=3, encrypted=False)
+    asyncio.run(reply_recommendations._generate(
+        _SingleOptionModel("新轮发布不得被交错清理误删"),
+        backing, uid, cid, rid3, mid3, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done 3"}, "synthetic-model", 0,
+        agent_binding=binding, agent_key=agent_key,
+    ))
+    turn3_published.set()
+    t_prune.join(timeout=5.0)
+    monkeypatch.setattr(protected_replies.ProtectedReplyStore, "prune_stale_offers", orig_store_prune)
+
+    assert prune_count.get("pruned") == 0
+    # Turn 3's offer MUST still exist intact in ProtectedReplyStore and be readable after cache eviction!
+    backing.delete(reply_recommendations._key(uid, cid, rid3, mid3, 0))
+    live_res3 = reply_recommendations.get_result(backing, uid, cid)
+    assert live_res3 is not None and live_res3["run_id"] == rid3
+    scope3 = ReplyScope(**live_res3["scope"])
+    assert open_envelope(agent_key, scope3, "options", rid3, live_res3["ciphertext"]) == ["新轮发布不得被交错清理误删"]
+    with storage._connect() as db:
+        row3 = db.execute("SELECT options_ciphertext, context_ciphertext FROM offers WHERE id=?", (rid3,)).fetchone()
+        assert row3 is not None and row3[0] != "" and row3[1] != ""
+
+    # Seed a completed historical sealed turn on rid3, then revoke (unbind) WITHOUT any next protected publish.
     hist_turn = "sealed-turn-keep"
     with storage._connect() as db:
         db.execute(
             "INSERT INTO turns VALUES (?,?,?,?,?,'complete')",
             (
-                storage._scope(scope2), hist_turn, rid2,
-                seal(agent_key, scope2, "edited-input", hist_turn, {"text": "q", "options_id": rid2}),
-                seal(agent_key, scope2, "assistant-result", hist_turn, {"text": "a"}),
+                storage._scope(scope3), hist_turn, rid3,
+                seal(agent_key, scope3, "edited-input", hist_turn, {"text": "q", "options_id": rid3}),
+                seal(agent_key, scope3, "assistant-result", hist_turn, {"text": "a"}),
             ),
         )
 
     assert patch_conversation_root_meta(backing, f"conversation:{uid}:{cid}", {"bound_agent_id": ""})
-    # Reading snapshot / result after revocation reclaims offer context_ciphertext while retaining completed turns!
+    # Reading snapshot after revocation reclaims offer context_ciphertext while retaining completed turns!
     assert protected_reply.read_snapshot(backing, uid, cid, include_history=True) == {}
     with storage._connect() as db:
-        row = db.execute("SELECT options_ciphertext, context_ciphertext FROM offers WHERE id=?", (rid2,)).fetchone()
+        row = db.execute("SELECT options_ciphertext, context_ciphertext FROM offers WHERE id=?", (rid3,)).fetchone()
         assert row == ("", "")
-        turns_count = db.execute("SELECT COUNT(*) FROM turns WHERE offer_id=?", (rid2,)).fetchone()[0]
+        turns_count = db.execute("SELECT COUNT(*) FROM turns WHERE offer_id=?", (rid3,)).fetchone()[0]
         assert turns_count == 1
