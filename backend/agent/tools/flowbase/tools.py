@@ -233,6 +233,17 @@ async def flowbase_content_list_handler(
             if e.get("kind") == "subdoc" and e.get("id"):
                 subdoc_ids.append(e["id"])
 
+    async def _gather_cancellable(*coros: Any) -> List[Any]:
+        tasks: List[asyncio.Task[Any]] = [asyncio.create_task(c) for c in coros]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     subdoc_entries: List[Dict[str, Any]] = []
     subdocs_degraded = False
     if subdoc_ids and base_url and auth_header:
@@ -249,7 +260,7 @@ async def flowbase_content_list_handler(
             except Exception:
                 return {"kind": "subdoc", "id": sid, "name": None}
 
-        gathered = await asyncio.gather(
+        gathered = await _gather_cancellable(
             client.list_tables(base_url, auth_header, base_id),
             client.list_dashboards(base_url, auth_header, base_id),
             client.list_apps(base_url, auth_header, base_id),
@@ -259,11 +270,12 @@ async def flowbase_content_list_handler(
         subdoc_entries = list(gathered[3:])
         subdocs_degraded = any(e.get("name") is None for e in subdoc_entries)
     else:
-        tables, dashboards, apps = await asyncio.gather(
+        gathered = await _gather_cancellable(
             client.list_tables(base_url, auth_header, base_id),
             client.list_dashboards(base_url, auth_header, base_id),
             client.list_apps(base_url, auth_header, base_id),
         )
+        tables, dashboards, apps = gathered[0], gathered[1], gathered[2]
         if subdoc_ids:
             subdoc_entries = [{"kind": "subdoc", "id": s, "name": None} for s in subdoc_ids]
             subdocs_degraded = True

@@ -327,6 +327,7 @@ def test_flowbase_content_list_runs_subdocs_in_same_gather_wave_and_preserves_or
         with (
             patch.object(flowbase_tools.client, "get_base", new=AsyncMock(return_value=None)),
             patch.object(flowbase_tools.client, "list_tables", new=AsyncMock()) as m_lt,
+            patch("agent.tools.flowdoc.client.get_item", new=AsyncMock()) as m_gi,
         ):
             with pytest.raises(ValueError, match="base not found"):
                 await flowbase_tools.flowbase_content_list_handler(
@@ -336,5 +337,190 @@ def test_flowbase_content_list_runs_subdocs_in_same_gather_wave_and_preserves_or
                     auth_header="Bearer synth",
                 )
             m_lt.assert_not_called()
+            m_gi.assert_not_called()
+
+        # Ownership gate short-circuits on empty base_id and upstream 403/PermissionError
+        with (
+            patch.object(flowbase_tools.client, "get_base", new=AsyncMock()) as m_gb,
+            patch.object(flowbase_tools.client, "list_tables", new=AsyncMock()) as m_lt,
+        ):
+            with pytest.raises(ValueError, match="base_id is required"):
+                await flowbase_tools.flowbase_content_list_handler(
+                    args={"base_id": ""},
+                    owner_user_id="steven",
+                    base_url="http://127.0.0.1:9999",
+                    auth_header="Bearer synth",
+                )
+            m_gb.assert_not_called()
+            m_lt.assert_not_called()
+
+        with (
+            patch.object(flowbase_tools.client, "get_base", new=AsyncMock(side_effect=PermissionError("403 forbidden"))),
+            patch.object(flowbase_tools.client, "list_tables", new=AsyncMock()) as m_lt,
+            patch("agent.tools.flowdoc.client.get_item", new=AsyncMock()) as m_gi,
+        ):
+            with pytest.raises(PermissionError, match="403 forbidden"):
+                await flowbase_tools.flowbase_content_list_handler(
+                    args={"base_id": "foreign-base"},
+                    owner_user_id="steven",
+                    base_url="http://127.0.0.1:9999",
+                    auth_header="Bearer synth",
+                )
+            m_lt.assert_not_called()
+            m_gi.assert_not_called()
 
     asyncio.run(_run())
+
+
+def test_flowbase_content_list_cancels_siblings_on_failure_and_outer_cancel():
+    async def _run() -> None:
+        base_payload = {
+            "id": "base-fail",
+            "name": "Fail Base",
+            "description": "",
+            "config": {"entry_order": [{"kind": "subdoc", "id": "sd-1"}]},
+        }
+
+        # 1) Sibling failure (list_tables raises) cancels & drains in-flight subdoc/dashboard/app tasks
+        subdoc_cancelled = False
+        dash_cancelled = False
+        app_cancelled = False
+        subdoc_started = asyncio.Event()
+
+        async def fail_tables(*_a):
+            await subdoc_started.wait()
+            raise RuntimeError("tables 500")
+
+        async def slow_dash(*_a):
+            nonlocal dash_cancelled
+            try:
+                await asyncio.sleep(5)
+                return []
+            except asyncio.CancelledError:
+                dash_cancelled = True
+                raise
+
+        async def slow_apps(*_a):
+            nonlocal app_cancelled
+            try:
+                await asyncio.sleep(5)
+                return []
+            except asyncio.CancelledError:
+                app_cancelled = True
+                raise
+
+        async def slow_subdoc(*_a):
+            nonlocal subdoc_cancelled
+            subdoc_started.set()
+            try:
+                await asyncio.sleep(5)
+                return {"id": "sd-1", "name": "SD1", "type": "document"}
+            except asyncio.CancelledError:
+                subdoc_cancelled = True
+                raise
+
+        with (
+            patch.object(flowbase_tools.client, "get_base", new=AsyncMock(return_value=base_payload)),
+            patch.object(flowbase_tools.client, "list_tables", side_effect=fail_tables),
+            patch.object(flowbase_tools.client, "list_dashboards", side_effect=slow_dash),
+            patch.object(flowbase_tools.client, "list_apps", side_effect=slow_apps),
+            patch("agent.tools.flowdoc.client.get_item", side_effect=slow_subdoc),
+        ):
+            with pytest.raises(RuntimeError, match="tables 500"):
+                await flowbase_tools.flowbase_content_list_handler(
+                    args={"base_id": "base-fail"},
+                    owner_user_id="steven",
+                    base_url="http://127.0.0.1:9999",
+                    auth_header="Bearer synth",
+                )
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+            assert subdoc_cancelled is True
+            assert dash_cancelled is True
+            assert app_cancelled is True
+            assert pending == []
+
+        # 2) Outer cancellation propagates CancelledError (not swallowed by _fetch_subdoc) and drains all children
+        subdoc_cancelled2 = False
+        dash_cancelled2 = False
+        subdoc_started2 = asyncio.Event()
+
+        async def slow_tables2(*_a):
+            await asyncio.sleep(5)
+            return []
+
+        async def slow_dash2(*_a):
+            nonlocal dash_cancelled2
+            try:
+                await asyncio.sleep(5)
+                return []
+            except asyncio.CancelledError:
+                dash_cancelled2 = True
+                raise
+
+        async def slow_subdoc2(*_a):
+            nonlocal subdoc_cancelled2
+            subdoc_started2.set()
+            try:
+                await asyncio.sleep(5)
+                return {"id": "sd-1", "name": "SD1", "type": "document"}
+            except asyncio.CancelledError:
+                subdoc_cancelled2 = True
+                raise
+
+        with (
+            patch.object(flowbase_tools.client, "get_base", new=AsyncMock(return_value=base_payload)),
+            patch.object(flowbase_tools.client, "list_tables", side_effect=slow_tables2),
+            patch.object(flowbase_tools.client, "list_dashboards", side_effect=slow_dash2),
+            patch.object(flowbase_tools.client, "list_apps", side_effect=slow_tables2),
+            patch("agent.tools.flowdoc.client.get_item", side_effect=slow_subdoc2),
+        ):
+            task = asyncio.create_task(
+                flowbase_tools.flowbase_content_list_handler(
+                    args={"base_id": "base-fail"},
+                    owner_user_id="steven",
+                    base_url="http://127.0.0.1:9999",
+                    auth_header="Bearer synth",
+                )
+            )
+            await subdoc_started2.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            pending2 = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+            assert subdoc_cancelled2 is True
+            assert dash_cancelled2 is True
+            assert pending2 == []
+
+    asyncio.run(_run())
+
+
+def test_build_doc_tree_lines_extreme_budgets_and_exact_depth_boundaries():
+    tree: List[Dict[str, Any]] = [{"id": "r0", "name": "R0", "type": "folder"}]
+    for i in range(1, 5):
+        tree.append({"id": f"a{i}", "name": f"Folder {i}", "parentId": "r0", "type": "folder"})
+        for j in range(1, 4):
+            tree.append({"id": f"b{i}_{j}", "name": f"Sub {i}-{j}", "parentId": f"a{i}", "type": "folder"})
+            for k in range(1, 3):
+                tree.append({
+                    "id": f"c{i}_{j}_{k}",
+                    "name": f"Doc {i}-{j}-{k}",
+                    "parentId": f"b{i}_{j}",
+                    "type": "document",
+                    "updatedAt": 1700000000000 + k * 60000,
+                })
+
+    exact_budgets = {-10, 0, 1, 119, 120, 121}
+    for d in (None, 0, 1, 2, 3):
+        ls, _ = _legacy_build_doc_tree_lines(tree, max_depth=d, char_budget=None)
+        total = sum(len(x) + 1 for x in ls)
+        exact_budgets.update([total - 1, total, total + 1])
+
+    for cb in sorted(exact_budgets):
+        assert flowdoc_tools.build_doc_tree_lines(tree, char_budget=cb) == _legacy_build_doc_tree_lines(
+            tree, char_budget=cb
+        )
+    for md in (-2, 0, 1, 5):
+        for cb in (None, 0, 200, 1000):
+            assert flowdoc_tools.build_doc_tree_lines(
+                tree, max_depth=md, char_budget=cb
+            ) == _legacy_build_doc_tree_lines(tree, max_depth=md, char_budget=cb)
