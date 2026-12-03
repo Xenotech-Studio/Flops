@@ -57,7 +57,7 @@ def model_context_window_info(
     market = market_id_of(mid)
     if runtime_params_map is not None:
         raw_admin = (runtime_params_map.get(market) or {}).get("num_ctx")
-        admin = raw_admin if isinstance(raw_admin, int) and not isinstance(raw_admin, bool) else None
+        admin = raw_admin if isinstance(raw_admin, int) and not isinstance(raw_admin, bool) and raw_admin > 0 else None
     else:
         try:
             from agent.llm_system.model_runtime_params import get_model_num_ctx

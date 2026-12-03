@@ -657,14 +657,16 @@ def manual_context_window_info(
     market_raw = market_id_of(model_id)
     if codex_catalog.is_codex_market_id(market_raw):
         if runtime_params_map is not None:
-            admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+            raw_admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+            admin = raw_admin if isinstance(raw_admin, int) and not isinstance(raw_admin, bool) and raw_admin > 0 else None
         else:
             from agent.llm_system.model_runtime_params import get_model_num_ctx
             admin = get_model_num_ctx(model_id)
         return window_info(admin, "admin") if admin else codex_catalog.model_window_info(model_id)
     if siwc_tokens.is_siwc_market_id(market_raw):
         if runtime_params_map is not None:
-            admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+            raw_admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+            admin = raw_admin if isinstance(raw_admin, int) and not isinstance(raw_admin, bool) and raw_admin > 0 else None
         else:
             from agent.llm_system.model_runtime_params import get_model_num_ctx
             admin = get_model_num_ctx(model_id)

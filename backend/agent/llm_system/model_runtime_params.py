@@ -139,16 +139,17 @@ def get_model_runtime_params_batch(model_ids: Iterable[str]) -> Dict[str, Dict[s
             raws = redis_client_user.hmget(FLOPS_MODEL_RUNTIME_PARAMS_HASH, unique_mids)
         except Exception:
             return {mid: _empty() for mid in unique_mids}
-        out: Dict[str, Dict[str, Any]] = {}
-        for mid, raw in zip(unique_mids, raws):
-            if not raw:
-                out[mid] = _empty()
-                continue
-            try:
-                out[mid] = normalize_runtime_params(json.loads(_redis_str(raw)))
-            except Exception:
-                out[mid] = _empty()
-        return out
+        if isinstance(raws, (list, tuple)) and len(raws) == len(unique_mids):
+            out: Dict[str, Dict[str, Any]] = {}
+            for mid, raw in zip(unique_mids, raws):
+                if not raw:
+                    out[mid] = _empty()
+                    continue
+                try:
+                    out[mid] = normalize_runtime_params(json.loads(_redis_str(raw)))
+                except Exception:
+                    out[mid] = _empty()
+            return out
     return {mid: get_model_runtime_params(mid) for mid in unique_mids}
 
 

@@ -153,9 +153,10 @@ def get_model_vision_capabilities_batch(model_ids: Iterable[str]) -> Dict[str, D
         return out
     if hasattr(redis_client_user, "hmget"):
         raws = redis_client_user.hmget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, unique_mids)
-        for mid, raw in zip(unique_mids, raws):
-            out[mid] = _decode_vision_caps_raw(raw, mid)
-        return out
+        if isinstance(raws, (list, tuple)) and len(raws) == len(unique_mids):
+            for mid, raw in zip(unique_mids, raws):
+                out[mid] = _decode_vision_caps_raw(raw, mid)
+            return out
     for mid in unique_mids:
         raw = redis_client_user.hget(FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH, mid)
         out[mid] = _decode_vision_caps_raw(raw, mid)

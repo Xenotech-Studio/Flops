@@ -356,4 +356,198 @@ def test_admin_vision_catalog_and_runtime_params_batch_and_event_loop():
     asyncio.run(_run())
 
 
+def test_short_hmget_corrupt_bytes_concurrent_updates_and_cancellation():
+    """Round 57 audit: short/None hmget fallback, corrupt bytes, live config updates,
+    shared single-model request path equivalence, and asyncio cancellation semantics."""
+    from subsystems.admin_system import api as admin_api
+
+    class _ShortHmgetRedis(_CountingRedis):
+        def __init__(self, bad_ret: Any, **kw: Any):
+            super().__init__(**kw)
+            self._bad_ret = bad_ret
+
+        def hmget(self, name: str, keys: List[str]) -> Any:
+            self.counts["hmget"] += 1
+            return self._bad_ret
+
+    # 1) Short / None hmget return falls back cleanly to per-key hget (never TypeError or KeyError)
+    _, base_r = _build_synthetic_fixture()
+    for bad_ret in (None, [], ["only-one"]):
+        sr = _ShortHmgetRedis(bad_ret)
+        sr.hashes = {k: dict(v) for k, v in base_r.hashes.items()}
+        with patch.object(redis_clients, "redis_client_user", sr):
+            caps_m = vision_caps.get_model_vision_capabilities_batch(["flops_official:openai/gpt-4o-0", "openai/gpt-4o-1"])
+            assert set(caps_m.keys()) == {"openai/gpt-4o-0", "openai/gpt-4o-1"}
+            assert caps_m["openai/gpt-4o-0"] == vision_caps.get_model_vision_capabilities("flops_official:openai/gpt-4o-0")
+
+            mrp_m = mrp.get_model_runtime_params_batch(["flops/qwen3.5-0b", "flops/qwen3.5-9b"])
+            assert set(mrp_m.keys()) == {"flops/qwen3.5-0b", "flops/qwen3.5-9b"}
+            assert mrp_m["flops/qwen3.5-0b"]["num_ctx"] == 32768
+            assert mrp_m["flops/qwen3.5-9b"]["num_ctx"] is None
+
+            pcw_m = pcw.get_platform_context_records_batch(["u_admin:siwc/gpt-5-0", "u_admin:siwc/gpt-5-9"])
+            assert set(pcw_m.keys()) == {"siwc/gpt-5-0", "siwc/gpt-5-9"}
+            assert pcw_m["siwc/gpt-5-0"] is not None and pcw_m["siwc/gpt-5-0"]["tokens"] == 272000
+            assert pcw_m["siwc/gpt-5-9"] is None
+
+    # 2) Corrupt UTF-8 bytes, bool/negative numbers, redis_client_user=None & shared single-model path
+    corrupt_r = _CountingRedis()
+    corrupt_r.hashes = {
+        vision_caps.FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH: {
+            "m/badbytes": b"\xff\xfe\x00",
+            "m/legacy": b'{"supports_image_understanding": true, "last_vision_test_run_id": "leg"}',
+        },
+        mrp.FLOPS_MODEL_RUNTIME_PARAMS_HASH: {
+            "m/badbytes": b"\xff\xfe",
+            "m/boolctx": b'{"num_ctx": true, "temperature": "nan"}',
+            "m/negctx": b'{"num_ctx": -500}',
+        },
+        pcw.PLATFORM_CONTEXT_WINDOWS_HASH: {
+            "siwc/badbytes": b"\xff\xfe",
+            "siwc/booltok": json.dumps({
+                "market_id": "siwc/booltok", "tokens": True, "source": "platform_query",
+                "queried_at": 100, "catalog_basis": pcw.CATALOG_BASIS,
+            }).encode(),
+        },
+    }
+    probe_mids = ["m/badbytes", "m/legacy", "m/boolctx", "m/negctx", "u:siwc/badbytes", "u:siwc/booltok", "u:codex/x"]
+    with patch.object(redis_clients, "redis_client_user", corrupt_r), \
+         patch("agent.llm_system.siwc_tokens.model_input_window_info", return_value=None), \
+         patch("agent.llm_system.codex_catalog.model_window_info", return_value=None), \
+         patch("litellm.get_model_info", return_value={"max_input_tokens": 128000}):
+        cw.MODEL_CONTEXT_CACHE.clear()
+        cb = vision_caps.get_model_vision_capabilities_batch(probe_mids)
+        mb = mrp.get_model_runtime_params_batch(probe_mids)
+        pb = pcw.get_platform_context_records_batch(probe_mids)
+        for mid in probe_mids:
+            mkt = market_id_of(mid)
+            assert cb[mkt] == vision_caps.get_model_vision_capabilities(mid)
+            assert mb[mkt] == mrp.get_model_runtime_params(mid)
+            assert pb.get(mkt) == pcw.get_platform_context_record(mid)
+            assert cw.model_context_window_info(mid) == cw.model_context_window_info(
+                mid, runtime_params_map=mb, platform_records_map=pb
+            )
+        # Hand-crafted negative/bool runtime_params_map entries are rejected safely
+        assert cw.model_context_window_info(
+            "m/badbytes", runtime_params_map={"m/badbytes": {"num_ctx": -10}}
+        )["source"] != "admin"
+        assert cw.model_context_window_info(
+            "m/badbytes", runtime_params_map={"m/badbytes": {"num_ctx": True}}
+        )["source"] != "admin"
+
+    # redis_client_user=None degrades cleanly across all 3 batch helpers
+    with patch.object(redis_clients, "redis_client_user", None):
+        assert vision_caps.get_model_vision_capabilities_batch(["openai/gpt-4o"])["openai/gpt-4o"]["image_understanding"]["supports"] is False
+        assert mrp.get_model_runtime_params_batch(["flops/qwen3.5-0b"])["flops/qwen3.5-0b"]["num_ctx"] is None
+        assert pcw.get_platform_context_records_batch(["u:siwc/gpt-5-0"]) == {"siwc/gpt-5-0": None}
+
+    # 3) Concurrent config update visibility (zero stale caching; MODEL_CONTEXT_CACHE unpoisoned)
+    #    + cancellation propagation during slow asyncio.to_thread reads
+    catalog = {
+        "Cloud 0": "flops_official:openai/gpt-4o-live",
+        "Flops 0": "flops/qwen3.5-live",
+        "SIWC 0": "u_admin:siwc/gpt-5-live",
+    }
+    live_r = _CountingRedis()
+    live_r.kv["user:admin1"] = json.dumps({"id": "admin1"})
+    live_r.hashes[mrp.FLOPS_MODEL_RUNTIME_PARAMS_HASH] = {
+        "openai/gpt-4o-live": json.dumps({"num_ctx": 65536}),
+        "flops/qwen3.5-live": json.dumps({"num_ctx": 32768}),
+    }
+    live_r.hashes[vision_caps.FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH] = {
+        "openai/gpt-4o-live": json.dumps({"image_understanding": {"supports": False}, "text_reading": {"supports": False}}),
+    }
+    live_r.hashes[pcw.PLATFORM_CONTEXT_WINDOWS_HASH] = {
+        "siwc/gpt-5-live": json.dumps({
+            "market_id": "siwc/gpt-5-live", "tokens": 272000, "source": "platform_query",
+            "queried_at": 1764680000, "catalog_basis": pcw.CATALOG_BASIS,
+        }),
+    }
+
+    class _HubLive:
+        def get_flops_model_union(self) -> List[str]:
+            return ["flops/qwen3.5-live"]
+
+        def get_flops_model_context_length(self, _market: str) -> Optional[int]:
+            return 24576
+
+    async def _run_live_and_cancel() -> None:
+        injected = {
+            "redis_client_user": live_r,
+            "ADMIN_USER_IDS": {"admin1"},
+            "resource_node_hub": _HubLive(),
+            "build_all_models_catalog_map": lambda: dict(catalog),
+            "_admin_subscription_catalog": lambda _uid: {},
+            "filter_ui_hidden_models": lambda c: c,
+            "_get_model_vision_capabilities": vision_caps.get_model_vision_capabilities,
+            "supported_strengths_for_model": lambda _mid: [],
+            "_vision_test_source_block": lambda _uid: {},
+            "FLOPS_ADMIN_VISION_TEST_IMAGE_URL": "http://img/1",
+            "FLOPS_ADMIN_VISION_TEST_TEXT_READING_IMAGE_URL": "http://img/2",
+            "FLOPS_VISION_TEST_JUDGE_MODEL": "judge",
+            "FLOPS_VISION_TEST_USER_PROMPT": "p1",
+            "FLOPS_VISION_TEST_TEXT_READING_USER_PROMPT": "p2",
+            "FLOPS_VISION_TEST_THINKING_HARD_USER_PROMPT": "p3",
+            "FLOPS_VISION_TEST_THINKING_EASY_USER_PROMPT": "p4",
+            "FLOPS_VISION_TEST_BASIC_TEXT_USER_PROMPT": "p5",
+        }
+        saved = {k: admin_api.__dict__.get(k, _SENTINEL) for k in injected}
+        try:
+            admin_api.__dict__.update(injected)
+            with patch.object(redis_clients, "redis_client_user", live_r), \
+                 patch("agent.llm_system.model_config._resource_node_hub", _HubLive()), \
+                 patch("agent.llm_system.siwc_tokens.model_input_window_info", return_value=None), \
+                 patch("agent.llm_system.siwc_tokens.get_public_status", return_value={"connected": False}), \
+                 patch("agent.llm_system.codex_catalog.model_window_info", return_value=None), \
+                 patch("litellm.get_model_info", return_value={"max_input_tokens": 128000}):
+                cw.MODEL_CONTEXT_CACHE.clear()
+                res1 = await admin_api.admin_vision_test_catalog(user_id="admin1")
+                by_mid1 = {m["model_id"]: m for m in res1["models"]}
+                assert by_mid1["flops_official:openai/gpt-4o-live"]["context_window_info"]["tokens"] == 65536
+                assert by_mid1["flops_official:openai/gpt-4o-live"]["supports_image_understanding"] is False
+                assert by_mid1["u_admin:siwc/gpt-5-live"]["context_window_info"]["tokens"] == 272000
+
+                # Concurrent config mutation between requests
+                live_r.hashes[mrp.FLOPS_MODEL_RUNTIME_PARAMS_HASH].pop("openai/gpt-4o-live")
+                live_r.hashes[mrp.FLOPS_MODEL_RUNTIME_PARAMS_HASH]["flops/qwen3.5-live"] = json.dumps({"num_ctx": 49152})
+                live_r.hashes[vision_caps.FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH]["openai/gpt-4o-live"] = json.dumps(
+                    {"image_understanding": {"supports": True}, "text_reading": {"supports": False}}
+                )
+                live_r.hashes[pcw.PLATFORM_CONTEXT_WINDOWS_HASH]["siwc/gpt-5-live"] = json.dumps({
+                    "market_id": "siwc/gpt-5-live", "tokens": 400000, "source": "platform_query",
+                    "queried_at": 1764680999, "catalog_basis": pcw.CATALOG_BASIS,
+                })
+
+                res2 = await admin_api.admin_vision_test_catalog(user_id="admin1")
+                by_mid2 = {m["model_id"]: m for m in res2["models"]}
+                assert by_mid2["flops_official:openai/gpt-4o-live"]["context_window_info"] == cw.model_context_window_info("flops_official:openai/gpt-4o-live")
+                assert by_mid2["flops_official:openai/gpt-4o-live"]["context_window_info"]["tokens"] == 128000
+                assert by_mid2["flops_official:openai/gpt-4o-live"]["supports_image_understanding"] is True
+                assert by_mid2["u_admin:siwc/gpt-5-live"]["context_window_info"]["tokens"] == 400000
+                mrp_res = await admin_api.admin_list_model_runtime_params(user_id="admin1")
+                assert mrp_res["models"][0]["effective_max_input_tokens"] == 49152
+
+                # Cancellation propagation during slow thread offload
+                live_r.rtt_s = 0.08
+                t_cat = asyncio.create_task(admin_api.admin_vision_test_catalog(user_id="admin1"))
+                await asyncio.sleep(0.01)
+                t_cat.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t_cat
+
+                t_mrp = asyncio.create_task(admin_api.admin_list_model_runtime_params(user_id="admin1"))
+                await asyncio.sleep(0.01)
+                t_mrp.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t_mrp
+        finally:
+            for k, v in saved.items():
+                if v is _SENTINEL:
+                    admin_api.__dict__.pop(k, None)
+                else:
+                    admin_api.__dict__[k] = v
+
+    asyncio.run(_run_live_and_cancel())
+
+
 _SENTINEL = object()

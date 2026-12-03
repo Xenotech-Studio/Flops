@@ -74,10 +74,11 @@ def get_platform_context_records_batch(model_ids: Iterable[str]) -> Dict[str, Op
             raws = client.hmget(PLATFORM_CONTEXT_WINDOWS_HASH, unique_siwc)
         except Exception:
             return {market: None for market in unique_siwc}
-        return {
-            market: _parse_platform_context_record(market, raw)
-            for market, raw in zip(unique_siwc, raws)
-        }
+        if isinstance(raws, (list, tuple)) and len(raws) == len(unique_siwc):
+            return {
+                market: _parse_platform_context_record(market, raw)
+                for market, raw in zip(unique_siwc, raws)
+            }
     return {market: get_platform_context_record(market) for market in unique_siwc}
 
 
