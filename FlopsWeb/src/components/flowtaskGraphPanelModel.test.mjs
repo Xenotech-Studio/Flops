@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import test from 'node:test';
 import {
   buildTaskByIdMap,
+  computeCivilDayKey,
   EMPTY_MENU_EXTRAS,
   findTaskById,
+  msUntilNextCivilDay,
 } from './flowtaskGraphPanelModel.js';
 
 function legacyFindTask(tasks, nodeId) {
@@ -65,6 +67,33 @@ test('FlowtaskProjectGraphPanel preserves memo boundaries, stable defaults, and 
   assert.match(src, /const MemoTaskAgendaPanel = memo\(/);
   assert.match(src, /nodeContextMenuExtras = EMPTY_MENU_EXTRAS/);
   assert.match(src, /<MemoFlowChart[\s\S]*?timeZone=\{timeZone\}[\s\S]*?userId=\{userId\}/);
-  assert.match(src, /<MemoTaskAgendaPanel[\s\S]*?timeZone=\{timeZone\}[\s\S]*?userId=\{userId\}/);
+  assert.match(src, /<MemoTaskAgendaPanel[\s\S]*?timeZone=\{timeZone\}[\s\S]*?userId=\{userId\}[\s\S]*?dayKey=\{agendaDayKey\}/);
+  assert.match(src, /visibilitychange/);
   assert.match(src, /export default memo\(FlowtaskProjectGraphPanel\);/);
+});
+
+test('computeCivilDayKey and msUntilNextCivilDay handle midnight, cross-zone, DST, and leap boundaries', () => {
+  // 2026-12-02T15:59:50Z is 23:59:50 in Asia/Shanghai (10s before Dec 3 midnight)
+  const beforeShanghaiMidnight = new Date('2026-12-02T15:59:50.000Z');
+  assert.equal(computeCivilDayKey('Asia/Shanghai', beforeShanghaiMidnight), '2026-12-02');
+  assert.equal(msUntilNextCivilDay('Asia/Shanghai', beforeShanghaiMidnight), 10_250);
+
+  // 20s later: 2026-12-03 00:00:10 in Asia/Shanghai
+  const afterShanghaiMidnight = new Date('2026-12-02T16:00:10.000Z');
+  assert.equal(computeCivilDayKey('Asia/Shanghai', afterShanghaiMidnight), '2026-12-03');
+  assert.equal(msUntilNextCivilDay('Asia/Shanghai', afterShanghaiMidnight), 86_390_250);
+
+  // Same instant in Pacific/Honolulu (UTC-10) is still 2026-12-02 06:00:10
+  assert.equal(computeCivilDayKey('Pacific/Honolulu', afterShanghaiMidnight), '2026-12-02');
+  assert.equal(msUntilNextCivilDay('Pacific/Honolulu', afterShanghaiMidnight), (18 * 3600 - 10) * 1000 + 250);
+
+  // Leap year transition: 2028-02-28 23:00 UTC -> 1h before 2028-02-29 00:00 UTC
+  const beforeLeapDay = new Date('2028-02-28T23:00:00.000Z');
+  assert.equal(computeCivilDayKey('UTC', beforeLeapDay), '2028-02-28');
+  assert.equal(msUntilNextCivilDay('UTC', beforeLeapDay), 3_600_250);
+
+  // US DST spring-forward day (2026-03-08 is a 23-hour civil day in America/New_York)
+  const dstSpringStart = new Date('2026-03-08T05:00:00.000Z'); // 00:00 EST
+  assert.equal(computeCivilDayKey('America/New_York', dstSpringStart), '2026-03-08');
+  assert.equal(msUntilNextCivilDay('America/New_York', dstSpringStart), 23 * 3600 * 1000 + 250);
 });

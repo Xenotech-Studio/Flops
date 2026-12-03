@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ExternalLink } from 'lucide-react';
 import {
@@ -13,6 +13,12 @@ import ProviderActivity from './ProviderActivity.jsx';
 import './SubagentViewModal.css';
 
 const API_BASE = '/api';
+const EMPTY_OBJECT = Object.freeze({});
+const NOOP = () => {};
+const NOOP_DIAG = () => undefined;
+const renderProviderActivityBlock = (block) => <ProviderActivity activity={block.activity} />;
+const renderThinkingBlockItem = (block) => <ThinkingBlock block={block} />;
+const MemoChatMessageList = memo(ChatMessageList);
 
 /**
  * 同一弹窗和消息渲染器；云端与执行端只在请求与数据 adapter 上分流。
@@ -348,7 +354,7 @@ export default function SubagentViewModal({
             </div>
           ) : messages.length ? (
             <ConversationIdContext.Provider value={targetSessionId || ''}>
-              <ToolCardDiagContext.Provider value={() => undefined}>
+              <ToolCardDiagContext.Provider value={NOOP_DIAG}>
                 <div className="cursor-agent-card cursor-agent-card-body">
                 {hasMore ? (
                   // 更早的轮次在上方：顶部「加载更早」按钮向前翻一轮。
@@ -363,19 +369,19 @@ export default function SubagentViewModal({
                     </button>
                   </div>
                 ) : null}
-                <ChatMessageList
+                <MemoChatMessageList
                   messages={messages}
                   assistantLabel={agentLabel}
-                  renderProviderActivity={(block) => <ProviderActivity activity={block.activity} />}
-                  renderThinkingBlock={(block) => <ThinkingBlock block={block} />}
+                  renderProviderActivity={renderProviderActivityBlock}
+                  renderThinkingBlock={renderThinkingBlockItem}
                   conversationId={targetSessionId}
                   toolCardViewMode={toolCardViewMode}
                   setToolCardMode={setToolCardMode}
-                  stickyExpandVisibleByKey={{}}
-                  fileCardScrollRefs={{}}
-                  onSafetyDecision={() => {}}
+                  stickyExpandVisibleByKey={EMPTY_OBJECT}
+                  fileCardScrollRefs={EMPTY_OBJECT}
+                  onSafetyDecision={NOOP}
                   submittingSafetyReviewId={null}
-                  onAuthorizationDecision={() => {}}
+                  onAuthorizationDecision={NOOP}
                   submittingAuthorizationId={null}
                   hideEmptyPlaceholder
                 />
