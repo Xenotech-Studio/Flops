@@ -953,10 +953,122 @@ def test_protected_offer_two_db_commit_fault_blocks_both_adoptions_and_retries_i
                 scope, agent_key, rid, ["不得覆盖已发布"],
                 [{"role": "user", "content": "x"}], protected_replies.NO_EXPIRY, "deepseek/synthetic",
                 authorized=lambda s: protected_reply.authorized(backing, s),
-                can_replace_unpublished=lambda s: not protected_reply.offer_published(
-                    s, rid, allow_legacy_unexpired=False,
+                can_replace_unpublished=lambda s: (
+                    protected_reply.offer_publication_state(s, rid, allow_legacy_unexpired=False) == "unpublished"
                 ),
             ) is False
+
+            # 3b. Query failure on main SQLite publication check -> state is 'unknown' (fail-closed!),
+            #     so NEITHER direct storage.publish NOR full _generate retry may overwrite the published sealed offer!
+            orig_rec_for_tail = completions.recommendation_for_tail
+
+            def _fail_rec_for_tail(*_a: Any, **_kw: Any) -> Any:
+                raise sqlite.sqlite3.OperationalError("simulated main db read error")
+
+            monkeypatch.setattr(completions, "recommendation_for_tail", _fail_rec_for_tail)
+            assert protected_reply.offer_publication_state(scope, rid, allow_legacy_unexpired=False) == "unknown"
+            assert protected_reply.offer_published(scope, rid) is False
+            assert storage.publish(
+                scope, agent_key, rid, ["查询异常不得覆盖已发布"],
+                [{"role": "user", "content": "x"}], protected_replies.NO_EXPIRY, "deepseek/synthetic",
+                authorized=lambda s: protected_reply.authorized(backing, s),
+                can_replace_unpublished=lambda s: (
+                    protected_reply.offer_publication_state(s, rid, allow_legacy_unexpired=False) == "unpublished"
+                ),
+            ) is False
+            await reply_recommendations._generate(
+                _SingleOptionModel("全链路查询异常也不得覆盖已发布"),
+                backing, uid, cid, rid, mid, False, None,
+                _fake_main_request(), {"role": "assistant", "content": "Protected assistant reply"},
+                "deepseek/synthetic", 0,
+                agent_binding=binding, agent_key=agent_key,
+            )
+            monkeypatch.setattr(completions, "recommendation_for_tail", orig_rec_for_tail)
+            backing.delete(reply_recommendations._key(uid, cid, rid, mid, ver))
+            snap_unchanged = (await client.get(f"/api/conversations/{cid}/protected-replies/snapshot")).json()
+            assert snap_unchanged.get("offer") is not None
+            assert open_envelope(agent_key, scope, "options", rid, snap_unchanged["offer"]["ciphertext"]) == [
+                "重试幂等恢复成功",
+            ]
+
+            # 3c. Transient Redis failure inside publish_recommendation's verify callback (returns False without raising):
+            #     MUST record outcome='publish_failed' (NOT terminal unpublished 'ready') so explicit retry succeeds once Redis recovers!
+            cid_rv = (await client.post("/api/conversations", json={"encrypted": False}, headers=headers)).json()["id"]
+            assert patch_conversation_root_meta(
+                backing, f"conversation:{uid}:{cid_rv}",
+                {"bound_agent_id": aid, "agent_binding_revision": "bind-rv1"},
+            )
+            init_rv = await client.post(
+                f"/api/conversations/{cid_rv}/chat_v2",
+                headers=headers,
+                json={
+                    "message": "seed redis verify blip",
+                    "client_msg_id": "cmid-rv-seed",
+                    "device_id": headers["X-Flops-Device-Id"],
+                    "k_agent_wire": server._wrap_kconv_wire(agent_key),
+                },
+            )
+            init_rv.raise_for_status()
+            tail_rv = completions.recommendation_tail(uid, cid_rv)
+            assert tail_rv is not None
+            rid_rv, mid_rv, ver_rv, _ = tail_rv
+            binding_rv = protected_reply.binding(backing, uid, cid_rv)
+            assert binding_rv is not None
+            scope_rv = ReplyScope(uid, cid_rv, *binding_rv, rid_rv, mid_rv, ver_rv)
+
+            orig_pub_rec = completions.publish_recommendation
+            fail_redis_during_verify = {"active": False}
+            orig_backing_get = backing.get
+
+            def _blip_get(k: Any) -> Any:
+                if fail_redis_during_verify["active"]:
+                    raise redis.ConnectionError("transient redis read blip during tx verify")
+                return orig_backing_get(k)
+
+            def _wrap_pub_rec(*args: Any, **kwargs: Any) -> bool:
+                orig_verify = kwargs.get("verify")
+
+                def _blip_verify() -> bool:
+                    fail_redis_during_verify["active"] = True
+                    try:
+                        return bool(orig_verify()) if callable(orig_verify) else True
+                    finally:
+                        fail_redis_during_verify["active"] = False
+
+                kwargs["verify"] = _blip_verify
+                return orig_pub_rec(*args, **kwargs)
+
+            monkeypatch.setattr(backing, "get", _blip_get)
+            monkeypatch.setattr(completions, "publish_recommendation", _wrap_pub_rec)
+            await reply_recommendations._generate(
+                _SingleOptionModel("校验闪断不应锁死终态"),
+                backing, uid, cid_rv, rid_rv, mid_rv, False, None,
+                _fake_main_request(), {"role": "assistant", "content": "Protected assistant reply"},
+                "deepseek/synthetic", 0,
+                agent_binding=binding_rv, agent_key=agent_key,
+            )
+            monkeypatch.setattr(completions, "publish_recommendation", orig_pub_rec)
+            monkeypatch.setattr(backing, "get", orig_backing_get)
+
+            # Verify: NOT visible, NOT adoptable, AND main SQLite recorded publish_failed (NOT terminal ready)!
+            hist_rv = reply_recommendations.read_history(backing, uid, cid_rv, rid_rv)
+            assert len(hist_rv["records"]) == 1 and hist_rv["records"][0]["outcome"] == "publish_failed"
+            assert hist_rv["records"][0].get("published") is not True
+            assert (await client.get(f"/api/conversations/{cid_rv}/protected-replies/snapshot")).json().get("offer") is None
+
+            # Explicit retry once Redis is healthy -> resumes from publish_failed and publishes cleanly!
+            await reply_recommendations._generate(
+                _SingleOptionModel("Redis恢复后显式重试成功"),
+                backing, uid, cid_rv, rid_rv, mid_rv, False, None,
+                _fake_main_request(), {"role": "assistant", "content": "Protected assistant reply"},
+                "deepseek/synthetic", 0,
+                agent_binding=binding_rv, agent_key=agent_key,
+            )
+            snap_rv_ok = (await client.get(f"/api/conversations/{cid_rv}/protected-replies/snapshot")).json()
+            assert snap_rv_ok.get("offer") is not None and snap_rv_ok["offer"]["options_id"] == rid_rv
+            assert open_envelope(agent_key, scope_rv, "options", rid_rv, snap_rv_ok["offer"]["ciphertext"]) == [
+                "Redis恢复后显式重试成功",
+            ]
 
             # Standard chat_v2 adoption NOW succeeds (200)!
             adopt_ok = await client.post(

@@ -212,23 +212,26 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
     }
 
 
-def offer_published(scope: ReplyScope, options_id: str, *, allow_legacy_unexpired: bool = True) -> bool:
-    """Confirm the protected offer completed durable publication in the main DB.
+def offer_publication_state(
+    scope: ReplyScope, options_id: str, *, allow_legacy_unexpired: bool = True,
+) -> str:
+    """Tri-state publication check: 'published' | 'unpublished' | 'unknown'.
 
-    Post-patch persistent offers (`expires == 0`) require a matching published+persistent
-    record in `conversation_reply_recommendations` with the exact same `agent_scope`.
-    Pre-patch in-flight offers with a finite unexpired TTL (`expires > now`) remain
-    compatible during rolling upgrades while still valid in `ProtectedReplyStore`.
+    - 'published': confirmed durable published+persistent record in main SQLite matching `scope`
+      (or, when `allow_legacy_unexpired=True`, an unexpired pre-patch finite-TTL offer).
+    - 'unpublished': confirmed NOT published (storage queries succeeded without a matching record).
+    - 'unknown': main SQLite or ProtectedReplyStore query failed; callers MUST fail closed
+      (neither expose/adopt NOR overwrite an existing sealed offer).
     """
     if options_id != scope.source_run_id:
-        return False
+        return "unpublished"
     try:
         row = completions.recommendation_for_tail(
             scope.account_id, scope.conversation_id,
             scope.source_run_id, scope.source_message_id, scope.source_message_version, False,
         )
     except Exception:
-        return False
+        return "unknown"
     if row is not None and row.get("agent_scope"):
         try:
             archived_scope = parse_scope(
@@ -237,13 +240,20 @@ def offer_published(scope: ReplyScope, options_id: str, *, allow_legacy_unexpire
         except (TypeError, ValueError):
             archived_scope = None
         if archived_scope == scope:
-            return True
+            return "published"
     if not allow_legacy_unexpired:
-        return False
+        return "unpublished"
     try:
-        return store().has_unexpired_finite_offer(scope, options_id)
+        return "published" if store().has_unexpired_finite_offer(scope, options_id) else "unpublished"
     except Exception:
-        return False
+        return "unknown"
+
+
+def offer_published(scope: ReplyScope, options_id: str, *, allow_legacy_unexpired: bool = True) -> bool:
+    """Fail-closed boolean gate for read/adoption paths: True ONLY when positively 'published'."""
+    return offer_publication_state(
+        scope, options_id, allow_legacy_unexpired=allow_legacy_unexpired,
+    ) == "published"
 
 
 def authorized(redis: Any, scope: ReplyScope, *, tail: bool = True) -> bool:

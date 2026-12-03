@@ -257,39 +257,55 @@ def _key(uid: str, cid: str, rid: str, mid: str, version: int) -> str:
     return f"reply_recommendations:{uid}:{cid}:{rid}:{mid}:{version}"
 
 
-def _current(redis: Any, uid: str, cid: str) -> tuple[str, str, int, bool] | None:
+def _current_state(redis: Any, uid: str, cid: str) -> tuple[str, tuple[str, str, int, bool] | None]:
+    """Tri-state live tail check: ('current', identity) | ('not_current', None) | ('unknown', None)."""
     if redis is None:
-        return None
-    identity = completions.recommendation_tail(uid, cid)
+        return "unknown", None
+    try:
+        identity = completions.recommendation_tail(uid, cid)
+    except Exception:
+        return "unknown", None
     if identity is None:
-        return None
+        return "not_current", None
     try:
         raw = redis.get(f"conversation:{uid}:{cid}")
     except Exception:
-        return None
+        return "unknown", None
     if raw is None:
-        return None
+        return "unknown", None
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return None
+        return "unknown", None
     if not isinstance(parsed, dict):
-        return None
+        return "unknown", None
     meta = cast(dict[str, Any], parsed)
     if meta.get("active_chat_v2_run_id") or meta.get("pending_user_interaction") or meta.get("locked_reason"):
-        return None
-    sql_state = conversation.recommendation_root_state(uid, cid)
-    if (sql_state is None or sql_state.get("active_chat_v2_run_id")
+        return "not_current", None
+    try:
+        sql_state = conversation.recommendation_root_state(uid, cid)
+    except Exception:
+        return "unknown", None
+    if sql_state is None:
+        return "not_current", None
+    if (sql_state.get("active_chat_v2_run_id")
             or sql_state.get("pending_user_interaction") or sql_state.get("locked_reason")):
-        return None
-    if bool(meta.get("encrypted")) != bool(sql_state.get("encrypted")) or bool(sql_state.get("encrypted")) != identity[3]:
-        return None
+        return "not_current", None
+    if bool(meta.get("encrypted")) != bool(sql_state.get("encrypted")):
+        return "unknown", None
+    if bool(sql_state.get("encrypted")) != identity[3]:
+        return "not_current", None
     try:
         if redis.llen(pending_user_injection_key(uid, cid)):
-            return None
+            return "not_current", None
     except Exception:
-        return None
-    return identity
+        return "unknown", None
+    return "current", identity
+
+
+def _current(redis: Any, uid: str, cid: str) -> tuple[str, str, int, bool] | None:
+    state, identity = _current_state(redis, uid, cid)
+    return identity if state == "current" else None
 
 
 def _validate_cached_result(
@@ -699,9 +715,38 @@ async def _generate(
                 if not await asyncio.to_thread(source_authorized):
                     return
         options = collect.result()
-        if not await asyncio.to_thread(source_authorized):
+        def publish_gate_state() -> str:
+            """Return 'ok' | 'not_live' | 'unauthorized' | 'unknown' for durable publish gating."""
+            try:
+                if not completions.recommendation_source(uid, cid, rid, mid, version, encrypted):
+                    return "unauthorized"
+            except Exception:
+                return "unknown"
+            if not encrypted:
+                if agent_binding is not None:
+                    b_state, b_rev = protected_reply.binding_state(redis, uid, cid)
+                    if b_state == "unknown":
+                        return "unknown"
+                    if b_state != "bound" or b_rev != agent_binding:
+                        return "unauthorized"
+                else:
+                    b_state, _ = protected_reply.binding_state(redis, uid, cid, require_sqlite=True)
+                    if b_state == "unknown":
+                        return "unknown"
+                    if b_state != "unbound":
+                        return "unauthorized"
+            c_state, cur_id = _current_state(redis, uid, cid)
+            if c_state == "unknown":
+                return "unknown"
+            if c_state != "current" or cur_id != identity:
+                return "not_live"
+            return "ok"
+
+        pre_gate = await asyncio.to_thread(publish_gate_state)
+        if pre_gate == "unauthorized":
             return
-        live = await asyncio.to_thread(_current, redis, uid, cid) == identity
+        live = pre_gate == "ok"
+        publish_transient_failure = pre_gate == "unknown"
         compat_expires_at = time.time() + COMPAT_TTL
         result: dict[str, Any] = {
             "conversation_id": cid,
@@ -714,12 +759,37 @@ async def _generate(
         }
         protected: dict[str, Any] | None = None
         if scope and agent_key:
-            def publish() -> dict[str, Any] | None:
+            def publish() -> tuple[dict[str, Any] | None, bool]:
+                pub_unknown = [False]
+
                 def is_still_authorized(value: ReplyScope) -> bool:
-                    return protected_reply.authorized(redis, value)
+                    b_state, b_rev = protected_reply.binding_state(redis, value.account_id, value.conversation_id)
+                    if b_state == "unknown":
+                        pub_unknown[0] = True
+                        return False
+                    if b_state != "bound" or b_rev != (
+                        value.agent_id, value.binding_revision, value.agent_key_revision,
+                    ):
+                        return False
+                    try:
+                        return completions.recommendation_tail(value.account_id, value.conversation_id) == (
+                            value.source_run_id, value.source_message_id, value.source_message_version, False,
+                        )
+                    except Exception:
+                        pub_unknown[0] = True
+                        return False
+
+                def can_replace(value: ReplyScope) -> bool:
+                    p_state = protected_reply.offer_publication_state(
+                        value, rid, allow_legacy_unexpired=False,
+                    )
+                    if p_state == "unknown":
+                        pub_unknown[0] = True
+                        return False
+                    return p_state == "unpublished"
 
                 if not is_still_authorized(scope):
-                    return None
+                    return None, pub_unknown[0]
                 storage = protected_reply.store()
                 storage.expire_offers(time.time())
                 # Native Codex items are typed request-local state. Persist the
@@ -730,18 +800,20 @@ async def _generate(
                     scope, agent_key, rid, options, history,
                     protected_replies.NO_EXPIRY, model,
                     authorized=is_still_authorized,
-                    can_replace_unpublished=lambda value: not protected_reply.offer_published(
-                        value, rid, allow_legacy_unexpired=False,
-                    ),
+                    can_replace_unpublished=can_replace,
                 )
                 if not inserted:
-                    return None
-                return storage.read_offer(scope, rid, is_still_authorized)
+                    return None, pub_unknown[0]
+                return storage.read_offer(scope, rid, is_still_authorized), pub_unknown[0]
+
             protected = None
             if live:
                 try:
-                    protected = await asyncio.to_thread(publish)
+                    protected, pub_unknown_flag = await asyncio.to_thread(publish)
+                    if protected is None and pub_unknown_flag:
+                        publish_transient_failure = True
                 except Exception as exc:
+                    publish_transient_failure = True
                     logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
             archived_options = protected["ciphertext"] if protected else seal(agent_key, scope, "options", rid, options)
             live = protected is not None
@@ -756,14 +828,18 @@ async def _generate(
             sealed = encrypt_fields_for_storage({"payload": result}, key, [("payload", "ciphertext")])
             result = {k: v for k, v in result.items() if k != "options"}
             result["ciphertext"] = sealed["ciphertext"]
-        if not await asyncio.to_thread(source_authorized):
+        mid_gate = await asyncio.to_thread(publish_gate_state)
+        if mid_gate == "unauthorized":
             archived_options = None
             return
-        outcome = "ready"
+        if mid_gate == "unknown":
+            publish_transient_failure = True
+            live = False
+        outcome = "publish_failed" if publish_transient_failure else "ready"
         count = len(options)
         if not scope:
             archived_options = result["ciphertext"] if encrypted else json.dumps(options, ensure_ascii=False)
-        if live and await asyncio.to_thread(_current, redis, uid, cid) == identity:
+        if live and mid_gate == "ok":
             _finalize_call_metrics()
             publish_details: dict[str, Any] = {
                 "outcome": "ready",
@@ -772,6 +848,12 @@ async def _generate(
                 **({"compat_expires_at": compat_expires_at} if encrypted and not scope else {}),
                 "call": {**call, **usage} if call_started else None,
             }
+            verify_outcome = ["ok"]
+
+            def _verify_inside_tx() -> bool:
+                verify_outcome[0] = publish_gate_state()
+                return verify_outcome[0] == "ok"
+
             durable_ok = False
             try:
                 durable_ok = await asyncio.to_thread(
@@ -779,7 +861,7 @@ async def _generate(
                     uid, cid, rid, mid, version, encrypted,
                     asdict(scope) if scope else None,
                     publish_details, count, archived_options,
-                    verify=lambda: source_authorized() and _current(redis, uid, cid) == identity,
+                    verify=_verify_inside_tx,
                 )
             except Exception as exc:
                 outcome = "publish_failed"
@@ -793,6 +875,15 @@ async def _generate(
                                                 json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
                     except Exception as exc:
                         logger.warning("reply_recommendation_cache_warm run=%s error_type=%s", rid, type(exc).__name__)
+            elif outcome != "publish_failed":
+                if verify_outcome[0] == "unknown":
+                    outcome = "publish_failed"
+                elif verify_outcome[0] == "unauthorized":
+                    archived_options = None
+                    outcome = "obsolete"
+                elif verify_outcome[0] == "ok":
+                    # Row was already finalized concurrently; do not overwrite in finally.
+                    archived_final = True
     except InvalidRecommendation:
         outcome = "invalid_output"
     except asyncio.CancelledError:
