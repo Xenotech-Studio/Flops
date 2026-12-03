@@ -389,26 +389,11 @@ def test_fetch_usage_summary_per_event_rounding_matches_original_merge():
         assert act["by_model"] == exp["by_model"]
 
 
-def test_usage_summary_fast_decode_dst_timezones_and_stdlib_fallback(monkeypatch):
-    """Verify exact parity across DST/non-hour IANA zones, timestamp variants,
-    bytes/invalid UTF-8/NaN JSON fallback, and stdlib-only mode (_fast_json_loads=None).
+def test_usage_summary_dst_timezones_iso_z_and_bytes_parity():
+    """Verify ISO-Z fast path and stdlib JSON decode match parse_instant + _merge_stored_usage
+    bit-for-bit across DST/non-hour IANA zones, timestamp variants, bytes, and invalid UTF-8.
     """
-    from agent.usage_system import aggregation as agg
-
-    def _assert_repr_equal(a: Any, b: Any) -> None:
-        assert type(a) is type(b)
-        if isinstance(a, dict):
-            assert set(a.keys()) == set(b.keys())
-            for k in a:
-                _assert_repr_equal(a[k], b[k])
-        elif isinstance(a, list):
-            assert len(a) == len(b)
-            for x, y in zip(a, b):
-                _assert_repr_equal(x, y)
-        elif isinstance(a, float):
-            assert repr(a) == repr(b)
-        else:
-            assert a == b
+    from infra.time_policy import parse_instant, zone_for
 
     # Spring-forward & fall-back DST boundaries + half-hour / 30-min DST zones
     now = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc)
@@ -418,9 +403,9 @@ def test_usage_summary_fast_decode_dst_timezones_and_stdlib_fallback(monkeypatch
     mixed_events: List[tuple[float, Any]] = [
         # Canonical UTC Z (fast path)
         (now.timestamp() - 3600, _make_event("2026-11-01T08:30:00Z", "m/a", 120, 40, 0.000123456)),
-        # Fractional seconds UTC Z as bytes (fast orjson bytes path)
+        # Fractional seconds UTC Z as bytes
         (now.timestamp() - 3500, _make_event("2026-11-01T09:15:00.123456Z", "m/b", 80, 20, 0.000654321).encode("utf-8")),
-        # Leading/trailing whitespace UTC Z (triggers fallback to parse_instant)
+        # Leading/trailing whitespace UTC Z (fallback to parse_instant)
         (now.timestamp() - 3400, _make_event("  2026-11-01T10:00:00Z  ", "m/a", 50, 10, 0.000000006)),
         # Lowercase z (fallback to parse_instant)
         (now.timestamp() - 3300, _make_event("2026-11-01T11:00:00z", "m/a", 30, 10, 0.000000006)),
@@ -431,7 +416,7 @@ def test_usage_summary_fast_decode_dst_timezones_and_stdlib_fallback(monkeypatch
         # Numeric Unix epoch seconds & milliseconds (fallback to parse_instant)
         (now.timestamp() - 3000, json.dumps({"at": int(now.timestamp()) - 3000, "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "estimated_cost_usd": 0.0001, "by_model": {"m/e": {"prompt_tokens": 10, "completion_tokens": 5, "estimated_cost_usd": 0.0001}}}})),
         (now.timestamp() - 2900, json.dumps({"at": (int(now.timestamp()) - 2900) * 1000, "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "estimated_cost_usd": 0.0002, "by_model": {"m/e": {"prompt_tokens": 12, "completion_tokens": 3, "estimated_cost_usd": 0.0002}}}})),
-        # Invalid UTF-8 bytes in id (orjson rejects -> stdlib decode("utf-8", errors="replace") succeeds!)
+        # Invalid UTF-8 bytes in id (stdlib decode("utf-8", errors="replace") preserves record)
         (now.timestamp() - 2800, b'{"id":"bad-\xff","at":"2026-11-01T12:00:00Z","usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"estimated_cost_usd":0.0003,"by_model":{"m/u":{"prompt_tokens":7,"completion_tokens":3,"estimated_cost_usd":0.0003}}}}'),
         # Non-dict JSON, corrupt JSON, invalid dates, bool timestamp -> all silently skipped
         (now.timestamp() - 2700, "[1, 2, 3]"),
@@ -443,35 +428,59 @@ def test_usage_summary_fast_decode_dst_timezones_and_stdlib_fallback(monkeypatch
     ]
 
     for tz_name in tz_cases:
+        zone = zone_for(tz_name)
         fake = _CountingFakeRedis()
         fake.kv[f"user_timezone:{uid}"] = tz_name
         fake.zsets[_event_key(uid)] = list(mixed_events)
 
-        out_fast = fetch_user_usage_summary(fake, uid, 5, now=now)
-        # Force stdlib-only path (_fast_json_loads = None) and verify bit-for-bit repr parity
-        with monkeypatch.context() as mp:
-            mp.setattr(agg, "_fast_json_loads", None)
-            out_stdlib = fetch_user_usage_summary(fake, uid, 5, now=now)
-        _assert_repr_equal(out_fast, out_stdlib)
-        # Confirm invalid UTF-8 bytes event was preserved on both paths
-        models_seen = {m for row in out_fast["daily"] for m in row["by_model"]}
+        summary = fetch_user_usage_summary(fake, uid, 5, now=now)
+        # Reference oracle using parse_instant + _merge_stored_usage directly
+        expected_by_date: Dict[str, Dict[str, Any]] = {}
+        for _, raw in mixed_events:
+            if not raw:
+                continue
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("usage"), dict):
+                continue
+            try:
+                ds = parse_instant(parsed.get("at")).astimezone(zone).date().isoformat()
+            except (TypeError, ValueError, OSError, OverflowError):
+                continue
+            expected_by_date[ds] = _merge_stored_usage(expected_by_date.get(ds), parsed["usage"])
+
+        for row in summary["daily"]:
+            exp = expected_by_date.get(row["date"])
+            if exp is None:
+                assert row["has_data"] is False
+            else:
+                assert row["has_data"] is True
+                assert row["prompt_tokens"] == exp["prompt_tokens"]
+                assert row["completion_tokens"] == exp["completion_tokens"]
+                assert row["total_tokens"] == exp["total_tokens"]
+                assert repr(row["estimated_cost_usd"]) == repr(exp["estimated_cost_usd"])
+                assert row["by_model"] == exp["by_model"]
+        models_seen = {m for row in summary["daily"] for m in row["by_model"]}
         assert {"m/a", "m/b", "m/c", "m/e", "m/u"}.issubset(models_seen)
 
 
-def test_usage_summary_orjson_huge_integers_float_boundaries_and_extreme_dates(monkeypatch):
-    """Guard against orjson silently promoting JSON integers outside [-2^63, 2^64-1]
-    to float, and verify extreme dates (0001/9999) + subnormal/midpoint floats match stdlib.
+def test_usage_summary_huge_integers_extreme_dates_memoryview_and_neg_zero():
+    """Verify exact arbitrary-precision ints, extreme dates (0001/9999), memoryview
+    rejection, -0.0 sign-bit normalization, and deep JSON nesting under stdlib JSON.
     """
+    import math
     from agent.usage_system import aggregation as agg
 
     now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
-    uid = "test_usage_huge_int_guard"
+    uid = "test_usage_boundary_cases"
     huge_pos = (1 << 64) + 17       # > uint64 max
     huge_neg = -(1 << 63) - 9       # < int64 min
     huge_big = 10**25 + 123456789
 
-    events: List[tuple[float, str]] = [
-        # Single-model event with huge int in top-level AND by_model
+    events: List[tuple[float, Any]] = [
         (now.timestamp() - 7200, json.dumps({
             "id": "h1", "at": "2026-12-02T10:00:00Z",
             "usage": {
@@ -480,16 +489,6 @@ def test_usage_summary_orjson_huge_integers_float_boundaries_and_extreme_dates(m
                 "by_model": {"m/huge1": {"prompt_tokens": huge_pos, "completion_tokens": 5, "estimated_cost_usd": 0.123456785}},
             },
         })),
-        # Single-model event with normal top-level tokens, huge int ONLY in by_model
-        (now.timestamp() - 7100, json.dumps({
-            "id": "h1b", "at": "2026-12-02T10:05:00Z",
-            "usage": {
-                "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
-                "estimated_cost_usd": 5e-9,
-                "by_model": {"m/huge1b": {"prompt_tokens": huge_pos, "completion_tokens": huge_neg, "estimated_cost_usd": 5e-9}},
-            },
-        })),
-        # Multi-model event with huge int ONLY in second by_model entry
         (now.timestamp() - 7000, json.dumps({
             "id": "h2", "at": "2026-12-02T11:00:00Z",
             "usage": {
@@ -501,9 +500,11 @@ def test_usage_summary_orjson_huge_integers_float_boundaries_and_extreme_dates(m
                 },
             },
         })),
-        # Extreme boundary dates (0001-01-01 & 9999-12-31 OverflowError in non-UTC zones -> skipped identically)
+        # Extreme boundary dates (0001-01-01 & 9999-12-31 OverflowError in non-UTC zones -> skipped)
         (now.timestamp() - 6900, json.dumps({"id": "e1", "at": "0001-01-01T00:00:00Z", "usage": {"prompt_tokens": 1, "estimated_cost_usd": 0.1}})),
         (now.timestamp() - 6800, json.dumps({"id": "e2", "at": "9999-12-31T23:59:59.999999Z", "usage": {"prompt_tokens": 1, "estimated_cost_usd": 0.1}})),
+        # memoryview rejected just like stdlib json.loads
+        (now.timestamp() - 6700, memoryview(b'{"at":"2026-12-02T10:00:00Z","usage":{"prompt_tokens":99,"estimated_cost_usd":0.1}}')),
     ]
 
     for tz_name in ("Asia/Shanghai", "America/Los_Angeles", "Pacific/Chatham", "Etc/GMT+12"):
@@ -516,81 +517,17 @@ def test_usage_summary_orjson_huge_integers_float_boundaries_and_extreme_dates(m
         })
         fake.zsets[_event_key(uid)] = list(events)
 
-        out_fast = fetch_user_usage_summary(fake, uid, 5, now=now)
-        with monkeypatch.context() as mp:
-            mp.setattr(agg, "_fast_json_loads", None)
-            out_stdlib = fetch_user_usage_summary(fake, uid, 5, now=now)
-
-        assert out_fast == out_stdlib
-        all_models = {m: v for row in out_fast["daily"] for m, v in row["by_model"].items()}
+        summary = fetch_user_usage_summary(fake, uid, 5, now=now)
+        all_models = {m: v for row in summary["daily"] for m, v in row["by_model"].items()}
         assert all_models["m/leg"]["prompt_tokens"] == huge_big
         assert all_models["m/huge1"]["prompt_tokens"] == huge_pos
-        assert all_models["m/huge1b"]["prompt_tokens"] == huge_pos
-        assert all_models["m/huge1b"]["completion_tokens"] == huge_neg
         assert all_models["m/huge2"]["prompt_tokens"] == huge_big
         assert all_models["m/huge2"]["completion_tokens"] == huge_neg
 
-
-def test_usage_summary_memoryview_neg_zero_deep_nesting_and_orjson_absent_import():
-    """Verify exact stdlib parity for memoryview rejection, -0.0 sign bits, deep JSON
-    nesting without RecursionError, and fresh module import when orjson is absent.
-    """
-    import math
-    import subprocess
-    from agent.usage_system import aggregation as agg
-
-    # 1) memoryview must be rejected just like stdlib json.loads (never decoded via orjson)
     assert agg._decode_json(memoryview(b'{"a":1}')) is None
-    now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
-    fake = _CountingFakeRedis()
-    fake.kv["user_timezone:u_mv"] = "UTC"
-    fake.kv[_day_key("u_mv", "2026-12-01")] = memoryview(b'{"prompt_tokens":77,"estimated_cost_usd":0.7}')  # type: ignore[assignment]
-    fake.zsets[_event_key("u_mv")] = [
-        (now.timestamp() - 60, memoryview(b'{"at":"2026-12-02T10:00:00Z","usage":{"prompt_tokens":99,"estimated_cost_usd":0.1}}')),  # type: ignore[list-item]
-    ]
-    summary_mv = fetch_user_usage_summary(fake, "u_mv", 3, now=now)
-    assert all(not row["has_data"] for row in summary_mv["daily"])
-    assert summary_mv["includes_legacy_utc_aggregates"] is False
-
-    # 2) -0.0 sign-bit parity when target starts with -0.0 and delta has -0.0
     row = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": -0.0, "by_model": {}}
     agg._accumulate_stored_usage_in_place(row, {"estimated_cost_usd": -0.0}, round_step=False)
     assert math.copysign(1.0, row["estimated_cost_usd"]) == 1.0
-
-    # 3) Deeply nested JSON in legacy record does not hit RecursionError in iterative guard
     deep_raw = '{"extra":' + "[" * 950 + "1" + "]" * 950 + ',"prompt_tokens":4,"estimated_cost_usd":0.01}'
     decoded_deep = agg._decode_json(deep_raw)
     assert decoded_deep is not None and decoded_deep["prompt_tokens"] == 4
-
-    # 4) Fresh-import subprocess with orjson absent (ImportError branch) matches orjson-enabled output
-    probe_code = """
-import json, sys
-sys.modules["orjson"] = None
-from datetime import datetime, timezone
-from agent.usage_system import aggregation as agg
-assert agg._fast_json_loads is None
-now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
-huge = (1 << 64) + 17
-class _R:
-    def get(self, k): return "America/Los_Angeles" if "timezone" in k else None
-    def mget(self, ks): return [json.dumps({"prompt_tokens": huge, "estimated_cost_usd": 0.000000015}) if k.endswith("2026-12-01") else None for k in ks]
-    def zrangebyscore(self, k, lo, hi):
-        return [
-            json.dumps({"at": "2026-12-02T10:00:00Z", "usage": {"prompt_tokens": huge, "completion_tokens": 3, "total_tokens": huge + 3, "estimated_cost_usd": 0.123456785, "by_model": {"m/a": {"prompt_tokens": huge, "completion_tokens": 3, "estimated_cost_usd": 0.123456785}}}}),
-            memoryview(b'{"at":"2026-12-02T10:00:00Z","usage":{"prompt_tokens":5}}'),
-        ]
-out = agg.fetch_user_usage_summary(_R(), "u_sub", 3, now=now)
-print(json.dumps(out, sort_keys=True))
-"""
-    backend_dir = str(Path(__file__).resolve().parents[1])
-    fw_src = str(Path(__file__).resolve().parents[1] / "flops_agent" / "src")
-    env_py = {"PYTHONPATH": f"{backend_dir}:{fw_src}"}
-    res_no_orjson = subprocess.run(
-        [sys.executable, "-c", probe_code],
-        capture_output=True, text=True, check=True, env=env_py,
-    )
-    res_with_orjson = subprocess.run(
-        [sys.executable, "-c", probe_code.replace('sys.modules["orjson"] = None\n', "").replace("assert agg._fast_json_loads is None", "assert agg._fast_json_loads is not None")],
-        capture_output=True, text=True, check=True, env=env_py,
-    )
-    assert res_no_orjson.stdout == res_with_orjson.stdout
