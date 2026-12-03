@@ -529,3 +529,68 @@ def test_usage_summary_orjson_huge_integers_float_boundaries_and_extreme_dates(m
         assert all_models["m/huge1b"]["completion_tokens"] == huge_neg
         assert all_models["m/huge2"]["prompt_tokens"] == huge_big
         assert all_models["m/huge2"]["completion_tokens"] == huge_neg
+
+
+def test_usage_summary_memoryview_neg_zero_deep_nesting_and_orjson_absent_import():
+    """Verify exact stdlib parity for memoryview rejection, -0.0 sign bits, deep JSON
+    nesting without RecursionError, and fresh module import when orjson is absent.
+    """
+    import math
+    import subprocess
+    from agent.usage_system import aggregation as agg
+
+    # 1) memoryview must be rejected just like stdlib json.loads (never decoded via orjson)
+    assert agg._decode_json(memoryview(b'{"a":1}')) is None
+    now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
+    fake = _CountingFakeRedis()
+    fake.kv["user_timezone:u_mv"] = "UTC"
+    fake.kv[_day_key("u_mv", "2026-12-01")] = memoryview(b'{"prompt_tokens":77,"estimated_cost_usd":0.7}')  # type: ignore[assignment]
+    fake.zsets[_event_key("u_mv")] = [
+        (now.timestamp() - 60, memoryview(b'{"at":"2026-12-02T10:00:00Z","usage":{"prompt_tokens":99,"estimated_cost_usd":0.1}}')),  # type: ignore[list-item]
+    ]
+    summary_mv = fetch_user_usage_summary(fake, "u_mv", 3, now=now)
+    assert all(not row["has_data"] for row in summary_mv["daily"])
+    assert summary_mv["includes_legacy_utc_aggregates"] is False
+
+    # 2) -0.0 sign-bit parity when target starts with -0.0 and delta has -0.0
+    row = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": -0.0, "by_model": {}}
+    agg._accumulate_stored_usage_in_place(row, {"estimated_cost_usd": -0.0}, round_step=False)
+    assert math.copysign(1.0, row["estimated_cost_usd"]) == 1.0
+
+    # 3) Deeply nested JSON in legacy record does not hit RecursionError in iterative guard
+    deep_raw = '{"extra":' + "[" * 950 + "1" + "]" * 950 + ',"prompt_tokens":4,"estimated_cost_usd":0.01}'
+    decoded_deep = agg._decode_json(deep_raw)
+    assert decoded_deep is not None and decoded_deep["prompt_tokens"] == 4
+
+    # 4) Fresh-import subprocess with orjson absent (ImportError branch) matches orjson-enabled output
+    probe_code = """
+import json, sys
+sys.modules["orjson"] = None
+from datetime import datetime, timezone
+from agent.usage_system import aggregation as agg
+assert agg._fast_json_loads is None
+now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
+huge = (1 << 64) + 17
+class _R:
+    def get(self, k): return "America/Los_Angeles" if "timezone" in k else None
+    def mget(self, ks): return [json.dumps({"prompt_tokens": huge, "estimated_cost_usd": 0.000000015}) if k.endswith("2026-12-01") else None for k in ks]
+    def zrangebyscore(self, k, lo, hi):
+        return [
+            json.dumps({"at": "2026-12-02T10:00:00Z", "usage": {"prompt_tokens": huge, "completion_tokens": 3, "total_tokens": huge + 3, "estimated_cost_usd": 0.123456785, "by_model": {"m/a": {"prompt_tokens": huge, "completion_tokens": 3, "estimated_cost_usd": 0.123456785}}}}),
+            memoryview(b'{"at":"2026-12-02T10:00:00Z","usage":{"prompt_tokens":5}}'),
+        ]
+out = agg.fetch_user_usage_summary(_R(), "u_sub", 3, now=now)
+print(json.dumps(out, sort_keys=True))
+"""
+    backend_dir = str(Path(__file__).resolve().parents[1])
+    fw_src = str(Path(__file__).resolve().parents[1] / "flops_agent" / "src")
+    env_py = {"PYTHONPATH": f"{backend_dir}:{fw_src}"}
+    res_no_orjson = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        capture_output=True, text=True, check=True, env=env_py,
+    )
+    res_with_orjson = subprocess.run(
+        [sys.executable, "-c", probe_code.replace('sys.modules["orjson"] = None\n', "").replace("assert agg._fast_json_loads is None", "assert agg._fast_json_loads is not None")],
+        capture_output=True, text=True, check=True, env=env_py,
+    )
+    assert res_no_orjson.stdout == res_with_orjson.stdout

@@ -60,19 +60,18 @@ def _decode_json_stdlib(raw: Any) -> Optional[Dict[str, Any]]:
 
 
 def _has_orjson_huge_float(obj: Any) -> bool:
-    t = type(obj)
-    if t is float:
-        return obj >= _ORJSON_HUGE_FLOAT_BOUND or obj <= -_ORJSON_HUGE_FLOAT_BOUND
-    if t is dict:
-        for v in obj.values():
-            if _has_orjson_huge_float(v):
+    bound = _ORJSON_HUGE_FLOAT_BOUND
+    stack: List[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        t = type(cur)
+        if t is float:
+            if cur >= bound or cur <= -bound:
                 return True
-        return False
-    if t is list:
-        for v in obj:
-            if _has_orjson_huge_float(v):
-                return True
-        return False
+        elif t is dict:
+            stack.extend(cur.values())
+        elif t is list:
+            stack.extend(cur)
     return False
 
 
@@ -80,7 +79,7 @@ def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
     fast_loads = _fast_json_loads
-    if fast_loads is not None:
+    if fast_loads is not None and (type(raw) is str or type(raw) is bytes):
         try:
             value = fast_loads(raw)
         except (TypeError, ValueError):
@@ -119,7 +118,7 @@ def _accumulate_stored_usage_in_place(
     ec = dget("estimated_cost_usd")
     base_cost = target["estimated_cost_usd"]
     total_cost = (base_cost if type(base_cost) is float else float(base_cost)) + (
-        ec if type(ec) is float else float(ec or 0)
+        ec if (ec and type(ec) is float) else float(ec or 0)
     )
     target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
     by_model = dget("by_model")
@@ -145,7 +144,7 @@ def _accumulate_stored_usage_in_place(
         mec = mget("estimated_cost_usd")
         m_base = model["estimated_cost_usd"]
         model_cost = (m_base if type(m_base) is float else float(m_base)) + (
-            mec if type(mec) is float else float(mec or 0)
+            mec if (mec and type(mec) is float) else float(mec or 0)
         )
         model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
 
@@ -278,7 +277,7 @@ def fetch_user_usage_summary(
         if not raw_event:
             continue
         used_orjson = False
-        if fast_loads is not None:
+        if fast_loads is not None and (type(raw_event) is str or type(raw_event) is bytes):
             try:
                 event = fast_loads(raw_event)
                 used_orjson = True
@@ -362,7 +361,7 @@ def fetch_user_usage_summary(
                     event_row["total_tokens"] += tt if type(tt) is int else int(tt)
                 ec = uget("estimated_cost_usd")
                 event_row["estimated_cost_usd"] = round_fn(
-                    event_row["estimated_cost_usd"] + (ec if type(ec) is float else float(ec or 0)), 8
+                    event_row["estimated_cost_usd"] + (ec if (ec and type(ec) is float) else float(ec or 0)), 8
                 )
                 target_by_model: _ModelMap = event_row["by_model"]
                 key = model_id if type(model_id) is str else str(model_id)
@@ -376,7 +375,7 @@ def fetch_user_usage_summary(
                     model["completion_tokens"] += mct if type(mct) is int else int(mct)
                 mec = mget("estimated_cost_usd")
                 model["estimated_cost_usd"] = round_fn(
-                    model["estimated_cost_usd"] + (mec if type(mec) is float else float(mec or 0)), 8
+                    model["estimated_cost_usd"] + (mec if (mec and type(mec) is float) else float(mec or 0)), 8
                 )
                 event_row["has_data"] = True
                 continue
@@ -388,7 +387,7 @@ def fetch_user_usage_summary(
             event_row["total_tokens"] += tt if type(tt) is int else int(tt)
         ec = uget("estimated_cost_usd")
         event_row["estimated_cost_usd"] = round_fn(
-            event_row["estimated_cost_usd"] + (ec if type(ec) is float else float(ec or 0)), 8
+            event_row["estimated_cost_usd"] + (ec if (ec and type(ec) is float) else float(ec or 0)), 8
         )
         if isinstance(by_model, dict):
             target_by_model = event_row["by_model"]
@@ -410,7 +409,7 @@ def fetch_user_usage_summary(
                     model["completion_tokens"] += mct if type(mct) is int else int(mct)
                 mec = mget("estimated_cost_usd")
                 model["estimated_cost_usd"] = round_fn(
-                    model["estimated_cost_usd"] + (mec if type(mec) is float else float(mec or 0)), 8
+                    model["estimated_cost_usd"] + (mec if (mec and type(mec) is float) else float(mec or 0)), 8
                 )
         event_row["has_data"] = True
 
