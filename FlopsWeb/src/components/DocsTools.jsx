@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Copy, Search, X } from 'lucide-react';
+import { searchDocs } from './docsSearchModel.js';
 
 export function CopyMarkdown({ url, lang = 'en' }) {
   const [status, setStatus] = useState('idle');
@@ -88,36 +89,13 @@ export function DocsOutline({ headings, scrollRef, lang = 'en', className = '', 
   );
 }
 
-function matchScore(text, query) {
-  const value = text.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
-  const exact = value.indexOf(query);
-  if (exact >= 0) return 100 - Math.min(exact, 50);
-  let cursor = 0;
-  let first = -1;
-  for (const character of query) {
-    const index = value.indexOf(character, cursor);
-    if (index < 0) return 0;
-    if (first < 0) first = index;
-    cursor = index + character.length;
-  }
-  return Math.max(1, 40 - (cursor - first) - Math.min(first, 20));
-}
-
 export function DocsSearch({ pages, section, onClose, lang = 'en' }) {
   const dialogRef = useRef(null);
   const inputRef = useRef(null);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(0);
   const navigate = useNavigate();
-  const tokens = query.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean);
-  const results = pages.map((page) => {
-    const scores = tokens.map((token) => Math.max(
-      matchScore(page.title, token) * 3,
-      matchScore(page.summary, token) * 0.5,
-      ...page.headings.map((heading) => matchScore(heading.text, token) * 0.9),
-    ));
-    return { page, score: scores.some((score) => !score) ? -1 : scores.reduce((sum, score) => sum + score, 0) + (page.section === section ? 12 : 0) };
-  }).filter(({ score }) => score >= 0).sort((a, b) => b.score - a.score).slice(0, 8);
+  const results = useMemo(() => searchDocs(pages, query, section), [pages, query, section]);
   const active = Math.min(selected, results.length - 1);
 
   useEffect(() => {

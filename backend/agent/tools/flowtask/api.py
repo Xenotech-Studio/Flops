@@ -71,6 +71,7 @@ from agent.conversation_system.store import (
     add_conversation_to_flowtask_project,
     count_conversations_in_flowtask_folder,
     count_conversations_in_flowtask_project,
+    flowtask_project_conversations_key,
     list_conversation_ids_in_flowtask_folder,
     load_flowtask_folder,
     remove_conversation_from_flowtask_folder,
@@ -113,6 +114,68 @@ async def _notify_sidebar_refresh(
         )
 
 
+_SCARD_CHUNK_SIZE = 500
+
+
+def _count_conversations_for_projects(
+    r: Any, user_id: str, project_ids: List[str]
+) -> Dict[str, int]:
+    """批量读取多个项目的会话数（SCARD）；N>=2 时按批走 pipeline(transaction=False) 把 N 次 RTT 合并为 1 次，
+    duck-typed Redis 无 pipeline 或单批异常时回退逐键 count_conversations_in_flowtask_project 保留容错语义。"""
+    if r is None or not user_id or not project_ids:
+        return {}
+    unique_pids = list(dict.fromkeys(pid for pid in project_ids if pid))
+    if not unique_pids:
+        return {}
+    if len(unique_pids) == 1:
+        pid = unique_pids[0]
+        return {pid: count_conversations_in_flowtask_project(r, user_id, pid)}
+    pipeline_fn = getattr(r, "pipeline", None)
+    use_pipeline = callable(pipeline_fn)
+    counts: Dict[str, int] = {}
+    for start in range(0, len(unique_pids), _SCARD_CHUNK_SIZE):
+        chunk = unique_pids[start : start + _SCARD_CHUNK_SIZE]
+        if use_pipeline:
+            try:
+                pipe = pipeline_fn(transaction=False)
+                for pid in chunk:
+                    pipe.scard(flowtask_project_conversations_key(user_id, pid))
+                raw_results = pipe.execute()
+                if isinstance(raw_results, (list, tuple)) and len(raw_results) == len(chunk):
+                    for pid, val in zip(chunk, raw_results):
+                        try:
+                            counts[pid] = int(val or 0)
+                        except Exception:
+                            counts[pid] = 0
+                    continue
+            except Exception:
+                pass
+        for pid in chunk:
+            counts[pid] = count_conversations_in_flowtask_project(r, user_id, pid)
+    return counts
+
+
+def _augment_projects_with_conversation_counts(
+    r: Any, user_id: str, projects: Any
+) -> List[Dict[str, Any]]:
+    """原样透传上游 project 全字段，并批量附加 Flops 侧 conversation_count。"""
+    valid_projects: List[Dict[str, Any]] = [
+        p
+        for p in (projects if isinstance(projects, list) else [])  # pyright: ignore[reportUnnecessaryIsInstance] —— 声明类型是契约，上游 FlowTaskServer HTTP 响应未必真的是 list，运行时防御
+        if isinstance(p, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，元素形状不受声明类型保证
+    ]
+    if not valid_projects:
+        return []
+    pids = [str(p.get("id") or "").strip() for p in valid_projects]
+    counts = _count_conversations_for_projects(r, user_id, pids)
+    out: List[Dict[str, Any]] = []
+    for p, pid in zip(valid_projects, pids):
+        row = dict(p)
+        row["conversation_count"] = counts.get(pid, 0) if pid else 0
+        out.append(row)
+    return out
+
+
 def _augment_project_with_conversation_count(user_id: str, project: Dict[str, Any]) -> Dict[str, Any]:
     """原样透传上游 project 的全部字段，仅附加 Flops 本端概念 conversation_count。
     绝不裁剪/白名单化字段——项目的字段形态完全由上游 FlowTaskServer(9999) 定义，
@@ -144,13 +207,13 @@ async def list_flowtask_projects_for_sidebar(
         projects = await get_projects_from_flowtask(user_id, token, include_archived=inc)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"FlowTask 服务暂不可用: {e}")
-    return {
-        "projects": [
-            _augment_project_with_conversation_count(user_id, p)
-            for p in (projects if isinstance(projects, list) else [])  # pyright: ignore[reportUnnecessaryIsInstance] —— 声明类型是契约，上游 FlowTaskServer HTTP 响应未必真的是 list，运行时防御
-            if isinstance(p, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，元素形状不受声明类型保证
-        ]
-    }
+    augmented = await asyncio.to_thread(
+        _augment_projects_with_conversation_counts,
+        redis_clients.redis_client_user,
+        user_id,
+        projects,
+    )
+    return {"projects": augmented}
 
 
 @router.get("/api/flowtask/projects/{project_id}")
@@ -177,7 +240,11 @@ async def get_flowtask_project_detail(
 
     if not str(raw.get("id") or "").strip():
         raise HTTPException(status_code=404, detail="Project not found")
-    return {"project": _augment_project_with_conversation_count(user_id, raw)}
+    return {
+        "project": await asyncio.to_thread(
+            _augment_project_with_conversation_count, user_id, raw
+        )
+    }
 
 
 @router.post("/api/flowtask/projects/{project_id}")

@@ -506,7 +506,7 @@ async def list_my_resource_nodes(user_id: str = Depends(get_current_user_id)) ->
     """当前用户绑定的资源节点列表（含离线）。归属隔离：只读 resource_nodes:{user_id}，
     别的用户看不到本用户的节点。契约 §4。"""
     redis_user = redis_clients.redis_client_user
-    nodes = list_user_resource_nodes(redis_user, user_id)
+    nodes = await asyncio.to_thread(list_user_resource_nodes, redis_user, user_id)
     return JSONResponse(status_code=200, content={"user_id": user_id, "nodes": nodes})
 
 

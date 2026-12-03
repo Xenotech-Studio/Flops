@@ -44,6 +44,8 @@ import FlowtaskCreateProjectModal from './FlowtaskCreateProjectModal.jsx';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
+import { filterAndSortArchivedByUpdatedAtDesc } from '../utils/conversationTimeSort.js';
+import { buildSidebarRows } from './sidebarRowsModel.js';
 import './ConversationList.css';
 
 const API_BASE = '/api';
@@ -80,186 +82,6 @@ const UNARCHIVE_IN_ANIMATION_NAME = 'conversation-item-unarchive-in';
 
 /** 滚动停止多久后允许虚拟行的 translateY 过渡（与 CSS --conv-list-row-y-duration 同量级） */
 const LIST_SCROLL_LAYOUT_TRANSITION_IDLE_MS = 140;
-
-/**
- * 异构侧栏行模型：
- *   { type: 'section-header', key, text }
- *   { type: 'project-row', key, project, expanded, count, canExpandTree }   // count = 该项目下「未归档」会话数
- *   { type: 'folder-row', key, folder, projectId, expanded, count, canExpandTree } // count = 该文件夹下「未归档」会话数
- *   { type: 'project-archived-toggle', key, projectId, expanded, count }
- *   { type: 'conversation', key, conv, archived, projectId?, folderId?, depth? }
- *   { type: 'global-archived-toggle', key, expanded, count }
- *   { type: 'empty-hint', key, text }
- *
- * 排版顺序：[项目区] -> [近期对话] -> [全局已归档]
- *   - 项目展开时：先按 folder 分组渲染（folder-row + 其下会话）；之后渲染该项目下「未归项目内文件夹」的会话；最后是「项目内已归档」折叠区
- *   - 「近期对话」 = flowtask_project_id 为空 且 未归档
- *   - 「全局已归档」 = flowtask_project_id 为空 且 已归档
- *   - 项目下已归档不会出现在全局已归档区（两者按归属隔离）
- */
-function buildSidebarRows({
-  projects,
-  conversations,
-  archivedIds,
-  expandedProjectIds,
-  projectArchivedExpandedIds,
-  globalArchivedExpanded,
-  foldersByProject,
-  expandedFolderIds,
-}) {
-  const rows = [];
-
-  // 按归属分桶
-  const byProject = new Map(); // projectId -> conv[]
-  const recentActive = []; // 未归项目 + 未归档
-  const recentArchived = []; // 未归项目 + 已归档
-
-  for (const c of conversations) {
-    const pid = typeof c?.flowtask_project_id === 'string' && c.flowtask_project_id.trim()
-      ? c.flowtask_project_id.trim()
-      : null;
-    if (pid) {
-      if (!byProject.has(pid)) byProject.set(pid, []);
-      byProject.get(pid).push(c);
-    } else if (archivedIds.has(String(c.id))) {
-      recentArchived.push(c);
-    } else {
-      recentActive.push(c);
-    }
-  }
-
-  rows.push({ type: 'section-header', key: 'sh-projects', text: '项目' });
-
-  if (projects.length === 0) {
-    rows.push({ type: 'empty-hint', key: 'eh-projects', text: '还没有项目' });
-  }
-  for (const p of projects) {
-    const pid = String(p.id);
-    const expanded = expandedProjectIds.has(pid);
-    const projConvs = byProject.get(pid) || [];
-    const projUnarchived = projConvs.filter((c) => !archivedIds.has(String(c.id)));
-    const projArchived = projConvs.filter((c) => archivedIds.has(String(c.id)));
-
-    const folderList = Array.isArray(foldersByProject?.[pid]) ? foldersByProject[pid] : [];
-    rows.push({
-      type: 'project-row',
-      key: `proj-${pid}`,
-      project: p,
-      expanded,
-      count: projUnarchived.length,
-      canExpandTree:
-        folderList.length > 0 || projUnarchived.length > 0 || projArchived.length > 0,
-    });
-
-    if (expanded) {
-      const folders = folderList;
-      // 收纳到具体 folder 的会话集合
-      const convsByFolder = new Map(); // folderId -> conv[]
-      const projUnfolderedUnarchived = [];
-      for (const c of projUnarchived) {
-        const fid = typeof c?.flowtask_folder_id === 'string' && c.flowtask_folder_id.trim()
-          ? c.flowtask_folder_id.trim()
-          : null;
-        if (fid) {
-          if (!convsByFolder.has(fid)) convsByFolder.set(fid, []);
-          convsByFolder.get(fid).push(c);
-        } else {
-          projUnfolderedUnarchived.push(c);
-        }
-      }
-
-      for (let fi = 0; fi < folders.length; fi += 1) {
-        const f = folders[fi];
-        const fid = String(f.id);
-        const fExpanded = expandedFolderIds.has(fid);
-        const folderConvs = (convsByFolder.get(fid) || []).slice();
-        rows.push({
-          type: 'folder-row',
-          key: `folder-${fid}`,
-          folder: f,
-          projectId: pid,
-          expanded: fExpanded,
-          count: folderConvs.length,
-          canExpandTree: folderConvs.length > 0,
-          isLastFolder: fi === folders.length - 1,
-        });
-        if (fExpanded) {
-          for (const c of folderConvs) {
-            rows.push({
-              type: 'conversation',
-              key: `fconv-${c.id}`,
-              conv: c,
-              archived: false,
-              projectId: pid,
-              folderId: fid,
-              depth: 2,
-            });
-          }
-        }
-      }
-
-      // 直属项目（未放入任何 folder）的会话
-      for (const c of projUnfolderedUnarchived) {
-        rows.push({
-          type: 'conversation',
-          key: `pconv-${c.id}`,
-          conv: c,
-          archived: false,
-          projectId: pid,
-          depth: 1,
-        });
-      }
-
-      if (projArchived.length > 0) {
-        const aExpanded = projectArchivedExpandedIds.has(pid);
-        rows.push({
-          type: 'project-archived-toggle',
-          key: `pat-${pid}`,
-          projectId: pid,
-          expanded: aExpanded,
-          count: projArchived.length,
-        });
-        if (aExpanded) {
-          for (const c of projArchived) {
-            rows.push({
-              type: 'conversation',
-              key: `pconva-${c.id}`,
-              conv: c,
-              archived: true,
-              projectId: pid,
-              depth: 1,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  rows.push({ type: 'section-header', key: 'sh-recent', text: '近期对话' });
-  if (recentActive.length === 0) {
-    rows.push({ type: 'empty-hint', key: 'eh-recent', text: '暂无未归项目的对话' });
-  } else {
-    for (const c of recentActive) {
-      rows.push({ type: 'conversation', key: `rconv-${c.id}`, conv: c, archived: false });
-    }
-  }
-
-  if (recentArchived.length > 0) {
-    rows.push({
-      type: 'global-archived-toggle',
-      key: 'gat',
-      expanded: globalArchivedExpanded,
-      count: recentArchived.length,
-    });
-    if (globalArchivedExpanded) {
-      for (const c of recentArchived) {
-        rows.push({ type: 'conversation', key: `rconva-${c.id}`, conv: c, archived: true });
-      }
-    }
-  }
-
-  return rows;
-}
 
 function estimateRowSize(row) {
   if (!row) return ROW_ESTIMATE_PX.conversation;
@@ -1931,15 +1753,10 @@ export default function ConversationList({
     </div>
   );
 
-  const archivedConversationsSorted = useMemo(() => {
-    const list = conversations.filter((c) => archivedIds.has(String(c.id)));
-    list.sort((a, b) => {
-      const ta = userInstantEpoch(a.updated_at);
-      const tb = userInstantEpoch(b.updated_at);
-      return tb - ta;
-    });
-    return list;
-  }, [conversations, archivedIds]);
+  const archivedConversationsSorted = useMemo(
+    () => filterAndSortArchivedByUpdatedAtDesc(conversations, archivedIds, userInstantEpoch),
+    [conversations, archivedIds],
+  );
 
   /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
   useEffect(() => {

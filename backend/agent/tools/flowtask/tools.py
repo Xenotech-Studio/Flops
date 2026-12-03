@@ -277,7 +277,11 @@ def _resolve_primary_parent(
     - 若无父边但 primaryParentId 指向本项目内节点，宽松视为该父（修复仅一端维护的数据）。
     """
     raw_parents = child_to_parents.get(task_id, [])
+    if len(raw_parents) == 1 and raw_parents[0] in by_id:
+        return raw_parents[0]
     parents_in_project = list(dict.fromkeys(p for p in raw_parents if p in by_id))
+    if len(parents_in_project) == 1:
+        return parents_in_project[0]
     explicit = _normalize_task_id(task.get("primaryParentId"))
 
     if explicit and explicit in parents_in_project:
@@ -290,18 +294,24 @@ def _resolve_primary_parent(
 
 
 def _break_primary_parent_cycles(primary: Dict[str, Optional[str]], all_ids: Set[str]) -> None:
-    """主父链成环时，将环上节点的主父清空，避免无法定根。"""
+    """主父链成环时，将环上节点的主父清空，避免无法定根（O(N) 线性遍历，与逐节点回溯等价）。"""
+    done: Set[str] = set()
     for start in all_ids:
+        if start in done:
+            continue
         path: List[str] = []
+        pos: Dict[str, int] = {}
         cur: Optional[str] = start
-        while cur is not None and cur in all_ids:
-            if cur in path:
-                i = path.index(cur)
-                for nid in path[i:]:
+        while cur is not None and cur in all_ids and cur not in done:
+            idx = pos.get(cur)
+            if idx is not None:
+                for nid in path[idx:]:
                     primary[nid] = None
                 break
+            pos[cur] = len(path)
             path.append(cur)
             cur = primary.get(cur)
+        done.update(path)
 
 
 def _task_type_milestone_like(task: Dict[str, Any]) -> bool:
@@ -379,9 +389,11 @@ def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, Dict[str, An
     if not root:
         return set()
     result: Set[str] = set()
-    stack: List[str] = [
-        str(c) for c in (cast(List[Any], root.get("childrenId") or [])) if str(c) in by_id
-    ]
+    stack: List[str] = []
+    for c in cast(List[Any], root.get("childrenId") or []):
+        sc = str(c)
+        if sc in by_id:
+            stack.append(sc)
     while stack:
         cid = stack.pop()
         if cid in result:
@@ -398,13 +410,28 @@ def _descendants_set_via_children_id(root_id: str, by_id: Dict[str, Dict[str, An
 
 
 def _hidden_ids_for_collapsed_milestones(by_id: Dict[str, Dict[str, Any]]) -> Set[str]:
-    """所有「可折叠且已折叠」的里程碑类节点，其 childrenId 子图内节点均不在树中展开（与 Web 一致）。"""
+    """所有「可折叠且已折叠」的里程碑类节点，其 childrenId 子图内节点均不在树中展开（与 Web 一致）。
+    多源共享 DFS（O(N + E)），与逐个折叠里程碑求 _descendants_set_via_children_id 并集完全等价。"""
     hidden: Set[str] = set()
+    stack: List[str] = []
     for t in by_id.values():
         if not _milestone_collapsed_fold(t):
             continue
-        tid = str(t.get("id"))
-        hidden.update(_descendants_set_via_children_id(tid, by_id))
+        for c in cast(List[Any], t.get("childrenId") or []):
+            sc = str(c)
+            if sc in by_id and sc not in hidden:
+                hidden.add(sc)
+                stack.append(sc)
+    while stack:
+        cid = stack.pop()
+        child = by_id.get(cid)
+        if not child:
+            continue
+        for c2 in cast(List[Any], child.get("childrenId") or []):
+            s2 = str(c2)
+            if s2 in by_id and s2 not in hidden:
+                hidden.add(s2)
+                stack.append(s2)
     return hidden
 
 
