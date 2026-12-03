@@ -7,7 +7,19 @@
 
 Core 对新服务用一次 `GET /api/conversations/{id}/protected-replies/snapshot`，不读取 `/meta`。
 该端点只返回必要的绑定与密钥版本、Agent 的包裹密钥、经授权的选项和历史密文；Core 复验作用域、
-版本及当前本地会话后解密。发送仍经原端点重新授权。没有快照端点的旧服务使用既有读端点，
+版本及当前本地会话后解密。用户采纳推荐后走标准 `chat_v2` 发送流程（随请求携带当前绑定校验的
+`k_agent_wire` 与 `client_msg_id` 幂等）：
+- **未编辑的受保护推荐采纳**（直接点击或 Tab 选中后未改写直接发送）：携带原始
+  `protected_recommendation_adoption`（`scope` + `options_id`），Core 跳过明文本地 `InputOutbox`，
+  服务端在 `_chat_start_gate` 内复验原推荐授权/有效期/尾部一致性与并发互斥，并在排空与入历史前
+  （`_spawn_send_queue_drain_run` / `durable_input.deliver`）按 `_expected_agent_binding` 再次核对绑定，
+  若在检查前已撤权或重绑则取消并清空该待发条目的 `payload`（注意 Redis 绑定/密钥写入与 SQLite
+  提交分属独立存储，非跨库分布式事务；受理后的正文即转为普通用户消息，运行期产出仍受
+  `RunAuthorization` 保护）。
+- **普通手打、听写以及 Tab 选中后经用户编辑的文本**：视为用户自拟普通消息，不附带推荐 scope，
+  不施加额外的推荐绑定取消限制，也不会因旧推荐过期而被拒收或丢失用户输入。
+历史已写入的受保护续聊密文仍由该快照端点在授权有效期内只读展示（不注入普通 `chat_v2` 明文上下文）。
+没有快照端点的旧服务使用既有读端点，只在事件或有界重试时访问。
 只在事件或有界重试时访问。
 
 桌面回归测试可用 `FLOPS_MEASURE_REPLY_BASELINE=1` 在已包含 `ddc5a3a` 的仓库中对照旧代码。

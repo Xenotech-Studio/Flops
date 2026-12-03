@@ -18542,7 +18542,26 @@ async def enqueue_send_message(
 ):
     """P2 待发队列入队：agent 在跑时用户发的消息先排这里（服务端存，多端可见），本段 run 收尾时
     自动作为触发按序发（一条处理完再发下一条）。content 用 K_conv 加密后落盘（明文不存）。"""
-    # This endpoint is also compiled alone in protocol tests.
+    # Public /send_queue never accepts protected recommendation adoptions (even if
+    # the HTTP body sets _direct_input) and never trusts client _expected_agent_binding.
+    if request.get("protected_recommendation_adoption") is not None:
+        raise HTTPException(409, "Protected recommendation cannot be queued")
+    sanitized = {k: v for k, v in request.items() if k != "_expected_agent_binding"}
+    return await _enqueue_send_message_internal(
+        conversation_id, sanitized, user_id, x_flops_device_id,
+        from_chat_stream=False, expected_agent_binding=None,
+    )
+
+
+async def _enqueue_send_message_internal(
+    conversation_id: str,
+    request: Dict[str, Any],
+    user_id: str,
+    x_flops_device_id: Optional[str],
+    *,
+    from_chat_stream: bool = False,
+    expected_agent_binding: Optional[Tuple[str, str, str]] = None,
+) -> Dict[str, Any]:
     from datetime import timezone
 
     if not redis_client_user:
@@ -18580,7 +18599,7 @@ async def enqueue_send_message(
         "device_id": (request.get("device_id") or x_flops_device_id or "").strip() or None,
         "origin_device_id": sanitize_device_id(x_flops_device_id),
     }
-    if request.get("_direct_input") is True:
+    if from_chat_stream or request.get("_direct_input") is True:
         meta["supersede_suspension"] = True
     if "thinking_strength" in request:
         meta["thinking_strength"] = request["thinking_strength"]
@@ -18596,7 +18615,11 @@ async def enqueue_send_message(
     meta[_run_thinking.FIELD] = _run_thinking.capture(
         _thinking_model(user_id, conversation_id=conversation_id), request, input_id=item_id,
     ).dump()
-    item_msg = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
+    item_msg: Dict[str, Any] = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
+    if expected_agent_binding is not None:
+        item_msg["_expected_agent_binding"] = [
+            expected_agent_binding[0], expected_agent_binding[1], expected_agent_binding[2],
+        ]
     try:
         from agent.conversation_system.message_crypto import encrypt_message_for_storage
         # resolver 只在已确认明文对话时返回 None；加密状态未知/缺钥均已拒绝。
@@ -18617,9 +18640,9 @@ async def enqueue_send_message(
     # 无活跃 run：入队即搁浅（没有任何消费者）——自起一个 send_queue_trigger run 立刻
     # 消费（「等一轮工作结束再发」的"没在工作就立刻发"半边；2026-07-23 事故补齐）。
     # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
-    # _direct_input（来自 _chat_stream NEW_MESSAGE）：调用方 acceptance_stream 紧接着
+    # from_chat_stream（来自 _chat_stream NEW_MESSAGE）：调用方 acceptance_stream 紧接着
     # 会同步 await _spawn_send_queue_drain_run，此处不再重复 create_task 抢锁。
-    if not request.get("_direct_input"):
+    if not from_chat_stream and not request.get("_direct_input"):
         try:
             if runtime.active_run(conversation_id, owner_id=user_id) is None:
                 _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
@@ -18629,7 +18652,8 @@ async def enqueue_send_message(
                 )
         except Exception:
             logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
-    return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**stored, "id": item_id}}
+    public_stored = {k: v for k, v in stored.items() if k != "_expected_agent_binding"}
+    return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**public_stored, "id": item_id}}
 
 
 _input_schedule_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
@@ -18688,13 +18712,33 @@ async def _spawn_send_queue_drain_run_unlocked(
         # 续起后按序发（「挂起本就不该自动续」）。撤标后复查会把穿插残留扫进待发
         # 队列，所以这道门禁必须在这里、而不是只在收束点。
         pending_inputs = _inbound.pending(user_id, conversation_id)
-        if not pending_inputs:
+        head: Optional[Dict[str, Any]] = None
+        while pending_inputs:
+            candidate = pending_inputs[0]
+            if reuse_ambient_keys and candidate.get("state") == "waiting_key":
+                candidate = next((entry for entry in pending_inputs if entry.get("state") != "waiting_key"), candidate)
+                if candidate.get("state") == "waiting_key":
+                    return  # All inputs need a newly supplied key; avoid empty-run loops.
+            if "_expected_agent_binding" in candidate:
+                from agent.conversation_system import protected_reply as _pr_queue
+                raw_expected = candidate.get("_expected_agent_binding")
+                expected_tuple: Optional[Tuple[str, str, str]] = None
+                if isinstance(raw_expected, (list, tuple)):
+                    raw_seq = cast(List[Any] | Tuple[Any, ...], raw_expected)
+                    if len(raw_seq) == 3:
+                        expected_tuple = (str(raw_seq[0]), str(raw_seq[1]), str(raw_seq[2]))
+                if expected_tuple is None or _pr_queue.binding(redis_client_user, user_id, conversation_id) != expected_tuple:
+                    _inbound.cancel(user_id, conversation_id, candidate["client_msg_id"], clear_payload=True)
+                    _bg_trigger_log.warning(
+                        "CANCEL(入队后加密 agent 绑定已变化，拒绝消费待发条目) conv=%s client_msg_id=%s",
+                        conversation_id, candidate["client_msg_id"],
+                    )
+                    pending_inputs = _inbound.pending(user_id, conversation_id)
+                    continue
+            head = candidate
+            break
+        if head is None:
             return
-        head = pending_inputs[0]
-        if reuse_ambient_keys and head.get("state") == "waiting_key":
-            head = next((entry for entry in pending_inputs if entry.get("state") != "waiting_key"), head)
-            if head.get("state") == "waiting_key":
-                return  # All inputs need a newly supplied key; avoid empty-run loops.
         if _get_pending_user_interaction(user_id, conversation_id):
             if head.get("metadata", {}).get("supersede_suspension"):
                 runtime.clear_session_suspended(conversation_id, owner_id=user_id,
@@ -19383,13 +19427,104 @@ async def _chat_stream(
 
         _req.validate()
         if _req.intent is Intent.NEW_MESSAGE:
-            _accept_meta = json.loads(redis_client_user.get(key) or "{}")  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
-            apply_flowdoc_auth_meta(redis_client_user, key, _accept_meta, authorization,
-                log=logger, log_prefix=f"[{request_id}] ")
-            apply_client_context_meta(redis_client_user, key, _accept_meta, _req.body.get("client_context"),
-                log=logger, log_prefix=f"[{request_id}] ")
-            accepted = await enqueue_send_message(conversation_id, {**_req.body, "_direct_input": True, _conversation_refs.CREDENTIALS_FIELD: ref_credentials}, user_id, x_flops_device_id)
+            _adoption_raw = _req.body.get("protected_recommendation_adoption")
+            # Only attach _expected_agent_binding to explicit protected recommendation
+            # adoptions; ordinary typed/dictated/edited user messages keep standard
+            # queue/delivery semantics without extra cancellation constraints.
+            _expected_binding_for_queue: Optional[Tuple[str, str, str]] = (
+                bound_agent_authorization.binding_revision
+                if (_adoption_raw is not None and bound_agent_authorization is not None)
+                else None
+            )
+
+            async def _admit_new_message() -> Dict[str, Any]:
+                if _adoption_raw is not None:
+                    from agent.conversation_system import protected_reply, reply_recommendations
+                    if not isinstance(_adoption_raw, dict):
+                        raise HTTPException(400, "Invalid protected recommendation adoption")
+                    _adoption_dict = cast(Dict[str, Any], _adoption_raw)
+                    _ad_scope = protected_reply.parse_scope(_adoption_dict.get("scope"), user_id, conversation_id)
+                    _ad_options_id = _adoption_dict.get("options_id")
+                    if (
+                        _ad_scope is None
+                        or not isinstance(_ad_options_id, str)
+                        or not _ad_options_id
+                        or _ad_options_id != _ad_scope.source_run_id
+                        or set(_adoption_dict) != {"scope", "options_id"}
+                    ):
+                        raise HTTPException(400, "Invalid protected recommendation adoption")
+                    _scope_binding = (
+                        _ad_scope.agent_id,
+                        _ad_scope.binding_revision,
+                        _ad_scope.agent_key_revision,
+                    )
+                    if (
+                        bound_agent_authorization is None
+                        or bound_agent_authorization.binding_revision != _scope_binding
+                        or not await asyncio.to_thread(
+                            protected_reply.authorized, redis_client_user, _ad_scope, tail=False,
+                        )
+                    ):
+                        raise HTTPException(409, "Protected recommendation is no longer authorized")
+                    _client_mid = str(_req.body.get("client_msg_id") or "").strip()
+                    _existing_receipt = (
+                        await asyncio.to_thread(_inbound.get, user_id, conversation_id, _client_mid)
+                        if _client_mid
+                        else None
+                    )
+                    if _existing_receipt is None:
+                        _ordinary = (
+                            _ad_scope.source_run_id,
+                            _ad_scope.source_message_id,
+                            _ad_scope.source_message_version,
+                            False,
+                        )
+                        if (
+                            await runtime.active_run_async(conversation_id, owner_id=user_id)
+                            or await asyncio.to_thread(
+                                reply_recommendations._current, redis_client_user, user_id, conversation_id,  # pyright: ignore[reportPrivateUsage] — same gate as publishing
+                            ) != _ordinary
+                            or await asyncio.to_thread(
+                                lambda: protected_reply.store().read_offer(
+                                    _ad_scope,
+                                    _ad_options_id,
+                                    lambda s: protected_reply.authorized(redis_client_user, s, tail=True),
+                                )
+                            ) is None
+                        ):
+                            raise HTTPException(409, "Protected recommendation is no longer authorized")
+                    elif _existing_receipt.get("state") == "cancelled":
+                        raise HTTPException(409, "Protected recommendation is no longer authorized")
+                _accept_meta = json.loads(redis_client_user.get(key) or "{}")  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
+                apply_flowdoc_auth_meta(redis_client_user, key, _accept_meta, authorization,
+                    log=logger, log_prefix=f"[{request_id}] ")
+                apply_client_context_meta(redis_client_user, key, _accept_meta, _req.body.get("client_context"),
+                    log=logger, log_prefix=f"[{request_id}] ")
+                _enqueue_payload: Dict[str, Any] = {
+                    **_req.body,
+                    _conversation_refs.CREDENTIALS_FIELD: ref_credentials,
+                }
+                return await _enqueue_send_message_internal(
+                    conversation_id, _enqueue_payload, user_id, x_flops_device_id,
+                    from_chat_stream=True, expected_agent_binding=_expected_binding_for_queue,
+                )
+
+            # External chat_stream already holds _chat_start_gate(user_id, conversation_id)
+            # across admission and enqueue, serializing against concurrent chat_v2 adoptions,
+            # legacy POST /protected-replies, and conversation agent rebinding.
+            accepted = await _admit_new_message()
             async def acceptance_stream():
+                if _expected_binding_for_queue is not None:
+                    from agent.conversation_system import protected_reply as _pr_accept
+                    if await asyncio.to_thread(
+                        _pr_accept.binding, redis_client_user, user_id, conversation_id,
+                    ) != _expected_binding_for_queue:
+                        await asyncio.to_thread(_inbound.cancel, user_id, conversation_id, accepted["id"], clear_payload=True)
+                        yield "data: " + json.dumps(
+                            {"error": "Agent binding changed before chat execution", "error_status": 409, "done": True},
+                            ensure_ascii=False,
+                        ) + "\n\n"
+                        return
                 yield "data: " + json.dumps({"type": "input_accepted", **accepted}, ensure_ascii=False) + "\n\n"
                 await _spawn_send_queue_drain_run(user_id, conversation_id,
                     str(_req.body.get("k_conv_wire") or "") or None,

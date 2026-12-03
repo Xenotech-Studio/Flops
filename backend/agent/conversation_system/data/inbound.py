@@ -283,11 +283,16 @@ def normalize_legacy_states() -> int:
         return result.rowcount
 
 
-def cancel(user_id: str, conversation_id: str, client_msg_id: str) -> bool:
+def cancel(user_id: str, conversation_id: str, client_msg_id: str, *, clear_payload: bool = False) -> bool:
     with write() as conn:
-        result=conn.execute("""UPDATE conversation_inbound SET state='cancelled',completed_at=?
-            WHERE user_id=? AND conversation_id=? AND client_msg_id=? AND state IN ('pending','waiting_key')""",
-            (time.time(),user_id,conversation_id,client_msg_id))
+        if clear_payload:
+            result=conn.execute("""UPDATE conversation_inbound SET state='cancelled',payload='{}',completed_at=?
+                WHERE user_id=? AND conversation_id=? AND client_msg_id=? AND state IN ('pending','waiting_key')""",
+                (time.time(),user_id,conversation_id,client_msg_id))
+        else:
+            result=conn.execute("""UPDATE conversation_inbound SET state='cancelled',completed_at=?
+                WHERE user_id=? AND conversation_id=? AND client_msg_id=? AND state IN ('pending','waiting_key')""",
+                (time.time(),user_id,conversation_id,client_msg_id))
         return result.rowcount == 1
 
 

@@ -20,7 +20,7 @@ def fingerprint(message: Any, key: bytes | None = None) -> str:
 def receive(uid: str, cid: str, mid: str, message: dict[str,Any], key: bytes | None) -> dict[str,Any]:
     stored=encrypt_message_for_storage(message,key) if key else message
     # Timestamp/device metadata is not message identity; retries may traverse another device.
-    identity={k:v for k,v in message.items() if k!='metadata'}
+    identity={k:v for k,v in message.items() if k not in ('metadata','_expected_agent_binding')}
     # Server-derived capabilities may change between retries of the same input;
     # the user's thinking_strength is identity, the frozen translation is not.
     # Older receipts omitted null/empty choices; keep retries compatible while
@@ -29,12 +29,33 @@ def receive(uid: str, cid: str, mid: str, message: dict[str,Any], key: bytes | N
     return inbound.accept(uid,cid,mid,stored,fingerprint(identity,key),encrypted=key is not None)
 
 
+class _ExpectedBindingMismatch(Exception):
+    """Internal rollback signal when an encrypted-agent binding changed before delivery."""
+
+
+def _expected_binding_tuple(raw: Any) -> tuple[str, str, str] | None:
+    if isinstance(raw, (list, tuple)):
+        seq = cast(list[Any] | tuple[Any, ...], raw)
+        if len(seq) == 3:
+            a, b, c = str(seq[0]), str(seq[1]), str(seq[2])
+            if a and b and c:
+                return (a, b, c)
+    return None
+
+
 def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
             run_id: str | None = None, arrival: str | None = None) -> list[dict[str,Any]]:
     """Atomic SQLite append+receipt, followed by disposable cache repair before execution.
 
     Returns the appended messages; ``[]`` means nothing was appended (the input now
     waits for a key, or another path already delivered/cancelled it)."""
+    has_expected_binding = '_expected_agent_binding' in item['payload']
+    expected_binding = _expected_binding_tuple(item['payload'].get('_expected_agent_binding')) if has_expected_binding else None
+    if has_expected_binding:
+        from . import protected_reply
+        if expected_binding is None or protected_reply.binding(redis, item['user_id'], item['conversation_id']) != expected_binding:
+            inbound.cancel(item['user_id'], item['conversation_id'], item['client_msg_id'], clear_payload=True)
+            return []
     completion = item['payload'].get('_completion_ref')
     if completion is not None:
         from . import conversation_refs
@@ -60,6 +81,7 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
                 inbound.mark_waiting_key(item,'conversation key could not decrypt input')
                 return []
         raw=decrypt_message_for_use(item['payload'],key) if key else dict(item['payload'])
+        raw.pop('_expected_agent_binding', None)
         if raw.get('content') is None:
             # Fail closed: decrypt_message_for_use may preserve unreadable ciphertext.
             inbound.mark_waiting_key(item,'conversation key could not decrypt input')
@@ -78,6 +100,10 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
     head_state: dict[str, message_data.HistoryHead | None] = {'pre': None, 'post': None}
 
     def append(conn: Any, mid: str) -> None:
+        if has_expected_binding:
+            from . import protected_reply
+            if expected_binding is None or protected_reply.binding(redis, item['user_id'], item['conversation_id']) != expected_binding:
+                raise _ExpectedBindingMismatch()
         if completion is not None:
             from .completion_delivery import prepare_completion_message
             # Resolve and encrypt under the same transaction as the receipt.
@@ -160,7 +186,12 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
                      (json.dumps(meta,ensure_ascii=False),cid))
         conn.execute('UPDATE conversations SET message_count=?,updated_at=? WHERE id=? AND user_id=?',
                      (new_count,time.time(),cid,uid))
-    if inbound.deliver(item,append,run_id=run_id) is None:
+    try:
+        delivered_mid = inbound.deliver(item,append,run_id=run_id)
+    except _ExpectedBindingMismatch:
+        inbound.cancel(item['user_id'], item['conversation_id'], item['client_msg_id'], clear_payload=True)
+        return []
+    if delivered_mid is None:
         return []
     if head_state['post'] is not None and isinstance(session.messages, MessageList):
         session.messages.expect_external_append(messages, head_state['post'])
