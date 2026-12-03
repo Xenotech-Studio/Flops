@@ -456,3 +456,76 @@ def test_usage_summary_fast_decode_dst_timezones_and_stdlib_fallback(monkeypatch
         # Confirm invalid UTF-8 bytes event was preserved on both paths
         models_seen = {m for row in out_fast["daily"] for m in row["by_model"]}
         assert {"m/a", "m/b", "m/c", "m/e", "m/u"}.issubset(models_seen)
+
+
+def test_usage_summary_orjson_huge_integers_float_boundaries_and_extreme_dates(monkeypatch):
+    """Guard against orjson silently promoting JSON integers outside [-2^63, 2^64-1]
+    to float, and verify extreme dates (0001/9999) + subnormal/midpoint floats match stdlib.
+    """
+    from agent.usage_system import aggregation as agg
+
+    now = datetime(2026, 12, 2, 16, 30, 0, tzinfo=timezone.utc)
+    uid = "test_usage_huge_int_guard"
+    huge_pos = (1 << 64) + 17       # > uint64 max
+    huge_neg = -(1 << 63) - 9       # < int64 min
+    huge_big = 10**25 + 123456789
+
+    events: List[tuple[float, str]] = [
+        # Single-model event with huge int in top-level AND by_model
+        (now.timestamp() - 7200, json.dumps({
+            "id": "h1", "at": "2026-12-02T10:00:00Z",
+            "usage": {
+                "prompt_tokens": huge_pos, "completion_tokens": 5, "total_tokens": huge_pos + 5,
+                "estimated_cost_usd": 0.123456785,
+                "by_model": {"m/huge1": {"prompt_tokens": huge_pos, "completion_tokens": 5, "estimated_cost_usd": 0.123456785}},
+            },
+        })),
+        # Single-model event with normal top-level tokens, huge int ONLY in by_model
+        (now.timestamp() - 7100, json.dumps({
+            "id": "h1b", "at": "2026-12-02T10:05:00Z",
+            "usage": {
+                "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+                "estimated_cost_usd": 5e-9,
+                "by_model": {"m/huge1b": {"prompt_tokens": huge_pos, "completion_tokens": huge_neg, "estimated_cost_usd": 5e-9}},
+            },
+        })),
+        # Multi-model event with huge int ONLY in second by_model entry
+        (now.timestamp() - 7000, json.dumps({
+            "id": "h2", "at": "2026-12-02T11:00:00Z",
+            "usage": {
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "estimated_cost_usd": 6e-9,
+                "by_model": {
+                    "m/ok": {"prompt_tokens": 10, "completion_tokens": 2, "estimated_cost_usd": 6e-9},
+                    "m/huge2": {"prompt_tokens": huge_big, "completion_tokens": huge_neg, "estimated_cost_usd": 5e-324},
+                },
+            },
+        })),
+        # Extreme boundary dates (0001-01-01 & 9999-12-31 OverflowError in non-UTC zones -> skipped identically)
+        (now.timestamp() - 6900, json.dumps({"id": "e1", "at": "0001-01-01T00:00:00Z", "usage": {"prompt_tokens": 1, "estimated_cost_usd": 0.1}})),
+        (now.timestamp() - 6800, json.dumps({"id": "e2", "at": "9999-12-31T23:59:59.999999Z", "usage": {"prompt_tokens": 1, "estimated_cost_usd": 0.1}})),
+    ]
+
+    for tz_name in ("Asia/Shanghai", "America/Los_Angeles", "Pacific/Chatham", "Etc/GMT+12"):
+        fake = _CountingFakeRedis()
+        fake.kv[f"user_timezone:{uid}"] = tz_name
+        fake.kv[_day_key(uid, "2026-12-01")] = json.dumps({
+            "prompt_tokens": huge_big, "completion_tokens": 1, "total_tokens": huge_big + 1,
+            "estimated_cost_usd": 0.000000015,
+            "by_model": {"m/leg": {"prompt_tokens": huge_big, "completion_tokens": 1, "estimated_cost_usd": 0.000000015}},
+        })
+        fake.zsets[_event_key(uid)] = list(events)
+
+        out_fast = fetch_user_usage_summary(fake, uid, 5, now=now)
+        with monkeypatch.context() as mp:
+            mp.setattr(agg, "_fast_json_loads", None)
+            out_stdlib = fetch_user_usage_summary(fake, uid, 5, now=now)
+
+        assert out_fast == out_stdlib
+        all_models = {m: v for row in out_fast["daily"] for m, v in row["by_model"].items()}
+        assert all_models["m/leg"]["prompt_tokens"] == huge_big
+        assert all_models["m/huge1"]["prompt_tokens"] == huge_pos
+        assert all_models["m/huge1b"]["prompt_tokens"] == huge_pos
+        assert all_models["m/huge1b"]["completion_tokens"] == huge_neg
+        assert all_models["m/huge2"]["prompt_tokens"] == huge_big
+        assert all_models["m/huge2"]["completion_tokens"] == huge_neg

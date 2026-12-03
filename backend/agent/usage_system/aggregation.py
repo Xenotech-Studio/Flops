@@ -19,7 +19,9 @@ if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
 
 # Optional fast JSON decoder (matches agent.conversation_system.data.conversation):
-# falls back to stdlib json.loads on ImportError or strict-JSON errors (e.g. NaN, invalid UTF-8 bytes).
+# falls back to stdlib json.loads on ImportError, strict-JSON errors (NaN, invalid UTF-8 bytes),
+# or values with |float| >= 2^63 where orjson silently promotes huge JSON integers outside
+# [-2^63, 2^64-1] to IEEE-754 float instead of Python's arbitrary-precision int.
 try:  # pragma: no cover - depends on deployment optional orjson
     import orjson as _orjson
 
@@ -27,6 +29,7 @@ try:  # pragma: no cover - depends on deployment optional orjson
 except ImportError:  # pragma: no cover
     _fast_json_loads = None
 
+_ORJSON_HUGE_FLOAT_BOUND = float(1 << 63)  # 9223372036854775808.0
 _fromisoformat = datetime.fromisoformat
 _JsonDict = Dict[str, Any]
 _ModelMap = Dict[str, Dict[str, Any]]
@@ -44,6 +47,35 @@ def _event_key(user_id: str) -> str:
     return f"{USAGE_EVENT_KEY_PREFIX}:{user_id}"
 
 
+def _decode_json_stdlib(raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _has_orjson_huge_float(obj: Any) -> bool:
+    t = type(obj)
+    if t is float:
+        return obj >= _ORJSON_HUGE_FLOAT_BOUND or obj <= -_ORJSON_HUGE_FLOAT_BOUND
+    if t is dict:
+        for v in obj.values():
+            if _has_orjson_huge_float(v):
+                return True
+        return False
+    if t is list:
+        for v in obj:
+            if _has_orjson_huge_float(v):
+                return True
+        return False
+    return False
+
+
 def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
@@ -52,20 +84,13 @@ def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
         try:
             value = fast_loads(raw)
         except (TypeError, ValueError):
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8", errors="replace")
-            try:
-                value = json.loads(raw)
-            except (TypeError, ValueError):
-                return None
-    else:
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        try:
-            value = json.loads(raw)
-        except (TypeError, ValueError):
+            return _decode_json_stdlib(raw)
+        if not isinstance(value, dict):
             return None
-    return value if isinstance(value, dict) else None
+        if _has_orjson_huge_float(value):
+            return _decode_json_stdlib(raw)
+        return value
+    return _decode_json_stdlib(raw)
 
 
 def _accumulate_stored_usage_in_place(
@@ -248,16 +273,19 @@ def fetch_user_usage_summary(
     fast_loads = _fast_json_loads
     fromiso = _fromisoformat
     round_fn = round
+    huge_bound = _ORJSON_HUGE_FLOAT_BOUND
     for raw_event in raw_events:
         if not raw_event:
             continue
+        used_orjson = False
         if fast_loads is not None:
             try:
                 event = fast_loads(raw_event)
+                used_orjson = True
             except (TypeError, ValueError):
-                event = _decode_json(raw_event)
+                event = _decode_json_stdlib(raw_event)
         else:
-            event = _decode_json(raw_event)
+            event = _decode_json_stdlib(raw_event)
         if not isinstance(event, dict):
             continue
         usage = event.get("usage")
@@ -282,21 +310,88 @@ def fetch_user_usage_summary(
             continue
         uget = usage.get
         pt = uget("prompt_tokens")
+        ct = uget("completion_tokens")
+        tt = uget("total_tokens")
+        by_model = uget("by_model")
+        # Guard orjson's silent int->float promotion for integers outside [-2^63, 2^64-1]
+        # before mutating event_row; single-model events check inline in one pass.
+        if used_orjson:
+            needs_stdlib = (
+                (type(pt) is float and (pt >= huge_bound or pt <= -huge_bound))
+                or (type(ct) is float and (ct >= huge_bound or ct <= -huge_bound))
+                or (type(tt) is float and (tt >= huge_bound or tt <= -huge_bound))
+            )
+            if not needs_stdlib and isinstance(by_model, dict) and len(by_model) > 1:
+                for rm in by_model.values():
+                    if isinstance(rm, dict):
+                        rm_pt = rm.get("prompt_tokens")
+                        rm_ct = rm.get("completion_tokens")
+                        if (type(rm_pt) is float and (rm_pt >= huge_bound or rm_pt <= -huge_bound)) or (
+                            type(rm_ct) is float and (rm_ct >= huge_bound or rm_ct <= -huge_bound)
+                        ):
+                            needs_stdlib = True
+                            break
+            if needs_stdlib:
+                stdlib_event = _decode_json_stdlib(raw_event)
+                if not isinstance(stdlib_event, dict) or not isinstance(stdlib_event.get("usage"), dict):
+                    continue
+                _accumulate_stored_usage_in_place(event_row, stdlib_event["usage"], round_step=True)
+                event_row["has_data"] = True
+                continue
+        if isinstance(by_model, dict) and len(by_model) == 1:
+            ((model_id, model_usage),) = by_model.items()
+            if isinstance(model_usage, dict):
+                mget = model_usage.get
+                mpt = mget("prompt_tokens")
+                mct = mget("completion_tokens")
+                if used_orjson and (
+                    (type(mpt) is float and (mpt >= huge_bound or mpt <= -huge_bound))
+                    or (type(mct) is float and (mct >= huge_bound or mct <= -huge_bound))
+                ):
+                    stdlib_event = _decode_json_stdlib(raw_event)
+                    if not isinstance(stdlib_event, dict) or not isinstance(stdlib_event.get("usage"), dict):
+                        continue
+                    _accumulate_stored_usage_in_place(event_row, stdlib_event["usage"], round_step=True)
+                    event_row["has_data"] = True
+                    continue
+                if pt:
+                    event_row["prompt_tokens"] += pt if type(pt) is int else int(pt)
+                if ct:
+                    event_row["completion_tokens"] += ct if type(ct) is int else int(ct)
+                if tt:
+                    event_row["total_tokens"] += tt if type(tt) is int else int(tt)
+                ec = uget("estimated_cost_usd")
+                event_row["estimated_cost_usd"] = round_fn(
+                    event_row["estimated_cost_usd"] + (ec if type(ec) is float else float(ec or 0)), 8
+                )
+                target_by_model: _ModelMap = event_row["by_model"]
+                key = model_id if type(model_id) is str else str(model_id)
+                model = target_by_model.get(key)
+                if model is None:
+                    model = {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
+                    target_by_model[key] = model
+                if mpt:
+                    model["prompt_tokens"] += mpt if type(mpt) is int else int(mpt)
+                if mct:
+                    model["completion_tokens"] += mct if type(mct) is int else int(mct)
+                mec = mget("estimated_cost_usd")
+                model["estimated_cost_usd"] = round_fn(
+                    model["estimated_cost_usd"] + (mec if type(mec) is float else float(mec or 0)), 8
+                )
+                event_row["has_data"] = True
+                continue
         if pt:
             event_row["prompt_tokens"] += pt if type(pt) is int else int(pt)
-        ct = uget("completion_tokens")
         if ct:
             event_row["completion_tokens"] += ct if type(ct) is int else int(ct)
-        tt = uget("total_tokens")
         if tt:
             event_row["total_tokens"] += tt if type(tt) is int else int(tt)
         ec = uget("estimated_cost_usd")
         event_row["estimated_cost_usd"] = round_fn(
             event_row["estimated_cost_usd"] + (ec if type(ec) is float else float(ec or 0)), 8
         )
-        by_model = uget("by_model")
         if isinstance(by_model, dict):
-            target_by_model: _ModelMap = event_row["by_model"]
+            target_by_model = event_row["by_model"]
             tbm_get = target_by_model.get
             for model_id, model_usage in by_model.items():
                 if not isinstance(model_usage, dict):
