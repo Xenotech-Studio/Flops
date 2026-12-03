@@ -10,7 +10,7 @@ import { LocateFixed } from 'lucide-react';
  * 数据流由 useTaskGraph 接管：projectId 变化 → 拉任务 + 起 WS；FlowChart 写 tasks → diff-sync。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
@@ -33,8 +33,25 @@ import { authStorage, requestUserInfo } from '../userSystem';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import CoplannerTaskDetailCard from './CoplannerTaskDetailCard.jsx';
 import { DETAIL_CARD_GAP, readDetailCardHeight } from '../utils/coplannerDetailCardHeight.js';
+import { buildTaskByIdMap, EMPTY_MENU_EXTRAS, findTaskById } from './flowtaskGraphPanelModel.js';
 
 const NOOP = () => {};
+
+// Wrap submodule children in React.memo while threading imperative coreDeps inputs
+// (timeZone, userId) through the memo boundary so timezone/user changes still propagate,
+// while task-to-task selection switches (hidden stays true) and unrelated host re-renders
+// skip expensive TaskAgendaPanel -> NextUpTab -> pickNextUp recalculation.
+const MemoFlowChart = memo(function MemoFlowChart({ timeZone, userId, ...props }) {
+    void timeZone;
+    void userId;
+    return <FlowChart {...props} />;
+});
+
+const MemoTaskAgendaPanel = memo(function MemoTaskAgendaPanel({ timeZone, userId, ...props }) {
+    void timeZone;
+    void userId;
+    return <TaskAgendaPanel {...props} />;
+});
 
 /** chat 任务卡传的 taskId 可能是 8 位 hex 短 id 或完整 UUID，task.id 恒为完整 UUID；双向前缀匹配（≥8 位防误配）。 */
 function taskIdMatches(nodeId, tid) {
@@ -44,7 +61,7 @@ function taskIdMatches(nodeId, tid) {
     return a === b || (b.length >= 8 && a.startsWith(b)) || (a.length >= 8 && b.startsWith(a));
 }
 
-export default function FlowtaskProjectGraphPanel({
+function FlowtaskProjectGraphPanel({
     projectId,
     userId: userIdProp,
     unorganizedTopOffset = 0,
@@ -56,7 +73,7 @@ export default function FlowtaskProjectGraphPanel({
     bottomPanelSlot = null,
     focusTaskRequest = null,
     onFocusResult = null,
-    nodeContextMenuExtras = [],
+    nodeContextMenuExtras = EMPTY_MENU_EXTRAS,
 }) {
     const { timeZone } = useDisplaySettings();
     // Core date helpers read this injected identity-scoped setting; it never
@@ -210,17 +227,23 @@ export default function FlowtaskProjectGraphPanel({
     }, [userId, projectId]);
     const projects = useMemo(() => [], []);
 
+    const taskByIdMap = useMemo(() => buildTaskByIdMap(tasks), [tasks]);
+
     const handleNodeSelect = useCallback(
         (nodeId) => {
             if (!nodeId) {
                 setSelectedTask(null);
                 return;
             }
-            const t = tasks.find((x) => String(x.id) === String(nodeId));
+            const t = findTaskById(taskByIdMap, nodeId);
             if (t) setSelectedTask(t);
         },
-        [tasks, setSelectedTask],
+        [taskByIdMap, setSelectedTask],
     );
+
+    const handleCloseInspector = useCallback(() => {
+        setSelectedTask(null);
+    }, [setSelectedTask]);
 
     const handleInspectorTaskChange = useCallback(
         (next) => {
@@ -284,7 +307,9 @@ export default function FlowtaskProjectGraphPanel({
                 }}
             >
                 <ReactFlowProvider>
-                    <FlowChart
+                    <MemoFlowChart
+                        timeZone={timeZone}
+                        userId={userId}
                         projectId={projectId}
                         tasks={tasks}
                         setTasks={setTasks}
@@ -326,7 +351,7 @@ export default function FlowtaskProjectGraphPanel({
                         <TaskInspectorBottomPanel
                             task={selectedTask}
                             onTaskChange={handleInspectorTaskChange}
-                            onClose={() => setSelectedTask(null)}
+                            onClose={handleCloseInspector}
                             bottomBackLabel="返回日历"
                             userOptions={userOptions}
                             requestUserInfo={requestUserInfo}
@@ -336,7 +361,9 @@ export default function FlowtaskProjectGraphPanel({
                         />
                     ) : null}
                     {/* 看详情时只隐藏不卸载：「返回日历」回到原先选中的日期 / 折叠状态 */}
-                    <TaskAgendaPanel
+                    <MemoTaskAgendaPanel
+                        timeZone={timeZone}
+                        userId={userId}
                         projectId={projectId}
                         hidden={selectedTask != null}
                         tasks={tasks}
@@ -356,7 +383,7 @@ export default function FlowtaskProjectGraphPanel({
                 <TaskInspectorSidebar
                     task={selectedTask}
                     onTaskChange={handleInspectorTaskChange}
-                    onClose={() => setSelectedTask(null)}
+                    onClose={handleCloseInspector}
                     onWidthChange={setSidebarWidth}
                     userOptions={userOptions}
                     requestUserInfo={requestUserInfo}
@@ -369,3 +396,5 @@ export default function FlowtaskProjectGraphPanel({
         </div>
     );
 }
+
+export default memo(FlowtaskProjectGraphPanel);
