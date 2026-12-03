@@ -1680,7 +1680,12 @@ def _decode_subagent_session(raw: Any, *, raise_on_error: bool = False) -> Optio
         if raise_on_error:
             raise ValueError("invalid subagent session payload")
         return None
-    return cast(Dict[str, Any], d)
+    rec = cast(Dict[str, Any], d)
+    if raise_on_error:
+        status = rec.get("status")
+        if not rec or not isinstance(status, str) or not status.strip():
+            raise ValueError("incomplete subagent session record")
+    return rec
 
 
 def _read_subagent_session_batches(
@@ -1740,6 +1745,8 @@ def list_subagent_sessions(
         records = _read_subagent_session_batches(r, user_id, ids, raise_on_error=raise_on_error)
     for sid, rec in zip(ids, records):
         if rec is None:
+            if raise_on_error:
+                raise RuntimeError(f"missing subagent session record: {sid}")
             stale.append(sid)  # 记录已过期/被删，顺手清索引
             continue
         if kind is not None and rec.get("kind") != kind:

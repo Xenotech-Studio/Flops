@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
 from infra import sqlite as _sqlite_mod
-from infra.sqlite import get_conn
+from infra.sqlite import get_conn, transaction
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS completion_message_versions (
@@ -240,8 +241,8 @@ def get(uid: str, cid: str, rid: str) -> dict[str, Any] | None:
 
 def save_recommendation(uid: str, cid: str, rid: str, mid: str, version: int, encrypted: bool,
                         scope: dict[str, Any] | None, details: dict[str, Any], count: int,
-                        options: str | None) -> None:
-    get_conn().execute("""
+                        options: str | None) -> bool:
+    cur = get_conn().execute("""
         INSERT INTO conversation_reply_recommendations
         SELECT c.user_id, c.id, m.run_id, m.msg_id, ?, c.encrypted, ?, ?, ?, ?
           FROM conversations c JOIN messages m ON m.conversation_id=c.id AND m.user_id=c.user_id
@@ -256,6 +257,17 @@ def save_recommendation(uid: str, cid: str, rid: str, mid: str, version: int, en
           AND conversation_reply_recommendations.agent_scope IS excluded.agent_scope
     """, (version, json.dumps(scope) if scope else None, json.dumps(details), count, options,
           uid, cid, encrypted, rid, mid, version))
+    return cur.rowcount > 0
+
+
+def publish_recommendation(uid: str, cid: str, rid: str, mid: str, version: int, encrypted: bool,
+                           scope: dict[str, Any] | None, details: dict[str, Any], count: int,
+                           options: str | None, *, verify: Callable[[], bool] | None = None) -> bool:
+    """Commit durable published recommendation inside BEGIN IMMEDIATE before cache warm."""
+    with transaction(immediate=True):
+        if verify is not None and not verify():
+            return False
+        return save_recommendation(uid, cid, rid, mid, version, encrypted, scope, details, count, options)
 
 
 def recommendation_rows(uid: str, cid: str, rid: str | None, after: str, limit: int,

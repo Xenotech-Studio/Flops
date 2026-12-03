@@ -116,7 +116,11 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
                 continue
         elif rec.get('track') != 'notify':
             continue
-        child = str(rec['session_id'])
+        child = str(rec.get('session_id') or '').strip()
+        if not child:
+            if raise_on_error:
+                raise ValueError('missing cloud subagent session_id')
+            continue
         candidates.append((rec, waits, child))
     if not candidates:
         return out

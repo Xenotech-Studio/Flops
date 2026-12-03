@@ -612,7 +612,14 @@ async def _generate(
     call_started = 0.0
     count = 0
     archived_options: str | None = None
-    archive_extra: dict[str, Any] = {}
+    archived_final = False
+
+    def _finalize_call_metrics() -> None:
+        if call_started and "duration_ms" not in call:
+            call["duration_ms"] = round((time.monotonic() - call_started) * 1000)
+        if "total_tokens" not in usage and "prompt_tokens" in usage and "completion_tokens" in usage:
+            call["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+
     async def archive(details: dict[str, Any]) -> None:
         if version is not None:
             await asyncio.to_thread(
@@ -751,21 +758,35 @@ async def _generate(
         count = len(options)
         if not scope:
             archived_options = result["ciphertext"] if encrypted else json.dumps(options, ensure_ascii=False)
-        published = False
         if live and await asyncio.to_thread(_current, redis, uid, cid) == identity:
+            _finalize_call_metrics()
+            publish_details: dict[str, Any] = {
+                "outcome": "ready",
+                "published": True,
+                "persistent": True,
+                **({"compat_expires_at": compat_expires_at} if encrypted and not scope else {}),
+                "call": {**call, **usage} if call_started else None,
+            }
+            durable_ok = False
             try:
-                await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
-                                        json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
-                published = True
+                durable_ok = await asyncio.to_thread(
+                    completions.publish_recommendation,
+                    uid, cid, rid, mid, version, encrypted,
+                    asdict(scope) if scope else None,
+                    publish_details, count, archived_options,
+                    verify=lambda: source_authorized() and _current(redis, uid, cid) == identity,
+                )
             except Exception as exc:
-                logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
-        if published:
-            # SQLite archive is strictly a durable recovery mirror of recommendations that
-            # succeeded in live publish (never a first-publish channel after live publish failure).
-            archive_extra["published"] = True
-            archive_extra["persistent"] = True
-            if encrypted and not scope:
-                archive_extra["compat_expires_at"] = compat_expires_at
+                logger.warning("reply_recommendation_durable_publish run=%s error_type=%s", rid, type(exc).__name__)
+            if durable_ok:
+                archived_final = True
+                # Durable SQLite truth is now committed; best-effort warm Redis hot cache.
+                if await asyncio.to_thread(_current, redis, uid, cid) == identity:
+                    try:
+                        await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
+                                                json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
+                    except Exception as exc:
+                        logger.warning("reply_recommendation_cache_warm run=%s error_type=%s", rid, type(exc).__name__)
     except InvalidRecommendation:
         outcome = "invalid_output"
     except asyncio.CancelledError:
@@ -774,17 +795,13 @@ async def _generate(
     except Exception as exc:
         outcome = f"request_failed:{type(exc).__name__}"
     finally:
-        if call_started:
-            call["duration_ms"] = round((time.monotonic() - call_started) * 1000)
         if collect is not None and not collect.done():
             collect.cancel()
-        if version is not None and (scope is not None or agent_binding is None):
+        if not archived_final and version is not None and (scope is not None or agent_binding is None):
             try:
-                if "total_tokens" not in usage and "prompt_tokens" in usage and "completion_tokens" in usage:
-                    call["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+                _finalize_call_metrics()
                 await archive({
                     "outcome": outcome.partition(":")[0],
-                    **archive_extra,
                     "call": {**call, **usage} if call_started else None,
                 })
             except Exception as exc:

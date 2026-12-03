@@ -16975,6 +16975,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         q = await _inbox_sse_register(user_id)
         try:
             snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
+            base_incomplete = snap_run is None or snap_tasks is None
             cloud_revision = str(time.time_ns())
             cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
             yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
@@ -16988,7 +16989,12 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                 if time.monotonic() >= reconcile_at:
                     revision = str(time.time_ns())
                     cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
-                    yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
+                    if base_incomplete:
+                        snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
+                        base_incomplete = snap_run is None or snap_tasks is None
+                        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
+                    else:
+                        yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
                     reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
                 try:
                     line = await asyncio.wait_for(q.get(), timeout=max(0.001, reconcile_at - time.monotonic()))

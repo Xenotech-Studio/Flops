@@ -446,9 +446,39 @@ def test_real_http_and_sse_report_unknown_background_tasks_on_redis_failure(
     assert snap_missing["type"] == "inbox_snapshot" and snap_missing["cloud_tasks"] is None
     assert bcast_missing["type"] == "cloud_background" and bcast_missing["cloud_tasks"] is None
 
-    # Restore child key, then inject Redis smembers error on subagent_sessions_index_key -> live broadcast emits None!
+    # Restore child key, then test missing/empty subagent_session record while index still contains child_cid!
     assert saved_child is not None
     backing.set(f"conversation:{uid}:{child_cid}", saved_child)
+    from agent.conversation_system.store import subagent_session_key
+
+    sess_key = subagent_session_key(uid, child_cid)
+    saved_sess = backing.get(sess_key)
+    assert saved_sess is not None
+
+    # 6b. Session key missing (None) while still in subagent_sessions_index -> unknown (None), NEVER `{}` / idle!
+    backing.delete(sess_key)
+    assert tc.get(f"/api/conversations/{parent_cid}", headers=headers).json()["has_running_tasks"] is None
+    snap_none_sess, bcast_none_sess = asyncio.run(_check_sse_and_live_broadcast())
+    assert snap_none_sess["type"] == "inbox_snapshot" and snap_none_sess["cloud_tasks"] is None
+    assert bcast_none_sess["type"] == "cloud_background" and bcast_none_sess["cloud_tasks"] is None
+
+    # 6c. Session key is empty JSON `{}` while in index -> unknown (None), NEVER `{}` / idle!
+    backing.set(sess_key, "{}")
+    assert tc.get(f"/api/conversations/{parent_cid}", headers=headers).json()["has_running_tasks"] is None
+    snap_empty_sess, bcast_empty_sess = asyncio.run(_check_sse_and_live_broadcast())
+    assert snap_empty_sess["type"] == "inbox_snapshot" and snap_empty_sess["cloud_tasks"] is None
+    assert bcast_empty_sess["type"] == "cloud_background" and bcast_empty_sess["cloud_tasks"] is None
+
+    # 6d. Session record recovers as completed -> real HTTP, SSE snapshot, and live broadcast recover as confirmed idle!
+    backing.set(sess_key, json.dumps({
+        "session_id": child_cid, "kind": "flops", "status": "completed", "notification_waits": {},
+    }))
+    assert tc.get(f"/api/conversations/{parent_cid}", headers=headers).json()["has_running_tasks"] is False
+    snap_ok, bcast_ok = asyncio.run(_check_sse_and_live_broadcast())
+    assert snap_ok["type"] == "inbox_snapshot" and snap_ok["cloud_tasks"] == {}
+    assert bcast_ok["type"] == "cloud_background" and bcast_ok["cloud_tasks"] == {}
+
+    # 6e. Inject Redis smembers error on subagent_sessions_index_key -> live broadcast emits None!
     orig_smembers = backing.smembers
     idx_key = subagent_sessions_index_key(uid)
 
@@ -487,9 +517,32 @@ def test_unpublished_ready_archive_and_prepatch_legacy_archives_are_never_promot
     assert len(hist["records"]) == 1 and hist["records"][0]["outcome"] == "ready"
     assert hist["records"][0].get("published") is not True
 
-    # 1b. Live publish fails at redis.set -> MUST NOT mark published=True and MUST NOT surface later from SQLite archive!
-    rid1b, mid1b = "run-unpub-setfail", "msg-unpub-setfail"
-    _seed_tail_turn(uid, cid, rid1b, mid1b, msg_index=2, encrypted=False)
+    # 1b. Durable-first ordering: SQLite publish failure MUST NOT make suggestion visible in Redis or claim persistence!
+    rid1b, mid1b = "run-unpub-sqlfail", "msg-unpub-sqlfail"
+    ver1b = _seed_tail_turn(uid, cid, rid1b, mid1b, msg_index=2, encrypted=False)
+    orig_publish_rec = completions.publish_recommendation
+
+    def _fail_durable_publish(*_a: Any, **_kw: Any) -> bool:
+        raise sqlite.sqlite3.OperationalError("simulated sqlite durable write failure")
+
+    monkeypatch.setattr(completions, "publish_recommendation", _fail_durable_publish)
+    asyncio.run(reply_recommendations._generate(
+        _SingleOptionModel("持久写失败不得写入Redis可见"),
+        backing, uid, cid, rid1b, mid1b, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done 1b"}, "synthetic-model", 0,
+    ))
+    monkeypatch.setattr(completions, "publish_recommendation", orig_publish_rec)
+    assert backing.get(reply_recommendations._key(uid, cid, rid1b, mid1b, ver1b)) is None
+    assert reply_recommendations.get_result(backing, uid, cid) is None
+    hist1b = reply_recommendations.read_history(backing, uid, cid, rid1b)
+    assert len(hist1b["records"]) == 1 and hist1b["records"][0]["outcome"] == "ready"
+    assert hist1b["records"][0].get("published") is not True
+
+    # 1c. Crash window eliminated: SQLite durable truth commits BEFORE redis.set;
+    #     even if process exits / redis.set fails immediately after durable commit, zero loss on recovery!
+    #     Also verify duplicate publish_recommendation for the same run deduplicates (returns False).
+    rid1c, mid1c = "run-durable-crashwin", "msg-durable-crashwin"
+    ver1c = _seed_tail_turn(uid, cid, rid1c, mid1c, msg_index=3, encrypted=False)
 
     class _FailSetRedis:
         def __init__(self, inner: Any) -> None:
@@ -502,21 +555,47 @@ def test_unpublished_ready_archive_and_prepatch_legacy_archives_are_never_promot
             return self._inner.llen(key)
 
         def set(self, *_a: Any, **_kw: Any) -> Any:
-            raise redis.ConnectionError("redis write down")
+            raise redis.ConnectionError("simulated exit/outage before cache warm")
 
     asyncio.run(reply_recommendations._generate(
-        _SingleOptionModel("写入失败不应经归档首次发布"),
-        _FailSetRedis(backing), uid, cid, rid1b, mid1b, False, None,
-        _fake_main_request(), {"role": "assistant", "content": "done 1b"}, "synthetic-model", 0,
+        _SingleOptionModel("持久真源先落盘崩溃不丢"),
+        _FailSetRedis(backing), uid, cid, rid1c, mid1c, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done 1c"}, "synthetic-model", 0,
     ))
-    assert reply_recommendations.get_result(backing, uid, cid) is None
-    hist1b = reply_recommendations.read_history(backing, uid, cid, rid1b)
-    assert len(hist1b["records"]) == 1 and hist1b["records"][0]["outcome"] == "ready"
-    assert hist1b["records"][0].get("published") is not True
+    # Cache was never warmed, yet SQLite durable truth is committed -> recovery succeeds with zero loss!
+    assert backing.get(reply_recommendations._key(uid, cid, rid1c, mid1c, ver1c)) is None
+    recovered_1c = reply_recommendations.get_result(backing, uid, cid)
+    assert recovered_1c is not None
+    assert recovered_1c["persistent"] is True
+    assert recovered_1c["options"] == ["持久真源先落盘崩溃不丢"]
+    # Duplicate durable publish for the already-finalized run is rejected (dedup invariant).
+    assert completions.publish_recommendation(
+        uid, cid, rid1c, mid1c, ver1c, False, None,
+        {"outcome": "ready", "published": True, "persistent": True}, 1, json.dumps(["重复覆盖"]),
+    ) is False
+    # 1d. Protected offer crash window: SQLite durable truth + ProtectedReplyStore commit before redis.set -> zero loss!
+    cid_prot = "synthetic-c-crash-prot"
+    aid_prot = "synthetic-a-crash-prot"
+    k_agent = b"p" * 32
+    _seed_conv(backing, uid, cid_prot, encrypted=False, bound_agent_id=aid_prot, binding_rev="bind-p1", key_rev="rev-p1")
+    rid_p, mid_p = "run-prot-crashwin", "msg-prot-crashwin"
+    ver_p = _seed_tail_turn(uid, cid_prot, rid_p, mid_p, msg_index=1, encrypted=False)
+    binding_p = protected_reply.binding(backing, uid, cid_prot)
+    assert binding_p is not None
+    asyncio.run(reply_recommendations._generate(
+        _SingleOptionModel("受保护持久真源崩溃不丢"),
+        _FailSetRedis(backing), uid, cid_prot, rid_p, mid_p, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done p"}, "synthetic-model", 0,
+        agent_binding=binding_p, agent_key=k_agent,
+    ))
+    assert backing.get(reply_recommendations._key(uid, cid_prot, rid_p, mid_p, ver_p)) is None
+    snap_p = protected_reply.read_snapshot(backing, uid, cid_prot, include_history=True)
+    assert snap_p.get("offer") is not None and snap_p["offer"]["run_id"] == rid_p
+    assert open_envelope(k_agent, ReplyScope(**snap_p["offer"]["scope"]), "options", rid_p, snap_p["offer"]["ciphertext"]) == ["受保护持久真源崩溃不丢"]
 
     # 2. Pre-patch ordinary archive (no published/persistent flags) -> never promoted to live.
     rid2, mid2 = "run-legacy-ord", "msg-legacy-ord"
-    ver2 = _seed_tail_turn(uid, cid, rid2, mid2, msg_index=3, encrypted=False)
+    ver2 = _seed_tail_turn(uid, cid, rid2, mid2, msg_index=4, encrypted=False)
     completions.save_recommendation(
         uid, cid, rid2, mid2, ver2, False, None,
         {"outcome": "ready", "call": {"model": "synthetic-model"}}, 1, json.dumps(["旧普通归档"], ensure_ascii=False),
