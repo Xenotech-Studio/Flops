@@ -15,7 +15,7 @@ import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Callable, DefaultDict, Dict, Iterable, List, Mapping, Optional, Tuple, cast
+from typing import Any, Callable, DefaultDict, Dict, List, Optional, Tuple, cast
 
 from infra.sqlite import get_conn
 from infra.time_policy import DEFAULT_USER_TIME_ZONE, normalize_time_zone, parse_instant, zone_for
@@ -209,10 +209,6 @@ def _percentile_sorted(ordered: List[float], fraction: float) -> Optional[float]
     return ordered[min(len(ordered) - 1, max(0, math.ceil(len(ordered) * fraction) - 1))]
 
 
-def _percentile(values: Iterable[float], fraction: float) -> Optional[float]:
-    return _percentile_sorted(sorted(values), fraction)
-
-
 def _round(value: Optional[float], digits: int = 2) -> Optional[float]:
     return None if value is None else round(value, digits)
 
@@ -255,15 +251,6 @@ def _created_at_timestamp(value: Any) -> Optional[float]:
     return None
 
 
-def _message_timestamp(message: Dict[str, Any]) -> Optional[float]:
-    """Read the legacy message timestamp without relying on message content."""
-    for key in ("created_at", "timestamp", "updated_at"):
-        ts = _created_at_timestamp(message.get(key))
-        if ts is not None:
-            return ts
-    return None
-
-
 def _market_model(model: Any) -> str:
     value = str(model or "unknown")
     # metadata keeps owner-qualified ids (``steven:provider/model``); those are
@@ -278,13 +265,6 @@ def _family(model: str) -> str:
     if "glm" in lowered or "zhipu" in lowered:
         return "GLM"
     return "其他"
-
-
-def _layer_value(estimate: Dict[str, Any], group: str, name: str) -> float:
-    source: Mapping[str, Any] = estimate if group == "root" else cast(
-        Mapping[str, Any], estimate.get(group) if isinstance(estimate.get(group), dict) else {}
-    )
-    return _number(source.get(name)) or 0.0
 
 
 def _new_model_row() -> Dict[str, Any]:

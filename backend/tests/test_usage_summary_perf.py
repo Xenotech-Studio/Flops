@@ -17,7 +17,7 @@ import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import httpx
 import pytest
@@ -29,7 +29,7 @@ from fastapi import FastAPI
 from agent.usage_system.aggregation import (
     _day_key,
     _event_key,
-    _merge_stored_usage,
+    _accumulate_stored_usage_in_place,
     accumulate_user_usage_for_request,
     fetch_user_usage_summary,
 )
@@ -77,6 +77,29 @@ class _GetOnlyFakeRedis:
 
     def zrangebyscore(self, key: str, min_score: float, max_score: float) -> List[str]:
         return [m for s, m in self.zsets.get(key, []) if min_score <= s <= max_score]
+
+
+def _round_usage_row_in_place(row: Dict[str, Any]) -> None:
+    row["estimated_cost_usd"] = round(float(row.get("estimated_cost_usd") or 0), 8)
+    by_model = row.get("by_model")
+    if isinstance(by_model, dict):
+        for model in cast(Dict[str, Dict[str, Any]], by_model).values():
+            model["estimated_cost_usd"] = round(float(model.get("estimated_cost_usd") or 0), 8)
+
+
+def _merge_stored_usage(existing: Optional[Dict[str, Any]], delta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge already-priced records without requiring today's mutable price table."""
+    out: Dict[str, Any] = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "by_model": {},
+    }
+    _accumulate_stored_usage_in_place(out, existing)
+    _accumulate_stored_usage_in_place(out, delta)
+    _round_usage_row_in_place(out)
+    return out
 
 
 def _make_event(at_iso: str, model: str, pt: int, ct: int, cost: float) -> str:

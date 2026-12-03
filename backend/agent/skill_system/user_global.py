@@ -159,7 +159,7 @@ def _read_global_skills_batch(
             try:
                 raw_batch = r.mget([key for key, _ in batch])
                 if raw_batch is not None:
-                    raw_list = cast(List[Any], list(raw_batch))
+                    raw_list = list(raw_batch)
                     if len(raw_list) == len(batch):
                         for (key, slug), raw in zip(batch, raw_list):
                             out[key] = _decode_global_skill(user_id, slug, raw)

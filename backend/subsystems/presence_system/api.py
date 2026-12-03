@@ -319,7 +319,7 @@ def _mget_device_values(r: "SyncRedisLike", keys: List[Any]) -> List[Any]:
             try:
                 raw_batch = r.mget(batch)
                 if raw_batch is not None:
-                    out.extend(cast(List[Any], list(raw_batch)))
+                    out.extend(list(raw_batch))
                     continue
             except Exception:
                 pass

@@ -16,15 +16,15 @@ from infra.time_policy import DEFAULT_USER_TIME_ZONE, utc_now, zone_for
 # ip-api / open-meteo 等地理天气 API 直连可达：trust_env=False 强制不走代理，免被进程 proxy env 污染
 # （等价于原 ProxyHandler({})）；follow_redirects=True 对齐 urllib.request 默认重定向行为。
 # 复用一次构建好的 SSLContext，避免每次请求在事件循环上同步加载 CA 证书。
-_WEATHER_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_weather_ssl_context: Optional[ssl.SSLContext] = None
 
 
 async def _get_weather_ssl_context() -> ssl.SSLContext:
-    global _WEATHER_SSL_CONTEXT
-    ctx = _WEATHER_SSL_CONTEXT
+    global _weather_ssl_context
+    ctx = _weather_ssl_context
     if ctx is None:
         ctx = await asyncio.to_thread(httpx.create_ssl_context, trust_env=False)
-        _WEATHER_SSL_CONTEXT = ctx
+        _weather_ssl_context = ctx
     return ctx
 
 

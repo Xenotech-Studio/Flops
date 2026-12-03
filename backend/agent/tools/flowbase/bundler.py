@@ -527,20 +527,6 @@ def _run_esbuild_sync(
         shutil.rmtree(out_dir, ignore_errors=True)
 
 
-async def _run_esbuild(
-    entry_rel: str, workdir: str, *, fmt: str,
-    runtime: str = "html", vendor_root: Optional[str] = None,
-) -> Tuple[str, List[str]]:
-    """Return the entry output and accompanying CSS outputs, in output order.
-    Runs with cwd=workdir + a relative entry so esbuild's messages/comments carry
-    clean in-app paths (``index.js:3:1``) rather than temp-dir noise. See the import
-    jail note above: ``--metafile`` (success) + ``_clean_esbuild_err`` (failure)
-    keep esbuild's own ``import`` resolution from escaping the app tree."""
-    return await _run_cancellable_in_thread(
-        _run_esbuild_sync, entry_rel, workdir, fmt, runtime, vendor_root,
-    )
-
-
 # esbuild prints an error location as an indented ``<path>:line:col:`` line (the
 # next line quotes that file's source). We match that line to spot an escaping path.
 _ESBUILD_LOC_RE = re.compile(r"^[ \t]{2,}(\S[^:]*):\d+:\d+:[ \t]*$", re.MULTILINE)

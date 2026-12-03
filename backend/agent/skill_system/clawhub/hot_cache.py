@@ -336,7 +336,7 @@ def admin_status_payload(redis_client: Any, site: Optional[str] = None) -> Dict[
             try:
                 raw_batch = redis_client.mget(keys)
                 if raw_batch is not None:
-                    raw_list = cast(List[Any], list(raw_batch))
+                    raw_list = list(raw_batch)
                     if len(raw_list) == len(keys):
                         meta = _decode_json_dict(raw_list[0])
                         sort_records = [_decode_json_dict(raw) for raw in raw_list[1:]]

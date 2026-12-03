@@ -213,7 +213,7 @@ def _read_hit_counts_batch(redis_client: Any, *, site_key: str, slugs: List[str]
             try:
                 raw_batch = redis_client.hmget(hits_key, batch)
                 if raw_batch is not None:
-                    raw_list = cast(List[Any], list(raw_batch))
+                    raw_list = list(raw_batch)
                     if len(raw_list) == len(batch):
                         for slug, raw in zip(batch, raw_list):
                             out[slug] = _decode_hit_count(raw)
@@ -252,21 +252,6 @@ def _decode_entry_info(raw: Any) -> Optional[Tuple[float, bool, str]]:
     return _cache_entry_age_days(refreshed), ok, refreshed
 
 
-def _load_entry_meta(
-    redis_client: Any,
-    *,
-    site_key: str,
-    auth: str,
-    slug: str,
-    slot: str,
-) -> Optional[Tuple[float, bool]]:
-    """Returns (age_days, success_payload) or None if missing."""
-    info = _decode_entry_info(redis_client.get(_data_key(site_key, auth, slug, slot)))
-    if info is None:
-        return None
-    return info[0], info[1]
-
-
 def _load_entries_info_batch(
     redis_client: Any,
     keys: List[str],
@@ -283,7 +268,7 @@ def _load_entries_info_batch(
             try:
                 raw_batch = redis_client.mget(batch)
                 if raw_batch is not None:
-                    raw_list = cast(List[Any], list(raw_batch))
+                    raw_list = list(raw_batch)
                     if len(raw_list) == len(batch):
                         for key, raw in zip(batch, raw_list):
                             out[key] = _decode_entry_info(raw)

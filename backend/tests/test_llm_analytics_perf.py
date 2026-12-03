@@ -7,10 +7,17 @@ import random
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, DefaultDict, Dict, List, Optional, Tuple
+from typing import Any, Callable, DefaultDict, Dict, List, Mapping, Optional, Tuple, cast
 
 from infra.time_policy import DEFAULT_USER_TIME_ZONE, normalize_time_zone, parse_instant, zone_for
 from subsystems.admin_system import llm_analytics
+
+
+def _layer_value(estimate: Dict[str, Any], group: str, name: str) -> float:
+    source: Mapping[str, Any] = estimate if group == "root" else cast(
+        Mapping[str, Any], estimate.get(group) if isinstance(estimate.get(group), dict) else {}
+    )
+    return llm_analytics._number(source.get(name)) or 0.0
 
 
 def _legacy_number(value: Any) -> Optional[float]:
@@ -148,7 +155,7 @@ def _legacy_aggregate(
                 row["telemetry_requests"] += 1
                 daily[day]["telemetry_requests"] += 1
                 for group, name in llm_analytics._LAYER_PATHS:
-                    layer_totals[f"{group}.{name}"] += llm_analytics._layer_value(estimate_raw, group, name)
+                    layer_totals[f"{group}.{name}"] += _layer_value(estimate_raw, group, name)
                 total = _legacy_number(estimate_raw.get("estimate_total"))
                 if prompt > 0 and total is not None:
                     residual = prompt - total

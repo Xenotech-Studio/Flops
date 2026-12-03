@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import redis
 
@@ -109,6 +109,21 @@ class _BasicOnlyFakeRedis:
         return 1 if key in self.kv else 0
 
 
+def _load_entry_meta(
+    redis_client: Any,
+    *,
+    site_key: str,
+    auth: str,
+    slug: str,
+    slot: str,
+) -> Optional[Tuple[float, bool]]:
+    """Returns (age_days, success_payload) or None if missing."""
+    info = sdc._decode_entry_info(redis_client.get(sdc._data_key(site_key, auth, slug, slot)))
+    if info is None:
+        return None
+    return info[0], info[1]
+
+
 def _legacy_select_scheduled_refresh_members(
     redis_client: Any,
     *,
@@ -128,7 +143,7 @@ def _legacy_select_scheduled_refresh_members(
         if not parsed:
             continue
         auth, slug, slot, _iv, _vl = parsed
-        meta = sdc._load_entry_meta(redis_client, site_key=site_key, auth=auth, slug=slug, slot=slot)
+        meta = _load_entry_meta(redis_client, site_key=site_key, auth=auth, slug=slug, slot=slot)
         if meta is None:
             continue
         age_days, ok = meta
@@ -166,7 +181,7 @@ def _legacy_admin_summary_payload(redis_client: Any, *, site: Optional[str] = No
         if not parsed:
             continue
         auth, slug, slot, iv, vl = parsed
-        meta = sdc._load_entry_meta(redis_client, site_key=site_key, auth=auth, slug=slug, slot=slot) if redis_client else None
+        meta = _load_entry_meta(redis_client, site_key=site_key, auth=auth, slug=slug, slot=slot) if redis_client else None
         if meta is None:
             continue
         age_days, ok = meta

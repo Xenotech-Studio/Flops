@@ -83,7 +83,7 @@ from agent.conversation_system.store import (
 )
 
 if TYPE_CHECKING:
-    from infra.redis_types import SyncRedisLike
+    from infra.redis_types import SyncPipelineLike, SyncRedisLike
 
 router = APIRouter()
 
@@ -137,10 +137,10 @@ def _count_conversations_for_projects(
         chunk = unique_pids[start : start + _SCARD_CHUNK_SIZE]
         if use_pipeline:
             try:
-                pipe = pipeline_fn(transaction=False)
+                pipe = cast("SyncPipelineLike", pipeline_fn(transaction=False))
                 for pid in chunk:
                     pipe.scard(flowtask_project_conversations_key(user_id, pid))
-                raw_results = pipe.execute()
+                raw_results: List[Any] | Tuple[Any, ...] | None = pipe.execute()
                 if isinstance(raw_results, (list, tuple)) and len(raw_results) == len(chunk):
                     for pid, val in zip(chunk, raw_results):
                         try:
@@ -159,10 +159,11 @@ def _augment_projects_with_conversation_counts(
     r: Any, user_id: str, projects: Any
 ) -> List[Dict[str, Any]]:
     """原样透传上游 project 全字段，并批量附加 Flops 侧 conversation_count。"""
+    rows: Optional[List[Optional[Dict[str, Any]]]] = projects
     valid_projects: List[Dict[str, Any]] = [
         p
-        for p in (projects if isinstance(projects, list) else [])  # pyright: ignore[reportUnnecessaryIsInstance] —— 声明类型是契约，上游 FlowTaskServer HTTP 响应未必真的是 list，运行时防御
-        if isinstance(p, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 同上，元素形状不受声明类型保证
+        for p in (rows if isinstance(rows, list) else [])
+        if isinstance(p, dict)
     ]
     if not valid_projects:
         return []

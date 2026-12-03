@@ -201,7 +201,7 @@ def build_doc_tree_lines(
         if len(child_ids) > 1 and pid not in sorted_parents:
             sorted_parents.add(pid)
             parent = by_id[pid]
-            raw = parent.get("children")
+            raw: Optional[List[Any]] = parent.get("children")
             if isinstance(raw, list) and raw:
                 order_map = {str(c): i for i, c in enumerate(raw)}
                 child_ids.sort(key=lambda cid: (order_map.get(cid, 10**9), cid))
@@ -253,7 +253,7 @@ def build_doc_tree_lines(
         raw_ms = node.get("updatedAt")
         if raw_ms is not None:
             try:
-                ms = int(cast(Any, raw_ms))
+                ms = int(raw_ms)
                 dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(tz_obj)
                 extras.append(f"更新 {dt.isoformat(timespec='minutes')}")
             except (TypeError, ValueError, OSError, OverflowError):

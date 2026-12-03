@@ -10,7 +10,7 @@ redis-py 5.x 的 ``Redis``/``AsyncRedis`` 共用一套方法签名，标注成
 """
 from __future__ import annotations
 
-from typing import Any, Iterator, Optional, Protocol, Set, Union, runtime_checkable
+from typing import Any, Iterator, Optional, Protocol, Sequence, Set, Union, runtime_checkable
 
 
 @runtime_checkable
@@ -46,6 +46,8 @@ class SyncRedisLike(Protocol):
     def keys(self, pattern: Union[bytes, str] = "*") -> Any: ...
 
     def hget(self, name: Union[bytes, str], key: Union[bytes, str]) -> Any: ...
+
+    def hmget(self, name: Union[bytes, str], keys: Sequence[str]) -> Union[list[Any], tuple[Any, ...], None]: ...
 
     def hset(
         self,

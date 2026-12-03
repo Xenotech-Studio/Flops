@@ -180,7 +180,7 @@ def _get_skill_metas_batch(r: SyncRedisLike, slugs: List[Any]) -> Dict[Any, Opti
             try:
                 raw_batch = r.mget([_meta_key(s) for s in batch])
                 if raw_batch is not None:
-                    for slug, raw in zip(batch, cast(List[Any], list(raw_batch))):
+                    for slug, raw in zip(batch, list(raw_batch)):
                         out[slug] = _decode_skill_meta(slug, raw)
                     continue
             except Exception:

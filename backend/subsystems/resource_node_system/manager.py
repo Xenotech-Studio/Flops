@@ -501,7 +501,7 @@ def _mget_values(redis_user: Any, keys: List[str]) -> List[Any]:
         chunk = keys[start : start + _MGET_CHUNK_SIZE]
         if use_mget:
             try:
-                vals = mget(chunk)
+                vals = cast(List[Any] | tuple[Any, ...] | None, mget(chunk))
                 if isinstance(vals, (list, tuple)) and len(vals) == len(chunk):
                     out.extend(vals)
                     continue

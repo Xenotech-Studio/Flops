@@ -41,7 +41,7 @@ def _decode_json(raw: Any) -> Optional[Dict[str, Any]]:
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="replace")
     try:
-        value = json.loads(raw)
+        value: Optional[_JsonDict] = json.loads(raw)
     except (TypeError, ValueError):
         return None
     return value if isinstance(value, dict) else None
@@ -76,7 +76,7 @@ def _accumulate_stored_usage_in_place(
         ec if (ec and type(ec) is float) else float(ec or 0)
     )
     target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
-    by_model = dget("by_model")
+    by_model: Optional[Dict[Any, Optional[_JsonDict]]] = dget("by_model")
     if not isinstance(by_model, dict):
         return
     target_by_model: _ModelMap = target["by_model"]
@@ -102,29 +102,6 @@ def _accumulate_stored_usage_in_place(
             mec if (mec and type(mec) is float) else float(mec or 0)
         )
         model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
-
-
-def _round_usage_row_in_place(row: Dict[str, Any]) -> None:
-    row["estimated_cost_usd"] = round(float(row.get("estimated_cost_usd") or 0), 8)
-    by_model = row.get("by_model")
-    if isinstance(by_model, dict):
-        for model in cast(_ModelMap, by_model).values():
-            model["estimated_cost_usd"] = round(float(model.get("estimated_cost_usd") or 0), 8)
-
-
-def _merge_stored_usage(existing: Optional[Dict[str, Any]], delta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Merge already-priced records without requiring today's mutable price table."""
-    out: Dict[str, Any] = {
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "total_tokens": 0,
-        "estimated_cost_usd": 0.0,
-        "by_model": {},
-    }
-    _accumulate_stored_usage_in_place(out, existing)
-    _accumulate_stored_usage_in_place(out, delta)
-    _round_usage_row_in_place(out)
-    return out
 
 
 def _mget_legacy_days(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
@@ -229,7 +206,7 @@ def fetch_user_usage_summary(
         event = _decode_json(raw_event)
         if not event:
             continue
-        usage = event.get("usage")
+        usage: Optional[_JsonDict] = event.get("usage")
         if not isinstance(usage, dict):
             continue
         at = event.get("at")
