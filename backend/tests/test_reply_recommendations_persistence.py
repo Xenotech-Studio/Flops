@@ -1104,3 +1104,124 @@ def test_protected_offer_two_db_commit_fault_blocks_both_adoptions_and_retries_i
             assert protected_reply.offer_published(scope_leg, rid_leg) is False
 
     asyncio.run(scenario())
+
+
+def test_mid_generation_redis_blip_records_publish_failed_while_real_revocation_stays_obsolete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """During the 0.35s in-flight LLM authorization poll:
+    - A transient Redis read error MUST fail closed (cancel stream, publish nothing),
+      yet archive `publish_failed` (NOT terminal `obsolete`) so explicit retry after recovery succeeds.
+    - A genuine revocation (Agent unbound) MUST cancel stream and archive terminal `obsolete`,
+      so subsequent explicit retries cannot resurrect the revoked run."""
+    backing = redis.Redis(db=7)
+    uid = "synthetic-midgen-user"
+    aid = "synthetic-midgen-agent"
+    agent_key = b"m" * 32
+
+    # 1. Transient Redis error during mid-generation poll -> fail-closed cancel + publish_failed -> explicit retry succeeds!
+    cid1 = "synthetic-midgen-blip"
+    _seed_conv(backing, uid, cid1, encrypted=False, bound_agent_id=aid, binding_rev="bind-m1", key_rev="rev-m1")
+    rid1, mid1 = "run-midgen-blip", "msg-midgen-blip"
+    ver1 = _seed_tail_turn(uid, cid1, rid1, mid1, msg_index=1, encrypted=False)
+    binding1 = protected_reply.binding(backing, uid, cid1)
+    assert binding1 is not None
+    scope1 = ReplyScope(uid, cid1, *binding1, rid1, mid1, ver1)
+
+    orig_get = backing.get
+    blip = {"on": False}
+    cancelled = {"hit": False}
+
+    class _SlowBlipModel:
+        async def acompletion(self, **_request: Any) -> Any:
+            async def _stream() -> Any:
+                blip["on"] = True
+                try:
+                    await asyncio.sleep(2.0)
+                    yield ToolCallStreamChunk(
+                        index=0, id="c1", name=reply_recommendations.TOOL_NAME,
+                        arguments_delta=json.dumps({"common_ids": [], "custom_reply": "不应完成"}, ensure_ascii=False),
+                    )
+                    yield FinishStreamChunk("tool_calls", {})
+                except asyncio.CancelledError:
+                    cancelled["hit"] = True
+                    raise
+            return _stream()
+
+    def _failing_get(k: Any) -> Any:
+        if blip["on"]:
+            raise redis.ConnectionError("transient redis blip mid-generation")
+        return orig_get(k)
+
+    monkeypatch.setattr(backing, "get", _failing_get)
+    asyncio.run(reply_recommendations._generate(
+        _SlowBlipModel(), backing, uid, cid1, rid1, mid1, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done"}, "synthetic-model", 0,
+        agent_binding=binding1, agent_key=agent_key,
+    ))
+    blip["on"] = False
+    monkeypatch.setattr(backing, "get", orig_get)
+
+    # Stream was cancelled fail-closed, nothing published, and archive is recoverable `publish_failed` (NOT `obsolete`)!
+    assert cancelled["hit"] is True
+    assert backing.get(reply_recommendations._key(uid, cid1, rid1, mid1, ver1)) is None
+    assert protected_reply.read_snapshot(backing, uid, cid1, include_history=True).get("offer") is None
+    hist1 = reply_recommendations.read_history(backing, uid, cid1, rid1)
+    assert len(hist1["records"]) == 1 and hist1["records"][0]["outcome"] == "publish_failed"
+
+    # Explicit retry once Redis recovers -> succeeds and publishes cleanly!
+    asyncio.run(reply_recommendations._generate(
+        _SingleOptionModel("生成中闪断恢复后重试成功"),
+        backing, uid, cid1, rid1, mid1, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done"}, "synthetic-model", 0,
+        agent_binding=binding1, agent_key=agent_key,
+    ))
+    snap1 = protected_reply.read_snapshot(backing, uid, cid1, include_history=True)
+    assert snap1.get("offer") is not None and snap1["offer"]["options_id"] == rid1
+    assert open_envelope(agent_key, scope1, "options", rid1, snap1["offer"]["ciphertext"]) == [
+        "生成中闪断恢复后重试成功",
+    ]
+
+    # 2. Genuine revocation (unbind) during mid-generation poll -> cancels stream & archives terminal `obsolete`!
+    cid2 = "synthetic-midgen-revoke"
+    _seed_conv(backing, uid, cid2, encrypted=False, bound_agent_id=aid, binding_rev="bind-m2", key_rev="rev-m1")
+    rid2, mid2 = "run-midgen-revoke", "msg-midgen-revoke"
+    _seed_tail_turn(uid, cid2, rid2, mid2, msg_index=1, encrypted=False)
+    binding2 = protected_reply.binding(backing, uid, cid2)
+    assert binding2 is not None
+    cancelled2 = {"hit": False}
+
+    class _SlowRevokeModel:
+        async def acompletion(self, **_request: Any) -> Any:
+            async def _stream() -> Any:
+                # Definitively unbind the Agent while LLM generation is running.
+                assert patch_conversation_root_meta(backing, f"conversation:{uid}:{cid2}", {"bound_agent_id": ""})
+                try:
+                    await asyncio.sleep(2.0)
+                    yield FinishStreamChunk("stop", {})
+                except asyncio.CancelledError:
+                    cancelled2["hit"] = True
+                    raise
+            return _stream()
+
+    asyncio.run(reply_recommendations._generate(
+        _SlowRevokeModel(), backing, uid, cid2, rid2, mid2, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done"}, "synthetic-model", 0,
+        agent_binding=binding2, agent_key=agent_key,
+    ))
+    assert cancelled2["hit"] is True
+    # Re-bind with same binding_rev to verify terminal `obsolete` row CANNOT be resurrected by explicit retry!
+    assert patch_conversation_root_meta(
+        backing, f"conversation:{uid}:{cid2}", {"bound_agent_id": aid, "agent_binding_revision": "bind-m2"},
+    )
+    hist2 = reply_recommendations.read_history(backing, uid, cid2, rid2)
+    assert len(hist2["records"]) == 1 and hist2["records"][0]["outcome"] == "obsolete"
+    asyncio.run(reply_recommendations._generate(
+        _SingleOptionModel("明确撤权后不得复活"),
+        backing, uid, cid2, rid2, mid2, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "done"}, "synthetic-model", 0,
+        agent_binding=binding2, agent_key=agent_key,
+    ))
+    assert protected_reply.read_snapshot(backing, uid, cid2, include_history=True).get("offer") is None
+    hist2_after = reply_recommendations.read_history(backing, uid, cid2, rid2)
+    assert len(hist2_after["records"]) == 1 and hist2_after["records"][0]["outcome"] == "obsolete"

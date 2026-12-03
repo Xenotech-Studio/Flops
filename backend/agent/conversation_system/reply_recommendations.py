@@ -645,19 +645,31 @@ async def _generate(
                 asdict(scope) if scope else None, details, count, archived_options,
             )
 
-    def source_authorized() -> bool:
-        if not completions.recommendation_source(uid, cid, rid, mid, version, encrypted):
-            return False
+    def source_auth_state() -> str:
+        """Tri-state source authorization: 'authorized' | 'revoked' | 'unknown'."""
+        try:
+            if not completions.recommendation_source(uid, cid, rid, mid, version, encrypted):
+                return "revoked"
+        except Exception:
+            return "unknown"
         if encrypted:
-            return True
+            return "authorized"
         if agent_binding is not None:
-            return protected_reply.binding(redis, uid, cid) == agent_binding
+            b_state, b_rev = protected_reply.binding_state(redis, uid, cid)
+            if b_state == "unknown":
+                return "unknown"
+            return "authorized" if (b_state == "bound" and b_rev == agent_binding) else "revoked"
         if redis is None:
-            return (
-                getattr(protected_reply.binding, "__module__", None) != protected_reply.__name__
-                and protected_reply.binding(redis, uid, cid) is None
-            )
-        return protected_reply.ordinary_allowed(redis, uid, cid)
+            if getattr(protected_reply.binding, "__module__", None) != protected_reply.__name__:
+                return "authorized" if protected_reply.binding(redis, uid, cid) is None else "revoked"
+            return "unknown"
+        b_state, _ = protected_reply.binding_state(redis, uid, cid, require_sqlite=True)
+        if b_state == "unknown":
+            return "unknown"
+        return "authorized" if b_state == "unbound" else "revoked"
+
+    def source_authorized() -> bool:
+        return source_auth_state() == "authorized"
 
     try:
         frozen = await asyncio.to_thread(completions.get, uid, cid, rid)
@@ -669,7 +681,10 @@ async def _generate(
         if (encrypted and not key) or (scope and not agent_key):
             outcome = "key_unavailable"
             return
-        if not await asyncio.to_thread(source_authorized):
+        auth_state = await asyncio.to_thread(source_auth_state)
+        if auth_state != "authorized":
+            if auth_state == "unknown":
+                outcome = "publish_failed"
             return
         if main is None or not main.get("tools"):
             outcome = "source_unavailable"
@@ -685,7 +700,10 @@ async def _generate(
             except Exception as exc:
                 logger.warning("reply_recommendation_background run=%s error_type=%s", rid, type(exc).__name__)
         request = build_request(main, answer, model, locale, background_pending=pending)
-        if not await asyncio.to_thread(source_authorized):
+        auth_state = await asyncio.to_thread(source_auth_state)
+        if auth_state != "authorized":
+            if auth_state == "unknown":
+                outcome = "publish_failed"
             return
         call = _call_params(request, model)
         call_started = time.monotonic()
@@ -712,29 +730,19 @@ async def _generate(
                 clear_active_kconv(token)
         while not collect.done():
             if not (await asyncio.wait({collect}, timeout=0.35))[0]:
-                if not await asyncio.to_thread(source_authorized):
+                auth_state = await asyncio.to_thread(source_auth_state)
+                if auth_state != "authorized":
+                    if auth_state == "unknown":
+                        outcome = "publish_failed"
                     return
         options = collect.result()
         def publish_gate_state() -> str:
             """Return 'ok' | 'not_live' | 'unauthorized' | 'unknown' for durable publish gating."""
-            try:
-                if not completions.recommendation_source(uid, cid, rid, mid, version, encrypted):
-                    return "unauthorized"
-            except Exception:
+            a_state = source_auth_state()
+            if a_state == "unknown":
                 return "unknown"
-            if not encrypted:
-                if agent_binding is not None:
-                    b_state, b_rev = protected_reply.binding_state(redis, uid, cid)
-                    if b_state == "unknown":
-                        return "unknown"
-                    if b_state != "bound" or b_rev != agent_binding:
-                        return "unauthorized"
-                else:
-                    b_state, _ = protected_reply.binding_state(redis, uid, cid, require_sqlite=True)
-                    if b_state == "unknown":
-                        return "unknown"
-                    if b_state != "unbound":
-                        return "unauthorized"
+            if a_state != "authorized":
+                return "unauthorized"
             c_state, cur_id = _current_state(redis, uid, cid)
             if c_state == "unknown":
                 return "unknown"
