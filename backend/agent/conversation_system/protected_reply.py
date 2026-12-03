@@ -6,7 +6,12 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-from agent.identity_system.storage import get_agent_key_revision, get_agent_profile, is_valid_bound_agent_id
+from agent.identity_system.storage import (
+    agent_record_access_facts,
+    get_agent_key_revision,
+    get_agent_profile,
+    is_valid_bound_agent_id,
+)
 from agent.llm_system import request_capture
 from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk
 from infra import sqlite
@@ -21,23 +26,109 @@ def store() -> ProtectedReplyStore:
     return ProtectedReplyStore(sqlite.DB_PATH.with_suffix(".protected-replies.sqlite"))
 
 
-def binding(redis: Any, uid: str, cid: str) -> tuple[str, str, str] | None:
+def binding_state(
+    redis: Any, uid: str, cid: str, *, require_sqlite: bool = False,
+) -> tuple[str, tuple[str, str, str] | None]:
+    """Tri-state encrypted-Agent binding check: ('bound', rev) | ('unbound', None) | ('unknown', None).
+
+    Any missing Redis conversation/Agent key, Redis error, SQLite/Redis binding mismatch, or
+    locked conversation returns ('unknown', None) so callers fail closed instead of mistaking
+    missing Redis state for an unbound ordinary conversation.
+    """
     if redis is None:
-        return None
+        return "unknown", None
     try:
-        meta = json.loads(redis.get(f"conversation:{uid}:{cid}") or "{}")
+        raw = redis.get(f"conversation:{uid}:{cid}")
+    except Exception:
+        return "unknown", None
+    if raw is None:
+        return "unknown", None
+    try:
+        parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return None
-    if not isinstance(meta, dict):
-        return None
-    meta = cast(dict[str, Any], meta)
-    aid = meta.get("bound_agent_id")
-    if meta.get("encrypted") or meta.get("locked_reason") or not isinstance(aid, str) or not is_valid_bound_agent_id(aid):
-        return None
-    revision = get_agent_key_revision(redis, uid, aid)
+        return "unknown", None
+    if not isinstance(parsed, dict):
+        return "unknown", None
+    meta = cast(dict[str, Any], parsed)
+    try:
+        sql_state = conversation.recommendation_root_state(uid, cid)
+    except Exception:
+        return "unknown", None
+    if sql_state is None and require_sqlite:
+        return "unknown", None
+    if meta.get("locked_reason") or (sql_state is not None and sql_state.get("locked_reason")):
+        return "unknown", None
+    redis_enc = bool(meta.get("encrypted"))
+    if sql_state is not None and redis_enc != bool(sql_state.get("encrypted")):
+        return "unknown", None
+    if redis_enc:
+        return "unbound", None
+    redis_aid = str(meta.get("bound_agent_id") or "").strip()
+    sql_aid = str(sql_state.get("bound_agent_id") or "").strip() if sql_state is not None else ""
+    if sql_aid and redis_aid != sql_aid:
+        return "unknown", None
+    if not redis_aid:
+        return "unbound", None
+    if not is_valid_bound_agent_id(redis_aid):
+        return "unknown", None
+    try:
+        facts = agent_record_access_facts(redis, uid, redis_aid)
+    except Exception:
+        return "unknown", None
+    if facts is None:
+        return "unknown", None
+    if not facts[0]:
+        return "unbound", None
+    try:
+        revision = get_agent_key_revision(redis, uid, redis_aid)
+    except Exception:
+        return "unknown", None
     if not revision:
-        return None
-    return aid, str(meta.get("agent_binding_revision") or "initial"), revision
+        return "unknown", None
+    return "bound", (redis_aid, str(meta.get("agent_binding_revision") or "initial"), revision)
+
+
+def binding(redis: Any, uid: str, cid: str) -> tuple[str, str, str] | None:
+    state, rev = binding_state(redis, uid, cid)
+    return rev if state == "bound" else None
+
+
+def ordinary_allowed(redis: Any, uid: str, cid: str) -> bool:
+    """Return True only when confirmed NOT bound to an encrypted Agent (unknown fails closed)."""
+    return binding_state(redis, uid, cid, require_sqlite=True)[0] == "unbound"
+
+
+def prune_stale_offers(redis: Any, uid: str, cid: str) -> int:
+    """Reclaim only provably superseded/revoked offers; never delete on unknown Redis state."""
+    state, current_binding = binding_state(redis, uid, cid)
+    try:
+        tail = completions.recommendation_tail(uid, cid)
+    except Exception:
+        tail = None
+
+    def is_provably_stale(scope: ReplyScope) -> bool:
+        try:
+            current_versions = completions.versions(uid, cid, scope.source_run_id)
+        except Exception:
+            return False
+        if [scope.source_message_id, scope.source_message_version] not in current_versions:
+            return True
+        if tail is not None and tail != (
+            scope.source_run_id, scope.source_message_id, scope.source_message_version, False,
+        ):
+            return True
+        if state == "unbound":
+            return True
+        if state == "bound" and current_binding != (
+            scope.agent_id, scope.binding_revision, scope.agent_key_revision,
+        ):
+            return True
+        return False
+
+    try:
+        return store().prune_stale_offers(uid, cid, is_provably_stale)
+    except Exception:
+        return 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +156,9 @@ active_run_authorization: ContextVar[RunAuthorization | None] = ContextVar(
 def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> dict[str, Any]:
     from . import reply_recommendations
 
-    revision = binding(redis, uid, cid)
+    state, revision = binding_state(redis, uid, cid)
+    if state != "unknown":
+        prune_stale_offers(redis, uid, cid)
     if revision is None or not conversation.allows_protected_reply_snapshot(uid, cid):
         return {}
     agent_id, binding_revision, key_revision = revision

@@ -307,6 +307,21 @@ def allows_protected_reply_snapshot(user_id: str, conv_id: str) -> bool:
     return row is not None and row["encrypted"] == 0 and not row["locked_reason"]
 
 
+def recommendation_root_state(user_id: str, conv_id: str) -> dict[str, Any] | None:
+    """Narrow SQLite root metadata used to verify recommendation authorization state."""
+    row = get_conn().execute(
+        """SELECT encrypted,
+                  json_extract(meta_json, '$.locked_reason') AS locked_reason,
+                  json_extract(meta_json, '$.bound_agent_id') AS bound_agent_id,
+                  json_extract(meta_json, '$.agent_binding_revision') AS agent_binding_revision,
+                  json_extract(meta_json, '$.active_chat_v2_run_id') AS active_chat_v2_run_id,
+                  json_extract(meta_json, '$.pending_user_interaction') AS pending_user_interaction
+             FROM conversations WHERE id = ? AND user_id = ?""",
+        (conv_id, user_id),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def delete_conversation(conv_id: str) -> bool:
     """Delete by id. Returns True iff a row was removed.
 

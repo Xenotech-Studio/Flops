@@ -304,8 +304,9 @@ from agent.conversation_system.store import (
     push_pending_task_event_once,
     add_running_bg_task,
     remove_running_bg_task,
-    has_running_bg_tasks,
+    running_bg_tasks_state,
     running_bg_task_ids_by_conversation,
+    running_bg_task_ids_by_conversation_checked,
     add_running_bg_task_device_index,
     remove_running_bg_task_device_index,
     get_running_bg_tasks_for_device,
@@ -1220,12 +1221,18 @@ async def _subagent_task_result_with_models(user_id: str, task_id: str, result: 
 from agent.conversation_system import cloud_background
 
 
-def _cloud_background_projection(user_id: str, first_match_for: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+def _cloud_background_projection(
+    user_id: str,
+    first_match_for: Optional[str] = None,
+    *,
+    raise_on_error: bool = False,
+) -> Dict[str, Dict[str, Any]]:
     # Projection only: preserve blocked input and prefer real execution.
     return cloud_background.waiting_projection(
         redis_client_user, user_id, first_match_for=first_match_for,
         work_state=lambda cid, meta: cloud_background.input_work_state(
             _inbound.pending_counts(user_id, cid), _chat_v2_run_is_live(meta.get("active_chat_v2_run_id"))),
+        raise_on_error=raise_on_error,
     )
 
 
@@ -13046,6 +13053,8 @@ def _inbox_snapshot_conv_pairs(
     user_id: str,
     only_conv_ids: Optional[List[str]] = None,
     only_fields: Optional[Tuple[str, ...]] = None,
+    *,
+    raise_on_error: bool = False,
 ) -> List[Tuple[str, Dict[str, Any]]]:
     """一次 MGET 批量取出该用户全部对话 JSON，返回 [(conv_id, conv_data_dict), ...]。
 
@@ -13068,6 +13077,8 @@ def _inbox_snapshot_conv_pairs(
     传 None 则一律完整解析（需要读其它字段的调用方必须走这条路）。"""
     pairs: List[Tuple[str, Dict[str, Any]]] = []
     if not redis_client_user:
+        if raise_on_error:
+            raise RuntimeError("redis unavailable")
         return pairs
     if only_conv_ids is not None:
         conv_ids = [str(c) for c in only_conv_ids if c]
@@ -13076,6 +13087,8 @@ def _inbox_snapshot_conv_pairs(
         try:
             conversation_ids = redis_client_user.smembers(conversations_key)
         except Exception:
+            if raise_on_error:
+                raise
             return pairs
         conv_ids = [
             (raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
@@ -13087,6 +13100,8 @@ def _inbox_snapshot_conv_pairs(
     try:
         values: List[Any] = redis_client_user.mget(keys)
     except Exception:
+        if raise_on_error:
+            raise
         return pairs
     # only_fields 的字节探针：JSON 里的 key 一定是 `"字段名"` 这个字面量（字段名全 ASCII，
     # 不受 ensure_ascii / 转义影响）。bytes / str 两种 redis 解码模式各备一份。
@@ -16923,29 +16938,40 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
         # connect() failed 111 + 进程满核）。与 _redis_get_conversation_json_for_api 同款处理。
         # 一次 MGET 同时算出 running / unread 两份，避免重复取数。
-        def _both_snapshots() -> Tuple[Dict[str, bool], Dict[str, bool], Any]:
+        def _both_snapshots() -> Tuple[Optional[Dict[str, bool]], Dict[str, bool], Optional[Dict[str, List[str]]]]:
             run_out: Dict[str, bool] = {}
             unread_out: Dict[str, bool] = {}
             # 同样只读这两个字段：SSE 每次连接/重连都要跑这段，全量 parse 是纯浪费
-            pairs = _inbox_snapshot_conv_pairs(user_id, only_fields=_INBOX_FLAG_FIELDS)
+            try:
+                pairs = _inbox_snapshot_conv_pairs(
+                    user_id, only_fields=_INBOX_FLAG_FIELDS, raise_on_error=True,
+                )
+            except Exception:
+                return None, unread_out, None
             for conv_id, conv_data in pairs:
                 # 活性判定（非「指针非空」）：陈旧 run_id 不再让侧栏永久转圈。
                 if _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")):
                     run_out[conv_id] = True
                 if conv_data.get("chat_v2_unread"):
                     unread_out[conv_id] = True
-            # 后台任务运行集：cid -> [task_id,...]（单次 SMEMBERS pipeline）。带具体 id 让接收端
-            # 精确按 id 增删，避免粗粒度布尔种子在部分任务结束后残留 ⏳。
-            tasks_out = running_bg_task_ids_by_conversation(
+            # 后台任务运行集：cid -> [task_id,...]（单次 SMEMBERS pipeline）。查询失败返回 None
+            # （而非 {}），避免客户端将未知状态误判为“已确认无后台任务”。
+            tasks_out = running_bg_task_ids_by_conversation_checked(
                 redis_client_user, user_id, [cid for cid, _ in pairs]
             )
             return run_out, unread_out, tasks_out
+
+        def _safe_cloud_projection() -> Optional[Dict[str, Dict[str, Any]]]:
+            try:
+                return _cloud_background_projection(user_id, raise_on_error=True)
+            except Exception:
+                return None
 
         q = await _inbox_sse_register(user_id)
         try:
             snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
             cloud_revision = str(time.time_ns())
-            cloud_tasks = await asyncio.to_thread(_cloud_background_projection, user_id)
+            cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
             yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
@@ -16956,7 +16982,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                 # unrelated events keep the connection busy. Never reap tasks.
                 if time.monotonic() >= reconcile_at:
                     revision = str(time.time_ns())
-                    cloud_tasks = await asyncio.to_thread(_cloud_background_projection, user_id)
+                    cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
                     yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
                     reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
                 try:
@@ -17288,17 +17314,26 @@ async def get_conversation(
         out["messages"] = await asyncio.to_thread(
             _protected_message_history_view, user_id, conversation_id, cast(List[Any], protected_rows),
         )
-    # has_running_tasks：本会话是否有运行中的后台任务（单次 SCARD）。与 chat_v2_running 正交——
-    # 前者 agent 在跑，本字段是「agent 未跑但后台任务在跑」。Desktop 打开会话时据此种 tab ⏳。
+    # has_running_tasks：本会话是否有运行中的后台任务（单次 SCARD + 云端等待投影）。
+    # 查询异常或 Redis 不可用时返回 None（未知），禁止降级为 False 以免客户端误判空闲并替换回复建议。
     try:
-        def _has_projected_running_tasks() -> bool:
-            return has_running_bg_tasks(redis_client_user, user_id, conversation_id) or bool(
-                _cloud_background_projection(user_id, first_match_for=conversation_id)
-            )
+        def _projected_running_tasks_state() -> Optional[bool]:
+            bg_state = running_bg_tasks_state(redis_client_user, user_id, conversation_id)
+            if bg_state is True:
+                return True
+            try:
+                cloud = _cloud_background_projection(
+                    user_id, first_match_for=conversation_id, raise_on_error=True,
+                )
+            except Exception:
+                return None
+            if cloud:
+                return True
+            return False if bg_state is False else None
 
-        out["has_running_tasks"] = await asyncio.to_thread(_has_projected_running_tasks)
+        out["has_running_tasks"] = await asyncio.to_thread(_projected_running_tasks_state)
     except Exception:
-        out["has_running_tasks"] = False
+        out["has_running_tasks"] = None
     # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，
     # 上面的 dirty 回写已经做完，派生字段不会跟着落库。一次 MGET，走线程池不钉事件循环。
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)

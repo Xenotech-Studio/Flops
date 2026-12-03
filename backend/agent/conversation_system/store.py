@@ -1539,12 +1539,52 @@ def remove_running_bg_task(r: Any, user_id: str, conversation_id: str, task_id: 
 
 def has_running_bg_tasks(r: Any, user_id: str, conversation_id: str) -> bool:
     """单会话是否有运行中的后台任务（get_conversation 的 has_running_tasks 用）。"""
+    state = running_bg_tasks_state(r, user_id, conversation_id)
+    return bool(state)
+
+
+def running_bg_tasks_state(r: Any, user_id: str, conversation_id: str) -> Optional[bool]:
+    """Tri-state background-task check: True/False when verified, None when Redis is unavailable/errors."""
     if r is None or not user_id or not conversation_id:
-        return False
+        return None
     try:
         return bool(r.scard(running_bg_tasks_key(user_id, conversation_id)))
     except Exception:
-        return False
+        return None
+
+
+def running_bg_task_ids_by_conversation_checked(
+    r: Any, user_id: str, conversation_ids: Any
+) -> Optional[Dict[str, List[str]]]:
+    """Batch running background tasks; returns None instead of {} when Redis query fails."""
+    if r is None or not user_id:
+        return None
+    ids = list(conversation_ids) if conversation_ids else []
+    if not ids:
+        return {}
+    try:
+        pipe = r.pipeline(transaction=False)
+        for cid in ids:
+            pipe.smembers(running_bg_tasks_key(user_id, cid))
+        results = pipe.execute()
+    except Exception:
+        return None
+    if not isinstance(results, list):
+        return None
+    result_rows = cast(List[Any], results)
+    if len(result_rows) != len(ids):
+        return None
+    out: Dict[str, List[str]] = {}
+    for cid, members in zip(ids, result_rows):
+        tids: List[str] = []
+        if isinstance(members, (set, frozenset, list, tuple)):
+            for m in cast(Iterable[Any], members):
+                s = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
+                if s:
+                    tids.append(s)
+        if tids:
+            out[cid] = tids
+    return out
 
 
 def running_bg_task_ids_by_conversation(
@@ -1555,28 +1595,8 @@ def running_bg_task_ids_by_conversation(
     inbox_snapshot 用它把 tasks 字段种到客户端（带具体 task_id，接收端可精确按 id 增删，
     不会因粗粒度布尔种子在部分任务结束后残留 ⏳）。会话列表只取 keys 判布尔即可。
     仅返回非空集合的会话。"""
-    out: Dict[str, List[str]] = {}
-    if r is None or not user_id or not conversation_ids:
-        return out
-    ids = list(conversation_ids)
-    if not ids:
-        return out
-    try:
-        pipe = r.pipeline(transaction=False)
-        for cid in ids:
-            pipe.smembers(running_bg_tasks_key(user_id, cid))
-        results = pipe.execute()
-    except Exception:
-        return out
-    for cid, members in zip(ids, results or []):
-        tids: List[str] = []
-        for m in (members or ()):
-            s = m.decode("utf-8") if isinstance(m, (bytes, bytearray)) else str(m)
-            if s:
-                tids.append(s)
-        if tids:
-            out[cid] = tids
-    return out
+    checked = running_bg_task_ids_by_conversation_checked(r, user_id, conversation_ids)
+    return checked if checked is not None else {}
 
 
 # ── 统一 subagent 会话注册表（S2）────────────────────────────────────────────────
@@ -1660,13 +1680,15 @@ def _decode_subagent_session(raw: Any) -> Optional[Dict[str, Any]]:
 
 
 def _read_subagent_session_batches(
-    r: Any, user_id: str, ids: List[str],
+    r: Any, user_id: str, ids: List[str], *, raise_on_error: bool = False,
 ) -> Iterator[Optional[Dict[str, Any]]]:
     for start in range(0, len(ids), 256):
         batch = ids[start:start + 256]
         try:
             values = r.mget([subagent_session_key(user_id, sid) for sid in batch])
         except Exception:
+            if raise_on_error:
+                raise
             yield from (get_subagent_session(r, user_id, sid) for sid in batch)
         else:
             yield from (_decode_subagent_session(raw) for raw in values)
@@ -1682,6 +1704,7 @@ def list_subagent_sessions(
     running: Optional[bool] = None,
     limit: int = 50,
     prune_stale: bool = True,
+    raise_on_error: bool = False,
 ) -> List[Dict[str, Any]]:
     """列出用户的 subagent 会话记录，支持按 kind/status/spawner/是否运行中过滤。
 
@@ -1689,10 +1712,14 @@ def list_subagent_sessions(
     仅覆盖注册表内记录（flops 全量；CLI 型自 S3B 起旁写，早期 CLI 会话可能不在表内）。
     """
     if r is None or not user_id:
+        if raise_on_error and r is None:
+            raise RuntimeError("redis unavailable")
         return []
     try:
         sids: List[Any] = r.smembers(subagent_sessions_index_key(user_id)) or []
     except Exception:
+        if raise_on_error:
+            raise
         return []
     running_states = {"spawned", "running", "awaiting_input"}
     out: List[Dict[str, Any]] = []
@@ -1703,7 +1730,7 @@ def list_subagent_sessions(
     else:
         # Projection may run concurrently with registry updates. Read in bounded
         # batches and leave missing index entries alone.
-        records = _read_subagent_session_batches(r, user_id, ids)
+        records = _read_subagent_session_batches(r, user_id, ids, raise_on_error=raise_on_error)
     for sid, rec in zip(ids, records):
         if rec is None:
             stale.append(sid)  # 记录已过期/被删，顺手清索引

@@ -99,11 +99,13 @@ def input_work_state(counts: dict[str, int], live: bool) -> dict[str, Any]:
 
 def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, Any]], bool] | None = None,
                        work_state: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
-                       first_match_for: str | None = None) -> dict[str, dict[str, Any]]:
+                       first_match_for: str | None = None,
+                       raise_on_error: bool = False) -> dict[str, dict[str, Any]]:
     """Project authorized accepted waits, or find one for the requested parent."""
     out: dict[str, dict[str, Any]] = {}
     candidates: list[tuple[dict[str, Any], dict[str, dict[str, Any]], str]] = []
-    for rec in list_subagent_sessions(r, user, running=True, limit=100000, prune_stale=False):
+    for rec in list_subagent_sessions(r, user, running=True, limit=100000, prune_stale=False,
+                                      raise_on_error=raise_on_error):
         if rec.get('kind') not in ('flops', 'grok'):
             continue
         waits: dict[str, dict[str, Any]] = rec.get('notification_waits') or {}

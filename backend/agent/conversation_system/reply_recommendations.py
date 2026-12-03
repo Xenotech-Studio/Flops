@@ -23,7 +23,7 @@ from flops_agent.engine.runtime import LLMStreamRetryPolicy
 from flops_agent.engine.stream import StreamAccumulator
 from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChunk, TextStreamChunk, ToolCallStreamChunk
 
-from .data import completions, protected_replies
+from .data import completions, conversation, protected_replies
 from .protected_reply_envelope import ReplyScope, seal
 from .agent_run_crypto import AgentRunCrypto, active_agent_run_crypto
 from .store import get_subagent_session, get_subagent_task_assoc, pending_user_injection_key
@@ -53,7 +53,7 @@ CATALOG = {
 # Compatibility envelope lifetime for older desktop clients whose setTimeout does not
 # clamp >24.85-day delays. New clients treat persistent=True as non-expiring while
 # SQLite remains the durable source of truth across Redis eviction/restart.
-COMPAT_TTL = 14 * 24 * 3600
+COMPAT_TTL = 20 * 24 * 3600
 REDIS_CACHE_TTL = COMPAT_TTL
 TTL = COMPAT_TTL
 _tasks: dict[tuple[str, str, str], asyncio.Task[None]] = {}
@@ -263,10 +263,31 @@ def _current(redis: Any, uid: str, cid: str) -> tuple[str, str, int, bool] | Non
     identity = completions.recommendation_tail(uid, cid)
     if identity is None:
         return None
-    meta = json.loads(redis.get(f"conversation:{uid}:{cid}") or "{}")
-    if meta.get("active_chat_v2_run_id") or meta.get("pending_user_interaction"):
+    try:
+        raw = redis.get(f"conversation:{uid}:{cid}")
+    except Exception:
         return None
-    if redis.llen(pending_user_injection_key(uid, cid)):
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    meta = cast(dict[str, Any], parsed)
+    if meta.get("active_chat_v2_run_id") or meta.get("pending_user_interaction") or meta.get("locked_reason"):
+        return None
+    sql_state = conversation.recommendation_root_state(uid, cid)
+    if (sql_state is None or sql_state.get("active_chat_v2_run_id")
+            or sql_state.get("pending_user_interaction") or sql_state.get("locked_reason")):
+        return None
+    if bool(meta.get("encrypted")) != bool(sql_state.get("encrypted")) or bool(sql_state.get("encrypted")) != identity[3]:
+        return None
+    try:
+        if redis.llen(pending_user_injection_key(uid, cid)):
+            return None
+    except Exception:
         return None
     return identity
 
@@ -304,7 +325,7 @@ def _validate_cached_result(
         if persistent:
             record = {**record, "expires_at": None}
     elif not identity[3]:
-        if protected_reply.binding(redis, uid, cid) is not None:
+        if not protected_reply.ordinary_allowed(redis, uid, cid):
             return None
         if persistent and (exp is None or exp < now + 3600):
             record = {**record, "expires_at": now + COMPAT_TTL}
@@ -329,7 +350,8 @@ def _recover_from_archive(
     if not isinstance(details_raw, dict):
         return None
     details = cast(dict[str, Any], details_raw)
-    if details.get("outcome") != "ready":
+    if (details.get("outcome") != "ready" or details.get("published") is not True
+            or details.get("persistent") is not True):
         return None
     options_blob = row.get("options")
     if not isinstance(options_blob, str) or not options_blob:
@@ -377,7 +399,7 @@ def _recover_from_archive(
             "ciphertext": options_blob,
         }
     else:
-        if protected_reply.binding(redis, uid, cid) is not None:
+        if not protected_reply.ordinary_allowed(redis, uid, cid):
             return None
         try:
             parsed = json.loads(options_blob)
@@ -400,6 +422,8 @@ def _recover_from_archive(
         return None
     if scope is not None and not protected_reply.authorized(redis, scope, tail=True):
         return None
+    if not encrypted and scope is None and not protected_reply.ordinary_allowed(redis, uid, cid):
+        return None
     try:
         redis.set(_key(uid, cid, rid, mid, version), json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
     except Exception as exc:
@@ -408,12 +432,18 @@ def _recover_from_archive(
 
 
 def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
+    from . import protected_reply
+
     if redis is None:
         return None
+    protected_reply.prune_stale_offers(redis, uid, cid)
     identity = _current(redis, uid, cid)
     if identity is None:
         return None
-    raw = redis.get(_key(uid, cid, *identity[:3]))
+    try:
+        raw = redis.get(_key(uid, cid, *identity[:3]))
+    except Exception:
+        return None
     if raw:
         try:
             cached = _validate_cached_result(redis, uid, cid, identity, json.loads(raw))
@@ -594,9 +624,18 @@ async def _generate(
             )
 
     def source_authorized() -> bool:
-        return completions.recommendation_source(uid, cid, rid, mid, version, encrypted) and (
-            encrypted or protected_reply.binding(redis, uid, cid) == agent_binding
-        )
+        if not completions.recommendation_source(uid, cid, rid, mid, version, encrypted):
+            return False
+        if encrypted:
+            return True
+        if agent_binding is not None:
+            return protected_reply.binding(redis, uid, cid) == agent_binding
+        if redis is None:
+            return (
+                getattr(protected_reply.binding, "__module__", None) != protected_reply.__name__
+                and protected_reply.binding(redis, uid, cid) is None
+            )
+        return protected_reply.ordinary_allowed(redis, uid, cid)
 
     try:
         frozen = await asyncio.to_thread(completions.get, uid, cid, rid)
@@ -667,9 +706,13 @@ async def _generate(
             "expires_at": compat_expires_at,
             "options": options,
         }
+        protected: dict[str, Any] | None = None
         if scope and agent_key:
             def publish() -> dict[str, Any] | None:
-                if not protected_reply.authorized(redis, scope):
+                def is_still_authorized(value: ReplyScope) -> bool:
+                    return protected_reply.authorized(redis, value)
+
+                if not is_still_authorized(scope):
                     return None
                 storage = protected_reply.store()
                 storage.expire_offers(time.time())
@@ -677,9 +720,15 @@ async def _generate(
                 # canonical messages for the protected follow-up envelope.
                 history = [{k: v for k, v in message.items() if k != "_responses_history"}
                            for message in request["messages"][:-1]]
-                storage.publish(scope, agent_key, rid, options, history,
-                                protected_replies.NO_EXPIRY, model)
-                return storage.read_offer(scope, rid, lambda value: protected_reply.authorized(redis, value))
+                inserted = storage.publish(
+                    scope, agent_key, rid, options, history,
+                    protected_replies.NO_EXPIRY, model,
+                    authorized=is_still_authorized,
+                )
+                if not inserted:
+                    return None
+                protected_reply.prune_stale_offers(redis, uid, cid)
+                return storage.read_offer(scope, rid, is_still_authorized)
             protected = None
             if live:
                 try:
@@ -704,17 +753,29 @@ async def _generate(
             return
         outcome = "ready"
         count = len(options)
-        archive_extra["persistent"] = True
-        if encrypted and not scope:
-            archive_extra["compat_expires_at"] = compat_expires_at
         if not scope:
             archived_options = result["ciphertext"] if encrypted else json.dumps(options, ensure_ascii=False)
+        published = False
         if live and await asyncio.to_thread(_current, redis, uid, cid) == identity:
+            published = True
+            archive_extra["published"] = True
+            archive_extra["persistent"] = True
+            if encrypted and not scope:
+                archive_extra["compat_expires_at"] = compat_expires_at
             try:
                 await asyncio.to_thread(redis.set, _key(uid, cid, rid, mid, version),
                                         json.dumps(result, ensure_ascii=False), ex=REDIS_CACHE_TTL)
             except Exception as exc:
                 logger.warning("reply_recommendation_publish run=%s error_type=%s", rid, type(exc).__name__)
+        if not published and scope:
+            # Ensure a non-published protected recommendation never advertises persistence.
+            archive_extra.pop("published", None)
+            archive_extra.pop("persistent", None)
+            if protected is not None:
+                try:
+                    await asyncio.to_thread(protected_reply.prune_stale_offers, redis, uid, cid)
+                except Exception:
+                    pass
     except InvalidRecommendation:
         outcome = "invalid_output"
     except asyncio.CancelledError:

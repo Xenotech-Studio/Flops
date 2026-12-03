@@ -51,25 +51,50 @@ class ProtectedReplyStore:
         return json.dumps(asdict(scope), sort_keys=True)
 
     def publish(self, scope: ReplyScope, key: bytes, identifier: str, options: list[str],
-                messages: list[dict[str, Any]], expires: float, model: str) -> None:
+                messages: list[dict[str, Any]], expires: float, model: str,
+                *, authorized: Callable[[ReplyScope], bool] | None = None) -> bool:
         encoded = self._scope(scope)
         values = (identifier, encoded, expires,
                   seal(key, scope, "options", identifier, options),
                   seal(key, scope, "model-context", identifier, {"messages": messages, "model": model}))
         with self._connect() as db:
-            db.execute(
-                "DELETE FROM offers WHERE json_extract(scope,'$.account_id')=? "
-                "AND json_extract(scope,'$.conversation_id')=? AND NOT (scope=? AND id=?) "
-                "AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.scope=offers.scope AND t.offer_id=offers.id)",
-                (scope.account_id, scope.conversation_id, encoded, identifier),
-            )
-            db.execute(
-                "UPDATE offers SET options_ciphertext='',context_ciphertext='' "
-                "WHERE json_extract(scope,'$.account_id')=? AND json_extract(scope,'$.conversation_id')=? "
-                "AND NOT (scope=? AND id=?) AND (options_ciphertext!='' OR context_ciphertext!='')",
-                (scope.account_id, scope.conversation_id, encoded, identifier),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            if authorized is not None and not authorized(scope):
+                return False
             db.execute("INSERT INTO offers VALUES (?, ?, ?, ?, ?)", values)
+            return True
+
+    def prune_stale_offers(self, uid: str, cid: str, is_stale: Callable[[ReplyScope], bool]) -> int:
+        """Scrub only offers that the caller positively proves are superseded or revoked."""
+        pruned = 0
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT scope, id FROM offers "
+                "WHERE json_extract(scope,'$.account_id')=? AND json_extract(scope,'$.conversation_id')=? "
+                "AND (options_ciphertext!='' OR context_ciphertext!='')",
+                (uid, cid),
+            ).fetchall()
+            for encoded, offer_id in rows:
+                try:
+                    parsed_scope = ReplyScope(**json.loads(encoded))
+                except (TypeError, ValueError):
+                    continue
+                if not is_stale(parsed_scope):
+                    continue
+                has_turns = db.execute(
+                    "SELECT 1 FROM turns WHERE scope=? AND offer_id=? LIMIT 1",
+                    (encoded, offer_id),
+                ).fetchone() is not None
+                if has_turns:
+                    db.execute(
+                        "UPDATE offers SET options_ciphertext='',context_ciphertext='' WHERE scope=? AND id=?",
+                        (encoded, offer_id),
+                    )
+                else:
+                    db.execute("DELETE FROM offers WHERE scope=? AND id=?", (encoded, offer_id))
+                pruned += 1
+        return pruned
 
     def read_offer(self, scope: ReplyScope, identifier: str,
                    authorized: Callable[[ReplyScope], bool]) -> dict[str, Any] | None:
