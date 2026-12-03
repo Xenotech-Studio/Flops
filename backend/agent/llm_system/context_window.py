@@ -40,7 +40,12 @@ def default_context_window_info() -> ContextWindowInfo:
 MODEL_CONTEXT_CACHE: Dict[str, ContextWindowInfo] = {}
 
 
-def model_context_window_info(model_id: Optional[str]) -> ContextWindowInfo:
+def model_context_window_info(
+    model_id: Optional[str],
+    *,
+    runtime_params_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    platform_records_map: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+) -> ContextWindowInfo:
     """Admin → owner catalog / node → shared platform query → manual → LiteLLM → default.
 
     This is also the budget resolver. No credentials or request identity are stored here.
@@ -49,25 +54,42 @@ def model_context_window_info(model_id: Optional[str]) -> ContextWindowInfo:
     mid = (model_id or "").strip()
     if not mid:
         return default
-    try:
-        from agent.llm_system.model_runtime_params import get_model_num_ctx
-        admin = get_model_num_ctx(mid)
-    except Exception:
-        admin = None
+    market = market_id_of(mid)
+    if runtime_params_map is not None:
+        raw_admin = (runtime_params_map.get(market) or {}).get("num_ctx")
+        admin = raw_admin if isinstance(raw_admin, int) and not isinstance(raw_admin, bool) else None
+    else:
+        try:
+            from agent.llm_system.model_runtime_params import get_model_num_ctx
+            admin = get_model_num_ctx(mid)
+        except Exception:
+            admin = None
     if admin:
         return window_info(admin, "admin")
-    cacheable = not market_id_of(mid).startswith(("flops/", "siwc/", "codex/"))
+    cacheable = not market.startswith(("flops/", "siwc/", "codex/"))
     try:
         from agent.llm_system.model_config import manual_context_window_info
-        resolved = manual_context_window_info(mid)
+        resolved = manual_context_window_info(mid, runtime_params_map=runtime_params_map)
     except Exception:
         resolved = None
     if resolved is not None and resolved["source"] in ("admin", "provider", "node"):
         return resolved
     # Shared directory records are checked before the static cache, on every read.
     # They never substitute another owner's live catalog or grant model access.
-    from agent.llm_system.platform_context_windows import get_platform_context_window
-    shared = get_platform_context_window(mid)
+    shared: Optional[ContextWindowInfo] = None
+    if platform_records_map is not None:
+        if market.startswith("siwc/"):
+            if market in platform_records_map:
+                rec = platform_records_map[market]
+                if rec is not None:
+                    shared = window_info(rec["tokens"], "platform_query")
+                    shared["queried_at"] = rec["queried_at"]
+            else:
+                from agent.llm_system.platform_context_windows import get_platform_context_window
+                shared = get_platform_context_window(mid)
+    else:
+        from agent.llm_system.platform_context_windows import get_platform_context_window
+        shared = get_platform_context_window(mid)
     if shared is not None:
         return shared
     if cacheable and mid in MODEL_CONTEXT_CACHE:

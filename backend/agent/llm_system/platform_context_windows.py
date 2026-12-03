@@ -6,7 +6,7 @@ credentials, account identity or static fallback values are persisted.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Iterable, List, Optional, cast
 
 from infra import redis_clients
 from agent.llm_system.context_window import ContextWindowInfo, window_info
@@ -21,15 +21,11 @@ def _positive_int(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
-def get_platform_context_record(model_id: str) -> Optional[Dict[str, Any]]:
-    """Allowlisted public record, keyed by market/channel, never by credential owner."""
-    market = market_id_of(model_id)
-    client = redis_clients.redis_client_user
-    if client is None or not market.startswith("siwc/"):
+def _parse_platform_context_record(market: str, raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw or not market.startswith("siwc/"):
         return None
     try:
-        raw = client.hget(PLATFORM_CONTEXT_WINDOWS_HASH, market)
-        data: Any = json.loads(raw) if raw else None
+        data: Any = json.loads(raw)
         if not isinstance(data, dict):
             return None
         record = cast(Dict[str, Any], data)
@@ -43,6 +39,46 @@ def get_platform_context_record(model_id: str) -> Optional[Dict[str, Any]]:
     except Exception:
         # An unavailable/corrupt shared record must preserve the original fallback chain.
         return None
+
+
+def get_platform_context_record(model_id: str) -> Optional[Dict[str, Any]]:
+    """Allowlisted public record, keyed by market/channel, never by credential owner."""
+    market = market_id_of(model_id)
+    client = redis_clients.redis_client_user
+    if client is None or not market.startswith("siwc/"):
+        return None
+    try:
+        raw = client.hget(PLATFORM_CONTEXT_WINDOWS_HASH, market)
+    except Exception:
+        # An unavailable/corrupt shared record must preserve the original fallback chain.
+        return None
+    return _parse_platform_context_record(market, raw)
+
+
+def get_platform_context_records_batch(model_ids: Iterable[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Batch-read allowlisted public SIWC platform context records via a single HMGET."""
+    unique_siwc: List[str] = []
+    seen: set[str] = set()
+    for raw_id in model_ids:
+        market = market_id_of(raw_id)
+        if market.startswith("siwc/") and market not in seen:
+            seen.add(market)
+            unique_siwc.append(market)
+    if not unique_siwc:
+        return {}
+    client = redis_clients.redis_client_user
+    if client is None:
+        return {market: None for market in unique_siwc}
+    if hasattr(client, "hmget"):
+        try:
+            raws = client.hmget(PLATFORM_CONTEXT_WINDOWS_HASH, unique_siwc)
+        except Exception:
+            return {market: None for market in unique_siwc}
+        return {
+            market: _parse_platform_context_record(market, raw)
+            for market, raw in zip(unique_siwc, raws)
+        }
+    return {market: get_platform_context_record(market) for market in unique_siwc}
 
 
 def get_platform_context_window(model_id: str) -> Optional[ContextWindowInfo]:

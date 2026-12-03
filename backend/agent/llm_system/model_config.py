@@ -639,7 +639,11 @@ def node_reported_context_window(model_id: Any) -> Optional[int]:
     return v if isinstance(v, int) and v > 0 else None
 
 
-def manual_context_window_info(model_id: str) -> Optional[ContextWindowInfo]:
+def manual_context_window_info(
+    model_id: str,
+    *,
+    runtime_params_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[ContextWindowInfo]:
     """该模型的输入窗口与来源；查不到返回 None（调用方再回退 litellm→默认）。
 
     优先级：**节点上报 > 人工表精确 > 人工表家族前缀**。
@@ -649,19 +653,26 @@ def manual_context_window_info(model_id: str) -> Optional[ContextWindowInfo]:
     人工表内部：先剥 owner 取 market_id，精确匹配 MODEL_CONTEXT_WINDOW，再取最长「家族前缀」
     匹配（如 ``deepseek/deepseek-v4`` 命中 ``deepseek/deepseek-v4-pro/-flash`` 的新变体）。
     前缀匹配只会低估不会高估，故不会引入超限风险。"""
-    if codex_catalog.is_codex_market_id(market_id_of(model_id)):
-        from agent.llm_system.model_runtime_params import get_model_num_ctx
-        admin = get_model_num_ctx(model_id)
+    market_stripped = market_id_of(str(model_id or "").strip())
+    market_raw = market_id_of(model_id)
+    if codex_catalog.is_codex_market_id(market_raw):
+        if runtime_params_map is not None:
+            admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+        else:
+            from agent.llm_system.model_runtime_params import get_model_num_ctx
+            admin = get_model_num_ctx(model_id)
         return window_info(admin, "admin") if admin else codex_catalog.model_window_info(model_id)
-    if siwc_tokens.is_siwc_market_id(market_id_of(model_id)):
-        from agent.llm_system.model_runtime_params import get_model_num_ctx
-
-        admin = get_model_num_ctx(model_id)
+    if siwc_tokens.is_siwc_market_id(market_raw):
+        if runtime_params_map is not None:
+            admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+        else:
+            from agent.llm_system.model_runtime_params import get_model_num_ctx
+            admin = get_model_num_ctx(model_id)
         return window_info(admin, "admin") if admin else siwc_tokens.model_input_window_info(model_id)
     reported = node_reported_context_window(model_id)
     if reported:
         return window_info(reported, "node")
-    market = market_id_of(str(model_id or "").strip())
+    market = market_stripped
     if not market:
         return None
     v = MODEL_CONTEXT_WINDOW.get(market)

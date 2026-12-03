@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Iterable, List, Optional, cast
 
 from infra import redis_clients
 from agent.llm_system.model_identity import market_id_of
@@ -120,6 +120,38 @@ def get_model_runtime_params(model_id: str) -> Dict[str, Any]:
         return _empty()
 
 
+def get_model_runtime_params_batch(model_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """批量读取多个模型的归一化运行时参数（按去重后的 market_id 单次 HMGET）。"""
+    unique_mids: List[str] = []
+    seen: set[str] = set()
+    for raw_id in model_ids:
+        mid = market_id_of((raw_id or "").strip())
+        if mid and mid not in seen:
+            seen.add(mid)
+            unique_mids.append(mid)
+    if not unique_mids:
+        return {}
+    redis_client_user = redis_clients.redis_client_user
+    if not redis_client_user:
+        return {mid: _empty() for mid in unique_mids}
+    if hasattr(redis_client_user, "hmget"):
+        try:
+            raws = redis_client_user.hmget(FLOPS_MODEL_RUNTIME_PARAMS_HASH, unique_mids)
+        except Exception:
+            return {mid: _empty() for mid in unique_mids}
+        out: Dict[str, Dict[str, Any]] = {}
+        for mid, raw in zip(unique_mids, raws):
+            if not raw:
+                out[mid] = _empty()
+                continue
+            try:
+                out[mid] = normalize_runtime_params(json.loads(_redis_str(raw)))
+            except Exception:
+                out[mid] = _empty()
+        return out
+    return {mid: get_model_runtime_params(mid) for mid in unique_mids}
+
+
 def get_model_num_ctx(model_id: str) -> Optional[int]:
     """便捷读：Admin 配的 num_ctx；没配返回 None。compress.model_max_input_tokens_for 的第一优先级。"""
     return get_model_runtime_params(model_id).get("num_ctx")
@@ -186,6 +218,7 @@ __all__ = [
     "TEMPERATURE_MIN",
     "get_model_num_ctx",
     "get_model_runtime_params",
+    "get_model_runtime_params_batch",
     "list_model_runtime_params",
     "normalize_runtime_params",
     "set_model_runtime_params",
