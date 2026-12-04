@@ -1188,6 +1188,7 @@ class FlopsRunner(Runner):
         # Drain 后台任务完成事件 → isMeta user 消息（conversation_system/task_events）。
         # Queue/SQLite reads and decryption stay off the event loop.
         if not self.resume_user_interaction:
+            before_drain_len = len(self.chat_messages)
             drained = await asyncio.to_thread(
                 _drain_pending_task_events_into_messages,
                 self.user_id, self.conversation_id, self.chat_messages,
@@ -1233,20 +1234,17 @@ class FlopsRunner(Runner):
                                 if message.get("_msg_id") in wait_event_ids
                             ), "")
                         self.context.background_event_anchor = anchor_id
-                if self.background_trigger:
-                    for _ev in drained:
-                        _clean_ev = {k: v for k, v in _ev.items() if k != "_queue_receipt"}
-                        _mid = (
-                            "task-event-" + str(_clean_ev["notification_id"])
-                            if _clean_ev.get("notification_id")
-                            else None
-                        )
-                        try:
-                            await self.emit(task_event_injection_sse(
-                                _clean_ev, arrival="trigger", msg_id=_mid,
-                            ))
-                        except Exception:
-                            pass
+                if self.background_trigger and len(self.chat_messages) > before_drain_len:
+                    # 仅在入场 drain 实际把新消息落库时（如加密对话无法在入队期预写）通知客户端刷新历史；
+                    # 不向流内发 task_event 帧，避免与独立历史卡同屏双卡（对齐 subagent_done/wechat_message）。
+                    try:
+                        await self.emit(_ev.ProductEvent(
+                            "history_revision",
+                            {"type": "history_revision", "conversation_id": self.conversation_id},
+                            ensure_ascii=False,
+                        ))
+                    except Exception:
+                        pass
 
     async def _activate_protected_wait_events(self, events: List[Any]) -> None:
         """Record standard run ownership and upgrade run crypto for protected wait events."""

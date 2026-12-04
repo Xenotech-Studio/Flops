@@ -1,7 +1,13 @@
 import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeProviderActivity, decryptProviderDisplay } from '../utils/providerActivity.js';
 import { resetSteeredAttempt } from '../utils/steerAttempt';
-import { injectionBlocks, reconcileInjections, upsertInjection } from "../utils/injectionIdentity.mjs";
+import {
+  injectionBlocks,
+  reconcileInjections,
+  upsertInjection,
+  upsertTaskEventBlock,
+  upsertTriggerTaskEventMessage,
+} from "../utils/injectionIdentity.mjs";
 import { startInputPresentation, projectInputPresentation, reconcilePendingPresentation } from '../utils/inputPresentation.mjs';
 import { cancelAndRefreshInput, cancellationOutcome, isPendingInput } from '../utils/queueCancellation.mjs';
 import { retainInput, inputOutboxFor, requireDurableProtocol } from '../utils/durableInput';
@@ -5800,14 +5806,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   setLiveInjections((p) => reconcileInjections(p, [data]));
                 }
               } else if (data.type === 'task_event') {
-                // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
-                localAssistantBlocks.push({
-                  type: 'task_event',
-                  task_event: data.task_event,
-                  content: data.content,
-                  arrival: data.arrival || 'injection',
-                });
-                syncBlocks();
+                // 后台任务事件：trigger 按稳定身份并入独立历史卡，injection 内联进当前流式工作块并去重
+                if (data.arrival === 'trigger') {
+                  setMessages((prev) => upsertTriggerTaskEventMessage(prev, data));
+                } else {
+                  localAssistantBlocks = upsertTaskEventBlock(localAssistantBlocks, data);
+                  syncBlocks();
+                }
               } else if (data.type === 'send_queue_trigger') {
                 // P2：流式中途消费了待发队首作为新 trigger 用户回合 → 定格当前 assistant 回合
                 //      + 加 user 气泡 + 重置流式累积块（done 再 re-fetch 纠正）+ 移除已消费待发条
@@ -6714,14 +6719,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   setLiveInjections((p) => reconcileInjections(p, [data]));
                 }
               } else if (data.type === 'task_event') {
-                // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
-                localAssistantBlocks.push({
-                  type: 'task_event',
-                  task_event: data.task_event,
-                  content: data.content,
-                  arrival: data.arrival || 'injection',
-                });
-                syncBlocks();
+                // 后台任务事件：trigger 按稳定身份并入独立历史卡，injection 内联进当前流式工作块并去重
+                if (data.arrival === 'trigger') {
+                  setMessages((prev) => upsertTriggerTaskEventMessage(prev, data));
+                } else {
+                  localAssistantBlocks = upsertTaskEventBlock(localAssistantBlocks, data);
+                  syncBlocks();
+                }
               } else if (data.type === 'send_queue_trigger') {
                 // P2：流式中途消费了待发队首作为新 trigger 用户回合 → 定格当前 assistant 回合
                 //      + 加 user 气泡 + 重置流式累积块（done 再 re-fetch 纠正）+ 移除已消费待发条
@@ -7685,14 +7689,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       setLiveInjections((p) => reconcileInjections(p, [data]));
                     }
                   } else if (data.type === 'task_event') {
-                    // 活跃 run 期间穿插进来的后台任务事件（成功/失败一视同仁）→ 实时内联卡片
-                    localAssistantBlocks.push({
-                      type: 'task_event',
-                      task_event: data.task_event,
-                      content: data.content,
-                      arrival: data.arrival || 'injection',
-                    });
-                    syncBlocks();
+                    // 后台任务事件：trigger 按稳定身份并入独立历史卡，injection 内联进当前流式工作块并去重
+                    if (data.arrival === 'trigger') {
+                      setMessages((prev) => upsertTriggerTaskEventMessage(prev, data));
+                    } else {
+                      localAssistantBlocks = upsertTaskEventBlock(localAssistantBlocks, data);
+                      syncBlocks();
+                    }
                   } else if (data.type === 'send_queue_trigger') {
                     // P2：流式中途消费待发队首作为 trigger 用户回合 → 定格 assistant 回合 + 加 user 气泡
                     //      + 重置流式累积块（done 再 re-fetch 纠正）+ 移除已消费待发条

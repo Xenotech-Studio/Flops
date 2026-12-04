@@ -21,6 +21,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, cast
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 
 from subsystems.auth_system.current_user import get_current_user_id
 
@@ -113,10 +114,13 @@ def _error(exc: WaitError, *, external: bool) -> JSONResponse:
 
 async def _json_body(request: Request, *, required: bool) -> Dict[str, Any]:
     raw = bytearray()
-    async for chunk in request.stream():
-        if len(raw) + len(chunk) > _MAX_BODY_BYTES:
-            raise WaitError(413, "payload_too_large")
-        raw.extend(chunk)
+    try:
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > _MAX_BODY_BYTES:
+                raise WaitError(413, "payload_too_large")
+            raw.extend(chunk)
+    except ClientDisconnect:
+        raise WaitError(499, "client_disconnected") from None
     if not raw.strip():
         if required:
             raise WaitError(400, "invalid_params")

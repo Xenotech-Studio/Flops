@@ -246,3 +246,26 @@ def test_project_agent_wait_notification_opens_multiple_queued_receipts_and_bloc
     parsed = json.loads(frame.removeprefix("data: ").strip())
     assert parsed["_msg_id"] == "task-event-" + done_evs[0]
     assert parsed["arrival"] == "trigger"
+
+
+def test_json_body_handles_client_disconnect_without_500():
+    """Client aborting a heartbeat during reload must yield 499 instead of unhandled 500."""
+    import asyncio
+    from starlette.requests import ClientDisconnect
+    from subsystems.external_wait_system import api as xapi
+    from subsystems.external_wait_system.data import WaitError
+
+    class _AbortedRequest:
+        async def stream(self):
+            raise ClientDisconnect()
+            yield b""  # pragma: no cover
+
+    async def _run():
+        try:
+            await xapi._json_body(_AbortedRequest(), required=False)  # type: ignore[arg-type]
+        except WaitError as exc:
+            return exc.status, exc.code
+        return 200, ""
+
+    status, code = asyncio.run(_run())
+    assert (status, code) == (499, "client_disconnected")

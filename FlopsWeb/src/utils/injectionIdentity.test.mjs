@@ -4,9 +4,13 @@ import assert from 'node:assert/strict';
 import {
   injectionKeys,
   sameInjection,
+  sameTaskEvent,
+  taskEventKeys,
   injectionText,
   injectionBlock,
   upsertInjection,
+  upsertTaskEventBlock,
+  upsertTriggerTaskEventMessage,
   injectionBlocks,
   reconcileInjections,
   withoutPersistedInjections,
@@ -231,4 +235,71 @@ test('seeded fuzz differential parity across 100 synthetic scenarios', () => {
       );
     }
   }
+});
+
+test('task_event history/SSE deduplication merges by stable identity without hiding non-persisted mid-run cards', () => {
+  const regMsg = {
+    role: 'task_event',
+    _msg_id: 'task-event-xwait:xw_123:registered',
+    task_event: {
+      kind: 'external_wait',
+      wait_id: 'xw_123',
+      phase: 'registered',
+      notification_id: 'xwait:xw_123:registered',
+      core_projection: { v: 1, state: 'opened', notification: { title: '报表已进入队列' } },
+    },
+  };
+  const inlineSubagentPersisted = {
+    role: 'assistant',
+    blocks: [
+      {
+        type: 'task_event',
+        _msg_id: 'task-event-sa-1',
+        task_event: { kind: 'subagent_done', notification_id: 'sa-1', session_id: 'sess-1' },
+      },
+    ],
+  };
+  const messages = [regMsg, inlineSubagentPersisted];
+
+  const streamBlocks = [
+    { type: 'thinking', content: 'analyzing...' },
+    // Same external_wait via wait_id+phase even without _msg_id -> deduplicated against standalone history card
+    { type: 'task_event', task_event: { kind: 'external_wait', wait_id: 'xw_123', phase: 'registered' } },
+    // Same subagent_done already persisted in assistant blocks -> deduplicated
+    { type: 'task_event', task_event: { kind: 'subagent_done', notification_id: 'sa-1' } },
+    // Different phase (terminal) NOT yet in history -> preserved in thinking stream!
+    { type: 'task_event', _msg_id: 'task-event-xwait:xw_123:terminal', task_event: { kind: 'external_wait', wait_id: 'xw_123', phase: 'terminal' } },
+    // Unpersisted wechat_message -> preserved in thinking stream!
+    { type: 'task_event', _msg_id: 'task-event-wx-9', task_event: { kind: 'wechat_message', notification_id: 'wx-9' } },
+  ];
+
+  assert.equal(sameTaskEvent(regMsg, streamBlocks[1]), true);
+  assert.ok(taskEventKeys(streamBlocks[1]).includes('te-xwait:xw_123:registered'));
+  const filtered = withoutPersistedInjections(streamBlocks, messages);
+  assert.deepEqual(
+    filtered.map((b) => (b.type === 'task_event' ? b._msg_id : b.type)),
+    ['thinking', 'task-event-xwait:xw_123:terminal', 'task-event-wx-9'],
+  );
+
+  // Trigger upsert merges into existing history card and preserves opened core_projection
+  const merged = upsertTriggerTaskEventMessage([regMsg], {
+    task_event: { kind: 'external_wait', wait_id: 'xw_123', phase: 'registered' },
+    arrival: 'trigger',
+  });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].task_event.core_projection.notification.title, '报表已进入队列');
+
+  // Inline block upsert deduplicates repeated SSE delivery
+  const upserted = upsertTaskEventBlock(
+    [{ type: 'task_event', task_event: { kind: 'external_wait', wait_id: 'xw_9', phase: 'terminal' } }],
+    {
+      _msg_id: 'task-event-xwait:xw_9:terminal',
+      task_event: {
+        kind: 'external_wait', wait_id: 'xw_9', phase: 'terminal',
+        core_projection: { v: 1, state: 'opened', notification: { title: '完成' } },
+      },
+    },
+  );
+  assert.equal(upserted.length, 1);
+  assert.equal(upserted[0].task_event.core_projection.notification.title, '完成');
 });
