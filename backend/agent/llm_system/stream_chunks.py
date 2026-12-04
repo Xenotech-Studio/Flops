@@ -35,7 +35,7 @@ import json
 from typing import Any, AsyncIterator, Dict, List, Optional, cast
 
 import httpx
-from typing_extensions import override
+from openai._streaming import SSEDecoder  # pyright: ignore[reportPrivateImportUsage]
 
 from agent.llm_system.reasoning_wire import INBOUND_REASONING_ALIASES
 from agent.llm_system.stream_lifetime import ClosingStream
@@ -251,46 +251,30 @@ def adapt_litellm_stream(stream: Any) -> AsyncIterator[StreamChunk]:
 
 
 _SSE_LINE_LIMIT = 65536
-
-
-class _ObservingAsyncByteStream(httpx.AsyncByteStream):
-    """Pass-through byte stream that feeds raw SSE bytes to an observer without buffering."""
-
-    def __init__(self, inner: httpx.AsyncByteStream, observer: "RecommendationSseObserver") -> None:
-        self._inner = inner
-        self._observer = observer
-
-    @override
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        async for chunk in self._inner:
-            self._observer.feed(chunk)
-            yield chunk
-        self._observer.finish()
-
-    @override
-    async def aclose(self) -> None:
-        await self._inner.aclose()
+_SSE_EVENT_LIMIT = 262144
 
 
 class RecommendationSseObserver:
-    """Scoped raw-SSE observer for recommendation HTTP responses.
+    """Scoped SSE observer for recommendation HTTP responses.
 
-    LiteLLM's CustomStreamWrapper drops OpenAI ``delta.refusal`` fields when rebuilding
-    ``StreamingChoices``; observing raw SSE lines on the recommendation-scoped httpx client
-    recovers refusal signals across AsyncOpenAI and AsyncHTTPHandler without touching general chat.
+    Wraps ``response.aiter_bytes`` so ``httpx``'s own Content-Encoding decoders (gzip, deflate,
+    br, identity, stacked) run first, then feeds decoded bytes through incremental CR/LF/CRLF
+    line splitting into ``openai._streaming.SSEDecoder`` (WHATWG multi-line ``data:`` events).
+    Recovers ``delta.refusal`` signals that LiteLLM strips without touching general chat.
     """
 
     def __init__(self) -> None:
         self.refusal_seen: bool = False
+        self._sse = SSEDecoder()
         self._buf = bytearray()
+        self._trailing_cr = False
         self._skip_long_line = False
+        self._event_bytes = 0
 
-    def _scan_line(self, line: bytes) -> None:
-        text = line.strip()
-        if not text.startswith(b"data:"):
-            return
-        payload = text[5:].strip()
-        if not payload or payload == b"[DONE]":
+    def _inspect_event(self, event: Any) -> None:
+        raw_data = getattr(event, "data", None)
+        payload = raw_data.strip() if isinstance(raw_data, str) else ""
+        if not payload or payload == "[DONE]":
             return
         try:
             obj: Any = json.loads(payload)
@@ -309,7 +293,7 @@ class RecommendationSseObserver:
                     if isinstance(refusal, str) and refusal:
                         self.refusal_seen = True
                         return
-        etype = data.get("type")
+        etype = data.get("type") or getattr(event, "event", None)
         if etype == "message_delta":
             delta = data.get("delta")
             if isinstance(delta, dict) and cast(Dict[str, Any], delta).get("stop_reason") == "refusal":
@@ -319,48 +303,89 @@ class RecommendationSseObserver:
             if isinstance(val, str) and val:
                 self.refusal_seen = True
 
+    def _feed_line(self, raw_line: bytes) -> None:
+        if self.refusal_seen:
+            return
+        line = raw_line.decode("utf-8", errors="replace")
+        if not line:
+            event = self._sse.decode("")
+            self._event_bytes = 0
+            if event is not None:
+                self._inspect_event(event)
+            return
+        if self._event_bytes <= _SSE_EVENT_LIMIT:
+            self._event_bytes += len(raw_line)
+            event = self._sse.decode(line)
+            if event is not None:
+                self._event_bytes = 0
+                self._inspect_event(event)
+
     def feed(self, chunk: bytes) -> None:
         if self.refusal_seen or not chunk:
             return
-        start = 0
-        while True:
-            nl = chunk.find(b"\n", start)
-            if nl < 0:
-                rem = chunk[start:]
+        if self._trailing_cr:
+            self._trailing_cr = False
+            if chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+                if not chunk:
+                    return
+        segments = chunk.splitlines(keepends=True)
+        last_idx = len(segments) - 1
+        for idx, seg in enumerate(segments):
+            if seg.endswith(b"\r\n"):
+                piece = seg[:-2]
+                terminated = True
+            elif seg.endswith(b"\n"):
+                piece = seg[:-1]
+                terminated = True
+            elif seg.endswith(b"\r"):
+                piece = seg[:-1]
+                terminated = True
+                if idx == last_idx:
+                    self._trailing_cr = True
+            else:
+                piece = seg
+                terminated = False
+            if not terminated:
                 if not self._skip_long_line:
-                    if len(self._buf) + len(rem) > _SSE_LINE_LIMIT:
+                    if len(self._buf) + len(piece) > _SSE_LINE_LIMIT:
                         self._buf.clear()
                         self._skip_long_line = True
                     else:
-                        self._buf.extend(rem)
-                return
-            piece = chunk[start:nl]
-            start = nl + 1
+                        self._buf.extend(piece)
+                continue
             if self._skip_long_line:
                 self._skip_long_line = False
                 continue
             if self._buf:
                 if len(self._buf) + len(piece) <= _SSE_LINE_LIMIT:
                     self._buf.extend(piece)
-                    self._scan_line(bytes(self._buf))
+                    self._feed_line(bytes(self._buf))
                 self._buf.clear()
             elif len(piece) <= _SSE_LINE_LIMIT:
-                self._scan_line(piece)
+                self._feed_line(piece)
 
     def finish(self) -> None:
-        if not self.refusal_seen and not self._skip_long_line and self._buf:
-            self._scan_line(bytes(self._buf))
+        self._trailing_cr = False
+        if not self.refusal_seen:
+            if not self._skip_long_line and self._buf:
+                self._feed_line(bytes(self._buf))
+            self._feed_line(b"")
         self._buf.clear()
         self._skip_long_line = False
 
     async def on_response(self, response: httpx.Response) -> None:
         if response.status_code != 200:
             return
-        if response.is_stream_consumed:
-            self.feed(response.content)
+        orig_aiter_bytes = response.aiter_bytes
+
+        async def _observing_aiter_bytes(chunk_size: Optional[int] = None) -> AsyncIterator[bytes]:
+            async for decoded_chunk in orig_aiter_bytes(chunk_size=chunk_size):
+                self.feed(decoded_chunk)
+                yield decoded_chunk
             self.finish()
-        elif isinstance(response.stream, httpx.AsyncByteStream):
-            response.stream = _ObservingAsyncByteStream(response.stream, self)
+
+        setattr(response, "aiter_bytes", _observing_aiter_bytes)
 
 
 def _is_litellm_synthetic_eof(source: Any) -> bool:

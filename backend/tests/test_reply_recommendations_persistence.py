@@ -1943,19 +1943,37 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
         sse_body: str,
         *,
         streaming_body: bool = True,
+        encoding: str | None = None,
+        chunk_step: int = 19,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        payload = sse_body.encode("utf-8")
+        import brotli
+        import gzip
+        import zlib
+
+        raw_bytes = sse_body.encode("utf-8")
+        headers: dict[str, str] = {"content-type": "text/event-stream"}
+        if encoding == "gzip":
+            payload = gzip.compress(raw_bytes)
+            headers["content-encoding"] = "gzip"
+        elif encoding == "deflate":
+            payload = zlib.compress(raw_bytes)
+            headers["content-encoding"] = "deflate"
+        elif encoding == "br":
+            payload = brotli.compress(raw_bytes)
+            headers["content-encoding"] = "br"
+        else:
+            payload = raw_bytes
 
         def _transport_handler(_request: httpx.Request) -> httpx.Response:
             if streaming_body:
                 return httpx.Response(
                     200,
-                    headers={"content-type": "text/event-stream"},
-                    stream=_ChunkedSseStream(payload),
+                    headers=headers,
+                    stream=_ChunkedSseStream(payload, step=chunk_step),
                 )
             return httpx.Response(
                 200,
-                headers={"content-type": "text/event-stream"},
+                headers=headers,
                 content=payload,
             )
 
@@ -2007,10 +2025,66 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
     assert live_oa_ok is not None and live_oa_ok["options"] == ["继续方案A", "改为方案B"]
     assert hist_oa_ok["call"]["finish_reason"] == "tool_calls"
 
+    # Compressed HTTP responses (gzip, deflate, br): refusal rejected & valid tool_calls published
+    # on both AsyncOpenAI and AsyncHTTPHandler paths.
+    sse_refusal = f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n"
+    sse_valid = f"data: {tool_chunk}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n"
+    for enc in ("gzip", "deflate", "br"):
+        for prefix, model in (("oa", "openai/gpt-4o-mini"), ("ds", "deepseek/deepseek-chat")):
+            live_bad, hist_bad = _run_scenario(f"{prefix}_{enc}_refusal", model, sse_refusal, encoding=enc, chunk_step=13)
+            assert live_bad is None, (prefix, enc)
+            assert hist_bad["outcome"] == "invalid_output", (prefix, enc)
+            assert hist_bad["call"].get("finish_reason") == "refusal", (prefix, enc)
+
+            live_ok, hist_ok = _run_scenario(f"{prefix}_{enc}_ok", model, sse_valid, encoding=enc, chunk_step=13)
+            assert live_ok is not None and live_ok["options"] == ["继续方案A", "改为方案B"], (prefix, enc)
+            assert hist_ok["call"]["finish_reason"] == "tool_calls", (prefix, enc)
+
+    # SSE line endings (pure CR, CRLF split byte-by-byte across \r|\n & UTF-8) and multi-line data: events.
+    multiline_refusal = (
+        'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini",\n'
+        'data: "choices":[{"index":0,"delta":{"refusal":"Cannot comply."},\n'
+        'data: "finish_reason":null}]}\n\n'
+    )
+    multiline_tool = (
+        'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini",\n'
+        f'data: "choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{{"index":0,"id":"call_1","type":"function","function":{{"name":"{reply_recommendations.TOOL_NAME}","arguments":{json.dumps(valid_args, ensure_ascii=False)}}}}}]}},\n'
+        'data: "finish_reason":null}]}\n\n'
+    )
+    cr_refusal = f"data: {tool_chunk}\r\rdata: {refusal_chunk}\r\rdata: {stop_chunk}\r\rdata: [DONE]\r\r"
+    cr_valid = f"data: {tool_chunk}\r\rdata: {tc_done_chunk}\r\rdata: [DONE]\r\r"
+    crlf_refusal = f"data: {tool_chunk}\r\n\r\ndata: {refusal_chunk}\r\n\r\ndata: {stop_chunk}\r\n\r\ndata: [DONE]\r\n\r\n"
+    crlf_valid = f"data: {tool_chunk}\r\n\r\ndata: {tc_done_chunk}\r\n\r\ndata: [DONE]\r\n\r\n"
+    multiline_cr_gz_refusal = (
+        f"data: {tool_chunk}\r\r"
+        + multiline_refusal.replace("\n", "\r")
+        + f"data: {stop_chunk}\r\rdata: [DONE]\r\r"
+    )
+
+    for label, body, enc, step in [
+        ("cr_refusal", cr_refusal, None, 7),
+        ("crlf_refusal_1b", crlf_refusal, None, 1),
+        ("multiline_lf_refusal", f"data: {tool_chunk}\n\n{multiline_refusal}data: {stop_chunk}\n\ndata: [DONE]\n\n", None, 11),
+        ("multiline_cr_gz_refusal", multiline_cr_gz_refusal, "gzip", 9),
+    ]:
+        live_b, hist_b = _run_scenario(label, "openai/gpt-4o-mini", body, encoding=enc, chunk_step=step)
+        assert live_b is None, label
+        assert hist_b["outcome"] == "invalid_output", label
+        assert hist_b["call"].get("finish_reason") == "refusal", label
+
+    for label, body, step in [
+        ("cr_valid", cr_valid, 7),
+        ("crlf_valid_1b", crlf_valid, 1),
+        ("multiline_valid", f"{multiline_tool}data: {tc_done_chunk}\n\ndata: [DONE]\n\n", 11),
+    ]:
+        live_g, hist_g = _run_scenario(label, "openai/gpt-4o-mini", body, chunk_step=step)
+        assert live_g is not None and live_g["options"] == ["继续方案A", "改为方案B"], label
+        assert hist_g["call"]["finish_reason"] == "tool_calls", label
+
     # DeepSeek (AsyncHTTPHandler path): synthetic EOF & dropped delta.refusal rejected; valid tool_calls passes.
     for label, body, expected_reason in [
         ("deepseek_eof", f"data: {tool_chunk}\n\n", None),
-        ("deepseek_refusal", f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n", "refusal"),
+        ("deepseek_refusal", sse_refusal, "refusal"),
     ]:
         live, hist = _run_scenario(label, "deepseek/deepseek-chat", body)
         assert live is None, label
@@ -2018,7 +2092,7 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
         assert hist["call"].get("finish_reason") == expected_reason, label
 
     live_ds_ok, hist_ds_ok = _run_scenario(
-        "deepseek_valid_tc", "deepseek/deepseek-chat", f"data: {tool_chunk}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n",
+        "deepseek_valid_tc", "deepseek/deepseek-chat", sse_valid,
     )
     assert live_ds_ok is not None and live_ds_ok["options"] == ["继续方案A", "改为方案B"]
     assert hist_ds_ok["call"]["finish_reason"] == "tool_calls"
@@ -2032,3 +2106,109 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
     live_anth_ok, hist_anth_ok = _run_scenario("anthropic_ok", "anthropic/claude-3-5-sonnet-20241022", anth_ok)
     assert live_anth_ok is not None and live_anth_ok["options"] == ["继续方案A", "改为方案B"]
     assert hist_anth_ok["call"]["finish_reason"] == "tool_calls"
+
+    # Real local HTTP proxy end-to-end (gzip refusal & gzip valid) + shared timeout preserved +
+    # general chat path never attaches RecommendationSseObserver or recommendation wrapper.
+    monkeypatch.setattr(httpx, "AsyncClient", real_async_client)
+    import gzip as _gzip
+    from agent.llm_system import proxy_config
+
+    proxy_hits: list[str] = []
+    proxy_responses: list[bytes] = [_gzip.compress(sse_refusal.encode("utf-8")), _gzip.compress(sse_valid.encode("utf-8"))]
+
+    async def _run_proxy_and_isolation() -> None:
+        async def _handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                first_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                proxy_hits.append(first_line)
+                content_len = 0
+                for hdr in head.split(b"\r\n")[1:]:
+                    if hdr.lower().startswith(b"content-length:"):
+                        content_len = int(hdr.split(b":", 1)[1].strip())
+                if content_len:
+                    await reader.readexactly(content_len)
+                body = proxy_responses.pop(0)
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Content-Encoding: gzip\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                writer.write(resp)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        srv = await asyncio.start_server(_handle_proxy, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        monkeypatch.setattr(proxy_config, "llm_model_needs_proxy", lambda _m: True)
+        monkeypatch.setattr(server, "get_llm_proxy_url", lambda: f"http://127.0.0.1:{port}")
+        try:
+            for label, expect_ok in (("proxy_gz_refusal", False), ("proxy_gz_valid", True)):
+                cid = f"synthetic-c-litellm-{label}"
+                rid, mid = f"run-litellm-{label}", f"msg-litellm-{label}"
+                _seed_conv(backing, uid, cid, encrypted=False)
+                _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
+                main_req = {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "sk-synthetic-mock",
+                    "api_base": "http://upstream.test.invalid/v1",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [reply_recommendations.TOOL_SCHEMA],
+                    "stream": True,
+                    "timeout": 90,
+                }
+                built = reply_recommendations.build_request(
+                    main_req, {"role": "assistant", "content": "ok"}, "openai/gpt-4o-mini", 0,
+                )
+                assert built["timeout"] == 90  # shared timeout preserved, no recommendation-specific timeout
+                await reply_recommendations._generate(
+                    client_seam,
+                    backing, uid, cid, rid, mid, False, None,
+                    main_req, {"role": "assistant", "content": "ok"}, "openai/gpt-4o-mini", 0,
+                )
+                live = reply_recommendations.get_result(backing, uid, cid)
+                hist = reply_recommendations.read_history(backing, uid, cid, rid)["records"][0]
+                if expect_ok:
+                    assert live is not None and live["options"] == ["继续方案A", "改为方案B"]
+                    assert hist["call"]["finish_reason"] == "tool_calls"
+                else:
+                    assert live is None
+                    assert hist["outcome"] == "invalid_output"
+                    assert hist["call"]["finish_reason"] == "refusal"
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        # General chat path (without RECOMMENDATION_MODEL_KWARG) must NOT invoke _recommendation_chat_stream.
+        rec_called = False
+
+        async def _forbid_rec(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal rec_called
+            rec_called = True
+            yield  # pragma: no cover
+
+        async def _fake_general_litellm(**_kwargs: Any) -> Any:
+            async def _gen() -> Any:
+                yield {"choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}]}
+                yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+
+            return _gen()
+
+        monkeypatch.setattr(server._FlopsLLMStreamClient, "_recommendation_chat_stream", staticmethod(_forbid_rec))
+        monkeypatch.setattr(server._FlopsLLMStreamClient, "_litellm_stream", staticmethod(_fake_general_litellm))
+        gen_stream = await client_seam.acompletion(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            _flops_retry_managed=True,
+        )
+        gen_chunks = [c async for c in gen_stream]
+        assert not rec_called
+        assert any(isinstance(c, TextStreamChunk) and c.text == "hello" for c in gen_chunks)
+
+    asyncio.run(_run_proxy_and_isolation())
+    assert len(proxy_hits) == 2 and all("http://upstream.test.invalid/v1/chat/completions" in h for h in proxy_hits)
