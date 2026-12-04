@@ -70,6 +70,20 @@ _han = re.compile(
     r"𠀀-𯨟𰀀-𳑿]"
 )
 _words = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+_ws = re.compile(r"\s+")
+MAX_CUSTOM_REPLY_RAW_CHARS = 256
+MAX_CUSTOM_REPLY_CHARS = 200
+MAX_CUSTOM_SYMBOL_ONLY_CHARS = 8
+MAX_CUSTOM_PUNCT_CHARS = 32
+_secret_literal = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+    r"|\b(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{20,}"
+)
 _handoff = re.compile(
     r"请(?:你|先|在)|需要你|你(?:需要|先)|\b(?:please\s+\w+|you (?:need to|must)|you'll need to)\b",
     re.IGNORECASE,
@@ -80,6 +94,10 @@ _optional_handoff = re.compile(
 )
 _stop = {"stop", "end_turn", "stop_sequence", "completed", "done"}
 _tool_terminal = _stop | {"tool_calls", "function_call", "tool_use"}
+_abnormal_terminal = {
+    "content_filter", "length", "max_tokens", "max_output_tokens",
+    "incomplete", "safety", "recitation", "refusal", "malformed_function_call", "error",
+}
 
 
 # Set only during the main attempt. The model client reports the sanitized handoff
@@ -177,14 +195,20 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
     seen = {text.casefold() for text in options}
     customs: list[str] = []
     for item in raw_customs:
-        if not isinstance(item, str):
+        if not isinstance(item, str) or len(item) > MAX_CUSTOM_REPLY_RAW_CHARS:
             raise InvalidRecommendation()
         if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in item):
             raise InvalidRecommendation()
         cleaned = unicodedata.normalize("NFC", item).strip()
         han = len(_han.findall(cleaned))
         words = len(_words.findall(_han.sub(" ", cleaned)))
-        if not cleaned or han > 20 or words > 15 or cleaned.startswith("/"):
+        punct = len(_ws.sub("", _words.sub("", _han.sub("", cleaned))))
+        if (not cleaned or len(cleaned) > MAX_CUSTOM_REPLY_CHARS
+                or han > 20 or words > 15
+                or (han == 0 and words == 0 and len(cleaned) > MAX_CUSTOM_SYMBOL_ONLY_CHARS)
+                or punct > MAX_CUSTOM_PUNCT_CHARS
+                or cleaned.startswith("/")
+                or _secret_literal.search(cleaned)):
             raise InvalidRecommendation()
         folded = cleaned.casefold()
         if folded in seen:
@@ -195,22 +219,27 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
 
 
 # Model-facing declaration only. The ordinary tool registry never advertises it.
+# Cross-provider JSON Schema cannot enforce the cross-field sum (1 <= len(common_ids) + len(custom_replies) <= 3)
+# without top-level oneOf/anyOf (rejected by OpenAI/Gemini/several gateways), so schema descriptions state the
+# combined limit and parse_options enforces it fail-closed.
 TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": TOOL_NAME,
-        "description": "Return possible replies for the user to review.",
+        "description": "Return 1–3 distinct user reply suggestions (common_ids + custom_replies combined: 1–3 total).",
         "parameters": {
             "type": "object",
             "properties": {
                 "common_ids": {
                     "type": "array",
+                    "description": "0–3 distinct built-in catalog IDs; combined with custom_replies must total 1–3.",
                     "items": {"type": "string", "enum": list(CATALOG)},
                     "minItems": 0,
                     "maxItems": 3,
                 },
                 "custom_replies": {
                     "type": "array",
+                    "description": "0–3 distinct short custom replies; combined with common_ids must total 1–3.",
                     "items": {"type": "string"},
                     "minItems": 0,
                     "maxItems": 3,
@@ -266,7 +295,8 @@ def build_request(
         "use retry only when an attempt failed and repeating it is appropriate and safe. "
         f"Common options (catalog v{CATALOG_VERSION}): {json.dumps(catalog, ensure_ascii=False)}. "
         "Use 0–3 distinct common IDs and 0–3 distinct custom replies in the user's language "
-        "(each custom reply at most 20 Han characters and 15 other words), for 1–3 total. "
+        "(each custom reply at most 20 Han characters and 15 other words), so that common_ids + "
+        "custom_replies total 1–3 (never 0 or more than 3). "
         "Use an empty array [] for common_ids or custom_replies when unused."
     )
     if background_pending:
@@ -589,7 +619,7 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
     content = answer.get("content") if answer.get("role") == "assistant" else None
     handoff = isinstance(content, str) and has_explicit_handoff(content)
     acc = StreamAccumulator()
-    terminal = None
+    rejected_terminal: str | None = None
     call_id: str | None = None
     started = time.monotonic()
     first_reasoning: float | None = None
@@ -606,9 +636,15 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
                     elif isinstance(chunk, ToolCallStreamChunk):
                         first_output = first_output or now
                 if isinstance(chunk, FinishStreamChunk):
-                    terminal = chunk.reason or terminal
-                    if terminal in _tool_terminal or terminal in {"length", "content_filter", "max_tokens"}:
-                        call["finish_reason"] = terminal
+                    if chunk.reason:
+                        normalized_reason = chunk.reason.strip().lower()
+                        if normalized_reason:
+                            if normalized_reason not in _tool_terminal:
+                                rejected_terminal = rejected_terminal or normalized_reason
+                                if rejected_terminal in _abnormal_terminal:
+                                    call["finish_reason"] = rejected_terminal
+                            elif rejected_terminal is None:
+                                call["finish_reason"] = normalized_reason
                     for field, count in extract_context_cache_stats_from_usage(chunk.usage).items():
                         if field in {"cached_tokens", "cache_creation_input_tokens"} and type(count) is int and count >= 0:
                             call[field] = count
@@ -630,7 +666,7 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
             if close is not None:
                 await close()
     calls = acc.tool_calls()
-    if len(calls) != 1 or calls[0].function.name != TOOL_NAME:
+    if rejected_terminal is not None or len(calls) != 1 or calls[0].function.name != TOOL_NAME:
         raise InvalidRecommendation()
     if first_reasoning is not None and first_output is not None and first_output >= first_reasoning:
         call["thinking_time_ms"] = round((first_output - first_reasoning) * 1000)

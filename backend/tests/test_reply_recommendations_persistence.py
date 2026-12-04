@@ -1420,6 +1420,7 @@ def test_build_request_prompt_weighs_full_context_and_preserves_prefix_and_guard
     assert f"Use {reply_recommendations.TOOL_NAME} exactly once" in prompt
     assert "Use 0–3 distinct common IDs and 0–3 distinct custom replies in the user's language" in prompt
     assert "each custom reply at most 20 Han characters and 15 other words" in prompt
+    assert "so that common_ids + custom_replies total 1–3 (never 0 or more than 3)" in prompt
     assert "Use an empty array [] for common_ids or custom_replies when unused." in prompt
     assert "Set custom_reply to null" not in prompt
     assert "background task started in this run is still pending" not in prompt
@@ -1431,22 +1432,38 @@ def test_build_request_prompt_weighs_full_context_and_preserves_prefix_and_guard
 
 
 def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persistence() -> None:
-    params = reply_recommendations.TOOL_SCHEMA["function"]["parameters"]
+    fn = reply_recommendations.TOOL_SCHEMA["function"]
+    params = fn["parameters"]
+    assert "1–3 total" in fn["description"]
     assert params["required"] == ["common_ids", "custom_replies"]
     assert params["additionalProperties"] is False
     assert "custom_reply" not in params["properties"]
+    assert "1–3" in params["properties"]["common_ids"]["description"]
     assert params["properties"]["custom_replies"] == {
         "type": "array",
+        "description": "0–3 distinct short custom replies; combined with common_ids must total 1–3.",
         "items": {"type": "string"},
         "minItems": 0,
         "maxItems": 3,
     }
 
-    # 1. Up to 3 distinct custom directions, and mixed common + custom combinations with handoff ordering.
+    # 1. Up to 3 distinct custom directions, mixed combinations, emoji, and developer prose (no false positives).
     three_dirs = ["按方案A走Redis", "按方案B走SQLite", "先对比两个方案的利弊"]
     assert reply_recommendations.parse_options(
         json.dumps({"common_ids": [], "custom_replies": three_dirs}, ensure_ascii=False), 0,
     ) == three_dirs
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": [], "custom_replies": ["👍"]}, ensure_ascii=False), 0,
+    ) == ["👍"]
+    for benign in (
+        "例" * 20 + " " + "word " * 15,
+        "帮我检查 api_key 配置和 Bearer token 过期原因",
+        "先跑 pytest 并检查 git status",
+        "对比方案 A（Redis）和方案 B（SQLite），列出风险",
+    ):
+        assert reply_recommendations.parse_options(
+            json.dumps({"common_ids": [], "custom_replies": [benign]}, ensure_ascii=False), 0,
+        ) == [benign.strip()]
     assert reply_recommendations.parse_options(
         json.dumps({"common_ids": ["summarize_task_status"], "custom_replies": ["先补边界测试", "直接准备上线"]}, ensure_ascii=False),
         0,
@@ -1472,7 +1489,8 @@ def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persisten
         json.dumps({"common_ids": ["ok"], "custom_reply": "继续核对"}, ensure_ascii=False), 0, handoff=True,
     ) == ["继续核对", "OK"]
 
-    # 3. Strict rejection of invalid shapes, counts, duplicates, control chars, slash commands, and over-length items.
+    # 3. Strict rejection of invalid shapes, counts, duplicates, control chars, slash commands,
+    #    over-length/punctuation bombs, and high-confidence credential literals.
     invalid_payloads = [
         json.dumps({"common_ids": [], "custom_replies": []}),
         json.dumps({"common_ids": [], "custom_replies": ["a", "b", "c", "d"]}),
@@ -1490,6 +1508,17 @@ def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persisten
         json.dumps({"common_ids": [], "custom_replies": ["正常方向", "第一行\n第二行"]}),
         json.dumps({"common_ids": [], "custom_replies": ["正常方向", "字" * 21]}),
         json.dumps({"common_ids": [], "custom_replies": ["正常方向", " ".join(["word"] * 16)]}),
+        json.dumps({"common_ids": [], "custom_replies": ["." * 500]}),
+        json.dumps({"common_ids": [], "custom_replies": ["?" * 12]}),
+        json.dumps({"common_ids": [], "custom_replies": ["ok" + "!" * 40]}),
+        json.dumps({"common_ids": [], "custom_replies": [" " * 260 + "ok"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["a" * 201]}),
+        json.dumps({"common_ids": [], "custom_replies": ["用 sk-1234567890abcdef1234567890 登录"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["Bearer abcdefghijklmnopqrstuvwxyz1234"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["-----BEGIN RSA PRIVATE KEY-----"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["ghp_1234567890abcdefghij123456"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["AKIAIOSFODNN7EXAMPLE"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghijklmnop"]}),
         '{"common_ids": [], "custom_replies": ["a"], "custom_replies": ["b"]}',
     ]
     for raw in invalid_payloads:
@@ -1527,3 +1556,70 @@ def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persisten
     backing.delete(reply_recommendations._key(uid, cid, rid, mid, ver))
     recovered = reply_recommendations.get_result(backing, uid, cid)
     assert recovered is not None and recovered["options"] == three_dirs
+
+
+def test_collect_rejects_filtered_or_truncated_terminal_reasons_even_with_valid_tool_call() -> None:
+    backing = redis.Redis(db=7)
+    uid = "synthetic-u-terminal-guard"
+    valid_args = json.dumps({"common_ids": [], "custom_replies": ["继续方案A", "改为方案B"]}, ensure_ascii=False)
+
+    class _ReasonModel:
+        def __init__(self, reasons: list[str | None]) -> None:
+            self.reasons = reasons
+
+        async def acompletion(self, **_request: Any) -> Any:
+            reasons = self.reasons
+
+            async def _stream() -> Any:
+                yield ToolCallStreamChunk(
+                    index=0,
+                    id="call-term",
+                    name=reply_recommendations.TOOL_NAME,
+                    arguments_delta=valid_args,
+                )
+                for r in reasons:
+                    yield FinishStreamChunk(r, {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+
+            return _stream()
+
+    # Abnormal / filtered / truncated terminals must be rejected and archived as invalid_output
+    # with finish_reason preserved, never published to live Redis/SQLite.
+    for idx, (reasons, expected_reason) in enumerate([
+        (["content_filter"], "content_filter"),
+        (["CONTENT_FILTER"], "content_filter"),
+        (["length"], "length"),
+        (["max_tokens"], "max_tokens"),
+        (["max_output_tokens"], "max_output_tokens"),
+        (["safety"], "safety"),
+        (["content_filter", "stop"], "content_filter"),
+    ]):
+        cid = f"synthetic-c-term-bad-{idx}"
+        rid, mid = f"run-term-bad-{idx}", f"msg-term-bad-{idx}"
+        _seed_conv(backing, uid, cid, encrypted=False)
+        _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
+        asyncio.run(reply_recommendations._generate(
+            _ReasonModel(reasons),
+            backing, uid, cid, rid, mid, False, None,
+            _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
+        ))
+        assert reply_recommendations.get_result(backing, uid, cid) is None
+        hist = reply_recommendations.read_history(backing, uid, cid, rid)
+        assert len(hist["records"]) == 1
+        rec = hist["records"][0]
+        assert rec["outcome"] == "invalid_output"
+        assert rec["option_count"] == 0
+        assert rec["call"]["finish_reason"] == expected_reason
+
+    # Normal terminals (including uppercase or omitted reason) remain accepted.
+    for idx, reasons in enumerate([["tool_calls"], ["TOOL_CALLS"], ["stop"], ["end_turn"], [None]]):
+        cid = f"synthetic-c-term-ok-{idx}"
+        rid, mid = f"run-term-ok-{idx}", f"msg-term-ok-{idx}"
+        _seed_conv(backing, uid, cid, encrypted=False)
+        _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
+        asyncio.run(reply_recommendations._generate(
+            _ReasonModel(reasons),
+            backing, uid, cid, rid, mid, False, None,
+            _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
+        ))
+        live = reply_recommendations.get_result(backing, uid, cid)
+        assert live is not None and live["options"] == ["继续方案A", "改为方案B"]
