@@ -17479,12 +17479,14 @@ async def get_conversation(
 @app.get("/api/chat/v2/reply-recommendations")
 async def get_reply_recommendations(
     conversation_id: str,
+    include_status: bool = False,
     user_id: str = Depends(get_current_user_id),
 ) -> JSONResponse:
     from agent.conversation_system import reply_recommendations
 
+    reader = reply_recommendations.get_status_result if include_status else reply_recommendations.get_result
     result = await asyncio.to_thread(
-        reply_recommendations.get_result, redis_client_user, user_id, conversation_id,
+        reader, redis_client_user, user_id, conversation_id,
     )
     return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 

@@ -57,7 +57,12 @@ CATALOG = {
 COMPAT_TTL = 20 * 24 * 3600
 REDIS_CACHE_TTL = COMPAT_TTL
 TTL = COMPAT_TTL
+# Process-local active generation registry. Matches admission.py's single-owner-process-per-shard
+# invariant (production runs 1 shard with exclusive flock; each conversation belongs to one owning
+# process alongside runtime.active_run and _inbox_sse_subscribers). Keeping this in-process ensures
+# crash/reload immediately clears in-flight state without orphaned TTL leases.
 _tasks: dict[tuple[str, str, str], asyncio.Task[None]] = {}
+_inflight: dict[tuple[str, str], tuple[str, str, int, bool, tuple[str, str, str] | None]] = {}
 notify_ready: Callable[[str, str, bool], Coroutine[Any, Any, None]] | None = None
 # Han ideographs, compatibility forms, extensions and the ideographic zero.
 _han = re.compile(
@@ -470,6 +475,61 @@ def get_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
     return _recover_from_archive(redis, uid, cid, identity)
 
 
+def get_generating_identity(
+    redis: Any,
+    uid: str,
+    cid: str,
+    *,
+    protected: bool | None = None,
+    agent_binding: tuple[str, str, str] | None = None,
+) -> tuple[str, str, int, bool] | None:
+    """Return the current live tail identity ONLY while a matching generation task is actively in flight."""
+    if redis is None:
+        return None
+    active = _inflight.get((uid, cid))
+    if active is None:
+        return None
+    rid, mid, version, encrypted, binding = active
+    task = _tasks.get((uid, cid, rid))
+    if task is None or task.done():
+        return None
+    is_protected = binding is not None
+    if protected is not None and is_protected != protected:
+        return None
+    if agent_binding is not None and binding != agent_binding:
+        return None
+    identity = _current(redis, uid, cid)
+    if identity != (rid, mid, version, encrypted):
+        return None
+    from . import protected_reply
+    if binding is not None:
+        scope = ReplyScope(uid, cid, *binding, rid, mid, version)
+        if not protected_reply.authorized(redis, scope, tail=True):
+            return None
+    elif not encrypted:
+        if not protected_reply.ordinary_allowed(redis, uid, cid):
+            return None
+    return identity
+
+
+def get_status_result(redis: Any, uid: str, cid: str) -> dict[str, Any] | None:
+    """Return ready recommendations, or an explicit generating marker when confirmed in flight."""
+    result = get_result(redis, uid, cid)
+    if result is not None:
+        return result
+    identity = get_generating_identity(redis, uid, cid, protected=False)
+    if identity is None:
+        return None
+    rid, mid, version, _encrypted = identity
+    return {
+        "status": "generating",
+        "conversation_id": cid,
+        "run_id": rid,
+        "assistant_msg_id": mid,
+        "message_version": version,
+    }
+
+
 def read_history(redis: Any, uid: str, cid: str, rid: str | None, after: str = "",
                  *, include_options: bool = False) -> dict[str, Any]:
     from . import protected_reply
@@ -632,6 +692,7 @@ async def _generate(
     count = 0
     archived_options: str | None = None
     archived_final = False
+    inflight_entry: tuple[str, str, int, bool, tuple[str, str, str] | None] | None = None
 
     def _finalize_call_metrics() -> None:
         if call_started and "duration_ms" not in call:
@@ -721,6 +782,14 @@ async def _generate(
                 agent_scope=agent_crypto.marker if agent_crypto else None,
             )
             request[request_capture.CAPTURE_KWARG] = lambda: capture
+        inflight_entry = (rid, mid, version, encrypted, agent_binding)
+        _inflight[(uid, cid)] = inflight_entry
+        notify_start = notify_ready
+        if notify_start is not None:
+            try:
+                await notify_start(uid, cid, agent_binding is not None)
+            except Exception:
+                logger.exception("reply recommendation start notification failed")
         token = set_active_kconv(key) if encrypted and key is not None else None
         agent_token = active_agent_run_crypto.set(agent_crypto)
         try:
@@ -901,6 +970,8 @@ async def _generate(
     except Exception as exc:
         outcome = f"request_failed:{type(exc).__name__}"
     finally:
+        if inflight_entry is not None and _inflight.get((uid, cid)) == inflight_entry:
+            _inflight.pop((uid, cid), None)
         if collect is not None and not collect.done():
             collect.cancel()
         if not archived_final and version is not None and (scope is not None or agent_binding is None):
@@ -929,16 +1000,20 @@ def schedule(
     if slot in _tasks:
         return
     async def generate_and_notify() -> None:
-        await _generate(
-            llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale,
-            agent_binding, agent_key, background_tasks, retry_policy=retry_policy, agent_crypto=agent_crypto,
-        )
-        notify = notify_ready
-        if notify is not None:
-            try:
-                await notify(uid, cid, agent_binding is not None)
-            except Exception:
-                logger.exception("reply recommendation inbox notification failed")
+        try:
+            await _generate(
+                llm, redis, uid, cid, rid, mid, encrypted, key, main, answer, model, locale,
+                agent_binding, agent_key, background_tasks, retry_policy=retry_policy, agent_crypto=agent_crypto,
+            )
+        finally:
+            notify = notify_ready
+            if notify is not None:
+                try:
+                    await notify(uid, cid, agent_binding is not None)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("reply recommendation inbox notification failed")
 
     task = contextvars.Context().run(asyncio.create_task, generate_and_notify())
 

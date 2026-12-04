@@ -192,6 +192,13 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
             offer = None
     if offer is None:
         prune_stale_offers(redis, uid, cid)
+    generating = (
+        offer is None
+        and reply_recommendations.get_generating_identity(
+            redis, uid, cid, protected=True, agent_binding=revision,
+        )
+        is not None
+    )
 
     def allowed(scope: ReplyScope) -> bool:
         return matches(scope) and [scope.source_message_id, scope.source_message_version] in completions.versions(
@@ -209,6 +216,7 @@ def read_snapshot(redis: Any, uid: str, cid: str, *, include_history: bool) -> d
                                       ("agent_id", "encrypted", "k_agent_blob", "key_revision")}},
         "offer": offer,
         "history": history,
+        **({"generating": True} if generating else {}),
     }
 
 
