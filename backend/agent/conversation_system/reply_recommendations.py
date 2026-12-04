@@ -645,6 +645,10 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
                         rejected_terminal = rejected_terminal or "refusal"
                         if rejected_terminal in _abnormal_terminal:
                             call["finish_reason"] = rejected_terminal
+                    elif chunk.event == "observer_overflow":
+                        rejected_terminal = rejected_terminal or "observer_overflow"
+                        if rejected_terminal not in _abnormal_terminal:
+                            call.pop("finish_reason", None)
                 elif isinstance(chunk, FinishStreamChunk):
                     if chunk.reason:
                         normalized_reason = chunk.reason.strip().lower()

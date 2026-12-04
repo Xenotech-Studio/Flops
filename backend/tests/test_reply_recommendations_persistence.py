@@ -1946,7 +1946,6 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
         encoding: str | None = None,
         chunk_step: int = 19,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        import brotli
         import gzip
         import zlib
 
@@ -1958,9 +1957,6 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
         elif encoding == "deflate":
             payload = zlib.compress(raw_bytes)
             headers["content-encoding"] = "deflate"
-        elif encoding == "br":
-            payload = brotli.compress(raw_bytes)
-            headers["content-encoding"] = "br"
         else:
             payload = raw_bytes
 
@@ -2025,11 +2021,11 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
     assert live_oa_ok is not None and live_oa_ok["options"] == ["继续方案A", "改为方案B"]
     assert hist_oa_ok["call"]["finish_reason"] == "tool_calls"
 
-    # Compressed HTTP responses (gzip, deflate, br): refusal rejected & valid tool_calls published
-    # on both AsyncOpenAI and AsyncHTTPHandler paths.
+    # Compressed HTTP responses (stdlib gzip, deflate — always tested in CI):
+    # refusal rejected & valid tool_calls published on both AsyncOpenAI and AsyncHTTPHandler paths.
     sse_refusal = f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n"
     sse_valid = f"data: {tool_chunk}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n"
-    for enc in ("gzip", "deflate", "br"):
+    for enc in ("gzip", "deflate"):
         for prefix, model in (("oa", "openai/gpt-4o-mini"), ("ds", "deepseek/deepseek-chat")):
             live_bad, hist_bad = _run_scenario(f"{prefix}_{enc}_refusal", model, sse_refusal, encoding=enc, chunk_step=13)
             assert live_bad is None, (prefix, enc)
@@ -2039,6 +2035,33 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
             live_ok, hist_ok = _run_scenario(f"{prefix}_{enc}_ok", model, sse_valid, encoding=enc, chunk_step=13)
             assert live_ok is not None and live_ok["options"] == ["继续方案A", "改为方案B"], (prefix, enc)
             assert hist_ok["call"]["finish_reason"] == "tool_calls", (prefix, enc)
+
+    # Oversized SSE line (>64 KiB) or oversized multi-line event (>256 KiB) must fail closed,
+    # never skipping inspection and publishing as valid.
+    padded_refusal = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"refusal": "x" * 70000}, "finish_reason": None}],
+    })
+    oversized_line_sse = f"data: {tool_chunk}\n\ndata: {padded_refusal}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n"
+    live_ov_line, hist_ov_line = _run_scenario(
+        "oversized_line_fail_closed", "openai/gpt-4o-mini", oversized_line_sse, chunk_step=4096,
+    )
+    assert live_ov_line is None
+    assert hist_ov_line["outcome"] == "invalid_output"
+    assert hist_ov_line["call"].get("finish_reason") is None
+
+    big_multiline_event = (
+        'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-4o-mini",\n'
+        + "".join(f'data: {" " * 40000}\n' for _ in range(7))
+        + 'data: "choices":[{"index":0,"delta":{"refusal":"hidden"},"finish_reason":null}]}\n\n'
+    )
+    oversized_event_sse = f"data: {tool_chunk}\n\n{big_multiline_event}data: {tc_done_chunk}\n\ndata: [DONE]\n\n"
+    live_ov_ev, hist_ov_ev = _run_scenario(
+        "oversized_event_fail_closed", "openai/gpt-4o-mini", oversized_event_sse, chunk_step=4096,
+    )
+    assert live_ov_ev is None
+    assert hist_ov_ev["outcome"] == "invalid_output"
+    assert hist_ov_ev["call"].get("finish_reason") is None
 
     # SSE line endings (pure CR, CRLF split byte-by-byte across \r|\n & UTF-8) and multi-line data: events.
     multiline_refusal = (
@@ -2114,9 +2137,16 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
     from agent.llm_system import proxy_config
 
     proxy_hits: list[str] = []
-    proxy_responses: list[bytes] = [_gzip.compress(sse_refusal.encode("utf-8")), _gzip.compress(sse_valid.encode("utf-8"))]
+    oversized_prefix = f"data: {tool_chunk}\n\ndata: {'x' * 70000}".encode()
+    proxy_responses = [
+        (_gzip.compress(sse_refusal.encode()), False),
+        (_gzip.compress(sse_valid.encode()), False),
+        (_gzip.compress(oversized_prefix), True),
+        (_gzip.compress(oversized_prefix), True),
+    ]
 
     async def _run_proxy_and_isolation() -> None:
+        overflow_disconnects: asyncio.Queue[bytes] = asyncio.Queue()
         async def _handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
                 head = await reader.readuntil(b"\r\n\r\n")
@@ -2128,16 +2158,22 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
                         content_len = int(hdr.split(b":", 1)[1].strip())
                 if content_len:
                     await reader.readexactly(content_len)
-                body = proxy_responses.pop(0)
+                body, hold_open = proxy_responses.pop(0)
+                framing = b"Transfer-Encoding: chunked\r\n" if hold_open else (
+                    f"Content-Length: {len(body)}\r\nConnection: close\r\n".encode("ascii")
+                )
+                wire_body = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n" if hold_open else body
                 resp = (
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: text/event-stream\r\n"
                     b"Content-Encoding: gzip\r\n"
-                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
-                    + body
+                    + framing + b"\r\n" + wire_body
                 )
                 writer.write(resp)
                 await writer.drain()
+                if hold_open:
+                    # An incomplete SSE event and HTTP response force the client to close first.
+                    overflow_disconnects.put_nowait(await reader.read())
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -2147,13 +2183,18 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
         monkeypatch.setattr(proxy_config, "llm_model_needs_proxy", lambda _m: True)
         monkeypatch.setattr(server, "get_llm_proxy_url", lambda: f"http://127.0.0.1:{port}")
         try:
-            for label, expect_ok in (("proxy_gz_refusal", False), ("proxy_gz_valid", True)):
+            for label, model, expected_reason in (
+                ("proxy_gz_refusal", "openai/gpt-4o-mini", "refusal"),
+                ("proxy_gz_valid", "openai/gpt-4o-mini", "tool_calls"),
+                ("proxy_gz_overflow_openai", "openai/gpt-4o-mini", None),
+                ("proxy_gz_overflow_deepseek", "deepseek/deepseek-chat", None),
+            ):
                 cid = f"synthetic-c-litellm-{label}"
                 rid, mid = f"run-litellm-{label}", f"msg-litellm-{label}"
                 _seed_conv(backing, uid, cid, encrypted=False)
                 _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
                 main_req = {
-                    "model": "openai/gpt-4o-mini",
+                    "model": model,
                     "api_key": "sk-synthetic-mock",
                     "api_base": "http://upstream.test.invalid/v1",
                     "messages": [{"role": "user", "content": "hi"}],
@@ -2162,23 +2203,28 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
                     "timeout": 90,
                 }
                 built = reply_recommendations.build_request(
-                    main_req, {"role": "assistant", "content": "ok"}, "openai/gpt-4o-mini", 0,
+                    main_req, {"role": "assistant", "content": "ok"}, model, 0,
                 )
                 assert built["timeout"] == 90  # shared timeout preserved, no recommendation-specific timeout
-                await reply_recommendations._generate(
-                    client_seam,
-                    backing, uid, cid, rid, mid, False, None,
-                    main_req, {"role": "assistant", "content": "ok"}, "openai/gpt-4o-mini", 0,
+                await asyncio.wait_for(
+                    reply_recommendations._generate(
+                        client_seam,
+                        backing, uid, cid, rid, mid, False, None,
+                        main_req, {"role": "assistant", "content": "ok"}, model, 0,
+                    ),
+                    timeout=5,
                 )
+                if expected_reason is None:
+                    assert await asyncio.wait_for(overflow_disconnects.get(), timeout=2) == b""
                 live = reply_recommendations.get_result(backing, uid, cid)
                 hist = reply_recommendations.read_history(backing, uid, cid, rid)["records"][0]
-                if expect_ok:
+                if expected_reason == "tool_calls":
                     assert live is not None and live["options"] == ["继续方案A", "改为方案B"]
                     assert hist["call"]["finish_reason"] == "tool_calls"
                 else:
                     assert live is None
                     assert hist["outcome"] == "invalid_output"
-                    assert hist["call"]["finish_reason"] == "refusal"
+                    assert hist["call"].get("finish_reason") == expected_reason
         finally:
             srv.close()
             await srv.wait_closed()
@@ -2211,4 +2257,109 @@ def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on
         assert any(isinstance(c, TextStreamChunk) and c.text == "hello" for c in gen_chunks)
 
     asyncio.run(_run_proxy_and_isolation())
-    assert len(proxy_hits) == 2 and all("http://upstream.test.invalid/v1/chat/completions" in h for h in proxy_hits)
+    assert len(proxy_hits) == 4 and all("http://upstream.test.invalid/v1/chat/completions" in h for h in proxy_hits)
+
+
+def test_real_litellm_brotli_compressed_recommendation_stream_when_brotli_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Brotli-specific test: skipped cleanly in CI environments without optional brotli installed."""
+    brotli = pytest.importorskip("brotli")
+    import httpx
+    import server
+
+    backing = redis.Redis(db=7)
+    uid = "synthetic-u-litellm-br"
+    valid_args = json.dumps({"common_ids": [], "custom_replies": ["继续方案A", "改为方案B"]}, ensure_ascii=False)
+    tool_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": reply_recommendations.TOOL_NAME, "arguments": valid_args},
+                }],
+            },
+            "finish_reason": None,
+        }],
+    }, ensure_ascii=False)
+    refusal_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"refusal": "Blocked."}, "finish_reason": None}],
+    })
+    stop_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    })
+    tc_done_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+    })
+    sse_refusal = f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n"
+    sse_valid = f"data: {tool_chunk}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n"
+
+    class _ChunkedBrStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes, step: int = 13) -> None:
+            self._data = data
+            self._step = step
+
+        async def __aiter__(self) -> Any:
+            for i in range(0, len(self._data), self._step):
+                yield self._data[i:i + self._step]
+
+        async def aclose(self) -> None:
+            return None
+
+    real_async_client = httpx.AsyncClient
+    client_seam = server._FlopsLLMStreamClient()
+
+    for prefix, model in (("oa", "openai/gpt-4o-mini"), ("ds", "deepseek/deepseek-chat")):
+        for label, sse_body, expect_ok in ((f"{prefix}_br_refusal", sse_refusal, False), (f"{prefix}_br_ok", sse_valid, True)):
+            payload = brotli.compress(sse_body.encode("utf-8"))
+
+            def _handler(_request: httpx.Request, body: bytes = payload) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream", "content-encoding": "br"},
+                    stream=_ChunkedBrStream(body),
+                )
+
+            transport = httpx.MockTransport(_handler)
+
+            class _MockClient(real_async_client):  # type: ignore[misc]
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    kwargs.pop("proxy", None)
+                    kwargs["transport"] = transport
+                    super().__init__(*args, **kwargs)
+
+            monkeypatch.setattr(httpx, "AsyncClient", _MockClient)
+            cid = f"synthetic-c-litellm-{label}"
+            rid, mid = f"run-litellm-{label}", f"msg-litellm-{label}"
+            _seed_conv(backing, uid, cid, encrypted=False)
+            _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
+            main_req = {
+                "model": model,
+                "api_key": "sk-synthetic-mock",
+                "api_base": "https://mock.test.invalid/v1",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [reply_recommendations.TOOL_SCHEMA],
+                "stream": True,
+            }
+            asyncio.run(reply_recommendations._generate(
+                client_seam,
+                backing, uid, cid, rid, mid, False, None,
+                main_req, {"role": "assistant", "content": "ok"}, model, 0,
+            ))
+            live = reply_recommendations.get_result(backing, uid, cid)
+            hist = reply_recommendations.read_history(backing, uid, cid, rid)["records"][0]
+            if expect_ok:
+                assert live is not None and live["options"] == ["继续方案A", "改为方案B"], label
+                assert hist["call"]["finish_reason"] == "tool_calls", label
+            else:
+                assert live is None, label
+                assert hist["outcome"] == "invalid_output", label
+                assert hist["call"].get("finish_reason") == "refusal", label

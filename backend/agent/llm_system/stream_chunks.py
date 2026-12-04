@@ -265,10 +265,10 @@ class RecommendationSseObserver:
 
     def __init__(self) -> None:
         self.refusal_seen: bool = False
+        self.overflow_seen: bool = False
         self._sse = SSEDecoder()
         self._buf = bytearray()
         self._trailing_cr = False
-        self._skip_long_line = False
         self._event_bytes = 0
 
     def _inspect_event(self, event: Any) -> None:
@@ -303,8 +303,13 @@ class RecommendationSseObserver:
             if isinstance(val, str) and val:
                 self.refusal_seen = True
 
+    def _mark_overflow(self) -> None:
+        self.overflow_seen = True
+        self._buf.clear()
+        self._trailing_cr = False
+
     def _feed_line(self, raw_line: bytes) -> None:
-        if self.refusal_seen:
+        if self.refusal_seen or self.overflow_seen:
             return
         line = raw_line.decode("utf-8", errors="replace")
         if not line:
@@ -313,15 +318,17 @@ class RecommendationSseObserver:
             if event is not None:
                 self._inspect_event(event)
             return
-        if self._event_bytes <= _SSE_EVENT_LIMIT:
-            self._event_bytes += len(raw_line)
-            event = self._sse.decode(line)
-            if event is not None:
-                self._event_bytes = 0
-                self._inspect_event(event)
+        self._event_bytes += len(raw_line)
+        if self._event_bytes > _SSE_EVENT_LIMIT:
+            self._mark_overflow()
+            return
+        event = self._sse.decode(line)
+        if event is not None:
+            self._event_bytes = 0
+            self._inspect_event(event)
 
     def feed(self, chunk: bytes) -> None:
-        if self.refusal_seen or not chunk:
+        if self.refusal_seen or self.overflow_seen or not chunk:
             return
         if self._trailing_cr:
             self._trailing_cr = False
@@ -332,6 +339,8 @@ class RecommendationSseObserver:
         segments = chunk.splitlines(keepends=True)
         last_idx = len(segments) - 1
         for idx, seg in enumerate(segments):
+            if self.refusal_seen or self.overflow_seen:
+                return
             if seg.endswith(b"\r\n"):
                 piece = seg[:-2]
                 terminated = True
@@ -347,32 +356,31 @@ class RecommendationSseObserver:
                 piece = seg
                 terminated = False
             if not terminated:
-                if not self._skip_long_line:
-                    if len(self._buf) + len(piece) > _SSE_LINE_LIMIT:
-                        self._buf.clear()
-                        self._skip_long_line = True
-                    else:
-                        self._buf.extend(piece)
-                continue
-            if self._skip_long_line:
-                self._skip_long_line = False
+                if len(self._buf) + len(piece) > _SSE_LINE_LIMIT:
+                    self._mark_overflow()
+                    return
+                self._buf.extend(piece)
                 continue
             if self._buf:
-                if len(self._buf) + len(piece) <= _SSE_LINE_LIMIT:
-                    self._buf.extend(piece)
-                    self._feed_line(bytes(self._buf))
+                if len(self._buf) + len(piece) > _SSE_LINE_LIMIT:
+                    self._mark_overflow()
+                    return
+                self._buf.extend(piece)
+                self._feed_line(bytes(self._buf))
                 self._buf.clear()
-            elif len(piece) <= _SSE_LINE_LIMIT:
+            elif len(piece) > _SSE_LINE_LIMIT:
+                self._mark_overflow()
+                return
+            else:
                 self._feed_line(piece)
 
     def finish(self) -> None:
         self._trailing_cr = False
-        if not self.refusal_seen:
-            if not self._skip_long_line and self._buf:
+        if not self.refusal_seen and not self.overflow_seen:
+            if self._buf:
                 self._feed_line(bytes(self._buf))
             self._feed_line(b"")
         self._buf.clear()
-        self._skip_long_line = False
 
     async def on_response(self, response: httpx.Response) -> None:
         if response.status_code != 200:
@@ -382,6 +390,10 @@ class RecommendationSseObserver:
         async def _observing_aiter_bytes(chunk_size: Optional[int] = None) -> AsyncIterator[bytes]:
             async for decoded_chunk in orig_aiter_bytes(chunk_size=chunk_size):
                 self.feed(decoded_chunk)
+                if self.overflow_seen:
+                    # The SDK may wait for the rest of this SSE event indefinitely.
+                    await response.aclose()
+                    return
                 yield decoded_chunk
             self.finish()
 
@@ -403,10 +415,14 @@ async def _adapt_recommendation_litellm_stream(
     sse_observer: RecommendationSseObserver,
 ) -> AsyncIterator[StreamChunk]:
     refusal_emitted = False
+    overflow_emitted = False
     async for chunk in cast(AsyncIterator[Any], stream):
         if sse_observer.refusal_seen and not refusal_emitted:
             refusal_emitted = True
             yield ProviderStreamChunk(event="refusal", data={}, commits_output=False)
+        if sse_observer.overflow_seen and not overflow_emitted:
+            overflow_emitted = True
+            yield ProviderStreamChunk(event="observer_overflow", data={}, commits_output=False)
         for typed in openai_chunk_to_stream_chunks(chunk):
             if isinstance(typed, ProviderStreamChunk) and typed.event == "refusal":
                 if refusal_emitted:
@@ -420,6 +436,8 @@ async def _adapt_recommendation_litellm_stream(
             yield typed
     if sse_observer.refusal_seen and not refusal_emitted:
         yield ProviderStreamChunk(event="refusal", data={}, commits_output=False)
+    if sse_observer.overflow_seen and not overflow_emitted:
+        yield ProviderStreamChunk(event="observer_overflow", data={}, commits_output=False)
 
 
 def adapt_recommendation_litellm_stream(
