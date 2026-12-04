@@ -138,6 +138,7 @@ import ComposerContextRing from '../components/ComposerContextRing.jsx';
 import ContextRingHoverCard from '../components/ContextRingHoverCard.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
+import { settingsSectionHref } from '../constants/settingsNavigation.js';
 import { Paperclip, ListTree } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
@@ -814,6 +815,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const conversationId =
     routeConversationId !== undefined ? routeConversationId : params.conversationId;
   const navigate = useNavigate();
+  const handleOpenDeviceListInSettings = useCallback(() => {
+    navigate(settingsSectionHref('devices'));
+  }, [navigate]);
   const { user, token, authenticated, getAuthHeaders, logout } = useAuthContext();
   const { showTokenUsageInChat, usageCurrencyDisplay, ttsAutoplay, setTtsAutoplay } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
@@ -9786,7 +9790,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             .map((r) => String(r?.device_id || '').trim())
                             .filter(Boolean);
                           return <ComposerExecutorPill deviceIds={ids} getAuthHeaders={getAuthHeaders}
-                            conversationId={conversationId} runningTasks={backgroundTasksByConversation[conversationId]} />;
+                            conversationId={conversationId} runningTasks={backgroundTasksByConversation[conversationId]}
+                            onOpenDeviceList={handleOpenDeviceListInSettings} />;
                         })()}
                         {conversationAttachmentsMap && conversationAttachmentsMap.size > 0 ? (
                           <button
