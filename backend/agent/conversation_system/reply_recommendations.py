@@ -33,10 +33,9 @@ logger = logging.getLogger(__name__)
 TOOL_NAME = "recommend_replies"
 WIRE_OBSERVER_KWARG = "_flops_wire_observer"
 RECOMMENDATION_MODEL_KWARG = "_flops_recommendation_model"
-CATALOG_VERSION = 5
+CATALOG_VERSION = 6
 PROGRESS_ID = "check_progress"
 CATALOG = {
-    "explain_more": ("再解释一下", "Explain a bit more"),
     "show_example": ("给我一个例子", "Give me an example"),
     "summarize": ("总结一下", "Summarize that"),
     "next_steps": ("下一步怎么做？", "What should I do next?"),
@@ -49,6 +48,8 @@ CATALOG = {
     "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
     PROGRESS_ID: ("进展如何", "How is it going?"),
     "retry": ("重试", "Retry"),
+    "any_wrap_up_left": ("好的，是否还有什么收尾工作要做", "Okay, is there anything left to wrap up?"),
+    "consider_this_done": ("那这件事就算是结束了", "So we can consider this done"),
 }
 # Compatibility envelope lifetime for older desktop clients whose setTimeout does not
 # clamp >24.85-day delays. New clients treat persistent=True as non-expiring while

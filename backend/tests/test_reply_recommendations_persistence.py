@@ -1225,3 +1225,142 @@ def test_mid_generation_redis_blip_records_publish_failed_while_real_revocation_
     assert protected_reply.read_snapshot(backing, uid, cid2, include_history=True).get("offer") is None
     hist2_after = reply_recommendations.read_history(backing, uid, cid2, rid2)
     assert len(hist2_after["records"]) == 1 and hist2_after["records"][0]["outcome"] == "obsolete"
+
+
+def test_builtin_catalog_schema_prompt_and_parser_reflect_v6_updates() -> None:
+    expected = {
+        "show_example": ("给我一个例子", "Give me an example"),
+        "summarize": ("总结一下", "Summarize that"),
+        "next_steps": ("下一步怎么做？", "What should I do next?"),
+        "continue": ("继续", "Continue"),
+        "go_ahead": ("就这么做", "Go ahead with that"),
+        "what_next": ("接下来呢？", "What comes next?"),
+        "after_done_next": ("我做完了，然后呢？", "I've done it. What's next?"),
+        "ok": ("OK", "OK"),
+        "commit_push_sync": ("代码提交推送同步", "Commit, push, and sync the code"),
+        "summarize_task_status": ("概括一下任务状态", "Summarize the task status"),
+        reply_recommendations.PROGRESS_ID: ("进展如何", "How is it going?"),
+        "retry": ("重试", "Retry"),
+        "any_wrap_up_left": ("好的，是否还有什么收尾工作要做", "Okay, is there anything left to wrap up?"),
+        "consider_this_done": ("那这件事就算是结束了", "So we can consider this done"),
+    }
+    assert reply_recommendations.CATALOG_VERSION == 6
+    assert reply_recommendations.CATALOG == expected
+    assert "explain_more" not in reply_recommendations.CATALOG
+
+    enum_ids = reply_recommendations.TOOL_SCHEMA["function"]["parameters"]["properties"]["common_ids"]["items"]["enum"]
+    assert enum_ids == list(expected)
+    assert "any_wrap_up_left" in enum_ids
+    assert "consider_this_done" in enum_ids
+    assert "explain_more" not in enum_ids
+
+    for locale in (0, 1):
+        req = reply_recommendations.build_request(
+            _fake_main_request(), {"role": "assistant", "content": "Done."}, "synthetic-model", locale,
+        )
+        prompt = req["messages"][-1]["content"]
+        labels = {key: pair[locale] for key, pair in expected.items()}
+        assert f"Common options (catalog v{reply_recommendations.CATALOG_VERSION}): " in prompt
+        assert json.dumps(labels, ensure_ascii=False) in prompt
+        assert "explain_more" not in prompt
+        assert "再解释一下" not in prompt
+        assert "Explain a bit more" not in prompt
+
+        parsed_new = reply_recommendations.parse_options(
+            json.dumps({"common_ids": ["any_wrap_up_left", "consider_this_done"], "custom_reply": None}),
+            locale,
+        )
+        assert parsed_new == [expected["any_wrap_up_left"][locale], expected["consider_this_done"][locale]]
+
+        for invalid_ids in (["explain_more"], ["ok", "explain_more"]):
+            with pytest.raises(reply_recommendations.InvalidRecommendation):
+                reply_recommendations.parse_options(
+                    json.dumps({"common_ids": invalid_ids, "custom_reply": None}),
+                    locale,
+                )
+
+
+def test_generate_allows_new_catalog_ids_rejects_removed_id_and_preserves_legacy_stored_options() -> None:
+    backing = redis.Redis(db=7)
+    uid = "synthetic-u-catalog-v6"
+
+    class _CommonIdsModel:
+        def __init__(self, common_ids: list[str]) -> None:
+            self.common_ids = common_ids
+
+        async def acompletion(self, **_request: Any) -> Any:
+            ids = self.common_ids
+
+            async def _stream() -> Any:
+                yield ToolCallStreamChunk(
+                    index=0,
+                    id="call-cat",
+                    name=reply_recommendations.TOOL_NAME,
+                    arguments_delta=json.dumps({"common_ids": ids, "custom_reply": None}, ensure_ascii=False),
+                )
+                yield FinishStreamChunk("tool_calls", {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+
+            return _stream()
+
+    # 1. Model selecting both new IDs succeeds and persists exact Chinese copy.
+    cid_new = "synthetic-c-cat-new"
+    rid_new, mid_new = "run-cat-new", "msg-cat-new"
+    _seed_conv(backing, uid, cid_new, encrypted=False)
+    _seed_tail_turn(uid, cid_new, rid_new, mid_new, encrypted=False)
+    asyncio.run(reply_recommendations._generate(
+        _CommonIdsModel(["any_wrap_up_left", "consider_this_done"]),
+        backing, uid, cid_new, rid_new, mid_new, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "已处理完成"}, "synthetic-model", 0,
+    ))
+    live_new = reply_recommendations.get_result(backing, uid, cid_new)
+    assert live_new is not None
+    assert live_new["options"] == ["好的，是否还有什么收尾工作要做", "那这件事就算是结束了"]
+
+    # 2. Model selecting removed ID `explain_more` is rejected as invalid_output and not published.
+    cid_old = "synthetic-c-cat-removed"
+    rid_old, mid_old = "run-cat-removed", "msg-cat-removed"
+    _seed_conv(backing, uid, cid_old, encrypted=False)
+    _seed_tail_turn(uid, cid_old, rid_old, mid_old, encrypted=False)
+    asyncio.run(reply_recommendations._generate(
+        _CommonIdsModel(["explain_more"]),
+        backing, uid, cid_old, rid_old, mid_old, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "说明如下"}, "synthetic-model", 0,
+    ))
+    assert reply_recommendations.get_result(backing, uid, cid_old) is None
+    hist_old = reply_recommendations.read_history(backing, uid, cid_old, rid_old)
+    assert len(hist_old["records"]) == 1 and hist_old["records"][0]["outcome"] == "invalid_output"
+
+    # 3. Historical persisted recommendations containing removed text ("再解释一下") stay readable
+    # from Redis cache, SQLite archive recovery, and history API without invalidation.
+    cid_legacy = "synthetic-c-cat-legacy"
+    rid_legacy, mid_legacy = "run-cat-legacy", "msg-cat-legacy"
+    _seed_conv(backing, uid, cid_legacy, encrypted=False)
+    ver_legacy = _seed_tail_turn(uid, cid_legacy, rid_legacy, mid_legacy, encrypted=False)
+    legacy_options = ["再解释一下", "总结一下"]
+    assert completions.publish_recommendation(
+        uid, cid_legacy, rid_legacy, mid_legacy, ver_legacy, False, None,
+        {"outcome": "ready", "published": True, "persistent": True, "call": None},
+        len(legacy_options),
+        json.dumps(legacy_options, ensure_ascii=False),
+    )
+    backing.set(
+        reply_recommendations._key(uid, cid_legacy, rid_legacy, mid_legacy, ver_legacy),
+        json.dumps({
+            "conversation_id": cid_legacy,
+            "run_id": rid_legacy,
+            "assistant_msg_id": mid_legacy,
+            "message_version": ver_legacy,
+            "persistent": True,
+            "expires_at": time.time() + reply_recommendations.COMPAT_TTL,
+            "options": legacy_options,
+        }, ensure_ascii=False),
+    )
+    cached_legacy = reply_recommendations.get_result(backing, uid, cid_legacy)
+    assert cached_legacy is not None and cached_legacy["options"] == legacy_options
+
+    backing.delete(reply_recommendations._key(uid, cid_legacy, rid_legacy, mid_legacy, ver_legacy))
+    recovered_legacy = reply_recommendations.get_result(backing, uid, cid_legacy)
+    assert recovered_legacy is not None and recovered_legacy["options"] == legacy_options
+
+    hist_legacy = reply_recommendations.read_history(backing, uid, cid_legacy, rid_legacy, include_options=True)
+    assert len(hist_legacy["records"]) == 1 and hist_legacy["records"][0]["options"] == legacy_options
