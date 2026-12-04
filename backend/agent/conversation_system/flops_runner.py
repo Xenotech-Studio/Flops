@@ -123,6 +123,9 @@ except Exception:
         def __enter__(self) -> "llm_proxy_env_for_model": return self
         def __exit__(self, *_a: Any) -> None: return None
 from agent.llm_system.auxiliary_model import get_litellm_api_key, get_litellm_model_and_kwargs, missing_api_key_message
+from agent.llm_system.cobrowser_layout import (
+    apply_cobrowser_layout_after_browser_tool,
+)
 from agent.llm_system.cocoder_layout import (
     apply_cocoder_layout_after_terminal_close,
     apply_cocoder_layout_after_terminal_open,
@@ -4920,6 +4923,14 @@ class FlopsRunner(Runner):
         )
         if _cocoder_closed:
             await self.emit(_ev.ProductEvent('cowriter_layout', _cocoder_closed, ensure_ascii=False))
+        # 浏览器工具调用后：若本对话的 cobrowser 模态尚未开启，自动打开（整桶帧，保留其它子桶）。
+        _cobrowser = await asyncio.to_thread(
+            apply_cobrowser_layout_after_browser_tool,
+            conversation, self.conversation_id, tool_name, parsed_tool_args, result,
+            user_id=self.user_id,
+        )
+        if _cobrowser:
+            await self.emit(_ev.ProductEvent('cowriter_layout', _cobrowser, ensure_ascii=False))
         # ── per-slot 副作用（inline 16034-16133 等价）：device touch / 附件 /
         # vision 收集 / skill 正文注入收集 ──
         if isinstance(result, dict):
