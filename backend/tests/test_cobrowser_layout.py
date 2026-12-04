@@ -282,3 +282,29 @@ def test_cross_conversation_isolation_and_flowdoc_non_regression() -> None:
     assert meta_a["cowriter_layout"]["active_mode"] == "cowriter"
     assert meta_a["cowriter_layout"]["cowriter"]["doc_ids"] == ["doc-42"]
     assert meta_a["cowriter_layout"]["cobrowser"] == {"open": True}
+
+
+def test_local_browser_navigate_schema_keeps_url_and_action_optional_and_unstrict() -> None:
+    """确认 schema 未将 url 与 action 误标为都必填，且 Responses 转换不会改写为 strict/全必填。"""
+    from agent.llm_system.responses_backend import convert_tools
+    from agent.tools.tool_defs import LOCAL_EXECUTOR_TOOLS
+
+    nav_defs = [
+        t for t in LOCAL_EXECUTOR_TOOLS
+        if t.get("function", {}).get("name") == "local_browser_navigate"
+    ]
+    assert len(nav_defs) == 1
+    params = nav_defs[0]["function"]["parameters"]
+    assert params.get("required") == []
+    assert "url" in params["properties"]
+    assert "action" in params["properties"]
+    assert "互斥" in params["properties"]["url"]["description"]
+    assert "互斥" in params["properties"]["action"]["description"]
+    assert "互斥" in params["properties"]["new_tab"]["description"]
+
+    converted = convert_tools(nav_defs)
+    assert len(converted) == 1
+    assert converted[0]["name"] == "local_browser_navigate"
+    assert converted[0]["parameters"].get("required") == []
+    assert "strict" not in converted[0]
+

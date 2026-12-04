@@ -763,13 +763,13 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "local_browser_navigate",
-            "description": "在内建浏览器里导航。传 url 打开某网址（会智能补 https://，非网址则当搜索词）；或传 action 做 back/forward/reload/stop。new_tab=true 则在新标签页打开 url。导航后默认等页面加载完再返回当前 url/title。**典型起手式**：先 navigate 到目标页，再 local_browser_read 看内容与可交互元素。需要登录的站点若用户已在浏览器里登录，会话自动复用。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
+            "description": "在内建浏览器里导航。传 url 打开某网址（会智能补 https://，非网址则当搜索词）；或传 action 做 back/forward/reload/stop。**url 与 action 严格二选一（互斥，同时传会报错）**；new_tab=true 仅配合 url 在新标签页打开，**与 action、window_id 互斥**。导航后默认等页面加载完再返回当前 url/title。**典型起手式**：先仅传 url navigate 到目标页，再 local_browser_read 看内容与可交互元素。需要登录的站点若用户已在浏览器里登录，会话自动复用。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "要打开的网址或搜索词。与 action 二选一。"},
-                    "action": {"type": "string", "enum": ["back", "forward", "reload", "stop"], "description": "导航动作，与 url 二选一。"},
-                    "new_tab": {"type": "boolean", "description": "可选。true 时在新标签页打开 url。**与 window_id 互斥**——要在已有的某个窗口里导航就别传 new_tab，同时传会报错。"},
+                    "url": {"type": "string", "description": "要打开的网址或搜索词。**与 action 互斥**——打开网页只传 url，不要同时传 action（同时传会报错）。"},
+                    "action": {"type": "string", "enum": ["back", "forward", "reload", "stop"], "description": "在已有页面上执行的导航动作，**与 url、new_tab 互斥**——打开新网址时不要传 action。"},
+                    "new_tab": {"type": "boolean", "description": "可选。true 时在新标签页打开 url（必须配合 url）。**与 action、window_id 互斥**——同时传会报错。"},
                     "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID（须为带内建浏览器的桌面端）。不填用当前会话绑定设备。"}
                 },
