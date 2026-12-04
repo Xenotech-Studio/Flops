@@ -240,6 +240,8 @@ async def amain():
     ] + ["收到网站等待事件。"] * 18)
     import agent.tools.chat_dispatch as _chat_dispatch
     _chat_dispatch.set_llm_stream_client(llm)
+    from agent.conversation_system import reply_recommendations as _reply_recs
+    _reply_recs.schedule = lambda *args, **kwargs: None
 
     wakes = []
     real_chat_stream = server.chat_stream

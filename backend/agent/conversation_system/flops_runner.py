@@ -1170,7 +1170,9 @@ class FlopsRunner(Runner):
                     logger.warning(f"[{request_id}] send_queue_trigger 入场消费落库失败: {_sq_e}")
                 for _sq in _sq_msgs:
                     if _sq.get("kind") == "task_event":
-                        await self.emit(task_event_injection_sse(_sq["task_event"], content=_sq.get("content"), arrival="trigger"))
+                        await self.emit(task_event_injection_sse(
+                            _sq["task_event"], content=_sq.get("content"), arrival="trigger", msg_id=_sq.get("_msg_id"),
+                        ))
                         continue
                     if _sq.get("isMeta"):
                         continue
@@ -1190,6 +1192,7 @@ class FlopsRunner(Runner):
             )
             if drained:
                 await self._sync_messages_and_touch()
+                await self._activate_protected_wait_events(drained)
                 if (self.background_trigger and isinstance(self.context, ChatRequest)
                         and not self.context.background_event_anchor):
                     wait_event_ids = {
@@ -1227,6 +1230,59 @@ class FlopsRunner(Runner):
                                 if message.get("_msg_id") in wait_event_ids
                             ), "")
                         self.context.background_event_anchor = anchor_id
+                if self.background_trigger:
+                    for _ev in drained:
+                        _clean_ev = {k: v for k, v in _ev.items() if k != "_queue_receipt"}
+                        _mid = (
+                            "task-event-" + str(_clean_ev["notification_id"])
+                            if _clean_ev.get("notification_id")
+                            else None
+                        )
+                        try:
+                            await self.emit(task_event_injection_sse(
+                                _clean_ev, arrival="trigger", msg_id=_mid,
+                            ))
+                        except Exception:
+                            pass
+
+    async def _activate_protected_wait_events(self, events: List[Any]) -> None:
+        """Record standard run ownership and upgrade run crypto for protected wait events."""
+        protected_eids: List[str] = []
+        for item in events:
+            if not isinstance(item, dict):
+                continue
+            item_d = cast(Dict[str, Any], item)
+            te = item_d.get("task_event") if isinstance(item_d.get("task_event"), dict) else item_d
+            te_d = cast(Dict[str, Any], te)
+            if (te_d.get("kind") == "external_wait"
+                    and isinstance(te_d.get("notification_agent_ciphertext"), str)
+                    and te_d.get("notification_agent_ciphertext")
+                    and te_d.get("notification_id")):
+                protected_eids.append(str(te_d["notification_id"]))
+        if not protected_eids:
+            return
+        from subsystems.external_wait_system import data as xdata
+
+        now = time.time()
+        for eid in protected_eids:
+            try:
+                await asyncio.to_thread(xdata.record_standard_receipt_run, eid, self.chat_run_id, now)
+            except Exception:
+                logger.warning("Failed to record standard_run_id for receipt %s", eid)
+        if active_agent_run_crypto.get() is not None:
+            return
+        keys = self.keys or {}
+        if keys.get("k_conv") is not None:
+            return
+        auth = keys.get("bound_agent_authorization")
+        k_agent = keys.get("k_agent")
+        if not isinstance(auth, protected_reply.RunAuthorization) or not isinstance(k_agent, bytes):
+            return
+        candidate = AgentRunCrypto(auth, self.chat_run_id, k_agent, protected_eids[-1])
+        if await asyncio.to_thread(candidate.authorized, redis_clients.redis_client_user):
+            active_agent_run_crypto.set(candidate)
+            if isinstance(keys, dict):
+                keys["agent_run_crypto"] = candidate
 
 
 
@@ -1804,8 +1860,12 @@ class FlopsRunner(Runner):
         if _save_ok:
             await self._publish_context_usage(persist=True)
         if _save_ok:
+            if _drained_te:
+                await self._activate_protected_wait_events(_drained_te)
             for _te in _drained_te:
-                await self.emit(task_event_injection_sse(_te["task_event"], content=_te.get("content")))
+                await self.emit(task_event_injection_sse(
+                    _te["task_event"], content=_te.get("content"), msg_id=_te.get("_msg_id"),
+                ))
         for _inj in _drained_inj:
             await self.emit(_ev.ProductEvent('user_injection', {
                 'type': 'user_injection', 'content': _inj.get('content'),
@@ -5049,7 +5109,10 @@ class FlopsRunner(Runner):
             # 不是 send_queue_trigger —— 那是新一轮的起手帧。
             for _umsg in arrived:
                 if _umsg.get("kind") == "task_event":
-                    await self.emit(task_event_injection_sse(_umsg["task_event"], content=_umsg.get("content")))
+                    await self._activate_protected_wait_events([_umsg])
+                    await self.emit(task_event_injection_sse(
+                        _umsg["task_event"], content=_umsg.get("content"), msg_id=_umsg.get("_msg_id"),
+                    ))
                     continue
                 if _umsg.get("isMeta"):
                     continue
@@ -5067,9 +5130,15 @@ class FlopsRunner(Runner):
         # 2) 后台任务事件
         drained = await self._drain_task_events_at_turn_end()
         if drained:
+            await self._activate_protected_wait_events(drained)
             for _te in drained:
                 try:
-                    await self.emit(task_event_injection_sse(_te))
+                    _clean_te = (
+                        {k: v for k, v in cast(Dict[str, Any], _te).items() if k != "_queue_receipt"}
+                        if isinstance(_te, dict)
+                        else _te
+                    )
+                    await self.emit(task_event_injection_sse(_clean_te))
                 except Exception:
                     pass
             if any(event.get("wake") is not False for event in drained):

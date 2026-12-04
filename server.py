@@ -4579,12 +4579,19 @@ def _external_wait_publish_quiet(user_id: str, conversation_id: str, notificatio
     return True
 
 
-async def _external_wait_deliver(event_id: str) -> None:
+async def _external_wait_deliver(
+    event_id: str,
+    *,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
     if event_id in _external_wait_inflight or not redis_client_user:
         return
     _external_wait_inflight.add(event_id)
     try:
-        await _external_wait_deliver_locked(event_id)
+        await _external_wait_deliver_locked(
+            event_id, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire,
+        )
     except Exception:
         logging.getLogger(__name__).exception("external wait delivery failed event=%s", event_id)
     finally:
@@ -4594,7 +4601,12 @@ async def _external_wait_deliver(event_id: str) -> None:
 _EXTERNAL_WAIT_REWAKE_SECONDS = 30.0
 
 
-async def _external_wait_deliver_locked(event_id: str) -> None:
+async def _external_wait_deliver_locked(
+    event_id: str,
+    *,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
     """One delivery step; safe to repeat (dispatch, sweep, restart, other workers).
 
     Invariants:
@@ -4668,25 +4680,47 @@ async def _external_wait_deliver_locked(event_id: str) -> None:
         except Exception:
             logging.getLogger(__name__).warning("external wait task_status notify failed event=%s", event_id)
     busy = await _external_wait_conversation_busy(uid, cid)
+    has_wire = bool((k_conv_wire and k_conv_wire.strip()) or (k_agent_wire and k_agent_wire.strip()))
     if wake:
         if busy:
             return  # the live run's Inbox takes it at its next step; else we retry once it clears
-        if in_hist and SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(uid, cid):
+        suspended = bool(SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(uid, cid))
+        if in_hist and suspended:
             return  # card already written while suspended; the resume run consumes it
-        if protected and ev.get("last_wake_at") is not None and not pushed:
+        if protected and not has_wire and ev.get("last_wake_at") is not None and not pushed:
             return  # keyless encrypted target: one attempt per (re)queue, then wait for a keyed run
-        gap = 0.0 if pushed else _EXTERNAL_WAIT_REWAKE_SECONDS
+        gap = 0.0 if (pushed or has_wire) else _EXTERNAL_WAIT_REWAKE_SECONDS
         if await asyncio.to_thread(xdata.outbox_claim_wake, event_id, time.time(),
                                    previous_wake_at=ev.get("last_wake_at"), min_gap_seconds=gap):
-            await _maybe_spawn_background_run_for_task(uid, cid)
+            await _maybe_spawn_background_run_for_task(
+                uid, cid, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire,
+            )
     elif not busy and not await asyncio.to_thread(_external_wait_conversation_encrypted, uid, cid):
         await asyncio.to_thread(_external_wait_publish_quiet, uid, cid, event_id)
-    await settled()
+    if await settled():
+        return
+    now_in_hist = await asyncio.to_thread(_external_wait_receipt_in_history, cid, event_id)
+    still_queued = wake and await asyncio.to_thread(pending_task_event_queued, redis_client_user, uid, cid, event_id)
+    still_idle = not await _external_wait_conversation_busy(uid, cid)
+    suspended_now = bool(SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(uid, cid))
+    needs_key_signal = bool(protected and wake and still_queued and still_idle and not suspended_now)
+    if (not in_hist and now_in_hist) or (first and needs_key_signal):
+        try:
+            await _inbox_sse_notify_conversation_history_changed(
+                uid, cid, pending_wake_needs_key=needs_key_signal,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning("external wait history notify failed event=%s", event_id)
 
 
-async def _external_wait_dispatch(event_ids: List[str]) -> None:
+async def _external_wait_dispatch(
+    event_ids: List[str],
+    *,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
     for eid in event_ids:
-        await _external_wait_deliver(eid)
+        await _external_wait_deliver(eid, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire)
 
 
 def _external_wait_refresh_running(now: float) -> None:
@@ -12622,9 +12656,13 @@ async def post_conversation_pins(
     return state
 
 
-async def _inbox_sse_notify_conversation_history_changed(user_id: str, conversation_id: str) -> None:
+async def _inbox_sse_notify_conversation_history_changed(
+    user_id: str, conversation_id: str, *, pending_wake_needs_key: bool = False,
+) -> None:
     """Invalidate history after a receipt is persisted, independently of run status."""
-    payload = {"type": "conversation_history_changed", "conversation_id": conversation_id}
+    payload: Dict[str, Any] = {"type": "conversation_history_changed", "conversation_id": conversation_id}
+    if pending_wake_needs_key:
+        payload["pending_wake_needs_key"] = True
     await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps(payload)}\n\n")
 
 
@@ -17248,6 +17286,7 @@ def _protected_message_history_view(user_id: str, conversation_id: str, rows: Li
     from agent.conversation_system.data import completions
 
     failures = completions.protected_receipt_failures(user_id, conversation_id, receipt_ids)
+    legacy_results = completions.protected_receipt_legacy_results(user_id, conversation_id, receipt_ids)
 
     authorization = None
     checked_binding = False
@@ -17259,10 +17298,13 @@ def _protected_message_history_view(user_id: str, conversation_id: str, rows: Li
         if msg is None or marker is None:
             event = msg.get("task_event") if msg is not None else None
             receipt_id = str(msg.get("_msg_id") or "").removeprefix("task-event-") if msg is not None else ""
-            if msg is not None and isinstance(event, dict) and receipt_id in failures:
-                row = {**msg, "task_event": {
-                    **cast(Dict[str, Any], event), "protected_run_status": failures[receipt_id],
-                }}
+            if msg is not None and isinstance(event, dict) and (receipt_id in failures or receipt_id in legacy_results):
+                patched_event: Dict[str, Any] = dict(cast(Dict[str, Any], event))
+                if receipt_id in failures:
+                    patched_event["protected_run_status"] = failures[receipt_id]
+                if receipt_id in legacy_results and receipt_id not in failures:
+                    patched_event["protected_result_ciphertext"] = legacy_results[receipt_id]
+                row = {**msg, "task_event": patched_event}
             output.append(row)
             continue
         if not checked_binding:
@@ -17404,6 +17446,23 @@ async def get_conversation(
         out["has_running_tasks"] = await asyncio.to_thread(_projected_running_tasks_state)
     except Exception:
         out["has_running_tasks"] = None
+    try:
+        def _pending_wake_needs_key() -> bool:
+            if out.get("active_chat_v2_run_id"):
+                return False
+            is_protected_conv = bool(out.get("encrypted")) or bool(
+                cast(Dict[str, Any], out.get("agent_profile") or {}).get("encrypted")
+            )
+            if not is_protected_conv:
+                return False
+            if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
+                return False
+            return bool(redis_client_user and has_wakeable_pending_task_events(redis_client_user, user_id, conversation_id))
+
+        if await asyncio.to_thread(_pending_wake_needs_key):
+            out["pending_wake_needs_key"] = True
+    except Exception:
+        pass
     # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，
     # 上面的 dirty 回写已经做完，派生字段不会跟着落库。一次 MGET，走线程池不钉事件循环。
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
@@ -19306,7 +19365,8 @@ async def protected_wait_turn(
             current_binding is None or scope["binding_revision"] != list(current_binding)
         ):
             return None
-        if not scope["delivered"]:
+        delivered = bool(scope["delivered"] or _external_wait_receipt_in_history(conversation_id, eid))
+        if not delivered:
             return scope, ""
         mid = "task-event-" + eid
         if message_canonical_state(conversation_id, mid, owner_id=user_id) is not True:
@@ -19318,7 +19378,7 @@ async def protected_wait_turn(
                     event.get("origin"), event.get("notification_binding_id"), event.get("wait_id"))
                 != ("external_wait", phase, aid, origin, binding_id, wait_id)):
             return None
-        return scope, blob
+        return {**scope, "delivered": True}, blob
 
     found = await asyncio.to_thread(load)
     if found is None:
@@ -19757,6 +19817,14 @@ async def _chat_stream(
             existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
             if existing_run is not None and await existing_run.is_active():
                 raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this session.meta")
+        elif _req.background_trigger and http_request is not None:  # pyright: ignore[reportUnnecessaryComparison] —— 外部 HTTP 触发背景唤醒须经空闲/非挂起/队列非空门禁
+            existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
+            if existing_run is not None and await existing_run.is_active():
+                raise HTTPException(status_code=409, detail="A chat_v2 run is already active for this session.meta")
+            if SUSPEND_RESUME_USER_INPUT and _get_live_pending_user_interaction(user_id, conversation_id):
+                raise HTTPException(status_code=409, detail="Conversation is suspended awaiting user interaction")
+            if not await asyncio.to_thread(has_wakeable_pending_task_events, redis_client_user, user_id, conversation_id):
+                raise HTTPException(status_code=409, detail="No wakeable pending task events")
         _req.refs, ref_grant_patch = await asyncio.to_thread(
             _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
             _kconv_bytes, _req.refs, ref_credentials,
@@ -19815,6 +19883,31 @@ async def _chat_stream(
                     if not await asyncio.to_thread(scope.authorized, redis_client_user):
                         raise HTTPException(404, "Receipt unavailable")
                     return scope
+                from agent.conversation_system.task_events import peek_pending_task_events
+                pending_events = await asyncio.to_thread(peek_pending_task_events, user_id, conversation_id)
+                for pev in reversed(pending_events):
+                    pblob = pev.get("notification_agent_ciphertext")
+                    if (pev.get("kind") != "external_wait" or not isinstance(pblob, str) or not pblob
+                            or pev.get("notification_conversation_id") != conversation_id
+                            or pev.get("notification_agent_id") != bound_agent_authorization.binding_revision[0]):
+                        continue
+                    peid = str(pev.get("notification_id") or "")
+                    pbinding = {
+                        "conversationId": conversation_id, "agentId": str(pev.get("notification_agent_id") or ""),
+                        "origin": str(pev.get("origin") or ""), "phase": str(pev.get("phase") or ""),
+                        "id": str(pev.get("notification_binding_id") or ""),
+                    }
+                    pnotif = _protected_wait.open_receipt(
+                        pblob, receipt_key_for_agent(_kagent_bytes, pbinding), pbinding,
+                        binding_revision=bound_agent_authorization.binding_revision,
+                    )
+                    if pnotif is None:
+                        continue
+                    pscope = AgentRunCrypto(
+                        bound_agent_authorization, chat_run_id, _kagent_bytes, peid, pnotif,
+                    )
+                    if await asyncio.to_thread(pscope.authorized, redis_client_user):
+                        return pscope
                 if protected_history:
                     return AgentRunCrypto(bound_agent_authorization, chat_run_id, _kagent_bytes)
             return None

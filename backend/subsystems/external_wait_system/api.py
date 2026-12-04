@@ -31,7 +31,7 @@ router = APIRouter()
 _log = logging.getLogger(__name__)
 
 ConversationProbe = Callable[[str, str], Optional[bool]]
-Dispatcher = Callable[[List[str]], Coroutine[Any, Any, None]]
+Dispatcher = Callable[..., Coroutine[Any, Any, None]]
 HistoryChanged = Callable[[str, str], Coroutine[Any, Any, None]]
 NotificationBindingProbe = Callable[[str, str], Optional[tuple[str, str, str]]]
 
@@ -61,12 +61,39 @@ def set_hooks(*, conversation_probe: ConversationProbe, dispatch: Dispatcher,
     _history_changed = history_changed
 
 
-def _schedule(events: List[str]) -> None:
+_WIRE_FIELDS = frozenset(("k_conv_wire", "k_agent_wire"))
+
+
+def _pop_wire_keys(body: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Strip one-shot wire keys before touching SQLite, fingerprints, or outbox."""
+    wires: Dict[str, Optional[str]] = {}
+    for field in ("k_conv_wire", "k_agent_wire"):
+        raw = body.pop(field, None)
+        if raw is None or raw == "":
+            wires[field] = None
+        elif isinstance(raw, str) and len(raw) <= 4096:
+            wires[field] = raw.strip() or None
+        else:
+            raise WaitError(400, "invalid_params", field=field)
+    return wires["k_conv_wire"], wires["k_agent_wire"]
+
+
+def _schedule(
+    events: List[str],
+    *,
+    k_conv_wire: Optional[str] = None,
+    k_agent_wire: Optional[str] = None,
+) -> None:
     """Publish AFTER commit; a lost dispatch is replayed by the outbox sweep."""
     if not events or _dispatch is None:
         return
     try:
-        asyncio.get_running_loop().create_task(_dispatch(list(events)))
+        if k_conv_wire or k_agent_wire:
+            asyncio.get_running_loop().create_task(
+                _dispatch(list(events), k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire)
+            )
+        else:
+            asyncio.get_running_loop().create_task(_dispatch(list(events)))
     except Exception:
         _log.exception("external wait dispatch scheduling failed")
 
@@ -116,8 +143,11 @@ def _require_bridge_bearer(request: Request) -> None:
 async def authorize_wait(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if body.get("mode") == "frontend" or _NOTIFICATION_FIELDS.intersection(body):
+        if body.get("mode") == "frontend" or _NOTIFICATION_FIELDS.intersection(body) or _WIRE_FIELDS.intersection(body):
             _require_bridge_bearer(request)
+        k_conv_wire, k_agent_wire = _pop_wire_keys(body)
+        if body.get("mode") != "frontend":
+            k_conv_wire, k_agent_wire = None, None
         cid = str(body.get("conversation_id") or "")
         if _probe is None:
             raise WaitError(503, "unavailable")
@@ -131,7 +161,7 @@ async def authorize_wait(request: Request, user_id: str = Depends(get_current_us
                                          now=data.now_ts(), probe=_notification_probe, notification_binding_revision=revision)
     except WaitError as exc:
         return _error(exc, external=False)
-    _schedule(events)
+    _schedule(events, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire)
     return JSONResponse(result)
 
 
@@ -195,11 +225,12 @@ async def frontend_complete(wait_id: str, request: Request,
     try:
         _require_bridge_bearer(request)
         body = await _json_body(request, required=True)
+        k_conv_wire, k_agent_wire = _pop_wire_keys(body)
         view, events = await asyncio.to_thread(service.complete, wait_id, None, body,
                                                now=data.now_ts(), user_id=user_id, probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=False)
-    _schedule(events)
+    _schedule(events, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire)
     return JSONResponse(view)
 
 
@@ -209,7 +240,7 @@ async def frontend_complete(wait_id: str, request: Request,
 async def external_register(request: Request) -> JSONResponse:
     try:
         body = await _json_body(request, required=True)
-        if _NOTIFICATION_FIELDS.intersection(body):
+        if _NOTIFICATION_FIELDS.intersection(body) or _WIRE_FIELDS.intersection(body):
             raise WaitError(400, "invalid_params", field="notification")
         result, events = await asyncio.to_thread(service.register, body.get("claim_code"),
                                                  body.get("registration_secret"), now=data.now_ts(), probe=_notification_probe)
@@ -236,6 +267,8 @@ async def external_complete(wait_id: str, request: Request) -> JSONResponse:
     try:
         token_hash = service.parse_bearer(request.headers.get("authorization"))
         body = await _json_body(request, required=True)
+        if _WIRE_FIELDS.intersection(body):
+            raise WaitError(400, "invalid_params", field="notification_ciphertext")
         view, events = await asyncio.to_thread(service.complete, wait_id, token_hash, body, now=data.now_ts(), probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=True)

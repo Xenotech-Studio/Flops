@@ -125,7 +125,7 @@ def authorized_receipt(auth: RunAuthorization, event_id: str) -> bool:
     if len(parts) != 3 or parts[0] != "xwait" or parts[2] not in ("registered", "terminal"):
         return False
     receipt = protected_receipt_scope(auth.account_id, auth.conversation_id, parts[1], parts[2])
-    return (receipt is not None and receipt["delivered"] and receipt["agent_id"] == auth.binding_revision[0]
+    return (receipt is not None and receipt["agent_id"] == auth.binding_revision[0]
             and receipt["binding_revision"] == list(auth.binding_revision))
 
 

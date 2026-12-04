@@ -146,16 +146,23 @@ export default function TaskEventCard({
   const isWechat = kind === 'wechat_message';
   // 外部网站等待（window.flops.waitForTask）：登记回执 / 终态回执。
   const isExternalWait = kind === 'external_wait';
+  const coreProjection = isExternalWait && ev.core_projection && typeof ev.core_projection === 'object'
+    ? ev.core_projection : null;
   const protectedRunStatus = isExternalWait && {
+    needs_unlock: '解锁后可运行 Agent',
     authorization_failed: 'Agent 授权已失效，请重新授权',
     execution_failed: 'Agent 执行失败',
     stopped: 'Agent 已停止',
-  }[ev.protected_run_status];
+  }[coreProjection?.run_status || ev.protected_run_status];
   const sealed = isExternalWait && !conversationLocked && conversationId &&
     ev.notification_conversation_id === conversationId && ev.notification_ciphertext;
-  const decrypted = sealed ? openWaitNotification(sealed, conversationId, ev.origin, ev.phase,
-    ev.notification_binding_id, getCachedKConv(conversationId)) : null;
-  const notification = ev.notification_ciphertext ? decrypted :
+  const coreNotification = (coreProjection?.state === 'opened' && !conversationLocked &&
+    (!conversationId || !ev.notification_conversation_id || ev.notification_conversation_id === conversationId) &&
+    coreProjection.notification && typeof coreProjection.notification === 'object')
+    ? coreProjection.notification : null;
+  const decrypted = coreNotification || (sealed ? openWaitNotification(sealed, conversationId, ev.origin, ev.phase,
+    ev.notification_binding_id, getCachedKConv(conversationId)) : null);
+  const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
   const notificationSubtitle = typeof notification?.subtitle === 'string' ? notification.subtitle : '';

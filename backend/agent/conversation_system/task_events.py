@@ -407,18 +407,54 @@ def _external_wait_agent_text(event: Dict[str, Any]) -> str:
 
 
 def project_agent_wait_notification(message: Dict[str, Any]) -> Dict[str, Any]:
-    from .agent_run_crypto import active_agent_run_crypto
+    from .agent_run_crypto import active_agent_run_crypto, authorized_receipt, receipt_key_for_agent
+    from .protected_wait import open_receipt
 
     scope = active_agent_run_crypto.get()
     content = message.get("content")
-    if (scope is None or scope.site_notification is None or not isinstance(content, str)
-            or message.get("_msg_id") != "task-event-" + scope.receipt_event_id
+    if (scope is None or not isinstance(content, str)
             or message.get("role") != "user" or not message.get("isMeta") or message.get("kind") != "task_event"
             or EXTERNAL_WAIT_SITE_DATA_PREFIX in content):
         return message
+    if scope.site_notification is not None and scope.receipt_event_id and message.get("_msg_id") == "task-event-" + scope.receipt_event_id:
+        if not scope.authorized(redis_clients.redis_client_user):
+            raise PermissionError("Agent authorization expired before website notification projection")
+        return {**message, "content": content + _external_wait_agent_text({"notification": scope.site_notification})}
+    raw_event = message.get("task_event")
+    if not isinstance(raw_event, dict):
+        return message
+    event = cast(Dict[str, Any], raw_event)
+    blob = event.get("notification_agent_ciphertext")
+    eid = str(event.get("notification_id") or "")
+    aid = str(event.get("notification_agent_id") or "")
+    cid = str(event.get("notification_conversation_id") or "")
+    origin = str(event.get("origin") or "")
+    phase = str(event.get("phase") or "")
+    binding_id = str(event.get("notification_binding_id") or "")
+    if (event.get("kind") != "external_wait" or not isinstance(blob, str) or not blob
+            or not eid or message.get("_msg_id") != "task-event-" + eid
+            or cid != scope.authorization.conversation_id
+            or aid != scope.authorization.binding_revision[0]
+            or phase not in ("registered", "terminal") or not origin or not binding_id):
+        return message
     if not scope.authorized(redis_clients.redis_client_user):
         raise PermissionError("Agent authorization expired before website notification projection")
-    return {**message, "content": content + _external_wait_agent_text({"notification": scope.site_notification})}
+    if not authorized_receipt(scope.authorization, eid):
+        if eid == scope.receipt_event_id:
+            raise PermissionError("Website wait receipt authorization expired before projection")
+        return message
+    receipt_binding = {
+        "conversationId": cid, "agentId": aid, "origin": origin, "phase": phase, "id": binding_id,
+    }
+    notification = open_receipt(
+        blob,
+        receipt_key_for_agent(scope.agent_key, receipt_binding),
+        receipt_binding,
+        binding_revision=scope.authorization.binding_revision,
+    )
+    if not notification:
+        return message
+    return {**message, "content": content + _external_wait_agent_text({"notification": notification})}
 
 
 def project_encrypted_wait_notification(message: Dict[str, Any], key: Optional[bytes]) -> Dict[str, Any]:
@@ -853,21 +889,22 @@ def _drain_pending_user_injections_into_messages(  # pyright: ignore[reportUnuse
     return appended
 
 
-def task_event_injection_sse(te: Dict[str, Any], *, content: Any = None, arrival: str = "injection") -> str:
-    """把（穿插 / 收尾 drain 的）后台任务事件实时推给订阅端，内联卡片显示。"""
-    return (
-        "data: "
-        + json.dumps(
-            {
-                "type": "task_event",
-                "content": content if content is not None else _format_task_event_as_meta_user_content(te),
-                "task_event": te,
-                "arrival": arrival,
-            },
-            ensure_ascii=False,
-        )
-        + "\n\n"
+def task_event_injection_sse(
+    te: Dict[str, Any], *, content: Any = None, arrival: str = "injection", msg_id: Optional[str] = None,
+) -> str:
+    """把（穿插 / 触发 / 收尾 drain 的）后台任务事件实时推给订阅端，卡片显示并按稳定 ID 去重。"""
+    payload: Dict[str, Any] = {
+        "type": "task_event",
+        "content": content if content is not None else _format_task_event_as_meta_user_content(te),
+        "task_event": te,
+        "arrival": arrival,
+    }
+    resolved_mid = msg_id or (
+        "task-event-" + str(te["notification_id"]) if te.get("notification_id") else None
     )
+    if resolved_mid:
+        payload["_msg_id"] = resolved_mid
+    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
 def send_queue_trigger_sse(umsg: Dict[str, Any]) -> str:

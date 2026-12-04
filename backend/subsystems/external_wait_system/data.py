@@ -271,7 +271,7 @@ def _terminate(conn: sqlite3.Connection, row: sqlite3.Row, state: str, now: floa
     payload = _base_event(row, "terminal", now)
     payload.update({"state": state, "status": state})
     payload.update(extra or {})
-    wake = state in WAKE_STATES and "notification_agent_ciphertext" not in payload
+    wake = state in WAKE_STATES
     return _insert_event(conn, row, payload, wake=wake, now=now)
 
 
@@ -425,7 +425,7 @@ def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
             _set_sealed_notification(payload, row, str(row["registration_notification"]), str(row["request_id"]))
         elif row["notification_allowed"] == PLAIN_NOTIFICATION:
             payload["notification"] = json.loads(row["registration_notification"])
-    return fresh, _insert_event(conn, fresh, payload, wake="notification_agent_ciphertext" not in payload, now=now)
+    return fresh, _insert_event(conn, fresh, payload, wake=True, now=now)
 
 
 def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
@@ -743,7 +743,7 @@ def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, ph
              JOIN external_wait_outbox o ON o.wait_id=w.id AND o.event_id=?
              LEFT JOIN external_wait_protected_result p ON p.event_id=o.event_id
             WHERE w.id=? AND w.user_id=? AND w.conversation_id=? AND w.notification_allowed=?
-              AND (o.state='delivered' OR (o.state IN ('pending','queued') AND p.event_id IS NOT NULL))
+              AND o.state IN ('pending','queued','delivered')
               AND w.notification_revoked=0 AND w.state NOT IN ('authorized','void','revoked')""",
         (event_id_for(wait_id, phase), wait_id, user_id, conversation_id, AGENT_SEALED_NOTIFICATION),
     ).fetchone()
@@ -774,6 +774,26 @@ def wait_for_protected_receipt_key(event_id: str) -> None:
         queue_protected_receipt(conn, event_id)
 
 
+def record_standard_receipt_run(event_id: str, run_id: str, now: float) -> None:
+    """Record the standard background/active run consuming a protected receipt."""
+    if not event_id or not run_id:
+        return
+    with _write() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM external_wait_outbox WHERE event_id=?", (event_id,),
+        ).fetchone()
+        if exists is None:
+            return
+        conn.execute(
+            """INSERT INTO external_wait_protected_result(event_id,retry_at,standard_run_id)
+               VALUES(?,0,?)
+               ON CONFLICT(event_id) DO UPDATE SET standard_run_id=excluded.standard_run_id
+               WHERE external_wait_protected_result.ciphertext IS NULL""",
+            (event_id, run_id),
+        )
+        conn.execute("UPDATE external_wait_outbox SET last_wake_at=? WHERE event_id=?", (now, event_id))
+
+
 def claim_standard_receipt(event_id: str, run_id: str, now: float) -> bool:
     """Reserve one standard run per durable receipt, across workers and retries."""
     with _write() as conn:
@@ -781,7 +801,7 @@ def claim_standard_receipt(event_id: str, run_id: str, now: float) -> bool:
             """UPDATE external_wait_protected_result SET standard_run_id=?
                WHERE event_id=? AND standard_run_id IS NULL AND ciphertext IS NULL
                  AND EXISTS(SELECT 1 FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
-                   WHERE o.event_id=? AND o.state='delivered' AND w.notification_revoked=0
+                   WHERE o.event_id=? AND o.state IN ('pending','queued','delivered') AND w.notification_revoked=0
                      AND w.state NOT IN ('void','revoked','authorized')
                      AND (w.state!='active' OR MIN(w.lease_expires_at,w.max_deadline)>?))""",
             (run_id, event_id, event_id, now),

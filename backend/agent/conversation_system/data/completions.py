@@ -135,7 +135,7 @@ def protected_receipt_failures(user_id: str, conversation_id: str, event_ids: li
     if not _has_completion_table(conn):
         return {}
     rows = conn.execute("""
-        SELECT o.event_id, CASE WHEN w.notification_revoked=1 THEN 'authorization_failed'
+        SELECT o.event_id, CASE WHEN w.notification_revoked=1 OR w.state='revoked' THEN 'authorization_failed'
           WHEN json_extract(c.payload,'$.status')='cancelled' THEN 'stopped'
           ELSE 'execution_failed' END
         FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
@@ -144,7 +144,30 @@ def protected_receipt_failures(user_id: str, conversation_id: str, event_ids: li
           AND c.conversation_id=o.conversation_id AND c.run_id=p.standard_run_id
         WHERE o.user_id=? AND o.conversation_id=? AND o.event_id IN (SELECT value FROM json_each(?))
           AND w.notification_agent_id IS NOT NULL
-          AND (w.notification_revoked=1 OR json_extract(c.payload,'$.status') IN ('failed','interrupted','cancelled'))
+          AND (w.notification_revoked=1 OR w.state='revoked'
+               OR json_extract(c.payload,'$.status') IN ('failed','interrupted','cancelled'))
+    """, (user_id, conversation_id, json.dumps(event_ids)))
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def protected_receipt_legacy_results(user_id: str, conversation_id: str, event_ids: list[str]) -> dict[str, str]:
+    """Return legacy protected summary ciphertexts for authorized, non-revoked receipts."""
+    if not event_ids:
+        return {}
+    conn = get_conn()
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_wait_protected_result'"
+    ).fetchone() is None:
+        return {}
+    rows = conn.execute("""
+        SELECT o.event_id, p.ciphertext
+        FROM external_wait_outbox o
+        JOIN external_wait w ON w.id=o.wait_id
+        JOIN external_wait_protected_result p ON p.event_id=o.event_id
+        WHERE o.user_id=? AND o.conversation_id=? AND o.event_id IN (SELECT value FROM json_each(?))
+          AND w.notification_agent_id IS NOT NULL
+          AND w.notification_revoked=0 AND w.state NOT IN ('authorized','void','revoked')
+          AND p.ciphertext IS NOT NULL AND p.ciphertext <> ''
     """, (user_id, conversation_id, json.dumps(event_ids)))
     return {str(row[0]): str(row[1]) for row in rows}
 
