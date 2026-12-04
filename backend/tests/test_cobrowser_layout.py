@@ -285,7 +285,7 @@ def test_cross_conversation_isolation_and_flowdoc_non_regression() -> None:
 
 
 def test_local_browser_navigate_schema_keeps_url_and_action_optional_and_unstrict() -> None:
-    """确认 schema 未将 url 与 action 误标为都必填，且 Responses 转换不会改写为 strict/全必填。"""
+    """确认 schema 未将 url 与 action 误标为都必填，且 Responses 转换保留 strict=False。"""
     from agent.llm_system.responses_backend import convert_tools
     from agent.tools.tool_defs import LOCAL_EXECUTOR_TOOLS
 
@@ -294,6 +294,7 @@ def test_local_browser_navigate_schema_keeps_url_and_action_optional_and_unstric
         if t.get("function", {}).get("name") == "local_browser_navigate"
     ]
     assert len(nav_defs) == 1
+    assert nav_defs[0]["function"]["strict"] is False
     params = nav_defs[0]["function"]["parameters"]
     assert params.get("required") == []
     assert "url" in params["properties"]
@@ -306,5 +307,5 @@ def test_local_browser_navigate_schema_keeps_url_and_action_optional_and_unstric
     assert len(converted) == 1
     assert converted[0]["name"] == "local_browser_navigate"
     assert converted[0]["parameters"].get("required") == []
-    assert "strict" not in converted[0]
+    assert converted[0]["strict"] is False
 

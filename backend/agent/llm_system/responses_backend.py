@@ -371,6 +371,8 @@ def convert_tools(tools: Any) -> List[Dict[str, Any]]:
             "description": str(fn.get("description") or ""),
             "parameters": _as_dict(params) if isinstance(params, dict) else {"type": "object", "properties": {}},
         }
+        if isinstance(fn.get("strict"), bool):
+            converted["strict"] = fn["strict"]
         out.append(converted)
     return out
 

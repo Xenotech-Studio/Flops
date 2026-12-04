@@ -763,6 +763,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "local_browser_navigate",
+            "strict": False,
             "description": "在内建浏览器里导航。传 url 打开某网址（会智能补 https://，非网址则当搜索词）；或传 action 做 back/forward/reload/stop。**url 与 action 严格二选一（互斥，同时传会报错）**；new_tab=true 仅配合 url 在新标签页打开，**与 action、window_id 互斥**。导航后默认等页面加载完再返回当前 url/title。**典型起手式**：先仅传 url navigate 到目标页，再 local_browser_read 看内容与可交互元素。需要登录的站点若用户已在浏览器里登录，会话自动复用。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
