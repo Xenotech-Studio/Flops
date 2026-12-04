@@ -13,6 +13,7 @@ from typing import Any, cast
 
 _RECORD = """
 local new = cjson.decode(ARGV[1])
+redis.call('SET', KEYS[8], ARGV[6], 'EX', 604800)
 local assoc = cjson.decode(redis.call('GET', KEYS[2]) or '{}')
 local current = cjson.decode(redis.call('GET', KEYS[1]) or '{}')
 local current_terminal = current.status == 'done' or current.status == 'failed'
@@ -94,14 +95,11 @@ redis.call('EXPIRE', KEYS[3], 2592000)
 if terminal then
   redis.call('SREM', KEYS[4], new.task_id)
   redis.call('SREM', KEYS[5], ARGV[3])
-  redis.call('SREM', KEYS[6], new.task_id)
 elseif new.background then
   redis.call('SADD', KEYS[4], new.task_id)
   redis.call('EXPIRE', KEYS[4], 86400)
   redis.call('SADD', KEYS[5], ARGV[3])
   redis.call('EXPIRE', KEYS[5], 86400)
-  redis.call('SADD', KEYS[6], new.task_id)
-  redis.call('EXPIRE', KEYS[6], 2592000)
 end
 -- A provisional finish settles the local task, but cannot attest to the
 -- native turn's outcome. Even transcript evidence only confirms delivery.
@@ -110,9 +108,9 @@ local matches_finish = incoming_finish and not provisional and assoc.turn_id == 
 local notify = matches_finish and new.track == 'notify'
 local queued = 0
 if notify or (matches_finish and ARGV[5] == '1') then
-  if redis.call('SET', KEYS[7], '1', 'NX', 'EX', 604800) then
-    redis.call('RPUSH', KEYS[8], ARGV[4])
-    redis.call('PERSIST', KEYS[8])
+  if redis.call('SET', KEYS[6], '1', 'NX', 'EX', 604800) then
+    redis.call('RPUSH', KEYS[7], ARGV[4])
+    redis.call('PERSIST', KEYS[7])
     queued = 1
   end
 end
@@ -127,6 +125,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     Also records Claude stream-writer receipts (``claude_control``): same turn
     semantics, one completion notification per native turn.
     """
+    from agent.conversation_system.store import subagent_background_id
     from .quota import sanitize_codex_subscription_quota
     kind = "claude" if data.get("claude_control") else "codex"
     sid, tid, task = (str(data.get(k) or "") for k in ("session_id", "turn_id", "task_id"))
@@ -141,7 +140,7 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     record: dict[str, Any] = {k: data[k] for k in (
         "turn_sequence", "message_id", "message_ids", "delivery", "terminal_error", "model_discovery",
         "title", "title_source", "title_update", "prompt_preview", "model", "requested_model", "origin_device_id",
-        "pending_question",
+        "pending_question", "exit_code",
     ) if k in data}
     if quota is not None:
         record["subscription_quota"] = quota
@@ -168,8 +167,9 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     terminal, queued, notify = r.eval(_RECORD, 8,
         f"subagent_session:{user_id}:{sid}", f"subagent_task:{user_id}:{task}", f"subagent_sessions:{user_id}",
         f"running_bg_tasks:{user_id}:{conversation_id}", f"running_bg_tasks_by_device:{user_id}:{device_id}",
-        f"subagent_session_tasks:{user_id}:{sid}", f"codex_done:{notice_id}",
-        f"pending_task_events:{user_id}:{conversation_id}", json.dumps(record, ensure_ascii=False),
+        f"codex_done:{notice_id}",
+        f"pending_task_events:{user_id}:{conversation_id}", f"background_task_identity:{user_id}:{task}",
+        json.dumps(record, ensure_ascii=False),
         "1" if finished else "0", f"{conversation_id}|{task}", json.dumps(notification, ensure_ascii=False),
-        "1" if user_interrupted else "0")
+        "1" if user_interrupted else "0", subagent_background_id(device_id, conversation_id, kind, sid))
     return {"finished": bool(terminal), "notification_queued": bool(queued), "should_notify": bool(notify)}

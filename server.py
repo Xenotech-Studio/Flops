@@ -329,8 +329,9 @@ from agent.conversation_system.store import (
     list_subagent_sessions,
     set_subagent_task_assoc,
     get_subagent_task_assoc,
-    track_subagent_session_task,
-    reap_subagent_session_running_tasks,
+    background_task_aliases,
+    remember_subagent_background,
+    logical_executor_task_rows,
     add_encrypted_child_of_parent,
     remove_encrypted_child_of_parent,
     list_unupgraded_encrypted_children,
@@ -1182,11 +1183,9 @@ async def _subagent_cli_task_finished_with_models(
         else {}
     )
     saved = {**current, **{k: v for k, v in assoc.items() if v is not None}, **failure_fields(enriched),
-             **model_field, "completed": True,
+             **model_field, "completed": True, "exit_code": enriched.get("exit_code"),
              "completion_status": "partial" if partial else "failed" if failed else "done"}
     _subagent_cli_task_finished_push(user_id, task_id, saved, enriched)
-    # The existing session reaper deletes task associations; retain the completed
-    # result afterwards so task_detail still works after a later continuation.
     set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
     spawner = str(assoc.get("spawner_conversation_id") or "")
     if (assoc.get("track") == "notify" and spawner
@@ -2136,7 +2135,7 @@ async def _execute_via_executor_inner(
                     or str(_busy_rec.get("spawner_conversation_id") or "").strip()
                 )
                 _busy_running = running_bg_task_ids_by_conversation(
-                    redis_client_user, user_id, [_busy_conv] if _busy_conv else []
+                    redis_client_user, user_id, [_busy_conv] if _busy_conv else [], logical=False
                 ).get(_busy_conv, []) if _busy_conv else []
                 _live_tid = subagent_session_live_task(
                     session_rec=_busy_rec, running_task_ids=_busy_running
@@ -2354,25 +2353,16 @@ async def _execute_via_executor_inner(
                     )
                 except Exception:
                     pass
-                # 登记 session → 本 task_id（供 finish 终态 / continue 顶替时把历史 task 全清）。
                 try:
-                    track_subagent_session_task(redis_client_user, user_id, _sa_sid, _sa_tid)
+                    identity = remember_subagent_background(
+                        redis_client_user, user_id, _sa_tid, active_device_id, conversation_id, _sa_kind, _sa_sid,
+                    )
+                    if identity:
+                        await _inbox_sse_notify_executor_task(user_id, conversation_id, _sa_tid, "running",
+                                                               active_device_id, result.get("title") or "", None,
+                                                               clear_legacy_id=True)
                 except Exception:
-                    pass
-                # continue 顶替：同一 session 起了新 task，把该 session 之前的旧 task_id 从运行集清掉
-                # （保留刚起的当前 task）——否则旧 task 在新 task 结束前一直残留成假 ⏳。
-                if function_name == "subagent_continue":
-                    try:
-                        _reaped = reap_subagent_session_running_tasks(
-                            redis_client_user, user_id, _sa_sid, keep_task_id=_sa_tid
-                        )
-                        if _reaped:
-                            logger.info(
-                                "[subagent-cli] continue 顶替，清理旧 task %s session=%s",
-                                _reaped, _sa_sid,
-                            )
-                    except Exception:
-                        pass
+                    logger.warning("Unable to publish subagent background identity task=%s", _sa_tid, exc_info=True)
                 # per-handle=task_id（CLI 无 child 对话）；conv 级=spawner 对话 id（回退——根治 finish
                 # 上报 task_id 与注册 handle 不匹配导致 per-handle peek MISS、完成卡搁浅）
                 if not shared_subagent and _stash_spawner_keys_for_subagent(_sa_tid, spawner_conversation_id=conversation_id):
@@ -6133,14 +6123,15 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
                 data.pop("subscription_quota", None)
         data["origin_attribution"] = task_origin(user_id, spawner, task_id, data.get("origin_device_id"))
         saved = record_codex_receipt(redis_client_user, user_id, device_id, spawner, data, finished=finished)
+        if data.get("background", data.get("subagent_track", data.get("track")) in ("notify", "none")):
+            await _inbox_sse_notify_executor_task(user_id, spawner, task_id,
+                "exited" if saved["finished"] else "running", device_id,
+                data.get("description") or "", data.get("exit_code"))
         if finished and saved["should_notify"] and _executor_event_can_wake(user_id, device_id, task_id):
             # Even a duplicate must retry the wake: the earlier delivery could
             # have committed then crashed before this call/ACK. Inbox is deduped.
             await _wake_spawner_for_subagent(user_id, spawner, stash_handle=task_id,
                 k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"))
-        await _inbox_sse_notify_task_status(user_id, conversation_id=spawner, task_id=task_id,
-            status=("exited" if saved["finished"] else "running"), device_id=device_id,
-            description=data.get("description") or "", exit_code=data.get("exit_code"))
         await websocket.send_json({"type": "task_event_ack", "task_id": task_id,
                                    "event": "finished" if finished else "started",
                                    **({"event_id": "accepted"} if not finished and data.get("event_id") == "accepted"
@@ -6240,7 +6231,7 @@ def _subagent_cli_task_finished_push(
                         model = rec_model
             upsert_subagent_session(
                 redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary,
+                {"status": new_status, "result_summary": summary, "exit_code": exit_code,
                  **({"terminal_error": {}, "model_discovery": {}} if ok else {}),
                  **({"background_tools_pending": bool(data.get("background_tools_pending")),
                      "result_text_truncated": bool(data.get("result_text_truncated"))}
@@ -6250,12 +6241,8 @@ def _subagent_cli_task_finished_push(
                  **({"turn_sequence": data["turn_sequence"]} if isinstance(data.get("turn_sequence"), int) and not isinstance(data.get("turn_sequence"), bool) and data["turn_sequence"] > 0 else {}),
                  **({"model": model} if model else {}),
                  **{k: data[k] for k in ("title", "title_source") if k in data}},
+                terminal_task_id=task_id,
             )
-            # 会话已到终态（done/failed）→ 一个 session 不该再有任何在跑的 task：把它名下**所有**历史
-            # task_id 从运行集清掉（keep=None）。兜住「某 task 的 task_finished 丢失」这类残留（本条
-            # 完成的 bg_tid 随后 9815 也会 SREM，这里幂等重清 + 顺带清掉更早被顶替/丢失的兄弟 task）。
-            if not user_interrupted:
-                reap_subagent_session_running_tasks(redis_client_user, user_id, session_id)
         except Exception:
             pass
     if not spawner or (track != "notify" and not user_interrupted):
@@ -12959,6 +12946,42 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_executor_task(
+    user_id: str, conversation_id: str, task_id: str, status: str,
+    device_id: str, description: str, exit_code: Optional[int], *, clear_legacy_id: bool = False,
+) -> None:
+    """Publish the status of the logical task after recording a member's event."""
+    if redis_client_user is None:
+        return
+    identity = background_task_aliases(redis_client_user, user_id, [task_id]).get(task_id)
+    if identity:
+        # Legacy executors can initially announce a task before learning its session ID.
+        if clear_legacy_id:
+            await _inbox_sse_notify_task_status(user_id, conversation_id, task_id, "exited", device_id)
+        active = running_bg_task_ids_by_conversation_checked(redis_client_user, user_id, [conversation_id])
+        if active is None:
+            return
+        if identity in active.get(conversation_id, []):
+            status, exit_code = "running", None
+        elif status == "running":
+            return
+        elif status == "disconnected":
+            # The pinned Desktop task reducer recognizes "exited" as a removal.
+            status = "exited"
+        else:
+            assoc = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+            latest = get_subagent_session(redis_client_user, user_id, str(assoc.get("session_id") or "")) or {}
+            if (latest.get("device_id") == device_id and latest.get("kind") == assoc.get("kind")
+                    and latest.get("spawner_conversation_id") == conversation_id
+                    and latest.get("status") in ("done", "failed")):
+                status = "failed" if latest["status"] == "failed" else "exited"
+                exit_code = latest.get("exit_code")
+        task_id = identity
+    await _inbox_sse_notify_task_status(
+        user_id, conversation_id, task_id, status, device_id, description, exit_code,
+    )
+
+
 def _executor_event_can_wake(user_id: str, device_id: str, task_id: str) -> bool:
     """Recheck the original grant before scheduling a wake."""
     ids = _xshare.parse_shared_id(device_id)
@@ -13053,7 +13076,7 @@ async def _reap_dead_bg_tasks_for_device(
     )
     for conv_id, task_id in task_pairs:
         try:
-            await _inbox_sse_notify_task_status(
+            await _inbox_sse_notify_executor_task(
                 user_id,
                 conversation_id=conv_id,
                 task_id=task_id,
@@ -13453,6 +13476,17 @@ async def ws_executor(websocket: WebSocket):
                 conv_id_from_event = (data.get("conversation_id") or "").strip()
                 if not bg_tid or not conv_id_from_event or not redis_client_user:
                     continue
+                if data.get("kind") == "subagent":
+                    try:
+                        remember_subagent_background(
+                            redis_client_user, ev_uid, bg_tid, ev_did, conv_id_from_event,
+                            data.get("subagent_kind"), data.get("session_id"),
+                        )
+                        if redis_client_user.exists(f"task_finished_dedup:{bg_tid}"):
+                            await websocket.send_json({"type": "task_event_ack", "task_id": bg_tid, "event": "started"})
+                            continue
+                    except Exception:
+                        logger.warning("Unable to reconcile subagent start task=%s", bg_tid, exc_info=True)
                 try:
                     add_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
                 except Exception as _e:
@@ -13466,7 +13500,7 @@ async def ws_executor(websocket: WebSocket):
                     logger.warning(f"add device index failed task={bg_tid}: {_e}")
                 try:
                     asyncio.create_task(
-                        _inbox_sse_notify_task_status(
+                        _inbox_sse_notify_executor_task(
                             ev_uid,
                             conversation_id=conv_id_from_event,
                             task_id=bg_tid,
@@ -13474,6 +13508,7 @@ async def ws_executor(websocket: WebSocket):
                             device_id=ev_did,
                             description=data.get("description") or "",
                             exit_code=None,
+                            clear_legacy_id=True,
                         )
                     )
                 except Exception as _e:
@@ -13495,6 +13530,14 @@ async def ws_executor(websocket: WebSocket):
                     if bg_tid:
                         logger.warning(f"task_finished missing routing fields, dropped: task_id={bg_tid}")
                     continue
+                if data.get("kind") == "subagent":
+                    try:
+                        remember_subagent_background(
+                            redis_client_user, ev_uid, bg_tid, ev_did, conv_id_from_event,
+                            data.get("subagent_kind"), data.get("session_id"),
+                        )
+                    except Exception:
+                        logger.warning("Unable to reconcile subagent finish task=%s", bg_tid, exc_info=True)
                 # —— 幂等副作用（每次都做，含重连重发）：从会话运行集 + 设备索引移除 + 回 ack ——
                 # 关键：SREM 与 ack 必须在 dedup 闸**之前**无条件执行。否则首投若 SREM 没落地（进程被
                 # --reload 打断 / SREM 抛错 / conversation_id 不一致打错 key），之后的重投都在 dedup 处
@@ -13614,7 +13657,7 @@ async def ws_executor(websocket: WebSocket):
                     logger.warning(f"remove device index failed task={bg_tid}: {_e}")
                 try:
                     asyncio.create_task(
-                        _inbox_sse_notify_task_status(
+                        _inbox_sse_notify_executor_task(
                             ev_uid,
                             conversation_id=conv_id_from_event,
                             task_id=bg_tid,
@@ -13622,6 +13665,7 @@ async def ws_executor(websocket: WebSocket):
                             device_id=ev_did,
                             description=data.get("description") or "",
                             exit_code=data.get("exit_code"),
+                            clear_legacy_id=True,
                         )
                     )
                 except Exception as _e:
@@ -15362,6 +15406,8 @@ async def list_local_executor_bg_tasks(
     if not online:
         return out
     task_id = f"web_bg_tasks_{uuid.uuid4().hex[:12]}"
+    indexed = (get_running_bg_tasks_for_device(redis_client_user, user_id, device_id)
+               if running_only else [])
     try:
         result = await _send_run_tool_and_wait_stream(
             user_id=user_id,
@@ -15394,11 +15440,9 @@ async def list_local_executor_bg_tasks(
                     t for t in tasks
                     if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("conversation_id") or "") in _mine
                 ]
-                out["tasks"] = tasks
-                out["count"] = len(tasks)
-            else:
-                out["tasks"] = tasks
-                out["count"] = int(result.get("count") or len(tasks))
+            rows = logical_executor_task_rows(tasks, device_id) if running_only else tasks
+            out["tasks"] = rows
+            out["count"] = len(rows)
             # 顺手对账（消 task_finished 迟到窗口内的 tab/pill 分歧）：这次 RPC 拿回的是该执行端「当前
             # running 全量」（list_tasks include_running_only=True 与重连 task_snapshot 同性质、是全量）。
             # 服务端运行集/设备索引里有、而执行端 live 集里没有的 task = 已完成但 task_finished 迟到
@@ -15421,9 +15465,6 @@ async def list_local_executor_bg_tasks(
                         _tid_s = str(_tid_val).strip()
                         if _tid_s:
                             live_ids.add(_tid_s)
-                    indexed = get_running_bg_tasks_for_device(
-                        redis_client_user, user_id, device_id
-                    )
                     dead = dead_tasks_from_snapshot(indexed, live_ids)
                     if dead:
                         asyncio.create_task(
@@ -15491,7 +15532,27 @@ async def get_local_executor_bg_task_detail(
         return out
     tail_bytes = max(256, min(int(tail_bytes or 16384), 65536))
     rpc_task_id = f"web_bg_task_detail_{uuid.uuid4().hex[:12]}"
+    resolved_list: Optional[Dict[str, Any]] = None
     try:
+        if task_id.startswith("subagent:"):
+            lookup = await _send_run_tool_and_wait_stream(
+                user_id=user_id, device_id=device_id, task_id=rpc_task_id + "_resolve",
+                tool_name="local_task_list", arguments={"running_only": False}, stream_sink=None,
+                timeout_seconds=6.0, conversation_id=None,
+            )
+            resolved_list = lookup
+            lookup_tasks = lookup.get("tasks")
+            rows = logical_executor_task_rows(
+                cast(List[Any], lookup_tasks) if isinstance(lookup_tasks, list) else [], device_id,
+            )
+            execution_id = next(
+                (cast(Dict[str, Any], row).get("execution_task_id") for row in rows
+                 if isinstance(row, dict) and cast(Dict[str, Any], row).get("task_id") == task_id),
+                None,
+            )
+            if not execution_id:
+                return {**out, "ok": False, "error": "task not found"}
+            task_id = str(execution_id)
         if supports_detail:
             result = await _send_run_tool_and_wait_stream(
                 user_id=user_id,
@@ -15503,6 +15564,8 @@ async def get_local_executor_bg_task_detail(
                 timeout_seconds=6.0,
                 conversation_id=None,
             )
+        elif resolved_list is not None:
+            result = resolved_list
         else:
             result = await _send_run_tool_and_wait_stream(
                 user_id=user_id,

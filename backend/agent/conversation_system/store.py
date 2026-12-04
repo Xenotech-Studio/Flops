@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from uuid import uuid4
 import logging
@@ -26,6 +27,7 @@ import secrets
 from functools import wraps
 from typing import Callable, Concatenate, ParamSpec, Sequence, TypeVar
 from infra.sqlite import after_commit, get_conn, transaction
+from redis.exceptions import WatchError
 
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
@@ -1554,7 +1556,7 @@ def running_bg_tasks_state(r: Any, user_id: str, conversation_id: str) -> Option
 
 
 def running_bg_task_ids_by_conversation_checked(
-    r: Any, user_id: str, conversation_ids: Any
+    r: Any, user_id: str, conversation_ids: Any, *, logical: bool = True
 ) -> Optional[Dict[str, List[str]]]:
     """Batch running background tasks; returns None instead of {} when Redis query fails."""
     if r is None or not user_id:
@@ -1584,18 +1586,24 @@ def running_bg_task_ids_by_conversation_checked(
                     tids.append(s)
         if tids:
             out[cid] = tids
+    if logical and out:
+        try:
+            aliases = background_task_aliases(r, user_id, [tid for tids in out.values() for tid in tids])
+        except Exception:
+            return None
+        return {cid: list(dict.fromkeys(aliases.get(tid, tid) for tid in tids)) for cid, tids in out.items()}
     return out
 
 
 def running_bg_task_ids_by_conversation(
-    r: Any, user_id: str, conversation_ids: Any
+    r: Any, user_id: str, conversation_ids: Any, *, logical: bool = True
 ) -> Dict[str, List[str]]:
     """批量取「有运行中后台任务的会话 → [task_id,...]」，单次 SMEMBERS pipeline。
 
     inbox_snapshot 用它把 tasks 字段种到客户端（带具体 task_id，接收端可精确按 id 增删，
     不会因粗粒度布尔种子在部分任务结束后残留 ⏳）。会话列表只取 keys 判布尔即可。
     仅返回非空集合的会话。"""
-    checked = running_bg_task_ids_by_conversation_checked(r, user_id, conversation_ids)
+    checked = running_bg_task_ids_by_conversation_checked(r, user_id, conversation_ids, logical=logical)
     return checked if checked is not None else {}
 
 
@@ -1617,7 +1625,7 @@ def subagent_sessions_index_key(user_id: str) -> str:
 
 
 def upsert_subagent_session(
-    r: Any, user_id: str, session_id: str, rec: Dict[str, Any]
+    r: Any, user_id: str, session_id: str, rec: Dict[str, Any], *, terminal_task_id: str = ""
 ) -> Optional[Dict[str, Any]]:
     """新建/合并更新一条 subagent 会话记录（浅合并，只覆盖 rec 里给的字段）。
 
@@ -1631,29 +1639,39 @@ def upsert_subagent_session(
         return None
     key = subagent_session_key(user_id, session_id)
     now = datetime.now(timezone.utc).isoformat()
+    idx = subagent_sessions_index_key(user_id)
     try:
-        existing_raw = r.get(key)
-    except Exception:
-        existing_raw = None
-    merged: Dict[str, Any] = {}
-    if existing_raw is not None:
-        try:
-            prev = json.loads(_decode_redis(existing_raw) or "{}")
-            if isinstance(prev, dict):
-                merged = cast(Dict[str, Any], prev)
-        except json.JSONDecodeError:
-            merged = {}
-    merged.update({k: v for k, v in rec.items() if v is not None})
-    merged["session_id"] = session_id
-    merged.setdefault("created_at", now)
-    merged["updated_at"] = now
-    try:
-        r.set(key, json.dumps(merged, ensure_ascii=False), ex=SUBAGENT_SESSION_TTL_SECONDS)
-        r.sadd(subagent_sessions_index_key(user_id), session_id)
-        r.expire(subagent_sessions_index_key(user_id), SUBAGENT_SESSION_TTL_SECONDS)
+        with r.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(key)
+                    merged = _decode_subagent_session(pipe.get(key)) or {}
+                    old_task = merged.get("task_id")
+                    old_sequence = merged.get("turn_sequence")
+                    sequence = rec.get("turn_sequence")
+                    if terminal_task_id and old_task and old_task != terminal_task_id:
+                        if not isinstance(sequence, int) or (isinstance(old_sequence, int) and sequence <= old_sequence):
+                            return None
+                    if isinstance(sequence, int) and isinstance(old_sequence, int) and sequence < old_sequence:
+                        return None
+                    if (not terminal_task_id and rec.get("status") == "running"
+                            and rec.get("task_id") and rec.get("task_id") == old_task
+                            and merged.get("status") in TERMINAL_SUBAGENT_STATUSES):
+                        return None
+                    merged.update({k: v for k, v in rec.items() if v is not None})
+                    merged["session_id"] = session_id
+                    merged.setdefault("created_at", now)
+                    merged["updated_at"] = now
+                    pipe.multi()
+                    pipe.set(key, json.dumps(merged, ensure_ascii=False), ex=SUBAGENT_SESSION_TTL_SECONDS)
+                    pipe.sadd(idx, session_id)
+                    pipe.expire(idx, SUBAGENT_SESSION_TTL_SECONDS)
+                    pipe.execute()
+                    return merged
+                except WatchError:
+                    continue
     except Exception:
         return None
-    return merged
 
 
 def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict[str, Any]]:
@@ -2113,71 +2131,73 @@ def get_running_bg_tasks_for_device(
     return out
 
 
-# ── subagent 会话 → 历史 task_id 集合（假 ⏳ 僵尸清理）───────────────────────────
-# 会话 SET + 设备反向索引只按 task_id 记「在跑」；一个 subagent 会话被 subagent_continue
-# 多轮时会产生多个 task_id，每个 task_started 各 SADD 一次。若某个 task 的 task_finished
-# 丢失（执行端 hiccup / 被 continue 顶替），它就永久卡在运行集里 → 假 ⏳。而重连快照差集 /
-# 掉线 sweeper 只清「设备掉线」孤立的任务，覆盖不到「在线期间孤立」这种。故这里按 session
-# 维护它名下所有 task_id，在 continue（顶替）与 finish（终态）时把历史 task 一并 SREM。
-def subagent_session_tasks_key(user_id: str, session_id: str) -> str:
-    return f"subagent_session_tasks:{user_id}:{session_id}"
+# Execution IDs remain members of the running and device sets. Every live
+# member contributes to its session's logical task until its own terminal event.
+def subagent_background_id(device_id: str, conversation_id: Any, kind: Any, session_id: Any) -> Optional[str]:
+    if not device_id or not conversation_id or kind not in ("claude", "codex", "cursor", "agy") or not session_id:
+        return None
+    key = json.dumps([device_id, str(conversation_id), kind, str(session_id).strip()], ensure_ascii=False)
+    return "subagent:" + hashlib.sha256(key.encode()).hexdigest()
 
 
-def track_subagent_session_task(r: Any, user_id: str, session_id: str, task_id: str) -> None:
-    """subagent_start/continue 起一个异步 task 时登记：session → task_id（供终态/顶替时全清）。"""
-    if r is None or not user_id or not session_id or not task_id:
-        return
-    try:
-        key = subagent_session_tasks_key(user_id, session_id)
-        r.sadd(key, task_id)
-        r.expire(key, SUBAGENT_SESSION_TTL_SECONDS)
-    except Exception:
-        pass
+def remember_subagent_background(
+    r: Any, user_id: str, task_id: str, device_id: str, conversation_id: str, kind: Any, session_id: Any,
+) -> Optional[str]:
+    identity = subagent_background_id(device_id, conversation_id, kind, session_id)
+    if identity and r is not None and user_id and task_id:
+        r.set(f"background_task_identity:{user_id}:{task_id}", identity, ex=604800)
+    return identity
 
 
-def reap_subagent_session_running_tasks(
-    r: Any, user_id: str, session_id: str, *, keep_task_id: Optional[str] = None
-) -> List[str]:
-    """把某 subagent 会话名下的历史 task 从运行集清掉（会话 SET + 设备反向索引 + assoc + 本集合）。
+def background_task_aliases(r: Any, user_id: str, task_ids: List[str]) -> Dict[str, str]:
+    ids = list(dict.fromkeys(task_ids))
+    if not ids:
+        return {}
+    keys = [f"background_task_identity:{user_id}:{tid}" for tid in ids]
+    values = cast(List[Any], r.mget(keys))
+    aliases = {tid: alias for tid, raw in zip(ids, values) if (alias := _decode_redis(raw))}
+    missing = [tid for tid in ids if tid not in aliases]
+    if missing:
+        # Compatibility for tasks registered before the logical identity was stored.
+        old = cast(List[Any], r.mget([subagent_task_assoc_key(user_id, tid) for tid in missing]))
+        for tid, raw in zip(missing, old):
+            assoc = _decode_subagent_session(raw) or {}
+            identity = subagent_background_id(str(assoc.get("device_id") or ""), assoc.get("spawner_conversation_id"), assoc.get("kind"),
+                                              assoc.get("session_id"))
+            if identity:
+                aliases[tid] = identity
+    return aliases
 
-    keep_task_id：保留不清（continue 顶替时保留新起的当前 task；finish 终态传 None 全清）。
-    每个 task 的 conv/device 优先取其 assoc；assoc 已过期则回退用会话记录的
-    spawner_conversation_id / device_id（同一会话所有 task 同源）。返回实际清掉的 task_id 列表。
-    """
-    if r is None or not user_id or not session_id:
-        return []
-    sess = get_subagent_session(r, user_id, session_id) or {}
-    sess_conv = str(sess.get("spawner_conversation_id") or "").strip()
-    sess_dev = str(sess.get("device_id") or "").strip()
-    key = subagent_session_tasks_key(user_id, session_id)
-    tids: Set[Optional[str]] = set()
-    try:
-        tids = {_decode_redis(m) for m in (r.smembers(key) or ())}
-    except Exception:
-        tids = set()
-    cur = str(sess.get("task_id") or "").strip()
-    if cur:
-        tids.add(cur)  # 防御：会话记录里的当前 task 也纳入（历史集合可能漏登记）
-    keep = str(keep_task_id or "").strip()
-    reaped: List[str] = []
-    for tid in tids:
-        tid = str(tid or "").strip()
-        if not tid or tid == keep:
+
+def logical_executor_task_rows(tasks: List[Any], device_id: str) -> List[Any]:
+    """Use the inbox ID as the list key expected by existing clients."""
+    groups: Dict[str, Tuple[int, Tuple[bool, float, float]]] = {}
+    rows: List[Any] = []
+    for value in tasks:
+        if not isinstance(value, dict):
+            rows.append(value)
             continue
-        assoc = get_subagent_task_assoc(r, user_id, tid) or {}
-        conv = str(assoc.get("spawner_conversation_id") or "").strip() or sess_conv
-        dev = str(assoc.get("device_id") or "").strip() or sess_dev
-        if conv:
-            remove_running_bg_task(r, user_id, conv, tid)
-            if dev:
-                remove_running_bg_task_device_index(r, user_id, dev, conv, tid)
-        del_subagent_task_assoc(r, user_id, tid)
-        try:
-            r.srem(key, tid)
-        except Exception:
-            pass
-        reaped.append(tid)
-    return reaped
+        row = cast(Dict[str, Any], value)
+        identity = subagent_background_id(
+            device_id, row.get("conversation_id"), row.get("subagent_kind"), row.get("session_id"),
+        ) if row.get("kind") == "subagent" else None
+        if identity is None:
+            rows.append(row)
+            continue
+        sequence = row.get("turn_sequence")
+        started = row.get("started_at_ts")
+        priority = (row.get("status") == "running",
+                    float(sequence) if isinstance(sequence, (int, float)) else 0.0,
+                    float(started) if isinstance(started, (int, float)) else 0.0)
+        entry = {**row, "task_id": identity, "logical_task_id": identity, "execution_task_id": row.get("task_id")}
+        previous = groups.get(identity)
+        if previous is None:
+            groups[identity] = (len(rows), priority)
+            rows.append(entry)
+        elif priority > previous[1]:
+            rows[previous[0]] = entry
+            groups[identity] = (previous[0], priority)
+    return rows
 
 
 # 执行端掉线待对账 ZSET：member=f"{user_id}|{device_id}"，score=宽限到期的 epoch 秒。
