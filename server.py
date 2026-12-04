@@ -3988,6 +3988,17 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
             user_id=meta.user_id,
             x_flops_device_id=None,  # pyright: ignore[reportArgumentType] —— 同上
         )
+    except _ResumeWithdrawn:
+        # 用户在续跑起跑前点了停：run 已由 /cancel 落 stopped，这里不改终态、不发失败事件，
+        # 只收掉为续跑暂存的钥匙。
+        log.info("chatv2 self-call resume withdrawn (stopped before restart) run_id=%s", rid)
+        runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
+        _inflight_run_keys.pop(rid, None)
+        try:
+            _keystash.evict(f"kconv:{rid}")
+            _keystash.evict(f"kagent:{rid}")
+        except Exception:
+            pass
     except HTTPException as he:
         log.warning("chatv2 self-call resume HTTP %s run_id=%s detail=%s", he.status_code, rid, he.detail)
         if _chatv2_store is not None:
@@ -12393,6 +12404,41 @@ async def _chat_v2_sanitize_conversation_payload(
 
 
 
+#: store 里仍算"还会跑"的 run 状态：在跑（含 mark_resuming 后），或被热重载打断、等启动恢复续跑。
+_RESUMABLE_RUN_STATUSES = frozenset({"running", "interrupted_by_reload"})
+
+
+class _ResumeWithdrawn(Exception):
+    """续跑起跑前发现 run 已被用户停掉：不是失败，安静放弃。"""
+
+
+def _resume_still_wanted(run_id: str) -> bool:
+    """续跑是否仍该起跑：store 里该 run 没被打断（/cancel 会把无句柄的 run 落 stopped）。"""
+    meta = _chatv2_store.get_meta(run_id) if _chatv2_store is not None else None
+    return meta is not None and meta.status in _RESUMABLE_RUN_STATUSES
+
+
+def _stop_stored_run(user_id: str, conversation_id: str, run_id: str) -> bool:
+    """本进程没有该 run 的句柄时，把 store 里仍"还会跑"的 run 落 stopped。
+
+    对话归本进程所有（分片归属，见 admission.py），所以无句柄的活 run 只可能在等续跑
+    （或已成孤儿）；打断意愿必须落到 run 记录本身，而不是只靠 120s 的会话级取消键 ——
+    续跑起跑时会清掉那把键，且再热重载一次就把 run 重新捞起来。落 stopped 后它退出
+    恢复集合，续跑在起跑前（_resume_still_wanted）看到它就放弃。
+    同步函数、调用方在 runs.find 之后不得插入 await：保证与续跑"复查 + runtime.start
+    登记句柄"这一同步段互斥（单进程事件循环内）。
+    """
+    if _chatv2_store is None or not run_id:
+        return False
+    meta = _chatv2_store.get_meta(run_id)
+    if meta is None or (meta.user_id, meta.conversation_id) != (user_id, conversation_id):
+        return False
+    if meta.status not in _RESUMABLE_RUN_STATUSES:
+        return False
+    _chatv2_store.mark_finished(run_id, status="stopped")
+    return True
+
+
 async def _chat_v2_abort_active_run(
     user_id: str,
     conversation_id: str,
@@ -12425,14 +12471,26 @@ async def _chat_v2_abort_active_run(
         await run.stop()
 
     if not run_id:
+        # 无进程内句柄：从 runs.find 到 _stop_stored_run 之间不得有 await（见其文档）。
+        try:
+            # 等续跑的 run 先落 stopped（会话指针可能已被清，latest 索引兜底找到它）
+            latest = _chatv2_store.get_latest_run_id(user_id, conversation_id) if _chatv2_store else ""
+            if _stop_stored_run(user_id, conversation_id, latest):
+                runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=latest)
+                out["stopped"] = True
+                out["run_id"] = latest
+                out["note"] = "stopped_pending_resume"
+        except Exception:
+            logger.exception("[chat_v2_abort] stop stored run failed user=%s conv=%s", user_id, conversation_id)
         try:
             rkey = f"conversation:{user_id}:{conversation_id}"
-            if redis_client_user and redis_client_user.exists(rkey):
+            if not out.get("stopped") and redis_client_user and redis_client_user.exists(rkey):
                 # 只需 active_chat_v2_run_id：直接读根 key（权威源），不装载消息
                 _raw_m = redis_client_user.get(rkey)
                 conv: Optional[Dict[str, Any]] = json.loads(_raw_m) if _raw_m else None
                 rid = str(conv.get("active_chat_v2_run_id") or "").strip() if isinstance(conv, dict) else ""
                 if rid:
+                    _stop_stored_run(user_id, conversation_id, rid)
                     runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=rid)
                     out["stopped"] = True
                     out["run_id"] = rid
@@ -12446,6 +12504,7 @@ async def _chat_v2_abort_active_run(
     out["run_id"] = run_id
 
     if run is None:
+        _stop_stored_run(user_id, conversation_id, run_id)
         runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
         out["stopped"] = True
         out["note"] = "run_handle_missing_cleared_redis"
@@ -19689,6 +19748,8 @@ async def _chat_stream(
                 _resume_meta.user_id != user_id or _resume_meta.conversation_id != conversation_id
             ):
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
+            if not _resume_still_wanted(_req.internal_resume_run_id):
+                raise _ResumeWithdrawn(_req.internal_resume_run_id)
         if (not _req.background_trigger and not _req.resume_user_interaction
                 and not _req.send_queue_trigger):
             existing_run = await _chat_v2_get_run(user_id, conversation_id, _req.run_id_from_client)
@@ -19943,6 +20004,10 @@ async def _chat_stream(
         # keys：明文对话与加密对话走同一条路——加密与否只在上面 unwrap_request_keys 里判断
         # 一次，未加密的位就是 None（两位独立：对话加密而 agent 未加密时 k_agent 为 None）。
         # 框架原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
+        # 续跑复查放在紧贴 runtime.start 的同步段里（与 /cancel 的 _stop_stored_run 互斥）：
+        # 前奏期间被点停的 run 在此放弃；此后点停则已有句柄，走进程内 stop。
+        if _req.internal_resume and not _resume_still_wanted(run_id):
+            raise _ResumeWithdrawn(run_id)
         run = cast(_ChatV2Run, runtime.start(  # runtime.run_class=_ChatV2Run（构建期装配）
             session, _query, run_id=run_id,
             keys={
