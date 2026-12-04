@@ -1868,3 +1868,167 @@ def test_collect_requires_provable_terminal_and_blocks_refusal_truncation_via_re
         assert reply_recommendations.get_result(backing, uid, cid_e) is None, label
         rec_e = reply_recommendations.read_history(backing, uid, cid_e, rid_e)["records"][0]
         assert rec_e["outcome"] in {"invalid_output", "request_failed"}, label
+
+
+def test_real_litellm_mock_transport_blocks_synthetic_eof_and_dropped_refusal_on_recommendation_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real httpx.MockTransport -> AsyncOpenAI / AsyncHTTPHandler -> LiteLLM -> _FlopsLLMStreamClient -> _generate."""
+    import httpx
+    import server
+
+    backing = redis.Redis(db=7)
+    uid = "synthetic-u-litellm-e2e"
+    valid_args = json.dumps({"common_ids": [], "custom_replies": ["继续方案A", "改为方案B"]}, ensure_ascii=False)
+    tool_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": reply_recommendations.TOOL_NAME, "arguments": valid_args},
+                }],
+            },
+            "finish_reason": None,
+        }],
+    }, ensure_ascii=False)
+    refusal_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"refusal": "I cannot assist with that."}, "finish_reason": None}],
+    })
+    stop_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+    })
+    tc_done_chunk = json.dumps({
+        "id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+    })
+    anth_ok = (
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"recommend_replies","input":{}}}\n\n'
+        f'event: content_block_delta\ndata: {json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": valid_args}}, ensure_ascii=False)}\n\n'
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    )
+    anth_eof = (
+        'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"recommend_replies","input":{}}}\n\n'
+        f'event: content_block_delta\ndata: {json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": valid_args}}, ensure_ascii=False)}\n\n'
+    )
+
+    class _ChunkedSseStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes, step: int = 19) -> None:
+            self._data = data
+            self._step = step
+
+        async def __aiter__(self) -> Any:
+            for i in range(0, len(self._data), self._step):
+                yield self._data[i:i + self._step]
+
+        async def aclose(self) -> None:
+            return None
+
+    real_async_client = httpx.AsyncClient
+    client_seam = server._FlopsLLMStreamClient()
+
+    def _run_scenario(
+        label: str,
+        model: str,
+        sse_body: str,
+        *,
+        streaming_body: bool = True,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        payload = sse_body.encode("utf-8")
+
+        def _transport_handler(_request: httpx.Request) -> httpx.Response:
+            if streaming_body:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=_ChunkedSseStream(payload),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=payload,
+            )
+
+        mock_transport = httpx.MockTransport(_transport_handler)
+
+        class _MockAsyncClient(real_async_client):  # type: ignore[misc]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs.pop("proxy", None)
+                kwargs["transport"] = mock_transport
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", _MockAsyncClient)
+        cid = f"synthetic-c-litellm-{label}"
+        rid, mid = f"run-litellm-{label}", f"msg-litellm-{label}"
+        _seed_conv(backing, uid, cid, encrypted=False)
+        _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
+        main_req = {
+            "model": model,
+            "api_key": "sk-synthetic-mock",
+            "api_base": "https://mock.test.invalid/v1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [reply_recommendations.TOOL_SCHEMA],
+            "stream": True,
+        }
+        asyncio.run(reply_recommendations._generate(
+            client_seam,
+            backing, uid, cid, rid, mid, False, None,
+            main_req, {"role": "assistant", "content": "ok"}, model, 0,
+        ))
+        live = reply_recommendations.get_result(backing, uid, cid)
+        hist = reply_recommendations.read_history(backing, uid, cid, rid)["records"][0]
+        return live, hist
+
+    # OpenAI (AsyncOpenAI path): synthetic EOF (no finish_reason / [DONE]) & dropped delta.refusal rejected.
+    for label, body, streaming_body, expected_reason in [
+        ("openai_eof_no_done", f"data: {tool_chunk}\n\n", True, None),
+        ("openai_eof_done_only", f"data: {tool_chunk}\n\ndata: [DONE]\n\n", True, None),
+        ("openai_refusal_stream", f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n", True, "refusal"),
+        ("openai_refusal_materialized", f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n", False, "refusal"),
+    ]:
+        live, hist = _run_scenario(label, "openai/gpt-4o-mini", body, streaming_body=streaming_body)
+        assert live is None, label
+        assert hist["outcome"] == "invalid_output", label
+        assert hist["call"].get("finish_reason") == expected_reason, label
+
+    live_oa_ok, hist_oa_ok = _run_scenario(
+        "openai_valid_tc", "openai/gpt-4o-mini", f"data: {tool_chunk}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n",
+    )
+    assert live_oa_ok is not None and live_oa_ok["options"] == ["继续方案A", "改为方案B"]
+    assert hist_oa_ok["call"]["finish_reason"] == "tool_calls"
+
+    # DeepSeek (AsyncHTTPHandler path): synthetic EOF & dropped delta.refusal rejected; valid tool_calls passes.
+    for label, body, expected_reason in [
+        ("deepseek_eof", f"data: {tool_chunk}\n\n", None),
+        ("deepseek_refusal", f"data: {tool_chunk}\n\ndata: {refusal_chunk}\n\ndata: {stop_chunk}\n\ndata: [DONE]\n\n", "refusal"),
+    ]:
+        live, hist = _run_scenario(label, "deepseek/deepseek-chat", body)
+        assert live is None, label
+        assert hist["outcome"] == "invalid_output", label
+        assert hist["call"].get("finish_reason") == expected_reason, label
+
+    live_ds_ok, hist_ds_ok = _run_scenario(
+        "deepseek_valid_tc", "deepseek/deepseek-chat", f"data: {tool_chunk}\n\ndata: {tc_done_chunk}\n\ndata: [DONE]\n\n",
+    )
+    assert live_ds_ok is not None and live_ds_ok["options"] == ["继续方案A", "改为方案B"]
+    assert hist_ds_ok["call"]["finish_reason"] == "tool_calls"
+
+    # Anthropic (AsyncHTTPHandler path): EOF without message_delta.stop_reason rejected; valid tool_use passes.
+    live_anth_eof, hist_anth_eof = _run_scenario("anthropic_eof", "anthropic/claude-3-5-sonnet-20241022", anth_eof)
+    assert live_anth_eof is None
+    assert hist_anth_eof["outcome"] == "invalid_output"
+    assert hist_anth_eof["call"].get("finish_reason") is None
+
+    live_anth_ok, hist_anth_ok = _run_scenario("anthropic_ok", "anthropic/claude-3-5-sonnet-20241022", anth_ok)
+    assert live_anth_ok is not None and live_anth_ok["options"] == ["继续方案A", "改为方案B"]
+    assert hist_anth_ok["call"]["finish_reason"] == "tool_calls"

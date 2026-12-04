@@ -594,7 +594,11 @@ def get_time_offset(start_time: float) -> str:
 # ── 已搬入 llm_system 的三簇（Run 统一第 8 步 build_request 前置）；保留旧名引用 ──
 from agent.llm_system.request_log import write_llm_request_log as _write_llm_request_log
 from agent.llm_system.stream_diagnostics import observe_llm_stream
-from agent.llm_system.stream_chunks import adapt_litellm_stream
+from agent.llm_system.stream_chunks import (
+    RecommendationSseObserver,
+    adapt_litellm_stream,
+    adapt_recommendation_litellm_stream,
+)
 from agent.llm_system.siwc_stream import open_siwc_stream as _siwc_open_stream
 from agent.llm_system.responses_backend import (
     FLOPS_BACKEND_KWARG as _RESPONSES_BACKEND_KWARG,
@@ -3231,33 +3235,42 @@ class _FlopsLLMStreamClient:
         # The injected client bypasses LiteLLM's client construction. Match its
         # chat completion timeout resolution for the scoped transport.
         timeout = completion_kwargs.get("timeout") or completion_kwargs.get("request_timeout") or 600
-        async with capture_recommendation_chat() as capture, httpx.AsyncClient(
-            proxy=proxy, trust_env=False, timeout=timeout, **_capture_http_options(),
-        ) as http:
-            if provider in ("openai", "custom_openai"):
-                completion_kwargs["max_retries"] = 0
-                client = AsyncOpenAI(
-                    api_key=completion_kwargs["api_key"],
-                    base_url=api_base or base or "https://api.openai.com/v1",
-                    http_client=cast(Any, http),  # SDK also accepts legacy httpx at runtime.
-                    max_retries=0,
-                )
-            else:
-                handler: Any = AsyncHTTPHandler(timeout=timeout)
-                await handler.close()
-                handler.client = http
-                client = handler
-            completion_kwargs["client"] = client
-            source = await _FlopsLLMStreamClient._litellm_stream(**completion_kwargs)
-            stream = adapt_litellm_stream(source)
-            try:
-                async for chunk in stream:
-                    capture(chunk)
-                    yield chunk
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
+        sse_observer = RecommendationSseObserver()
+        async with capture_recommendation_chat() as capture:
+            http_opts: Dict[str, Any] = dict(_capture_http_options())
+            raw_hooks = cast(Dict[str, Any], http_opts.get("event_hooks") or {})
+            hooks: Dict[str, List[Any]] = {
+                k: list(cast(List[Any], v)) for k, v in raw_hooks.items()
+            }
+            hooks.setdefault("response", []).append(sse_observer.on_response)
+            http_opts["event_hooks"] = hooks
+            async with httpx.AsyncClient(
+                proxy=proxy, trust_env=False, timeout=timeout, **http_opts,
+            ) as http:
+                if provider in ("openai", "custom_openai"):
+                    completion_kwargs["max_retries"] = 0
+                    client = AsyncOpenAI(
+                        api_key=completion_kwargs["api_key"],
+                        base_url=api_base or base or "https://api.openai.com/v1",
+                        http_client=cast(Any, http),  # SDK also accepts legacy httpx at runtime.
+                        max_retries=0,
+                    )
+                else:
+                    handler: Any = AsyncHTTPHandler(timeout=timeout)
+                    await handler.close()
+                    handler.client = http
+                    client = handler
+                completion_kwargs["client"] = client
+                source = await _FlopsLLMStreamClient._litellm_stream(**completion_kwargs)
+                stream = adapt_recommendation_litellm_stream(source, sse_observer)
+                try:
+                    async for chunk in stream:
+                        capture(chunk)
+                        yield chunk
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        await close()
 
     @staticmethod
     async def _siwc_stream(**completion_kwargs: Any) -> AsyncIterator[StreamChunk]:

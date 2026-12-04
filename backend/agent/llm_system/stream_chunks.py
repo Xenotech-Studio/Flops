@@ -31,7 +31,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import Any, AsyncIterator, Dict, List, Optional, cast
+
+import httpx
+from typing_extensions import override
 
 from agent.llm_system.reasoning_wire import INBOUND_REASONING_ALIASES
 from agent.llm_system.stream_lifetime import ClosingStream
@@ -246,8 +250,164 @@ def adapt_litellm_stream(stream: Any) -> AsyncIterator[StreamChunk]:
     return ClosingStream(_adapt_litellm_stream(stream), stream)
 
 
+_SSE_LINE_LIMIT = 65536
+
+
+class _ObservingAsyncByteStream(httpx.AsyncByteStream):
+    """Pass-through byte stream that feeds raw SSE bytes to an observer without buffering."""
+
+    def __init__(self, inner: httpx.AsyncByteStream, observer: "RecommendationSseObserver") -> None:
+        self._inner = inner
+        self._observer = observer
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._inner:
+            self._observer.feed(chunk)
+            yield chunk
+        self._observer.finish()
+
+    @override
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+class RecommendationSseObserver:
+    """Scoped raw-SSE observer for recommendation HTTP responses.
+
+    LiteLLM's CustomStreamWrapper drops OpenAI ``delta.refusal`` fields when rebuilding
+    ``StreamingChoices``; observing raw SSE lines on the recommendation-scoped httpx client
+    recovers refusal signals across AsyncOpenAI and AsyncHTTPHandler without touching general chat.
+    """
+
+    def __init__(self) -> None:
+        self.refusal_seen: bool = False
+        self._buf = bytearray()
+        self._skip_long_line = False
+
+    def _scan_line(self, line: bytes) -> None:
+        text = line.strip()
+        if not text.startswith(b"data:"):
+            return
+        payload = text[5:].strip()
+        if not payload or payload == b"[DONE]":
+            return
+        try:
+            obj: Any = json.loads(payload)
+        except ValueError:
+            return
+        if not isinstance(obj, dict):
+            return
+        data = cast(Dict[str, Any], obj)
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice0 = cast(Dict[str, Any], choices[0])
+            for key in ("delta", "message"):
+                part = choice0.get(key)
+                if isinstance(part, dict):
+                    refusal = cast(Dict[str, Any], part).get("refusal")
+                    if isinstance(refusal, str) and refusal:
+                        self.refusal_seen = True
+                        return
+        etype = data.get("type")
+        if etype == "message_delta":
+            delta = data.get("delta")
+            if isinstance(delta, dict) and cast(Dict[str, Any], delta).get("stop_reason") == "refusal":
+                self.refusal_seen = True
+        elif etype in ("response.refusal.delta", "response.refusal.done"):
+            val = data.get("delta" if etype.endswith(".delta") else "refusal")
+            if isinstance(val, str) and val:
+                self.refusal_seen = True
+
+    def feed(self, chunk: bytes) -> None:
+        if self.refusal_seen or not chunk:
+            return
+        start = 0
+        while True:
+            nl = chunk.find(b"\n", start)
+            if nl < 0:
+                rem = chunk[start:]
+                if not self._skip_long_line:
+                    if len(self._buf) + len(rem) > _SSE_LINE_LIMIT:
+                        self._buf.clear()
+                        self._skip_long_line = True
+                    else:
+                        self._buf.extend(rem)
+                return
+            piece = chunk[start:nl]
+            start = nl + 1
+            if self._skip_long_line:
+                self._skip_long_line = False
+                continue
+            if self._buf:
+                if len(self._buf) + len(piece) <= _SSE_LINE_LIMIT:
+                    self._buf.extend(piece)
+                    self._scan_line(bytes(self._buf))
+                self._buf.clear()
+            elif len(piece) <= _SSE_LINE_LIMIT:
+                self._scan_line(piece)
+
+    def finish(self) -> None:
+        if not self.refusal_seen and not self._skip_long_line and self._buf:
+            self._scan_line(bytes(self._buf))
+        self._buf.clear()
+        self._skip_long_line = False
+
+    async def on_response(self, response: httpx.Response) -> None:
+        if response.status_code != 200:
+            return
+        if response.is_stream_consumed:
+            self.feed(response.content)
+            self.finish()
+        elif isinstance(response.stream, httpx.AsyncByteStream):
+            response.stream = _ObservingAsyncByteStream(response.stream, self)
+
+
+def _is_litellm_synthetic_eof(source: Any) -> bool:
+    """True when LiteLLM CustomStreamWrapper synthesized a finish_reason on EOF without upstream terminal."""
+    return (
+        hasattr(source, "received_finish_reason")
+        and hasattr(source, "intermittent_finish_reason")
+        and getattr(source, "received_finish_reason", None) is None
+        and getattr(source, "intermittent_finish_reason", None) is None
+    )
+
+
+async def _adapt_recommendation_litellm_stream(
+    stream: Any,
+    sse_observer: RecommendationSseObserver,
+) -> AsyncIterator[StreamChunk]:
+    refusal_emitted = False
+    async for chunk in cast(AsyncIterator[Any], stream):
+        if sse_observer.refusal_seen and not refusal_emitted:
+            refusal_emitted = True
+            yield ProviderStreamChunk(event="refusal", data={}, commits_output=False)
+        for typed in openai_chunk_to_stream_chunks(chunk):
+            if isinstance(typed, ProviderStreamChunk) and typed.event == "refusal":
+                if refusal_emitted:
+                    continue
+                refusal_emitted = True
+            if (isinstance(typed, FinishStreamChunk) and typed.reason is not None
+                    and _is_litellm_synthetic_eof(stream)):
+                if typed.usage is not None:
+                    yield FinishStreamChunk(reason=None, usage=typed.usage)
+                continue
+            yield typed
+    if sse_observer.refusal_seen and not refusal_emitted:
+        yield ProviderStreamChunk(event="refusal", data={}, commits_output=False)
+
+
+def adapt_recommendation_litellm_stream(
+    stream: Any,
+    sse_observer: RecommendationSseObserver,
+) -> AsyncIterator[StreamChunk]:
+    return ClosingStream(_adapt_recommendation_litellm_stream(stream, sse_observer), stream)
+
+
 __all__ = [
     "ReasoningEvidenceFinishChunk",
+    "RecommendationSseObserver",
     "adapt_litellm_stream",
+    "adapt_recommendation_litellm_stream",
     "openai_chunk_to_stream_chunks",
 ]
