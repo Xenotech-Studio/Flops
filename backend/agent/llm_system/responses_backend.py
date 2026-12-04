@@ -666,6 +666,8 @@ async def iter_chat_chunks(
                 part = _as_dict(raw)
                 if part.get("type") not in ("output_text", "refusal"):
                     raise ResponsesUpstreamError(422, "unsupported Responses message content", retryable=False)
+                if part.get("type") == "refusal" and str(part.get("refusal") or ""):
+                    emitted.append(provider_event("refusal", {}, False))
                 text = str(part.get("text") or part.get("refusal") or "")
                 emitted.extend(complete_text(text, f"{index}:{part_index}"))
             if config.preserve_response_items:
@@ -772,11 +774,15 @@ async def iter_chat_chunks(
                     text = str(event.get("delta") or "")
                     if not text:
                         continue
+                    if etype == "response.refusal.delta":
+                        yield provider_event("refusal", {}, False)
                     saw_text = True
                     key = event_item_key(event) + ":" + str(int(event.get("content_index") or 0))
                     native_text[key] = native_text.get(key, "") + text
                     yield chunk(with_role({"content": text}))
                 elif etype in ("response.output_text.done", "response.refusal.done"):
+                    if etype == "response.refusal.done" and str(event.get("refusal") or ""):
+                        yield provider_event("refusal", {}, False)
                     key = event_item_key(event) + ":" + str(int(event.get("content_index") or 0))
                     for missing in complete_text(str(event.get("text") or event.get("refusal") or ""), key):
                         yield missing

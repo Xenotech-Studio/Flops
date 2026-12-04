@@ -21,7 +21,13 @@ from agent.usage_system.metering import extract_context_cache_stats_from_usage
 from flops_agent.crypto.field_crypto import encrypt_fields_for_storage
 from flops_agent.engine.runtime import LLMStreamRetryPolicy
 from flops_agent.engine.stream import StreamAccumulator
-from flops_agent.entities.contracts import FinishStreamChunk, ReasoningStreamChunk, TextStreamChunk, ToolCallStreamChunk
+from flops_agent.entities.contracts import (
+    FinishStreamChunk,
+    ProviderStreamChunk,
+    ReasoningStreamChunk,
+    TextStreamChunk,
+    ToolCallStreamChunk,
+)
 
 from .data import completions, conversation, protected_replies
 from .protected_reply_envelope import ReplyScope, seal
@@ -73,16 +79,15 @@ _words = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
 _ws = re.compile(r"\s+")
 MAX_CUSTOM_REPLY_RAW_CHARS = 256
 MAX_CUSTOM_REPLY_CHARS = 200
-MAX_CUSTOM_SYMBOL_ONLY_CHARS = 8
 MAX_CUSTOM_PUNCT_CHARS = 32
 _secret_literal = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}"
+    r"|(?<![A-Za-z0-9_])(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}"
     r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
-    r"|\b(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_])(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])"
 )
 _handoff = re.compile(
     r"请(?:你|先|在)|需要你|你(?:需要|先)|\b(?:please\s+\w+|you (?:need to|must)|you'll need to)\b",
@@ -205,7 +210,6 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
         punct = len(_ws.sub("", _words.sub("", _han.sub("", cleaned))))
         if (not cleaned or len(cleaned) > MAX_CUSTOM_REPLY_CHARS
                 or han > 20 or words > 15
-                or (han == 0 and words == 0 and len(cleaned) > MAX_CUSTOM_SYMBOL_ONLY_CHARS)
                 or punct > MAX_CUSTOM_PUNCT_CHARS
                 or cleaned.startswith("/")
                 or _secret_literal.search(cleaned)):
@@ -219,9 +223,9 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
 
 
 # Model-facing declaration only. The ordinary tool registry never advertises it.
-# Cross-provider JSON Schema cannot enforce the cross-field sum (1 <= len(common_ids) + len(custom_replies) <= 3)
-# without top-level oneOf/anyOf (rejected by OpenAI/Gemini/several gateways), so schema descriptions state the
-# combined limit and parse_options enforces it fail-closed.
+# Kept within the flat object/array JSON Schema subset used across this repo's tool definitions;
+# the combined total (1–3 across common_ids + custom_replies) is stated in descriptions and
+# enforced fail-closed in parse_options.
 TOOL_SCHEMA = {
     "type": "function",
     "function": {
@@ -619,6 +623,7 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
     content = answer.get("content") if answer.get("role") == "assistant" else None
     handoff = isinstance(content, str) and has_explicit_handoff(content)
     acc = StreamAccumulator()
+    accepted_terminal: str | None = None
     rejected_terminal: str | None = None
     call_id: str | None = None
     started = time.monotonic()
@@ -635,16 +640,25 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
                         first_reasoning = first_reasoning or now
                     elif isinstance(chunk, ToolCallStreamChunk):
                         first_output = first_output or now
-                if isinstance(chunk, FinishStreamChunk):
+                if isinstance(chunk, ProviderStreamChunk):
+                    if chunk.event == "refusal":
+                        rejected_terminal = rejected_terminal or "refusal"
+                        if rejected_terminal in _abnormal_terminal:
+                            call["finish_reason"] = rejected_terminal
+                elif isinstance(chunk, FinishStreamChunk):
                     if chunk.reason:
                         normalized_reason = chunk.reason.strip().lower()
                         if normalized_reason:
-                            if normalized_reason not in _tool_terminal:
+                            if normalized_reason in _tool_terminal:
+                                accepted_terminal = normalized_reason
+                                if rejected_terminal is None:
+                                    call["finish_reason"] = normalized_reason
+                            else:
                                 rejected_terminal = rejected_terminal or normalized_reason
                                 if rejected_terminal in _abnormal_terminal:
                                     call["finish_reason"] = rejected_terminal
-                            elif rejected_terminal is None:
-                                call["finish_reason"] = normalized_reason
+                                else:
+                                    call.pop("finish_reason", None)
                     for field, count in extract_context_cache_stats_from_usage(chunk.usage).items():
                         if field in {"cached_tokens", "cache_creation_input_tokens"} and type(count) is int and count >= 0:
                             call[field] = count
@@ -666,7 +680,8 @@ async def _collect(llm: Any, request: dict[str, Any], locale: int, usage: dict[s
             if close is not None:
                 await close()
     calls = acc.tool_calls()
-    if rejected_terminal is not None or len(calls) != 1 or calls[0].function.name != TOOL_NAME:
+    if (rejected_terminal is not None or accepted_terminal is None
+            or len(calls) != 1 or calls[0].function.name != TOOL_NAME):
         raise InvalidRecommendation()
     if first_reasoning is not None and first_output is not None and first_output >= first_reasoning:
         call["thinking_time_ms"] = round((first_output - first_reasoning) * 1000)

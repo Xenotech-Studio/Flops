@@ -201,6 +201,9 @@ def openai_chunk_to_stream_chunks(chunk: Any) -> List[StreamChunk]:
         text = _nonempty_str(_field(delta, "content"))
         if text is not None:
             out.append(TextStreamChunk(text))
+        refusal = _nonempty_str(_field(delta, "refusal"))
+        if refusal is not None:
+            out.append(ProviderStreamChunk(event="refusal", data={}, commits_output=False))
         reasoning = _reasoning_text(delta)
         if reasoning is not None:
             out.append(ReasoningStreamChunk(reasoning))

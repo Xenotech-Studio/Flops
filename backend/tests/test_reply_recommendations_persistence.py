@@ -1457,6 +1457,9 @@ def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persisten
     ) == ["👍"]
     for benign in (
         "例" * 20 + " " + "word " * 15,
+        "± × ÷ √ ∞ ≈ ≠ ≤ ≥",
+        "∀∃∈∉⊂⊃∩∪∞",
+        "看下ask-1234567890abcdef1234567890",
         "帮我检查 api_key 配置和 Bearer token 过期原因",
         "先跑 pytest 并检查 git status",
         "对比方案 A（Redis）和方案 B（SQLite），列出风险",
@@ -1509,16 +1512,21 @@ def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persisten
         json.dumps({"common_ids": [], "custom_replies": ["正常方向", "字" * 21]}),
         json.dumps({"common_ids": [], "custom_replies": ["正常方向", " ".join(["word"] * 16)]}),
         json.dumps({"common_ids": [], "custom_replies": ["." * 500]}),
-        json.dumps({"common_ids": [], "custom_replies": ["?" * 12]}),
-        json.dumps({"common_ids": [], "custom_replies": ["ok" + "!" * 40]}),
+        json.dumps({"common_ids": [], "custom_replies": ["." * 33]}),
+        json.dumps({"common_ids": [], "custom_replies": ["ok" + "!" * 33]}),
         json.dumps({"common_ids": [], "custom_replies": [" " * 260 + "ok"]}),
         json.dumps({"common_ids": [], "custom_replies": ["a" * 201]}),
         json.dumps({"common_ids": [], "custom_replies": ["用 sk-1234567890abcdef1234567890 登录"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["用sk-1234567890abcdef1234567890登录"]}),
         json.dumps({"common_ids": [], "custom_replies": ["Bearer abcdefghijklmnopqrstuvwxyz1234"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["发Bearer abcdefghijklmnopqrstuvwxyz1234给我"]}),
         json.dumps({"common_ids": [], "custom_replies": ["-----BEGIN RSA PRIVATE KEY-----"]}),
         json.dumps({"common_ids": [], "custom_replies": ["ghp_1234567890abcdefghij123456"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["用ghp_1234567890abcdefghij123456拉代码"]}),
         json.dumps({"common_ids": [], "custom_replies": ["AKIAIOSFODNN7EXAMPLE"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["用AKIAIOSFODNN7EXAMPLE登录"]}),
         json.dumps({"common_ids": [], "custom_replies": ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghijklmnop"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["用eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.abcdefghijklmnop验证"]}),
         '{"common_ids": [], "custom_replies": ["a"], "custom_replies": ["b"]}',
     ]
     for raw in invalid_payloads:
@@ -1558,68 +1566,305 @@ def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persisten
     assert recovered is not None and recovered["options"] == three_dirs
 
 
-def test_collect_rejects_filtered_or_truncated_terminal_reasons_even_with_valid_tool_call() -> None:
+def test_collect_requires_provable_terminal_and_blocks_refusal_truncation_via_real_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent.llm_system import responses_backend
+    from agent.llm_system.stream_chunks import adapt_litellm_stream
+
     backing = redis.Redis(db=7)
     uid = "synthetic-u-terminal-guard"
     valid_args = json.dumps({"common_ids": [], "custom_replies": ["继续方案A", "改为方案B"]}, ensure_ascii=False)
 
-    class _ReasonModel:
-        def __init__(self, reasons: list[str | None]) -> None:
-            self.reasons = reasons
+    class _ChatAdapterModel:
+        """Runs raw OpenAI chat.completion.chunk frames through the real adapt_litellm_stream adapter."""
+
+        def __init__(self, raw_chunks: list[dict[str, Any]]) -> None:
+            self.raw_chunks = raw_chunks
 
         async def acompletion(self, **_request: Any) -> Any:
-            reasons = self.reasons
+            raw_chunks = self.raw_chunks
 
-            async def _stream() -> Any:
-                yield ToolCallStreamChunk(
-                    index=0,
-                    id="call-term",
-                    name=reply_recommendations.TOOL_NAME,
-                    arguments_delta=valid_args,
-                )
-                for r in reasons:
-                    yield FinishStreamChunk(r, {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+            async def _raw_stream() -> Any:
+                for frame in raw_chunks:
+                    yield frame
 
-            return _stream()
+            return adapt_litellm_stream(_raw_stream())
 
-    # Abnormal / filtered / truncated terminals must be rejected and archived as invalid_output
-    # with finish_reason preserved, never published to live Redis/SQLite.
-    for idx, (reasons, expected_reason) in enumerate([
-        (["content_filter"], "content_filter"),
-        (["CONTENT_FILTER"], "content_filter"),
-        (["length"], "length"),
-        (["max_tokens"], "max_tokens"),
-        (["max_output_tokens"], "max_output_tokens"),
-        (["safety"], "safety"),
-        (["content_filter", "stop"], "content_filter"),
-    ]):
-        cid = f"synthetic-c-term-bad-{idx}"
-        rid, mid = f"run-term-bad-{idx}", f"msg-term-bad-{idx}"
+    def _tool_frame() -> dict[str, Any]:
+        return {
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call-term",
+                        "function": {"name": reply_recommendations.TOOL_NAME, "arguments": valid_args},
+                    }],
+                },
+                "finish_reason": None,
+            }],
+        }
+
+    # 1. Real Chat Completions adapter: EOF without terminal, usage-only without terminal,
+    #    delta.refusal + stop/tool_calls, filtered/truncated reasons, and unknown abnormal reasons
+    #    must all be rejected without misleading finish_reason="stop".
+    bad_chat_cases: list[tuple[str, list[dict[str, Any]], str | None]] = [
+        ("eof_no_finish", [_tool_frame()], None),
+        (
+            "usage_only_no_finish",
+            [_tool_frame(), {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}],
+            None,
+        ),
+        (
+            "refusal_then_stop",
+            [
+                _tool_frame(),
+                {"choices": [{"index": 0, "delta": {"refusal": "I cannot comply."}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ],
+            "refusal",
+        ),
+        (
+            "refusal_then_tool_calls",
+            [
+                {"choices": [{"index": 0, "delta": {"refusal": "Blocked."}, "finish_reason": None}]},
+                _tool_frame(),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ],
+            "refusal",
+        ),
+        (
+            "content_filter",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]}],
+            "content_filter",
+        ),
+        (
+            "content_filter_upper",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "CONTENT_FILTER"}]}],
+            "content_filter",
+        ),
+        (
+            "length",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}],
+            "length",
+        ),
+        (
+            "max_tokens",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "max_tokens"}]}],
+            "max_tokens",
+        ),
+        (
+            "max_output_tokens",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "max_output_tokens"}]}],
+            "max_output_tokens",
+        ),
+        (
+            "safety",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "safety"}]}],
+            "safety",
+        ),
+        (
+            "content_filter_then_stop",
+            [
+                _tool_frame(),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ],
+            "content_filter",
+        ),
+        (
+            "stop_then_unknown_abnormal",
+            [
+                _tool_frame(),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "pause_turn"}]},
+            ],
+            None,
+        ),
+        (
+            "unknown_abnormal_then_stop",
+            [
+                _tool_frame(),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "pause_turn"}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ],
+            None,
+        ),
+    ]
+    for label, frames, expected_reason in bad_chat_cases:
+        cid = f"synthetic-c-chat-bad-{label}"
+        rid, mid = f"run-chat-bad-{label}", f"msg-chat-bad-{label}"
         _seed_conv(backing, uid, cid, encrypted=False)
         _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
         asyncio.run(reply_recommendations._generate(
-            _ReasonModel(reasons),
+            _ChatAdapterModel(frames),
             backing, uid, cid, rid, mid, False, None,
             _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
         ))
-        assert reply_recommendations.get_result(backing, uid, cid) is None
+        assert reply_recommendations.get_result(backing, uid, cid) is None, label
         hist = reply_recommendations.read_history(backing, uid, cid, rid)
-        assert len(hist["records"]) == 1
+        assert len(hist["records"]) == 1, label
         rec = hist["records"][0]
-        assert rec["outcome"] == "invalid_output"
-        assert rec["option_count"] == 0
-        assert rec["call"]["finish_reason"] == expected_reason
+        assert rec["outcome"] == "invalid_output", label
+        assert rec["option_count"] == 0, label
+        assert rec["call"].get("finish_reason") == expected_reason, label
 
-    # Normal terminals (including uppercase or omitted reason) remain accepted.
-    for idx, reasons in enumerate([["tool_calls"], ["TOOL_CALLS"], ["stop"], ["end_turn"], [None]]):
-        cid = f"synthetic-c-term-ok-{idx}"
-        rid, mid = f"run-term-ok-{idx}", f"msg-term-ok-{idx}"
+    # 2. Real Chat Completions adapter: normal terminals (including trailing usage-only chunk) succeed.
+    ok_chat_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+        (
+            "tool_calls_then_usage_only",
+            [
+                _tool_frame(),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+            ],
+            "tool_calls",
+        ),
+        (
+            "tool_calls_upper",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "TOOL_CALLS"}]}],
+            "tool_calls",
+        ),
+        (
+            "stop",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}],
+            "stop",
+        ),
+        (
+            "end_turn",
+            [_tool_frame(), {"choices": [{"index": 0, "delta": {}, "finish_reason": "end_turn"}]}],
+            "end_turn",
+        ),
+    ]
+    for label, frames, expected_reason in ok_chat_cases:
+        cid = f"synthetic-c-chat-ok-{label}"
+        rid, mid = f"run-chat-ok-{label}", f"msg-chat-ok-{label}"
         _seed_conv(backing, uid, cid, encrypted=False)
         _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
         asyncio.run(reply_recommendations._generate(
-            _ReasonModel(reasons),
+            _ChatAdapterModel(frames),
             backing, uid, cid, rid, mid, False, None,
             _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
         ))
         live = reply_recommendations.get_result(backing, uid, cid)
-        assert live is not None and live["options"] == ["继续方案A", "改为方案B"]
+        assert live is not None and live["options"] == ["继续方案A", "改为方案B"], label
+        hist = reply_recommendations.read_history(backing, uid, cid, rid)
+        assert hist["records"][0]["call"]["finish_reason"] == expected_reason, label
+
+    # 3. Real Responses adapter (responses_backend.iter_chat_chunks -> adapt_litellm_stream):
+    #    refusal delta / refusal message part must reject even when response.completed follows,
+    #    while a clean function_call + response.completed publishes normally.
+    resp_cfg = responses_backend.ResponsesBackendConfig(
+        name="test-responses",
+        base_url="https://responses.test.invalid/v1",
+        legacy_stream_errors=False,
+    )
+
+    class _ResponsesAdapterModel:
+        def __init__(self, events: list[dict[str, Any]]) -> None:
+            self.events = events
+
+        async def acompletion(self, **_request: Any) -> Any:
+            events = self.events
+
+            async def _fake_iter(_payload: Any, _token: Any, _cfg: Any) -> Any:
+                for ev in events:
+                    yield ev
+
+            monkeypatch.setattr(responses_backend, "iter_responses_events", _fake_iter)
+            chat_chunks = responses_backend.iter_chat_chunks(
+                {"model": "synthetic-model", "messages": [{"role": "user", "content": "hi"}]},
+                "tok",
+                resp_cfg,
+            )
+            return adapt_litellm_stream(chat_chunks)
+
+    fn_item = {"id": "fc_1", "call_id": "call_1", "type": "function_call", "name": reply_recommendations.TOOL_NAME, "arguments": valid_args}
+    fn_added = {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {"id": "fc_1", "call_id": "call_1", "type": "function_call", "name": reply_recommendations.TOOL_NAME, "arguments": ""},
+    }
+    fn_args = {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": valid_args}
+    completed = {"type": "response.completed", "response": {"status": "completed", "output": [fn_item], "usage": {"input_tokens": 10, "output_tokens": 5}}}
+
+    # 3a. Clean Responses completion publishes.
+    cid_ok, rid_ok, mid_ok = "synthetic-c-resp-ok", "run-resp-ok", "msg-resp-ok"
+    _seed_conv(backing, uid, cid_ok, encrypted=False)
+    _seed_tail_turn(uid, cid_ok, rid_ok, mid_ok, encrypted=False)
+    asyncio.run(reply_recommendations._generate(
+        _ResponsesAdapterModel([fn_added, fn_args, completed]),
+        backing, uid, cid_ok, rid_ok, mid_ok, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
+    ))
+    live_resp = reply_recommendations.get_result(backing, uid, cid_ok)
+    assert live_resp is not None and live_resp["options"] == ["继续方案A", "改为方案B"]
+
+    # 3b. Responses refusal delta + completed rejects with finish_reason="refusal".
+    cid_r1, rid_r1, mid_r1 = "synthetic-c-resp-refusal-delta", "run-resp-refusal-delta", "msg-resp-refusal-delta"
+    _seed_conv(backing, uid, cid_r1, encrypted=False)
+    _seed_tail_turn(uid, cid_r1, rid_r1, mid_r1, encrypted=False)
+    asyncio.run(reply_recommendations._generate(
+        _ResponsesAdapterModel([
+            fn_added,
+            fn_args,
+            {"type": "response.refusal.delta", "output_index": 1, "content_index": 0, "delta": "Cannot help"},
+            completed,
+        ]),
+        backing, uid, cid_r1, rid_r1, mid_r1, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
+    ))
+    assert reply_recommendations.get_result(backing, uid, cid_r1) is None
+    rec_r1 = reply_recommendations.read_history(backing, uid, cid_r1, rid_r1)["records"][0]
+    assert rec_r1["outcome"] == "invalid_output"
+    assert rec_r1["call"]["finish_reason"] == "refusal"
+
+    # 3c. Responses completed message refusal part (without prior delta) rejects with finish_reason="refusal".
+    cid_r2, rid_r2, mid_r2 = "synthetic-c-resp-refusal-part", "run-resp-refusal-part", "msg-resp-refusal-part"
+    _seed_conv(backing, uid, cid_r2, encrypted=False)
+    _seed_tail_turn(uid, cid_r2, rid_r2, mid_r2, encrypted=False)
+    asyncio.run(reply_recommendations._generate(
+        _ResponsesAdapterModel([
+            fn_added,
+            fn_args,
+            {
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        fn_item,
+                        {"type": "message", "id": "m_1", "content": [{"type": "refusal", "refusal": "Policy refusal"}]},
+                    ],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            },
+        ]),
+        backing, uid, cid_r2, rid_r2, mid_r2, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
+    ))
+    assert reply_recommendations.get_result(backing, uid, cid_r2) is None
+    rec_r2 = reply_recommendations.read_history(backing, uid, cid_r2, rid_r2)["records"][0]
+    assert rec_r2["outcome"] == "invalid_output"
+    assert rec_r2["call"]["finish_reason"] == "refusal"
+
+    # 3d. Responses premature EOF and response.incomplete(max_output_tokens) never publish.
+    for label, evs in [
+        ("eof", [fn_added, fn_args]),
+        ("incomplete_length", [
+            fn_added,
+            fn_args,
+            {"type": "response.incomplete", "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}},
+        ]),
+    ]:
+        cid_e, rid_e, mid_e = f"synthetic-c-resp-{label}", f"run-resp-{label}", f"msg-resp-{label}"
+        _seed_conv(backing, uid, cid_e, encrypted=False)
+        _seed_tail_turn(uid, cid_e, rid_e, mid_e, encrypted=False)
+        asyncio.run(reply_recommendations._generate(
+            _ResponsesAdapterModel(evs),
+            backing, uid, cid_e, rid_e, mid_e, False, None,
+            _fake_main_request(), {"role": "assistant", "content": "ok"}, "synthetic-model", 0,
+        ))
+        assert reply_recommendations.get_result(backing, uid, cid_e) is None, label
+        rec_e = reply_recommendations.read_history(backing, uid, cid_e, rid_e)["records"][0]
+        assert rec_e["outcome"] in {"invalid_output", "request_failed"}, label
