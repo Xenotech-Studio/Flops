@@ -1364,3 +1364,61 @@ def test_generate_allows_new_catalog_ids_rejects_removed_id_and_preserves_legacy
 
     hist_legacy = reply_recommendations.read_history(backing, uid, cid_legacy, rid_legacy, include_options=True)
     assert len(hist_legacy["records"]) == 1 and hist_legacy["records"][0]["options"] == legacy_options
+
+
+def test_build_request_prompt_weighs_full_context_and_preserves_prefix_and_guardrails() -> None:
+    prefix_messages = [
+        {"role": "system", "content": "Agent memory: user prefers concise progress recaps before deploy."},
+        {"role": "user", "content": "帮我重构支付模块并跑完回归测试"},
+        {"role": "assistant", "content": "已启动后台子任务执行测试。"},
+        {"role": "user", "content": "【后台任务完成】回归测试阶段 1 通过，继续阶段 2。"},
+        {"role": "assistant", "content": "阶段 1 已通过，继续执行阶段 2。"},
+        {"role": "user", "content": "【后台任务完成】阶段 2 已全部完成。"},
+    ]
+    main = {
+        "messages": prefix_messages,
+        "tools": [reply_recommendations.TOOL_SCHEMA],
+        "prompt_cache_key": "cache-prefix-key",
+        "fallbacks": ["fallback-model"],
+        "stop": ["END"],
+    }
+    answer = {"role": "assistant", "content": "两阶段回归都通过了，下一步建议先核对变更摘要再决定是否上线。"}
+
+    req = reply_recommendations.build_request(main, answer, "synthetic-model", 0, background_pending=False)
+    assert req["messages"][:-2] == prefix_messages
+    assert req["messages"][-2] == answer
+    assert req["messages"][-1]["role"] == "user"
+    assert req["tools"] == [reply_recommendations.TOOL_SCHEMA]
+    assert req["prompt_cache_key"] == "cache-prefix-key"
+    assert "fallbacks" not in req and "stop" not in req
+    assert req["num_retries"] == 0
+
+    prompt = req["messages"][-1]["content"]
+    # Emphasizes full-context weighing: awareness after autonomous turns, project progress & evidenced habits, assistant next actions.
+    assert "Weigh the full visible context rather than only the final reply" in prompt
+    assert "autonomous, background, or system-triggered turns" in prompt
+    assert "topic recall or stage-progress sync" in prompt
+    assert "overall project/task progress and user habits directly evidenced in the conversation or memory" in prompt
+    assert "next actions, recommendations, or still-pending user steps mentioned by the assistant" in prompt
+    assert "ready-to-send replies or instructions" in prompt
+
+    # Removes overly narrow final-reply tunnel vision and hardcoded restart/export examples.
+    assert "Focus on the final assistant reply" not in prompt
+    assert "我已重启" not in prompt
+    assert "I've restarted" not in prompt
+    assert "showed Failed" not in prompt
+
+    # Preserves epistemic, decision, authorization, tool, and length guardrails.
+    assert "do not assume the user forgot, already acted, or saw an outcome" in prompt
+    assert "do not invent unstated habits" in prompt
+    assert "do not fabricate check results or statuses" in prompt
+    assert "do not make unconfirmed important decisions by default" in prompt
+    assert "credentials, disclosure of private data, slash or shell commands, or new authorization for consequential actions" in prompt
+    assert f"Use {reply_recommendations.TOOL_NAME} exactly once" in prompt
+    assert "at most 20 Han characters and 15 other words, for 1–3 total" in prompt
+    assert "background task started in this run is still pending" not in prompt
+
+    req_pending = reply_recommendations.build_request(main, answer, "synthetic-model", 1, background_pending=True)
+    prompt_pending = req_pending["messages"][-1]["content"]
+    assert "At least one background task started in this run is still pending." in prompt_pending
+    assert f"You may offer {reply_recommendations.PROGRESS_ID} if it is useful" in prompt_pending
