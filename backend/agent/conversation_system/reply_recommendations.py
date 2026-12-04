@@ -145,35 +145,53 @@ def parse_options(arguments: str, locale: int, *, handoff: bool = False) -> list
         payload = json.loads(arguments, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError) as exc:
         raise InvalidRecommendation() from exc
-    if not isinstance(payload, dict) or payload.keys() != {"common_ids", "custom_reply"}:
+    if not isinstance(payload, dict):
         raise InvalidRecommendation()
     fields = cast(dict[str, Any], payload)
-    raw_ids, custom = fields["common_ids"], fields["custom_reply"]
+    keys = fields.keys()
+    raw_customs: list[Any]
+    if keys == {"common_ids", "custom_replies"}:
+        raw_customs_val = fields["custom_replies"]
+        if not isinstance(raw_customs_val, list):
+            raise InvalidRecommendation()
+        raw_customs = cast(list[Any], raw_customs_val)
+    elif keys == {"common_ids", "custom_reply"}:
+        raw_single = fields["custom_reply"]
+        if raw_single is None:
+            raw_customs = []
+        elif isinstance(raw_single, str):
+            raw_customs = [raw_single]
+        else:
+            raise InvalidRecommendation()
+    else:
+        raise InvalidRecommendation()
+    raw_ids = fields["common_ids"]
     if not isinstance(raw_ids, list):
         raise InvalidRecommendation()
     if not all(isinstance(i, str) and i in CATALOG for i in cast(list[Any], raw_ids)):
         raise InvalidRecommendation()
     ids = cast(list[str], raw_ids)
-    if len(set(ids)) != len(ids) or not 1 <= len(ids) + (custom is not None) <= 3:
+    if len(set(ids)) != len(ids) or not 1 <= len(ids) + len(raw_customs) <= 3:
         raise InvalidRecommendation()
     options = [CATALOG[i][locale] for i in ids]
-    if custom is not None:
-        if not isinstance(custom, str):
+    seen = {text.casefold() for text in options}
+    customs: list[str] = []
+    for item in raw_customs:
+        if not isinstance(item, str):
             raise InvalidRecommendation()
-        if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in custom):
+        if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in item):
             raise InvalidRecommendation()
-        custom = unicodedata.normalize("NFC", custom).strip()
-        han = len(_han.findall(custom))
-        words = len(_words.findall(_han.sub(" ", custom)))
-        if not custom or han > 20 or words > 15 or custom.startswith("/"):
+        cleaned = unicodedata.normalize("NFC", item).strip()
+        han = len(_han.findall(cleaned))
+        words = len(_words.findall(_han.sub(" ", cleaned)))
+        if not cleaned or han > 20 or words > 15 or cleaned.startswith("/"):
             raise InvalidRecommendation()
-        if custom.casefold() in {text.casefold() for text in options}:
+        folded = cleaned.casefold()
+        if folded in seen:
             raise InvalidRecommendation()
-        if handoff:
-            options.insert(0, custom)
-        else:
-            options.append(custom)
-    return options
+        seen.add(folded)
+        customs.append(cleaned)
+    return [*customs, *options] if handoff else [*options, *customs]
 
 
 # Model-facing declaration only. The ordinary tool registry never advertises it.
@@ -191,9 +209,14 @@ TOOL_SCHEMA = {
                     "minItems": 0,
                     "maxItems": 3,
                 },
-                "custom_reply": {"type": ["string", "null"]},
+                "custom_replies": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 0,
+                    "maxItems": 3,
+                },
             },
-            "required": ["common_ids", "custom_reply"],
+            "required": ["common_ids", "custom_replies"],
             "additionalProperties": False,
         },
     },
@@ -228,7 +251,10 @@ def build_request(
         "system-triggered turns, a brief topic recall or stage-progress sync may help; "
         "(2) overall project/task progress and user habits directly evidenced in the conversation or memory; "
         "(3) next actions, recommendations, or still-pending user steps mentioned by the assistant "
-        "(do not turn optional future tips or completed assistant work into a pending user task). "
+        "(do not turn optional future tips or completed assistant work into a pending user task); "
+        "(4) when there are real, clear next directions for the user to choose among, turn those distinct "
+        "directions into separate ready-to-send choices rather than picking one on the user's behalf "
+        "(do not invent artificial branches when no real choice exists). "
         "Prefer specific, distinct, contextually useful options over generic acknowledgments. "
         "Drafts are only candidate messages the user may choose to send: do not assume the user forgot, "
         "already acted, or saw an outcome, do not invent unstated habits, do not fabricate check results "
@@ -239,9 +265,9 @@ def build_request(
         f"Use {PROGRESS_ID} only for a relevant outstanding task, not just because a reply ended; "
         "use retry only when an attempt failed and repeating it is appropriate and safe. "
         f"Common options (catalog v{CATALOG_VERSION}): {json.dumps(catalog, ensure_ascii=False)}. "
-        "Use 0–3 distinct common IDs and optionally one custom reply in the user's language, "
-        "at most 20 Han characters and 15 other words, for 1–3 total. "
-        "Set custom_reply to null when unused."
+        "Use 0–3 distinct common IDs and 0–3 distinct custom replies in the user's language "
+        "(each custom reply at most 20 Han characters and 15 other words), for 1–3 total. "
+        "Use an empty array [] for common_ids or custom_replies when unused."
     )
     if background_pending:
         task += (

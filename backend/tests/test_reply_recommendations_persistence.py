@@ -1394,12 +1394,15 @@ def test_build_request_prompt_weighs_full_context_and_preserves_prefix_and_guard
     assert req["num_retries"] == 0
 
     prompt = req["messages"][-1]["content"]
-    # Emphasizes full-context weighing: awareness after autonomous turns, project progress & evidenced habits, assistant next actions.
+    # Emphasizes full-context weighing: awareness after autonomous turns, project progress & evidenced habits, assistant next actions, and multi-direction choices.
     assert "Weigh the full visible context rather than only the final reply" in prompt
     assert "autonomous, background, or system-triggered turns" in prompt
     assert "topic recall or stage-progress sync" in prompt
     assert "overall project/task progress and user habits directly evidenced in the conversation or memory" in prompt
     assert "next actions, recommendations, or still-pending user steps mentioned by the assistant" in prompt
+    assert "when there are real, clear next directions for the user to choose among" in prompt
+    assert "turn those distinct directions into separate ready-to-send choices rather than picking one on the user's behalf" in prompt
+    assert "do not invent artificial branches when no real choice exists" in prompt
     assert "ready-to-send replies or instructions" in prompt
 
     # Removes overly narrow final-reply tunnel vision and hardcoded restart/export examples.
@@ -1408,17 +1411,119 @@ def test_build_request_prompt_weighs_full_context_and_preserves_prefix_and_guard
     assert "I've restarted" not in prompt
     assert "showed Failed" not in prompt
 
-    # Preserves epistemic, decision, authorization, tool, and length guardrails.
+    # Preserves epistemic, decision, authorization, tool, and length guardrails aligned with custom_replies schema.
     assert "do not assume the user forgot, already acted, or saw an outcome" in prompt
     assert "do not invent unstated habits" in prompt
     assert "do not fabricate check results or statuses" in prompt
     assert "do not make unconfirmed important decisions by default" in prompt
     assert "credentials, disclosure of private data, slash or shell commands, or new authorization for consequential actions" in prompt
     assert f"Use {reply_recommendations.TOOL_NAME} exactly once" in prompt
-    assert "at most 20 Han characters and 15 other words, for 1–3 total" in prompt
+    assert "Use 0–3 distinct common IDs and 0–3 distinct custom replies in the user's language" in prompt
+    assert "each custom reply at most 20 Han characters and 15 other words" in prompt
+    assert "Use an empty array [] for common_ids or custom_replies when unused." in prompt
+    assert "Set custom_reply to null" not in prompt
     assert "background task started in this run is still pending" not in prompt
 
     req_pending = reply_recommendations.build_request(main, answer, "synthetic-model", 1, background_pending=True)
     prompt_pending = req_pending["messages"][-1]["content"]
     assert "At least one background task started in this run is still pending." in prompt_pending
     assert f"You may offer {reply_recommendations.PROGRESS_ID} if it is useful" in prompt_pending
+
+
+def test_custom_replies_schema_parser_validation_legacy_compat_and_e2e_persistence() -> None:
+    params = reply_recommendations.TOOL_SCHEMA["function"]["parameters"]
+    assert params["required"] == ["common_ids", "custom_replies"]
+    assert params["additionalProperties"] is False
+    assert "custom_reply" not in params["properties"]
+    assert params["properties"]["custom_replies"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 0,
+        "maxItems": 3,
+    }
+
+    # 1. Up to 3 distinct custom directions, and mixed common + custom combinations with handoff ordering.
+    three_dirs = ["按方案A走Redis", "按方案B走SQLite", "先对比两个方案的利弊"]
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": [], "custom_replies": three_dirs}, ensure_ascii=False), 0,
+    ) == three_dirs
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": ["summarize_task_status"], "custom_replies": ["先补边界测试", "直接准备上线"]}, ensure_ascii=False),
+        0,
+        handoff=False,
+    ) == ["概括一下任务状态", "先补边界测试", "直接准备上线"]
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": ["summarize_task_status"], "custom_replies": ["先补边界测试", "直接准备上线"]}, ensure_ascii=False),
+        0,
+        handoff=True,
+    ) == ["先补边界测试", "直接准备上线", "概括一下任务状态"]
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": ["any_wrap_up_left", "consider_this_done"], "custom_replies": []}, ensure_ascii=False), 1,
+    ) == [
+        reply_recommendations.CATALOG["any_wrap_up_left"][1],
+        reply_recommendations.CATALOG["consider_this_done"][1],
+    ]
+
+    # 2. Backward compatibility for legacy {"common_ids", "custom_reply"} payloads.
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": ["ok"], "custom_reply": None}), 0,
+    ) == ["OK"]
+    assert reply_recommendations.parse_options(
+        json.dumps({"common_ids": ["ok"], "custom_reply": "继续核对"}, ensure_ascii=False), 0, handoff=True,
+    ) == ["继续核对", "OK"]
+
+    # 3. Strict rejection of invalid shapes, counts, duplicates, control chars, slash commands, and over-length items.
+    invalid_payloads = [
+        json.dumps({"common_ids": [], "custom_replies": []}),
+        json.dumps({"common_ids": [], "custom_replies": ["a", "b", "c", "d"]}),
+        json.dumps({"common_ids": ["ok"], "custom_replies": ["a", "b", "c"]}),
+        json.dumps({"common_ids": ["ok", "continue"], "custom_replies": ["a", "b"]}),
+        json.dumps({"common_ids": [], "custom_replies": "not-a-list"}),
+        json.dumps({"common_ids": [], "custom_replies": [None]}),
+        json.dumps({"common_ids": [], "custom_replies": [123]}),
+        json.dumps({"common_ids": [], "custom_reply": None, "custom_replies": []}),
+        json.dumps({"common_ids": [], "custom_replies": ["a"], "extra": 1}),
+        json.dumps({"common_ids": [], "custom_replies": ["Option A", "  option a "]}),
+        json.dumps({"common_ids": ["ok"], "custom_replies": ["ok"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["正常方向", "   "]}),
+        json.dumps({"common_ids": [], "custom_replies": ["正常方向", "/skill run"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["正常方向", "第一行\n第二行"]}),
+        json.dumps({"common_ids": [], "custom_replies": ["正常方向", "字" * 21]}),
+        json.dumps({"common_ids": [], "custom_replies": ["正常方向", " ".join(["word"] * 16)]}),
+        '{"common_ids": [], "custom_replies": ["a"], "custom_replies": ["b"]}',
+    ]
+    for raw in invalid_payloads:
+        with pytest.raises(reply_recommendations.InvalidRecommendation):
+            reply_recommendations.parse_options(raw, 0)
+
+    # 4. End-to-end _generate persistence and archive recovery for 3 distinct custom direction options.
+    backing = redis.Redis(db=7)
+    uid = "synthetic-u-multi-custom"
+    cid = "synthetic-c-multi-custom"
+    rid, mid = "run-multi-custom", "msg-multi-custom"
+    _seed_conv(backing, uid, cid, encrypted=False)
+    ver = _seed_tail_turn(uid, cid, rid, mid, encrypted=False)
+
+    class _MultiCustomModel:
+        async def acompletion(self, **_request: Any) -> Any:
+            async def _stream() -> Any:
+                yield ToolCallStreamChunk(
+                    index=0,
+                    id="call-multi-custom",
+                    name=reply_recommendations.TOOL_NAME,
+                    arguments_delta=json.dumps({"common_ids": [], "custom_replies": three_dirs}, ensure_ascii=False),
+                )
+                yield FinishStreamChunk("tool_calls", {"prompt_tokens": 12, "completion_tokens": 18, "total_tokens": 30})
+
+            return _stream()
+
+    asyncio.run(reply_recommendations._generate(
+        _MultiCustomModel(),
+        backing, uid, cid, rid, mid, False, None,
+        _fake_main_request(), {"role": "assistant", "content": "有方案A和方案B两条路，你倾向哪种？"}, "synthetic-model", 0,
+    ))
+    live = reply_recommendations.get_result(backing, uid, cid)
+    assert live is not None and live["options"] == three_dirs
+    backing.delete(reply_recommendations._key(uid, cid, rid, mid, ver))
+    recovered = reply_recommendations.get_result(backing, uid, cid)
+    assert recovered is not None and recovered["options"] == three_dirs
