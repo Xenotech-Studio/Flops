@@ -79,7 +79,11 @@ WSS v1 的 `hello` 可选 `attempt_id`。支持该字段的 Core 为每条 WSS �
 
 Unix 桥接受可选的 `X-Flops-Attempt-ID` CONNECT 请求头。WSS 服务默认使用旧版 CONNECT 格式。确认同一 Unix socket 上的桥已支持该头后，才在 WSS 服务环境中启用 `FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID=1`。回环 HTTP 上游仍使用原格式。升级可先独立启动支持新旧请求的 Unix 桥，通过已验证的 socket 切换流程让已有连接自然结束。启用 WSS 透传须另行安排可保留在途会话的 ASGI 交接。
 
-WSS 与 Unix 桥记录关联号、时间、阶段、耗时和固定结果。现有 Clash 连接匹配使用桥到 Clash 的临时源端口，仅在进程内判断。若取得 tracker，桥以同一关联号记录匹配结果。跟踪缺失时，现有 Clash 日志仍无法与该号直接配对。临时源端口、目标、账号和凭据均不得写入新增日志。
+后端随常规 worker 部署启用观测，沿用 `logs/device-attribution.jsonl` 的路径配置及轮转策略。用随机 `worker_id` 关联 `worker_started`、`worker_stopped` 和同代会员 WSS。用随机 `connection` 配对 `member_wss_connected`、`member_wss_ready` 和 `member_wss_terminated`。终止记录含最后阶段、固定结果、关闭码及其来源。鉴权完成后用 `attempt_id` 对照 Unix 桥日志。新增事件只记录诊断所需的标识和状态。
+
+`1012` 表示观察到 service restart 关闭码。结合相同 `worker_id` 停止和下一代启动事件核实是否伴随 worker 换代，并用部署记录区分热更新和手动重启。`1006` 表示异常关闭，`1005` 表示未获得关闭状态，具体原因可未知。`resolve`、`unix_dial`、`proxy_dial` 和 `upstream_connect` 用于区分建立隧道时失败的阶段。强制结束进程时可能缺少终止或停止事件。
+
+现有 Clash 连接匹配使用桥到 Clash 的临时源端口，仅在进程内判断。若取得 tracker，桥以同一关联号记录匹配结果。跟踪缺失时，现有 Clash 日志仍无法与该号直接配对。会员 WSS 目前写入 `task_attribution=unknown`。任务与隧道的确定归属需要执行端识别发起 CONNECT 的任务，并把任务与尝试 ID 的映射写入可对照的诊断记录。
 
 
 ## Codex 受限认证解析

@@ -80,6 +80,7 @@ def record_ws_update(scope: Mapping[str, Any], size: int) -> None:
 class DeviceAttributionMiddleware:
     def __init__(self, app: ASGIApp, audit_path: str | None = None) -> None:
         self.app = app
+        self.worker_id = uuid.uuid4().hex
         path = Path(audit_path or os.getenv('FLOPS_DEVICE_AUDIT_PATH', 'logs/device-attribution.jsonl')).resolve()
         if not any(isinstance(handler, RotatingFileHandler) and handler.baseFilename == str(path) for handler in _logger.handlers):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +90,18 @@ class DeviceAttributionMiddleware:
         _logger.setLevel(logging.INFO)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] == 'lifespan':
+            async def observed_lifespan_send(message: Message) -> None:
+                kind = message['type']
+                if kind in ('lifespan.startup.complete', 'lifespan.shutdown.complete', 'lifespan.shutdown.failed'):
+                    audit_event(
+                        'worker_started' if kind == 'lifespan.startup.complete' else 'worker_stopped',
+                        worker_id=self.worker_id, outcome='failed' if kind.endswith('.failed') else 'complete',
+                    )
+                await send(message)
+
+            await self.app(scope, receive, observed_lifespan_send)
+            return
         if scope['type'] not in ('http', 'websocket'):
             await self.app(scope, receive, send)
             return
@@ -101,6 +114,7 @@ class DeviceAttributionMiddleware:
         scope.setdefault('state', {})['origin_device_id'] = device_id
         audit = UpdateAudit(path, device_id)
         scope['state']['device_audit'] = audit
+        scope['state']['audit_worker_id'] = self.worker_id
         status = 500
 
         async def observed_send(message: Message) -> None:

@@ -13,6 +13,7 @@ import secrets
 import socket
 import ssl
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import cast
@@ -218,8 +219,14 @@ class Egress:
             return {ipaddress.IPv4Address(record[4][0]) for record in records}
         return {literal}
 
-    async def connect(self, host: str, *, attempt: str | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    async def connect(
+        self, host: str, *, attempt: str | None = None, on_stage: Callable[[str], None] | None = None,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if on_stage is not None:
+            on_stage("resolve")
         target = await self.resolve(host)
+        if on_stage is not None:
+            on_stage("unix_dial" if self.unix_path is not None else "proxy_dial")
         if self.unix_path is not None:
             reader, writer = await asyncio.open_unix_connection(self.unix_path, limit=8192)
         else:
@@ -227,6 +234,8 @@ class Egress:
                 self.host, self.port, family=socket.AF_INET, flags=socket.AI_NUMERICHOST, limit=8192,
             )
         try:
+            if on_stage is not None:
+                on_stage("upstream_connect")
             authority = f"{target}:443"
             trace = (f"X-Flops-Attempt-ID: {attempt_id(attempt)}\r\n"
                      if self.unix_path is not None and self.unix_attempt_ids else "")

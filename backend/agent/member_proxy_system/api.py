@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from agent.llm_system.user_entitlements import MEMBER_PROXY, has_entitlement
+from infra.device_attribution import UpdateAudit, audit_event
 
 from subsystems.port_relay_system.protocol import (
     HELLO_TIMEOUT_S, MAX_CONTROL_BYTES, MAX_DATA_PAYLOAD, OPEN_TIMEOUT_S,
@@ -19,11 +20,20 @@ from subsystems.port_relay_system.protocol import (
 )
 
 from .data import ProxyError, account, charge, identity
-from .egress import Egress, attempt_id, log_attempt
+from .egress import Egress, attempt_id
 
 router = APIRouter()
 _LIFETIME = 3600
 _TEMPORARY = {"upstream_unavailable", "service_unavailable"}
+_AUDIT_ERROR_CODES = _TEMPORARY | {
+    "bad_hello", "hello_timeout", "invalid_token", "membership_required", "protocol_error",
+    "quota_exceeded", "revoked", "session_expired", "target_denied",
+}
+
+
+def _disconnect(message: Mapping[str, Any]) -> WebSocketDisconnect:
+    code = message.get("code")
+    return WebSocketDisconnect(code if type(code) is int and 1000 <= code <= 4999 else 1005)
 
 
 def _control(message: Mapping[str, Any], error: str) -> dict[str, Any]:
@@ -102,7 +112,7 @@ class _Tunnel:
         while True:
             message = await self.ws.receive()
             if message["type"] == "websocket.disconnect":
-                raise WebSocketDisconnect
+                raise _disconnect(message)
             data = message.get("bytes")
             if data is not None:
                 frame = decode_data(data)
@@ -181,22 +191,39 @@ async def member_proxy(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
     writer: asyncio.StreamWriter | None = None
-    attempt = attempt_id()
+    attempt: str | None = None
+    audit = getattr(ws.state, "device_audit", None)
+    connection = audit.connection_id if isinstance(audit, UpdateAudit) else attempt_id()
+    worker_id = getattr(ws.state, "audit_worker_id", None)
     started = time.monotonic()
     stage = "hello"
 
-    def log(outcome: str) -> None:
-        log_attempt("wss", attempt, stage, outcome, started)
+    outcome = "unknown"
+    close_code: int | None = None
+    close_source = "unknown"
+
+    def log(event: str, **fields: Any) -> None:
+        audit_event(
+            event, worker_id=worker_id, connection=connection, attempt_id=attempt,
+            stage=stage, elapsed_ms=round((time.monotonic() - started) * 1000), **fields,
+        )
+
+    def note_stage(value: str) -> None:
+        nonlocal stage
+        stage = value
 
     try:
         await ws.accept()
+        log("member_wss_connected")
+        stage = "configuration"
         egress = _egress()
+        stage = "hello"
         try:
             message = await asyncio.wait_for(ws.receive(), HELLO_TIMEOUT_S)
         except asyncio.TimeoutError:
             raise ProxyError("hello_timeout") from None
         if message["type"] == "websocket.disconnect":
-            return
+            raise _disconnect(message)
         hello = _control(message, "bad_hello")
         if hello.get("type") != "hello" or type(hello.get("version")) is not int or hello["version"] != 1:
             raise ProxyError("bad_hello")
@@ -213,11 +240,11 @@ async def member_proxy(ws: WebSocket) -> None:
             raise ProxyError("service_unavailable")
         user: str = await _backend(account, redis, token)
         supplied_attempt = hello.get("attempt_id")
-        if supplied_attempt != token:
-            attempt = attempt_id(supplied_attempt)
+        attempt = attempt_id(supplied_attempt if supplied_attempt != token else None)
         await _backend(charge, redis, user, 0)
-        stage = "egress"
-        reader, writer = await asyncio.wait_for(egress.connect(host, attempt=attempt), OPEN_TIMEOUT_S)
+        reader, writer = await asyncio.wait_for(
+            egress.connect(host, attempt=attempt, on_stage=note_stage), OPEN_TIMEOUT_S,
+        )
         stage = "reauthorization"
         try:
             current: str = await _backend(account, redis, token)
@@ -227,24 +254,37 @@ async def member_proxy(ws: WebSocket) -> None:
             raise ProxyError("revoked")
         tunnel = _Tunnel(ws, user, token)
         await tunnel.send({"type": "ready", "window": STREAM_WINDOW})
-        log("ready")
         stage = "relay"
+        log("member_wss_ready")
         await tunnel.run(reader, writer)
+        outcome = "upstream_eof"
         await ws.close(code=1000)
-    except WebSocketDisconnect:
-        if stage != "relay":
-            log("disconnected")
+        close_code, close_source = 1000, "server_sent"
+    except WebSocketDisconnect as exc:
+        close_code, close_source = exc.code, "websocket_disconnect"
+        outcome = {
+            1005: "no_close_status", 1006: "abnormal_disconnect", 1012: "service_restart_close",
+        }.get(exc.code, "disconnect")
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
     except (ProxyError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError, RecursionError) as exc:
         code = str(exc) if isinstance(exc, ProxyError) else "upstream_unavailable"
-        log("deadline" if isinstance(exc, asyncio.TimeoutError) else code)
+        outcome = "deadline" if isinstance(exc, asyncio.TimeoutError) else (
+            code if code in _AUDIT_ERROR_CODES else "unknown"
+        )
         try:
             await asyncio.wait_for(ws.send_json({"type": "error", "code": code}), SEND_TIMEOUT_S)
-            await asyncio.wait_for(
-                ws.close(code=1013 if code in _TEMPORARY else 1008, reason=code), SEND_TIMEOUT_S,
-            )
+            sent_code = 1013 if code in _TEMPORARY else 1008
+            await asyncio.wait_for(ws.close(code=sent_code, reason=code), SEND_TIMEOUT_S)
+            close_code, close_source = sent_code, "server_sent"
         except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
             pass
     finally:
+        log(
+            "member_wss_terminated", outcome=outcome, close_code=close_code,
+            close_source=close_source, task_attribution="unknown",
+        )
         if writer is not None:
             writer.close()
