@@ -124,8 +124,12 @@ async def crawl_export_doc(
         {"action": "inner_text", "selector": "#tools-export-status", "stop_on_error": False},
     ]
     try:
-        res = await client.session(steps, opts={"headless": headless, "timeout_ms": timeout_ms},
-                                   timeout=timeout_ms / 1000 + 30)
+        # 强制直连 FlowDoc：不受父进程/共享浏览器继承的 HTTP(S)_PROXY / ALL_PROXY 影响，失败不回退代理
+        res = await client.session(
+            steps,
+            opts={"headless": headless, "timeout_ms": timeout_ms, "direct": True, "proxy": None},
+            timeout=timeout_ms / 1000 + 30,
+        )
     except Exception as e:
         logger.exception("crawl_export_doc failed")
         return {"success": False, "error": str(e)}
@@ -246,8 +250,12 @@ async def crawl_import_to_doc(
         {"action": "inner_text", "selector": "#tools-import-status", "stop_on_error": False},
     ]
     try:
-        res = await client.session(steps, opts={"headless": True, "timeout_ms": timeout_ms},
-                                   timeout=timeout_ms / 1000 + 30)
+        # 强制直连 FlowDoc：不受父进程/共享浏览器继承的 HTTP(S)_PROXY / ALL_PROXY 影响，失败不回退代理
+        res = await client.session(
+            steps,
+            opts={"headless": True, "timeout_ms": timeout_ms, "direct": True, "proxy": None},
+            timeout=timeout_ms / 1000 + 30,
+        )
     except Exception as e:
         logger.exception("crawl_import_to_doc failed")
         return {"success": False, "error": str(e)}

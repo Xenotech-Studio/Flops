@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import os
 import sys
 import traceback
 from typing import Any, Awaitable, Callable, Dict, List, cast
@@ -25,6 +26,50 @@ _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+# 共享浏览器由 API 进程懒启动，可能继承 llm_proxy_env_for_model 注入的 HTTP(S)_PROXY
+# 或外部部署的 ALL_PROXY。浏览器子进程本身必须剥离环境代理并默认 --no-proxy-server，
+# 需要走代理的调用方统一通过 opts["proxy"] 显式指定（per-context 覆盖）。
+_PROXY_ENV_KEYS = frozenset({
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "auto_proxy",
+    "ftp_proxy",
+})
+
+# 强制直连的 per-context 兜底：Chromium 将 bypass="*" 解析为 MatchAllRule（直接返回
+# DIRECT，不将 server 放入 ProxyList），覆盖 HTTP/HTTPS/WS/WSS 且失败绝不回退代理。
+_DIRECT_CONTEXT_PROXY: dict[str, str] = {"server": "http://127.0.0.1:1", "bypass": "*"}
+
+
+def _clean_browser_env() -> dict[str, str]:
+    """返回去除全部代理环境变量的 env 副本，供 Playwright 启动浏览器进程使用。"""
+    return {k: v for k, v in os.environ.items() if k.lower() not in _PROXY_ENV_KEYS}
+
+
+def _strip_proxy_env_in_place() -> None:
+    """仅在独立浏览器 worker 子进程内清除继承来的代理环境变量（不影响父 API 进程）。"""
+    for k in list(os.environ.keys()):
+        if k.lower() in _PROXY_ENV_KEYS:
+            os.environ.pop(k, None)
+
+
+def _resolve_context_proxy(opts: dict[str, Any]) -> dict[str, Any] | None:
+    """解析单次 context 的代理配置。
+
+    - opts["direct"] 为真：强制直连（忽略任何 opts["proxy"]，返回 bypass="*" 显式直连配置，
+      保证即便底层浏览器未带 --no-proxy-server 也不会命中环境代理或失败后回退代理）。
+    - 否则若 opts["proxy"] 为非空字典：原样透传显式代理（供 web_reading / search_engine / clawhub）。
+    - 否则：返回 None，沿用共享浏览器默认的 --no-proxy-server 直连。
+    """
+    if bool(opts.get("direct", False)):
+        return dict(_DIRECT_CONTEXT_PROXY)
+    proxy = opts.get("proxy")
+    if isinstance(proxy, dict) and proxy:
+        return cast(Dict[str, Any], proxy)
+    return None
 
 # 发送一帧到 client 的协程（已串行化），由 _serve_async 注入给 render。
 SendFn = Callable[[dict[str, Any]], Awaitable[None]]
@@ -60,15 +105,22 @@ class _BrowserHub:
             if self._browser is not None and self._browser.is_connected():
                 return self._browser
             self._browser = None
+            launch_kwargs: dict[str, Any] = {
+                "headless": headless,
+                "args": ["--no-proxy-server"],
+                "env": _clean_browser_env(),
+            }
             # 首次：优先 channel=chrome，失败回退到自带 chromium，并记住结果
             if channel_pref and self._channel_ok is not False:
                 try:
-                    self._browser = await self._pw.chromium.launch(headless=headless, channel=channel_pref)
+                    self._browser = await self._pw.chromium.launch(
+                        channel=channel_pref, **launch_kwargs
+                    )
                     self._channel_ok = True
                     return self._browser
                 except Exception:
                     self._channel_ok = False
-            self._browser = await self._pw.chromium.launch(headless=headless)
+            self._browser = await self._pw.chromium.launch(**launch_kwargs)
             return self._browser
 
     async def render(
@@ -81,7 +133,8 @@ class _BrowserHub:
         """渲染一批 URL；用 send 流式发 EVT_PAGE（早期预览），返回最终 result 字典。"""
         headless = bool(opts.get("headless", True))
         channel_pref = opts.get("channel", "chrome")
-        proxy = opts.get("proxy")  # None 或 {"server": ...}
+        direct = bool(opts.get("direct", False))
+        proxy = _resolve_context_proxy(opts)  # None、显式代理或强制直连 bypass="*"
         user_agent = opts.get("user_agent") or _DEFAULT_UA
         viewport = opts.get("viewport") or {"width": 1280, "height": 720}
         locale = opts.get("locale") or "zh-CN"
@@ -96,10 +149,16 @@ class _BrowserHub:
             if persistent_profile:
                 # 持久化 context（launch_persistent_context 即 browser+context 合一）
                 ctx_kwargs: dict[str, Any] = dict(
-                    headless=headless, user_agent=user_agent, viewport=viewport, locale=locale,
+                    headless=headless,
+                    user_agent=user_agent,
+                    viewport=viewport,
+                    locale=locale,
+                    env=_clean_browser_env(),
                 )
-                if proxy:
+                if not direct and proxy:
                     ctx_kwargs["proxy"] = proxy
+                else:
+                    ctx_kwargs["args"] = ["--no-proxy-server"]
                 if channel_pref and self._channel_ok is not False:
                     try:
                         context = await self._pw.chromium.launch_persistent_context(
@@ -183,7 +242,7 @@ class _BrowserHub:
         """
         headless = bool(opts.get("headless", True))
         channel_pref = opts.get("channel", "chrome")
-        proxy = opts.get("proxy")
+        proxy = _resolve_context_proxy(opts)
         user_agent = opts.get("user_agent") or _DEFAULT_UA
         viewport = opts.get("viewport") or {"width": 1280, "height": 720}
         locale = opts.get("locale") or "en-US"
@@ -279,7 +338,7 @@ class _BrowserHub:
         """
         headless = bool(opts.get("headless", True))
         channel_pref = opts.get("channel", "chrome")
-        proxy = opts.get("proxy")
+        proxy = _resolve_context_proxy(opts)
         user_agent = opts.get("user_agent")
         viewport = opts.get("viewport") or {"width": 1280, "height": 720}
         locale = opts.get("locale")
@@ -360,6 +419,7 @@ async def _preview_jpeg(page: Any, quality: int) -> str | None:
 
 
 async def _serve_async(socket_path: str) -> None:
+    _strip_proxy_env_in_place()
     reader, writer = await asyncio.open_unix_connection(socket_path)
     hub = _BrowserHub()
     await hub.start()
@@ -409,6 +469,7 @@ async def _serve_async(socket_path: str) -> None:
 
 def serve(socket_path: str) -> None:
     """multiprocessing spawn 的目标入口（顶层函数，可被子进程重导入后调用）。"""
+    _strip_proxy_env_in_place()
     try:
         asyncio.run(_serve_async(socket_path))
     except (KeyboardInterrupt, SystemExit):
