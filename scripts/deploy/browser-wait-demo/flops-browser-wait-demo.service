@@ -1,0 +1,23 @@
+[Unit]
+Description=Flops CoBrowser website wait demo
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -I /opt/flops-browser-wait-demo/service.py --origin https://flops.xenotech.studio
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+UMask=0077
+LimitCORE=0
+TasksMax=12
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

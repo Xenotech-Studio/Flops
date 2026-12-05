@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'none'; base-uri 'none'">
   <link rel="icon" href="data:,">
   <title>CoBrowser 浏览器测试 · Flops</title>
   <style>
@@ -160,6 +160,10 @@
         <button id="wait-finish" type="button" disabled>提前结束</button>
       </div>
       <output id="wait-result" aria-live="polite">尚未开始</output>
+      <h3>后端托管模式</h3>
+      <p>确认登记后，站点后台运行 100 秒。看到「已登记」即可关闭网页或退出 Desktop。完成状态会回到发起测试的对话。</p>
+      <button id="wait-backend-start" type="button" class="primary">开始后端测试（100 秒）</button>
+      <output id="wait-backend-result" aria-live="polite">尚未开始</output>
     </section>
 
     <section class="panel" aria-labelledby="log-title">
@@ -333,6 +337,58 @@
       } finally {
         waitStart.disabled = waitDuration.disabled = false;
         waitFinish.disabled = true;
+      }
+    });
+
+    const backendStart = byId('wait-backend-start');
+    backendStart.addEventListener('click', async () => {
+      const report = message => result('wait-backend-result', '后端等待测试', message);
+      const api = window.flops;
+      if (typeof api?.waitForTask !== 'function') {
+        report('请在 CoBrowser 测试对话中打开此页。');
+        return;
+      }
+      backendStart.disabled = true;
+      try {
+        const options = {
+          schemaVersion: 1, mode: 'backend', title: '站点后台报表演示',
+          description: '站点后台运行 100 秒，关闭网页或退出 Desktop 后继续。',
+          leaseSeconds: 60, maxDurationSeconds: 180,
+        };
+        if (api.waitNotificationVersion === 1) {
+          options.notification = {
+            title: '站点后台已接单',
+            subtitle: '演示报表将在 100 秒后完成。',
+          };
+        }
+        report('等待用户确认…');
+        const wait = await api.waitForTask(options);
+        if (!wait?.success) {
+          report('未获得后端等待授权。');
+          return;
+        }
+        const origin = new URL(window.location.href).origin;
+        if (wait.endpoint !== origin + '/api/external-waits' || typeof wait.claimCode !== 'string') {
+          report('CoBrowser 未返回此站点可用的后端等待凭据。');
+          return;
+        }
+        const response = await fetch('/_dev/browser-test/backend-wait', {
+          method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ claimCode: wait.claimCode }),
+          signal: AbortSignal.timeout(15000),
+        });
+        if (response.status === 202) {
+          report('已登记，站点后台运行中。现在可以关闭网页或退出 Desktop。');
+          return;
+        }
+        if (response.status === 429) report('演示服务繁忙，请稍后重新测试。');
+        else if (response.status === 410) report('认领码已失效，请查看对话回执后再测试。');
+        else report('未确认登记，请先查看对话回执。');
+      } catch {
+        report('未确认登记，请先查看对话回执。');
+      } finally {
+        backendStart.disabled = false;
       }
     });
 

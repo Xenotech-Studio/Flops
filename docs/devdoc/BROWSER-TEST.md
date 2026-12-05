@@ -60,3 +60,34 @@ node --test FlopsWeb/scripts/browser-test.test.mjs
 对比度 ≥ 3，并输出两种模式的页面/modal 截图。不会点击标准 JS dialog 按钮；
 任何原生弹窗或页面脚本错误都会使测试失败。未提供 Playwright 模块时明确跳过
 此用例。可用 `FLOPS_BROWSER_TEST_CHROMIUM` 指定已有 Chromium 可执行文件。
+
+## 后端托管演示
+
+用 CoBrowser 在测试对话打开 [等待测试器](https://flops.xenotech.studio/_dev/browser-test/#wait-test)。
+点击「开始后端测试（100 秒）」，在可信确认卡核对本次授权。页面显示「已登记」后可关页或退出
+Desktop。100 秒后重新进入原对话，核对登记回执和成功回执。也可在原对话的登记回执中撤销，
+验证站点停止续租。后端模式固定 100 秒，前端的时长输入与提前结束按钮只作用于前端模式。
+
+登记文案通过 CoBrowser 的回执扩展授权。加密对话中的文案显示取决于既有密钥状态；
+完成使用 Flops 的默认回执和固定结果标识。测试站点不接触对话密钥。
+
+服务独立部署在 [browser-wait-demo](../../scripts/deploy/browser-wait-demo/)。唯一入口是
+`POST /_dev/browser-test/backend-wait`，接受 JSON 中的单次认领码。浏览器请求必须同源，
+不发送登录 Cookie。来源和 Fetch Metadata 约束网页跨站请求，任务权限由 Flops 验证认领码。
+公开兑换契约不提供按目标站点校验签发来源的选项，认领码是持有者凭据。服务仅访问部署时固定的
+Flops HTTPS 来源，禁止跳转，无任意 URL、会话选择、用户令牌、数据库或内部 Flops API。
+Nginx 限制每个来源 IP 的请求速率、总速率、并发和请求大小，站点最多同时运行四个演示。
+认领码、登记 secret 和等待 token 只在内存使用。请求和响应均不记录凭据，响应没有正文。
+
+站点收到 Flops 登记成功后返回 202。运行中的重复交接复用已有工作，Flops 拒绝登记过的认领码。
+登记与完成的短暂网络失败会用相同请求重试一次。若页面未收到确认，原对话中的回执可用来核实。
+站点进程重启会丢失所有正在运行的演示，停止续租后 Flops 按租约到期处理。已经被 Flops 接受
+的完成由正常回执链路投递。
+
+部署时将 `service.py` 安装为 root 所有的 `/opt/flops-browser-wait-demo/service.py`，
+将 systemd 单元安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 后启用并
+启动它。单元使用独立动态用户，只监听 `127.0.0.1:18477`。将 `nginx-rate.conf` 加入 Nginx
+的 HTTP 级 `conf.d`，在现役 Flops HTTPS server 块 include `nginx-location.conf`。
+核验 `nginx -t` 后平滑重载 Nginx，再原子替换浏览器测试页的 `dist` 静态文件。
+回滚先恢复旧测试页并移除 HTTPS include 和限流配置，配置检查通过后平滑重载，再停用测试单元。
+Flops Server 和 Desktop/Core 的生命周期保持独立。

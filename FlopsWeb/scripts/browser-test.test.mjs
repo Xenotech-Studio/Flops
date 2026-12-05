@@ -80,13 +80,13 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
   assert.match(html, /<html lang="zh-CN">/);
   assert.match(html, /隐藏路径不是鉴权机制/);
   assert.match(html, /name="robots" content="noindex, nofollow"/);
-  assert.match(html, /connect-src 'none'; form-action 'none'/);
+  assert.match(html, /connect-src 'self'; form-action 'none'/);
   assert.match(html, /id="html-modal"[^>]* hidden/);
   assert.match(html, /role="dialog" aria-modal="true"/);
   assert.match(html, /color-scheme:\s*light dark\s*;/);
   assert.match(html, /@media\s*\(prefers-color-scheme:\s*dark\)/);
   assert.doesNotMatch(html, /<(?:script|img|iframe)\b[^>]*\bsrc=|<link[^>]*stylesheet/i);
-  assert.doesNotMatch(script, /\b(?:fetch|XMLHttpRequest|WebSocket|navigator|localStorage|sessionStorage)\b|document\.cookie|innerHTML/);
+  assert.doesNotMatch(script, /\b(?:XMLHttpRequest|WebSocket|navigator|localStorage|sessionStorage)\b|document\.cookie|innerHTML/);
   assert.equal([...html.matchAll(/<script\b/g)].length, 1);
   for (const [tag, href] of html.matchAll(/<a\b[^>]*href="([^"]+)"/g)) {
     if (/\bid="wechat-link"/.test(tag)) { assert.equal(href, 'weixin://'); continue; }
@@ -571,4 +571,46 @@ test('browser themes update immediately with readable controls, logs and HTML mo
   }
   assert.deepEqual(nativeDialogs, [], 'Theme checks must never open native dialogs');
   assert.deepEqual(errors, []);
+});
+
+test('backend demo hands the one-time claim to the fixed same-origin path only after approval', async () => {
+  const claimCode = 'fxc_' + 'A'.repeat(43);
+  let approved = false;
+  let endpoint = 'https://fixture.invalid/api/external-waits';
+  const requests = [];
+  const f = fixture({
+    flops: {
+      waitNotificationVersion: 1,
+      waitForTask: async options => {
+        assert.equal(options.mode, 'backend');
+        assert.equal(options.notification.title, '站点后台已接单');
+        return approved ? { success: true, endpoint, claimCode } : { success: false };
+      },
+    },
+    clock: {
+      AbortSignal,
+      fetch: async (path, options) => {
+        requests.push({ path, options });
+        return { status: 202 };
+      },
+    },
+  });
+  assert.equal(requests.length, 0);
+  await f.click('wait-backend-start').handled;
+  assert.equal(requests.length, 0);
+
+  approved = true;
+  endpoint = 'https://other.invalid/api/external-waits';
+  await f.click('wait-backend-start').handled;
+  assert.equal(requests.length, 0);
+
+  endpoint = 'https://fixture.invalid/api/external-waits';
+  await f.click('wait-backend-start').handled;
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].path, '/_dev/browser-test/backend-wait');
+  assert.equal(requests[0].options.credentials, 'omit');
+  assert.equal(requests[0].options.redirect, 'error');
+  assert.deepEqual(JSON.parse(requests[0].options.body), { claimCode });
+  assert.match(f.get('wait-backend-result').textContent, /现在可以关闭网页/);
+  assert.ok(!JSON.stringify(f.get('wait-backend-result')).includes(claimCode));
 });
