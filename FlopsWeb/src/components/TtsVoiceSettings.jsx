@@ -55,10 +55,6 @@ export default function TtsVoiceSettings() {
     loadVoices();
   }, [loadVoices]);
 
-  const defaultVoice = useMemo(
-    () => findVoiceById(voiceState.voices, voiceState.defaultSpeaker),
-    [voiceState.voices, voiceState.defaultSpeaker],
-  );
   const effectiveVoice = useMemo(
     () => findVoiceById(voiceState.voices, voiceState.effectiveSpeaker),
     [voiceState.voices, voiceState.effectiveSpeaker],
@@ -116,13 +112,10 @@ export default function TtsVoiceSettings() {
           <select
             id="settings-tts-voice-select"
             className="settings-timezone-input"
-            value={voiceState.selectedSpeaker}
+            value={voiceState.effectiveSpeaker}
             onChange={handleSelectChange}
             disabled={loading || saving || !token}
           >
-            <option value="">
-              跟随服务端默认（{defaultVoice ? defaultVoice.name : voiceState.defaultSpeaker}）
-            </option>
             {groupedVoices.female.length > 0 ? (
               <optgroup label="女声">
                 {groupedVoices.female.map((v) => (

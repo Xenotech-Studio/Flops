@@ -504,3 +504,133 @@ def test_joint_single_winner_device_election_and_voice_selection(monkeypatch: py
         assert ws2_start["req_params"]["speaker"] == "zh_male_wennuanahu_moon_bigtts"
 
     asyncio.run(_run())
+
+
+def test_admin_tts_voices_and_preview_auth_and_non_mutation(monkeypatch: pytest.MonkeyPatch):
+    """Admin TTS voice audition enforces admin auth, synthesizes WAV, surfaces errors, and never mutates prefs."""
+    from subsystems.admin_system import api as admin_api
+    from subsystems.tts_system.volc_client import VolcTTSError
+
+    fake_r = _MemoryRedis()
+    monkeypatch.setattr(redis_clients, "redis_client_user", fake_r)
+    monkeypatch.setattr(admin_api, "ADMIN_USER_IDS", {"admin_u"}, raising=False)
+    monkeypatch.setattr(
+        VolcTTSSettings,
+        "from_config",
+        classmethod(
+            lambda cls: cls(
+                app_key="mock-app-key",
+                access_key="mock-access-key",
+                resource_id="seed-tts-2.0",
+                speaker="zh_female_vv_uranus_bigtts",
+            )
+        ),
+    )
+
+    # Admin already has a saved preference; auditioning another speaker must NOT change it.
+    fake_r.set(
+        "user_layout_preferences:admin_u",
+        json.dumps({TTS_SPEAKER_PREF_KEY: "zh_female_xiaohe_uranus_bigtts"}),
+    )
+
+    captured_sockets: List[_FakeVolcWS] = []
+
+    async def fake_ws_connect(url: str, headers: Dict[str, str]) -> _FakeVolcWS:
+        ws = _FakeVolcWS(url, headers, audio_chunk=b"\x02\x00" * 240)
+        captured_sockets.append(ws)
+        return ws
+
+    monkeypatch.setattr(volc_client, "_ws_connect", fake_ws_connect)
+
+    current_uid = {"value": "normal_u"}
+    app = FastAPI()
+    app.include_router(admin_api.router)
+    app.dependency_overrides[admin_api.get_current_user_id] = lambda: current_uid["value"]
+    client = TestClient(app)
+
+    # Non-admin denied on both routes
+    assert client.get("/api/admin/tts/voices").status_code == 403
+    assert (
+        client.post(
+            "/api/admin/tts/preview",
+            json={"speaker": "zh_male_m191_uranus_bigtts", "text": "你好"},
+        ).status_code
+        == 403
+    )
+
+    # Admin lists seed-tts-2.0 voices cleanly without default-suffix copy
+    current_uid["value"] = "admin_u"
+    res_list = client.get("/api/admin/tts/voices")
+    assert res_list.status_code == 200
+    data = res_list.json()
+    assert data["resource_id"] == "seed-tts-2.0"
+    assert data["configured"] is True
+    assert len(data["voices"]) == 12
+    assert all("默认音色" not in v["description"] and "豆包 2.0 推荐" not in v["description"] for v in data["voices"])
+
+    # Admin previews another voice -> returns valid WAV, forwards exact speaker, leaves saved pref intact
+    res_wav = client.post(
+        "/api/admin/tts/preview",
+        json={"speaker": "zh_male_m191_uranus_bigtts", "text": "管理员试听测试。"},
+    )
+    assert res_wav.status_code == 200
+    assert res_wav.headers["content-type"].startswith("audio/wav")
+    assert res_wav.headers["x-tts-speaker"] == "zh_male_m191_uranus_bigtts"
+    assert res_wav.headers["x-tts-resource-id"] == "seed-tts-2.0"
+    assert res_wav.headers["x-tts-logid"] == "test-logid-voice"
+    assert res_wav.content[:4] == b"RIFF"
+    assert res_wav.content[8:12] == b"WAVE"
+
+    ws = captured_sockets[-1]
+    start_payload = [p for ev, _, p in ws.decoded_events if ev == proto.EVENT_START_SESSION][0]
+    task_payload = [p for ev, _, p in ws.decoded_events if ev == proto.EVENT_TASK_REQUEST][0]
+    assert start_payload["req_params"]["speaker"] == "zh_male_m191_uranus_bigtts"
+    assert task_payload["req_params"]["text"] == "管理员试听测试。"
+
+    # Saved account preference must remain untouched
+    saved_after = json.loads(fake_r.get("user_layout_preferences:admin_u") or "{}")
+    assert saved_after[TTS_SPEAKER_PREF_KEY] == "zh_female_xiaohe_uranus_bigtts"
+
+    # Invalid speaker returns 400 with structured detail
+    res_bad = client.post(
+        "/api/admin/tts/preview",
+        json={"speaker": "zh_female_wanwanxiaohe_moon_bigtts", "text": "你好"},
+    )
+    assert res_bad.status_code == 400
+    assert "不支持的音色" in res_bad.json()["detail"]
+
+    # Upstream VolcTTSError surfaces exact code & message in 502 JSON
+    async def fail_connect(self: Any) -> None:
+        self.logid = "err-logid-5500"
+        raise VolcTTSError(55000000, "resource ID is mismatched")
+
+    monkeypatch.setattr(volc_client.VolcTTSSession, "connect", fail_connect)
+    res_err = client.post(
+        "/api/admin/tts/preview",
+        json={"speaker": "zh_male_taocheng_uranus_bigtts", "text": "你好"},
+    )
+    assert res_err.status_code == 502
+    err_json = res_err.json()
+    assert err_json["error_code"] == 55000000
+    assert "resource ID is mismatched" in err_json["detail"]
+    assert err_json["logid"] == "err-logid-5500"
+
+    # Missing credentials returns 503 cleanly without exposing secrets
+    monkeypatch.setattr(
+        VolcTTSSettings,
+        "from_config",
+        classmethod(
+            lambda cls: cls(
+                app_key="",
+                access_key="",
+                resource_id="seed-tts-2.0",
+                speaker="zh_female_vv_uranus_bigtts",
+            )
+        ),
+    )
+    res_unconf = client.post(
+        "/api/admin/tts/preview",
+        json={"speaker": "zh_female_vv_uranus_bigtts", "text": "你好"},
+    )
+    assert res_unconf.status_code == 503
+    assert "凭据" in res_unconf.json()["detail"]

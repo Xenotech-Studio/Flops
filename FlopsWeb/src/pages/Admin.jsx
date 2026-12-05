@@ -20,6 +20,7 @@ import ServerHotReloadAction from '../components/ServerHotReloadAction.jsx';
 import ModelCapabilityIcons from '../components/ModelCapabilityIcons.jsx';
 import { marketIdOf } from '../utils/models.js';
 import AdminLlmAnalytics from '../components/AdminLlmAnalytics.jsx';
+import AdminTtsVoiceTest from '../components/AdminTtsVoiceTest.jsx';
 import AdminMobileDisclosure from '../components/AdminMobileDisclosure.jsx';
 import AdminContextWindowQuery from '../components/AdminContextWindowQuery.jsx';
 import ContextWindow from '../components/ContextWindow.jsx';
@@ -1064,6 +1065,7 @@ const DEFAULT_ADMIN_FILTERS = {
   clawhubHot: { column: '', value: '' },
   visionTest: { column: '', value: '' },
   llmAnalytics: { column: '', value: '' },
+  ttsTest: { column: '', value: '' },
 };
 
 /** 侧栏仅重组既有 tab；tab / URL / 加载逻辑仍由原有 activeTab 负责。 */
@@ -1083,7 +1085,7 @@ const ADMIN_NAV_GROUPS = [
   },
   {
     id: 'monitoring', label: '统计与监控',
-    tabs: ['llmAnalytics', 'visionTest', 'server'],
+    tabs: ['llmAnalytics', 'visionTest', 'ttsTest', 'server'],
   },
 ];
 const ADMIN_SIDEBAR_GROUPS_LS_KEY = 'flops:admin-sidebar-groups';
@@ -3438,7 +3440,7 @@ function Admin() {
       loadContextCompress(filterColumn, filterValue);
     } else if (activeTab === 'visionTest') {
       loadVisionCatalog();
-    } else if (activeTab === 'llmAnalytics' || activeTab === 'flopsHub' || activeTab === 'server' || activeTab === 'subscriptionEntitlements') {
+    } else if (activeTab === 'llmAnalytics' || activeTab === 'ttsTest' || activeTab === 'flopsHub' || activeTab === 'server' || activeTab === 'subscriptionEntitlements') {
       // 自管面板（FlopsHubAdminPanel / 服务器管理）各自在面板内拉数据，不走 loadData，
       // 也就保持上面默认的 setLoading(false)，避免触发 4 个无关的 users/conversations 查询。
     } else {
@@ -4005,6 +4007,7 @@ function Admin() {
     rnCli: `资源节点 CLI (${rnCliReleases.length})`,
     llmAnalytics: 'LLM 分析',
     visionTest: '能力测试',
+    ttsTest: '音色试听',
     server: '服务器管理',
   };
 
@@ -4074,7 +4077,7 @@ function Admin() {
         <div className="admin-main">
       {/* 筛选UI（flopsHub / server 为纯自定义面板，无数据表，不渲染筛选工具栏；
           否则会读未在 DEFAULT_ADMIN_FILTERS 注册的 filters[activeTab] 而崩溃） */}
-      {activeTab !== 'llmAnalytics' && activeTab !== 'flopsHub' && activeTab !== 'server' && activeTab !== 'subscriptionEntitlements' && (
+      {activeTab !== 'llmAnalytics' && activeTab !== 'ttsTest' && activeTab !== 'flopsHub' && activeTab !== 'server' && activeTab !== 'subscriptionEntitlements' && (
       <div className={`admin-filters admin-filters--${activeTab}`}>
         <div className="filter-row">
           <div className="filter-row-left filter-row-left--with-actions">
@@ -4264,6 +4267,9 @@ function Admin() {
             )}
             {activeTab === 'llmAnalytics' && (
               <AdminLlmAnalytics getAuthHeaders={getAuthHeaders} />
+            )}
+            {activeTab === 'ttsTest' && (
+              <AdminTtsVoiceTest getAuthHeaders={getAuthHeaders} />
             )}
             {activeTab === 'resourceNodes' && (
               <div className="admin-resource-nodes-workspace">

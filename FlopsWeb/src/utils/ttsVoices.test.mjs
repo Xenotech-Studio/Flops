@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_TTS_SPEAKER,
@@ -9,6 +12,8 @@ import {
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
 } from './ttsVoices.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test('normalizeTtsVoicesState resolves default, selected, and invalid speaker safely', () => {
   const state = normalizeTtsVoicesState({
@@ -25,6 +30,27 @@ test('normalizeTtsVoicesState resolves default, selected, and invalid speaker sa
   assert.equal(state.effectiveSpeaker, 'zh_male_wennuanahu_moon_bigtts');
   assert.equal(normalizeSelectedSpeaker('unknown_id', state.voices), '');
   assert.equal(normalizeSelectedSpeaker('default', state.voices), '');
+
+  // Empty preference displays the effective default voice directly as an ordinary option
+  const emptyPref = normalizeTtsVoicesState({
+    configured: true,
+    default_speaker: 'zh_female_vv_uranus_bigtts',
+    selected_speaker: null,
+    voices: [
+      { id: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0', gender: 'female', is_default: true },
+      { id: 'zh_male_m191_uranus_bigtts', name: '云舟 2.0', gender: 'male' },
+    ],
+  });
+  assert.equal(emptyPref.selectedSpeaker, '');
+  assert.equal(emptyPref.effectiveSpeaker, 'zh_female_vv_uranus_bigtts');
+});
+
+test('Web TtsVoiceSettings renders voices as plain options without server-default option or suffix', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../components/TtsVoiceSettings.jsx'), 'utf8');
+  assert.match(src, /value=\{voiceState\.effectiveSpeaker\}/);
+  assert.doesNotMatch(src, /跟随服务端默认|服务端默认/);
+  const utilSrc = fs.readFileSync(path.join(__dirname, './ttsVoices.js'), 'utf8');
+  assert.doesNotMatch(utilSrc, /默认音色/);
 });
 
 test('fetchTtsVoicesState prefers /api/tts/voices and falls back to layout-preferences', async () => {
@@ -81,4 +107,16 @@ test('saveTtsSpeakerPreference posts tts_speaker to /api/user/layout-preferences
       body: { tts_speaker: 'zh_female_shuangkuaisisi_moon_bigtts' },
     },
   ]);
+});
+
+test('Admin wires ttsTest tab to AdminTtsVoiceTest and preview never touches layout-preferences', () => {
+  const adminSrc = fs.readFileSync(path.join(__dirname, '../pages/Admin.jsx'), 'utf8');
+  assert.match(adminSrc, /import AdminTtsVoiceTest from '\.\.\/components\/AdminTtsVoiceTest\.jsx';/);
+  assert.match(adminSrc, /ttsTest:\s*'音色试听'/);
+  assert.match(adminSrc, /activeTab === 'ttsTest'/);
+
+  const previewSrc = fs.readFileSync(path.join(__dirname, '../components/AdminTtsVoiceTest.jsx'), 'utf8');
+  assert.match(previewSrc, /\/api\/admin\/tts\/voices/);
+  assert.match(previewSrc, /\/api\/admin\/tts\/preview/);
+  assert.doesNotMatch(previewSrc, /layout-preferences/);
 });

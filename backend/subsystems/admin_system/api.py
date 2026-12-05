@@ -21,7 +21,7 @@ from datetime import timezone
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tuple, cast
 
 import httpx
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi import (
     APIRouter, BackgroundTasks, Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request,
 )
@@ -77,6 +77,13 @@ from agent.conversation_system.data import hybrid_store
 from agent.conversation_system.data.hybrid_store import _float_to_iso as _iso_str  # pyright: ignore[reportPrivateUsage] —— hybrid_store 内部时间戳格式化，admin 只读端点复用同一口径
 from infra.time_policy import get_user_time_zone
 from subsystems.admin_system.llm_analytics import get_llm_analytics, get_llm_analytics_progress
+from subsystems.admin_system.tts_preview import (
+    AdminTtsPreviewError,
+    DEFAULT_ADMIN_TTS_PREVIEW_TEXT,
+    MAX_ADMIN_TTS_PREVIEW_CHARS,
+    synthesize_admin_tts_preview,
+)
+from subsystems.tts_system.voices import build_voices_payload
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -3032,3 +3039,52 @@ async def admin_context_compress_detail(
         }
 
     return await asyncio.to_thread(_sync_load_cc_detail)
+
+
+@router.get("/api/admin/tts/voices")
+async def admin_list_tts_voices(
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """管理员：返回当前服务端可用的豆包 TTS 音色目录与配置状态（只读，不修改用户偏好）。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    payload = await asyncio.to_thread(build_voices_payload, user_id)
+    return {
+        **payload,
+        "default_preview_text": DEFAULT_ADMIN_TTS_PREVIEW_TEXT,
+        "max_preview_chars": MAX_ADMIN_TTS_PREVIEW_CHARS,
+    }
+
+
+@router.post("/api/admin/tts/preview")
+async def admin_preview_tts_voice(
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+) -> Response:
+    """管理员：以指定音色执行一次真实豆包 TTS 试听合成（返回 WAV，绝不修改账号音色偏好）。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    speaker = body.get("speaker")
+    text = body.get("text", "")
+    try:
+        result = await synthesize_admin_tts_preview(
+            speaker,
+            text,
+            uid=f"admin_preview_{user_id}",
+        )
+    except AdminTtsPreviewError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+
+    return Response(
+        content=result.wav_bytes,
+        media_type="audio/wav",
+        headers={
+            "Cache-Control": "no-store",
+            "X-TTS-Speaker": result.speaker,
+            "X-TTS-Resource-Id": result.resource_id,
+            "X-TTS-Sample-Rate": str(result.sample_rate),
+            "X-TTS-Duration-Ms": str(result.duration_ms),
+            "X-TTS-Elapsed-Ms": str(result.elapsed_ms),
+            "X-TTS-Logid": result.logid,
+        },
+    )

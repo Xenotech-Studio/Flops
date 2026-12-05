@@ -61,7 +61,7 @@ OFFICIAL_DOUBAO_V2_VOICES: Tuple[TTSVoice, ...] = (
         gender="female",
         language="zh/en",
         style="多语种 · 情感自然",
-        description="自然细腻，支持多语种与丰富情感表达（豆包 2.0 推荐）",
+        description="自然细腻，支持多语种与丰富情感表达",
         resource_id=V2_RESOURCE_ID,
     ),
     TTSVoice(
@@ -174,7 +174,7 @@ OFFICIAL_DOUBAO_V1_VOICES: Tuple[TTSVoice, ...] = (
         gender="female",
         language="zh",
         style="台湾腔 · 温柔自然",
-        description="自然亲切，带轻微台湾腔（默认音色）",
+        description="自然亲切，带轻微台湾腔",
     ),
     TTSVoice(
         id="zh_female_shuangkuaisisi_moon_bigtts",

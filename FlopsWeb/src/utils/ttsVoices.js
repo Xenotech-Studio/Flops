@@ -18,7 +18,7 @@ export const FALLBACK_TTS_VOICES = Object.freeze([
     gender: 'female',
     language: 'zh',
     style: '台湾腔 · 温柔自然',
-    description: '自然亲切，带轻微台湾腔（默认音色）',
+    description: '自然亲切，带轻微台湾腔',
   },
   {
     id: 'zh_female_shuangkuaisisi_moon_bigtts',
@@ -127,6 +127,18 @@ export function normalizeVoiceList(rawVoices, defaultSpeaker = DEFAULT_TTS_SPEAK
       style: String(item.style || ''),
       description: String(item.description || ''),
       isDefault: Boolean(item.is_default || id === defaultSpeaker),
+    });
+  }
+  const cleanDefault = String(defaultSpeaker || '').trim();
+  if (cleanDefault && !seen.has(cleanDefault)) {
+    out.unshift({
+      id: cleanDefault,
+      name: cleanDefault,
+      gender: 'other',
+      language: 'zh',
+      style: '',
+      description: '',
+      isDefault: true,
     });
   }
   return out;
