@@ -59,17 +59,6 @@ export default function TtsVoiceSettings() {
     () => findVoiceById(voiceState.voices, voiceState.effectiveSpeaker),
     [voiceState.voices, voiceState.effectiveSpeaker],
   );
-  const groupedVoices = useMemo(() => {
-    const female = [];
-    const male = [];
-    const other = [];
-    for (const v of voiceState.voices) {
-      if (v.gender === 'female') female.push(v);
-      else if (v.gender === 'male') male.push(v);
-      else other.push(v);
-    }
-    return { female, male, other };
-  }, [voiceState.voices]);
 
   const handleSelectChange = useCallback(
     async (event) => {
@@ -100,13 +89,13 @@ export default function TtsVoiceSettings() {
 
   return (
     <section className="settings-card">
-      <h2 className="settings-card-title">朗读音色（豆包语音）</h2>
+      <h2 className="settings-card-title">朗读音色</h2>
       <p className="settings-card-desc">
-        选择火山引擎豆包朗读音色。偏好按账号跨端保存（Web / 桌面端 / 移动端同步），下一次语音合成自动生效；音色需已在服务端火山账号开通。
+        选择朗读音色。偏好按账号跨端保存（Web / 桌面端 / 移动端同步），下一次语音合成自动生效。
       </p>
       <div className="settings-timezone-form">
         <label className="settings-timezone-label" htmlFor="settings-tts-voice-select">
-          豆包朗读音色
+          朗读音色
         </label>
         <div className="settings-timezone-controls">
           <select
@@ -116,43 +105,19 @@ export default function TtsVoiceSettings() {
             onChange={handleSelectChange}
             disabled={loading || saving || !token}
           >
-            {groupedVoices.female.length > 0 ? (
-              <optgroup label="女声">
-                {groupedVoices.female.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}{v.style ? ` · ${v.style}` : ''}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
-            {groupedVoices.male.length > 0 ? (
-              <optgroup label="男声">
-                {groupedVoices.male.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}{v.style ? ` · ${v.style}` : ''}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
-            {groupedVoices.other.length > 0 ? (
-              <optgroup label="其他">
-                {groupedVoices.other.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}{v.style ? ` · ${v.style}` : ''}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null}
+            {voiceState.voices.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.name}
+              </option>
+            ))}
           </select>
         </div>
         <p className="settings-rate-line">
-          当前生效：<strong>{effectiveVoice ? effectiveVoice.name : voiceState.effectiveSpeaker}</strong>
-          {' '}（<code>{voiceState.effectiveSpeaker}</code>）
-          {effectiveVoice?.description ? ` — ${effectiveVoice.description}` : ''}
+          当前生效：<strong>{effectiveVoice ? effectiveVoice.name : '音色 A'}</strong>
         </p>
         {voiceState.configured === false ? (
           <p className="settings-card-desc" style={{ margin: 0 }}>
-            当前服务端尚未配置火山豆包 TTS 凭据，已保存的音色选择将在配置凭据后生效。
+            当前服务端尚未配置语音合成凭据，已保存的音色选择将在配置凭据后生效。
           </p>
         ) : null}
         {statusMsg ? (
