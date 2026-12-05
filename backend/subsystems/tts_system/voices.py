@@ -24,6 +24,7 @@ from subsystems.tts_system.volc_client import DEFAULT_RESOURCE_ID, VolcTTSSettin
 
 TTS_SPEAKER_PREF_KEY = "tts_speaker"
 _USER_LAYOUT_PREFS_KEY_PREFIX = "user_layout_preferences:"
+V2_RESOURCE_ID = "seed-tts-2.0"
 
 
 @dataclass(frozen=True)
@@ -51,9 +52,122 @@ class TTSVoice:
         }
 
 
+# 火山引擎豆包语音合成大模型 2.0（seed-tts-2.0 / *_uranus_bigtts）官方常用音色目录。
+# 注意：seed-tts-2.0 与 1.0（volc.service_type.10029）音色不可混用，否则火山返回 55000000 资源不匹配。
+OFFICIAL_DOUBAO_V2_VOICES: Tuple[TTSVoice, ...] = (
+    TTSVoice(
+        id="zh_female_vv_uranus_bigtts",
+        name="Vivi 2.0",
+        gender="female",
+        language="zh/en",
+        style="多语种 · 情感自然",
+        description="自然细腻，支持多语种与丰富情感表达（豆包 2.0 推荐）",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_female_xiaohe_uranus_bigtts",
+        name="小何 2.0",
+        gender="female",
+        language="zh",
+        style="台湾腔 · 温柔细腻",
+        description="温柔亲切，带轻微台湾腔",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_female_shuangkuaisisi_uranus_bigtts",
+        name="爽快思思 2.0",
+        gender="female",
+        language="zh/en",
+        style="中英双语 · 爽朗明快",
+        description="明快干脆，适合日常问答与双语朗读",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_female_cancan_uranus_bigtts",
+        name="知性灿灿 2.0",
+        gender="female",
+        language="zh/en",
+        style="清晰知性",
+        description="清晰平稳，适合长文本与信息播报",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_female_tianmeixiaoyuan_uranus_bigtts",
+        name="甜美小源 2.0",
+        gender="female",
+        language="zh",
+        style="清甜亲切",
+        description="语调柔和甜美，适合轻松对话",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_female_linjianvhai_uranus_bigtts",
+        name="邻家女孩 2.0",
+        gender="female",
+        language="zh",
+        style="温和随和",
+        description="亲和自然，接近日常交谈语气",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_female_qingxinnvsheng_uranus_bigtts",
+        name="清新女声 2.0",
+        gender="female",
+        language="zh",
+        style="轻快清新",
+        description="干净轻盈，语速听感利落",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_male_m191_uranus_bigtts",
+        name="云舟 2.0",
+        gender="male",
+        language="zh/en",
+        style="沉稳清晰",
+        description="沉稳大气，适合长段讲解与资讯播报",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_male_taocheng_uranus_bigtts",
+        name="小天 2.0",
+        gender="male",
+        language="zh",
+        style="阳光标准",
+        description="明亮自然，年轻标准男声",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_male_ruyayichen_uranus_bigtts",
+        name="儒雅逸辰 2.0",
+        gender="male",
+        language="zh",
+        style="温润儒雅",
+        description="温和从容，叙事感强",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_male_liufei_uranus_bigtts",
+        name="刘飞 2.0",
+        gender="male",
+        language="zh",
+        style="自然健谈",
+        description="口语自然流畅，适合播客与闲聊",
+        resource_id=V2_RESOURCE_ID,
+    ),
+    TTSVoice(
+        id="zh_male_dayi_uranus_bigtts",
+        name="大毅 2.0",
+        gender="male",
+        language="zh",
+        style="厚实沉稳",
+        description="声线饱满沉稳，适合深度内容朗读",
+        resource_id=V2_RESOURCE_ID,
+    ),
+)
+
 # 火山引擎豆包语音合成大模型 1.0（volc.service_type.10029 / *_bigtts）官方常用音色目录。
 # 首项与 VolcTTSSettings.DEFAULT_SPEAKER 保持一致。
-OFFICIAL_DOUBAO_VOICES: Tuple[TTSVoice, ...] = (
+OFFICIAL_DOUBAO_V1_VOICES: Tuple[TTSVoice, ...] = (
     TTSVoice(
         id="zh_female_wanwanxiaohe_moon_bigtts",
         name="弯弯小何",
@@ -152,7 +266,18 @@ OFFICIAL_DOUBAO_VOICES: Tuple[TTSVoice, ...] = (
     ),
 )
 
-_VOICES_BY_ID: Dict[str, TTSVoice] = {v.id: v for v in OFFICIAL_DOUBAO_VOICES}
+OFFICIAL_DOUBAO_VOICES: Tuple[TTSVoice, ...] = OFFICIAL_DOUBAO_V1_VOICES
+
+_VOICES_BY_ID: Dict[str, TTSVoice] = {
+    **{v.id: v for v in OFFICIAL_DOUBAO_V1_VOICES},
+    **{v.id: v for v in OFFICIAL_DOUBAO_V2_VOICES},
+}
+
+
+def _is_v2_resource(resource_id: str, speaker: str) -> bool:
+    rid = resource_id.strip().lower()
+    spk = speaker.strip().lower()
+    return "2.0" in rid or spk.endswith("_uranus_bigtts")
 
 
 def _read_allowed_speakers_cfg() -> Optional[List[str]]:
@@ -220,7 +345,12 @@ def get_available_voices(
             seen.add(clean)
             result.append(_voice_for_id(clean, resource_id))
     else:
-        for voice in OFFICIAL_DOUBAO_VOICES:
+        catalog = (
+            OFFICIAL_DOUBAO_V2_VOICES
+            if _is_v2_resource(resource_id, default_speaker)
+            else OFFICIAL_DOUBAO_V1_VOICES
+        )
+        for voice in catalog:
             seen.add(voice.id)
             result.append(replace(voice, resource_id=resource_id) if voice.resource_id != resource_id else voice)
 

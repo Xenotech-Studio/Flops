@@ -182,6 +182,18 @@ def test_voice_catalog_and_normalization():
     assert custom_voices[0].id == "zh_female_custom_test_bigtts"
     assert normalize_speaker("zh_female_custom_test_bigtts", settings=custom_base) == "zh_female_custom_test_bigtts"
 
+    # seed-tts-2.0 selects the official 2.0 (*_uranus_bigtts) catalog and rejects 1.0 speakers
+    v2_base = VolcTTSSettings(
+        resource_id="seed-tts-2.0",
+        speaker="zh_female_vv_uranus_bigtts",
+    )
+    v2_voices = get_available_voices(v2_base)
+    v2_ids = [v.id for v in v2_voices]
+    assert v2_ids[0] == "zh_female_vv_uranus_bigtts"
+    assert all(vid.endswith("_uranus_bigtts") for vid in v2_ids)
+    assert normalize_speaker("zh_male_m191_uranus_bigtts", settings=v2_base) == "zh_male_m191_uranus_bigtts"
+    assert normalize_speaker("zh_female_wanwanxiaohe_moon_bigtts", settings=v2_base) is None
+
     # Optional allowlist restricts catalog while keeping default speaker valid
     restricted = get_available_voices(
         base,
