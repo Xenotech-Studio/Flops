@@ -45,6 +45,9 @@
     :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
     label { display: block; margin: 12px 0 5px; }
     input[type="text"], textarea, select { width: 100%; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px; background: var(--control); color: var(--text); }
+    .wait-modes { padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; }
+    .wait-modes label { display: inline-flex; align-items: center; gap: 5px; margin: 0 12px 0 0; }
+    .wait-modes input { accent-color: var(--primary); }
     #wait-duration { width: 6em; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px; background: var(--control); color: var(--text); }
     input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
     textarea { min-height: 100px; resize: vertical; }
@@ -152,7 +155,13 @@
 
     <section id="wait-test" class="panel" aria-labelledby="wait-test-title">
       <h2 id="wait-test-title">6. 等待任务自动测试器</h2>
-      <p>请在测试对话中运行。登记后请停留在此页，倒计时结束或点击「提前结束」后会发送完成回执。</p>
+      <p>请在 CoBrowser 测试对话中运行。</p>
+      <fieldset id="wait-modes" class="wait-modes" aria-describedby="wait-mode-note">
+        <legend>测试模式</legend>
+        <label><input id="wait-frontend" type="radio" name="wait-mode" value="frontend" checked>前端模式</label>
+        <label><input id="wait-backend" type="radio" name="wait-mode" value="backend">后端模式</label>
+      </fieldset>
+      <p id="wait-mode-note" class="muted">登记后请留在此页。倒计时结束或点击「提前结束」会发送完成回执。</p>
       <div class="actions">
         <label for="wait-duration">时长（秒）</label>
         <input id="wait-duration" type="number" min="1" max="100" step="1" value="100" autocomplete="off">
@@ -160,10 +169,6 @@
         <button id="wait-finish" type="button" disabled>提前结束</button>
       </div>
       <output id="wait-result" aria-live="polite">尚未开始</output>
-      <h3>后端托管模式</h3>
-      <p>确认登记后，站点后台运行 100 秒。看到「已登记」即可关闭网页或退出 Desktop。完成状态会回到发起测试的对话。</p>
-      <button id="wait-backend-start" type="button" class="primary">开始后端测试（100 秒）</button>
-      <output id="wait-backend-result" aria-live="polite">尚未开始</output>
     </section>
 
     <section class="panel" aria-labelledby="log-title">
@@ -208,19 +213,65 @@
     const waitStart = byId('wait-start');
     const waitFinish = byId('wait-finish');
     const waitResult = byId('wait-result');
-    const reportWait = detail => result('wait-result', '等待任务测试', detail);
+    const waitModes = byId('wait-modes');
+    const modeInputs = { frontend: byId('wait-frontend'), backend: byId('wait-backend') };
+    const modeLabels = { frontend: '前端模式', backend: '后端模式' };
+    const backendSeconds = 100;
+    const reportWait = detail => result('wait-result', '等待任务测试', modeLabels[mode] + ' · ' + detail);
+    const waitReasons = new Set([
+      'declined', 'cancelled', 'timeout', 'busy', 'no_conversation', 'quota', 'invalid_params',
+      'unsupported_mode', 'request_conflict', 'payload_too_large', 'unavailable', 'forbidden',
+      'too_frequent', 'not_active', 'already_terminal', 'not_found',
+    ]);
+    const safeReason = response => waitReasons.has(response?.reason) ? response.reason : 'unavailable';
     const unsupportedWait = '请在支持新版回执的 CoBrowser 中打开。';
     const supportsWait = api => api?.waitNotificationVersion === 1 &&
       ['waitForTask', 'heartbeatTask', 'finishTask'].every(name => typeof api[name] === 'function');
+    let mode = 'frontend';
+    let frontendDuration = waitDuration.value;
     let finishEarly = false;
     let wakeCountdown;
-    if (!supportsWait(window.flops)) waitResult.textContent = unsupportedWait;
+    function supportsSelectedMode(api) {
+      return mode === 'frontend' ? supportsWait(api) : typeof api?.waitForTask === 'function';
+    }
+
+    function resetWaitStatus() {
+      const available = supportsSelectedMode(window.flops);
+      waitResult.textContent = modeLabels[mode] + ' · ' + (available ? '尚未开始' : unsupportedWait);
+    }
+
+    function lockWait(locked) {
+      waitStart.disabled = waitModes.disabled = locked;
+      waitDuration.disabled = locked || mode === 'backend';
+      waitFinish.disabled = true;
+    }
+
+    for (const [value, input] of Object.entries(modeInputs)) {
+      input.addEventListener('change', () => {
+        if (waitStart.disabled) {
+          modeInputs[mode].checked = true;
+          return;
+        }
+        if (!input.checked || mode === value) return;
+        if (mode === 'frontend') frontendDuration = waitDuration.value;
+        mode = value;
+        waitDuration.value = mode === 'backend' ? String(backendSeconds) : frontendDuration;
+        byId('wait-mode-note').textContent = mode === 'backend'
+          ? '固定 100 秒，无法提前结束。看到「已登记」后可以关闭网页或退出 Desktop，请在原对话查看回执。'
+          : '登记后请留在此页。倒计时结束或点击「提前结束」会发送完成回执。';
+        lockWait(false);
+        resetWaitStatus();
+      });
+    }
+    modeInputs.frontend.checked = true;
+    lockWait(false);
+    resetWaitStatus();
 
     waitFinish.addEventListener('click', () => {
       if (waitFinish.disabled) return;
       waitFinish.disabled = true;
       finishEarly = true;
-      log('等待任务测试', '已请求提前结束');
+      log('等待任务测试', '前端模式 · 已请求提前结束');
       wakeCountdown?.();
     });
 
@@ -246,7 +297,7 @@
         const remaining = deadline - now;
         if (finishEarly || remaining <= 0) return;
         const status = retryReason ? '续租重试中…（' + retryReason + '）' : '已登记，';
-        waitResult.textContent = status + '剩余 ' + Math.ceil(remaining / 1000) + ' 秒。';
+        waitResult.textContent = modeLabels.frontend + ' · ' + status + '剩余 ' + Math.ceil(remaining / 1000) + ' 秒。';
         if (now >= nextHeartbeat) {
           let renewal;
           try {
@@ -255,13 +306,13 @@
             renewal = { success: false, reason: 'unavailable' };
           }
           if (renewal.success) {
-            log('等待任务心跳', '续租成功');
+            log('等待任务心跳', '前端模式 · 续租成功');
             leaseExpiresAt = Date.parse(renewal.leaseExpiresAt);
             nextHeartbeat = performance.now() + interval;
             retryDelay = 0;
             retryReason = undefined;
           } else {
-            const reason = renewal.reason || 'unavailable';
+            const reason = safeReason(renewal);
             if (terminalReasons.has(reason)) throw new Error(terminalReasons.get(reason) + '（' + reason + '）。');
             const retryNow = performance.now();
             const retryWindow = Math.min(deadline - retryNow, leaseExpiresAt - Date.now());
@@ -272,7 +323,7 @@
               const delay = Math.max(serverDelay, Math.min(retryDelay, Math.max(250, retryWindow / 2)));
               nextHeartbeat = retryNow + delay;
               retryReason = reason;
-              log('等待任务心跳', '续租重试中…（' + reason + '）');
+              log('等待任务心跳', '前端模式 · 续租重试中…（' + reason + '）');
             }
           }
         } else {
@@ -291,8 +342,17 @@
     waitStart.addEventListener('click', async () => {
       if (waitStart.disabled) return;
       const api = window.flops;
-      if (!supportsWait(api)) {
+      if (!supportsSelectedMode(api)) {
         reportWait(unsupportedWait);
+        return;
+      }
+      if (mode === 'backend') {
+        lockWait(true);
+        try {
+          await startBackendWait(api);
+        } finally {
+          lockWait(false);
+        }
         return;
       }
       const seconds = Number(waitDuration.value);
@@ -300,7 +360,7 @@
         reportWait('请输入 1 至 100 之间的整数秒。');
         return;
       }
-      waitStart.disabled = waitDuration.disabled = true;
+      lockWait(true);
       finishEarly = false;
       let phase = '登记';
       try {
@@ -313,7 +373,10 @@
             agentText: '演示报表正在准备，完成时将发送第二条回执。',
           },
         });
-        if (!wait.success) throw new Error(wait.reason || '未知原因');
+        if (!wait?.success) {
+          reportWait('未获得授权或登记失败（' + safeReason(wait) + '）。');
+          return;
+        }
         reportWait('已登记，开始 ' + seconds + ' 秒倒计时。');
         waitFinish.disabled = false;
         phase = '续租';
@@ -330,67 +393,75 @@
             url: new URL('/_dev/browser-test/target.html', window.location.href).href,
           },
         });
-        if (!completion.success) throw new Error(completion.reason || '未知原因');
+        if (!completion?.success) {
+          reportWait('完成失败（' + safeReason(completion) + '）。');
+          return;
+        }
         reportWait('完成回执已送达服务端。');
       } catch (error) {
-        reportWait(phase + '失败 ' + (error?.message || String(error)));
+        reportWait(phase + '失败 ' + (phase === '续租' ? error.message : '（请查看对话回执）。'));
       } finally {
-        waitStart.disabled = waitDuration.disabled = false;
-        waitFinish.disabled = true;
+        lockWait(false);
       }
     });
 
-    const backendStart = byId('wait-backend-start');
-    backendStart.addEventListener('click', async () => {
-      const report = message => result('wait-backend-result', '后端等待测试', message);
-      const api = window.flops;
-      if (typeof api?.waitForTask !== 'function') {
-        report('请在 CoBrowser 测试对话中打开此页。');
+    async function startBackendWait(api) {
+      const options = {
+        schemaVersion: 1, mode: 'backend', title: '站点后台报表演示',
+        description: '站点后台运行 100 秒，关闭网页或退出 Desktop 后继续。',
+        leaseSeconds: 60, maxDurationSeconds: 180,
+      };
+      if (api.waitNotificationVersion === 1) {
+        options.notification = {
+          title: '站点后台已接单',
+          subtitle: '演示报表将在 100 秒后完成。',
+        };
+      }
+      reportWait('等待用户确认…');
+      let wait;
+      try {
+        wait = await api.waitForTask(options);
+      } catch {
+        reportWait('未获得后端等待授权（unavailable）。');
         return;
       }
-      backendStart.disabled = true;
+      if (!wait?.success) {
+        reportWait('未获得后端等待授权（' + safeReason(wait) + '）。');
+        return;
+      }
+      const origin = new URL(window.location.href).origin;
+      if (wait.endpoint !== origin + '/api/external-waits' || typeof wait.claimCode !== 'string') {
+        reportWait('CoBrowser 未返回此站点可用的后端等待凭据。');
+        return;
+      }
+      reportWait('正在交接给站点后台…');
+      let status;
       try {
-        const options = {
-          schemaVersion: 1, mode: 'backend', title: '站点后台报表演示',
-          description: '站点后台运行 100 秒，关闭网页或退出 Desktop 后继续。',
-          leaseSeconds: 60, maxDurationSeconds: 180,
-        };
-        if (api.waitNotificationVersion === 1) {
-          options.notification = {
-            title: '站点后台已接单',
-            subtitle: '演示报表将在 100 秒后完成。',
-          };
-        }
-        report('等待用户确认…');
-        const wait = await api.waitForTask(options);
-        if (!wait?.success) {
-          report('未获得后端等待授权。');
-          return;
-        }
-        const origin = new URL(window.location.href).origin;
-        if (wait.endpoint !== origin + '/api/external-waits' || typeof wait.claimCode !== 'string') {
-          report('CoBrowser 未返回此站点可用的后端等待凭据。');
-          return;
-        }
         const response = await fetch('/_dev/browser-test/backend-wait', {
           method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ claimCode: wait.claimCode }),
           signal: AbortSignal.timeout(15000),
         });
-        if (response.status === 202) {
-          report('已登记，站点后台运行中。现在可以关闭网页或退出 Desktop。');
-          return;
-        }
-        if (response.status === 429) report('演示服务繁忙，请稍后重新测试。');
-        else if (response.status === 410) report('认领码已失效，请查看对话回执后再测试。');
-        else report('未确认登记，请先查看对话回执。');
+        status = response.status;
       } catch {
-        report('未确认登记，请先查看对话回执。');
-      } finally {
-        backendStart.disabled = false;
+        // The site may have registered before the response was lost.
       }
-    });
+      if (status === 429) {
+        reportWait('演示服务繁忙，请稍后重新测试。');
+        return;
+      }
+      if (status === 410) {
+        reportWait('认领码已失效，请查看对话回执后再测试。');
+        return;
+      }
+      reportWait(status === 202
+        ? '已登记，站点后台运行中。现在可以关闭网页或退出 Desktop。'
+        : '未确认登记。站点可能已接单，请查看原对话回执。');
+      await new Promise(resolve => setTimeout(resolve, backendSeconds * 1000));
+      reportWait(status === 202 ? '100 秒演示时间已过，请在原对话查看实际结果。'
+        : '登记仍未确认，请在原对话查看是否有回执。');
+    }
 
     byId('wechat-link').addEventListener('click', () => {
       // Keep the anchor's default navigation; the browser owns confirmation.

@@ -219,7 +219,7 @@ test('wait test defaults to 100 seconds and reports unsupported CoBrowser', asyn
     assert.equal(f.get('wait-duration').value, '100');
     assert.match(f.get('wait-result').textContent, /请在支持新版回执的 CoBrowser 中打开/);
     await f.click('wait-start').handled;
-    assert.match(f.get('event-log').children[0].textContent, /Z · 等待任务测试：请在支持新版回执的 CoBrowser 中打开/);
+    assert.match(f.get('event-log').children[0].textContent, /Z · 等待任务测试：前端模式 · 请在支持新版回执的 CoBrowser 中打开/);
   }
 });
 
@@ -578,6 +578,7 @@ test('backend demo hands the one-time claim to the fixed same-origin path only a
   let approved = false;
   let endpoint = 'https://fixture.invalid/api/external-waits';
   const requests = [];
+  let finishWindow;
   const f = fixture({
     flops: {
       waitNotificationVersion: 1,
@@ -589,6 +590,10 @@ test('backend demo hands the one-time claim to the fixed same-origin path only a
     },
     clock: {
       AbortSignal,
+      setTimeout: (resolve, delay) => {
+        assert.equal(delay, 100000);
+        finishWindow = resolve;
+      },
       fetch: async (path, options) => {
         requests.push({ path, options });
         return { status: 202 };
@@ -596,21 +601,140 @@ test('backend demo hands the one-time claim to the fixed same-origin path only a
     },
   });
   assert.equal(requests.length, 0);
-  await f.click('wait-backend-start').handled;
+  const backend = f.get('wait-backend');
+  backend.checked = true;
+  backend.fire('change');
+  await f.click('wait-start').handled;
   assert.equal(requests.length, 0);
 
   approved = true;
   endpoint = 'https://other.invalid/api/external-waits';
-  await f.click('wait-backend-start').handled;
+  await f.click('wait-start').handled;
   assert.equal(requests.length, 0);
 
   endpoint = 'https://fixture.invalid/api/external-waits';
-  await f.click('wait-backend-start').handled;
+  const run = f.click('wait-start').handled;
+  f.click('wait-start');
+  await new Promise(setImmediate);
+  assert.equal(f.get('wait-modes').disabled, true);
+  assert.equal(f.get('wait-finish').disabled, true);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].path, '/_dev/browser-test/backend-wait');
   assert.equal(requests[0].options.credentials, 'omit');
   assert.equal(requests[0].options.redirect, 'error');
   assert.deepEqual(JSON.parse(requests[0].options.body), { claimCode });
-  assert.match(f.get('wait-backend-result').textContent, /现在可以关闭网页/);
-  assert.ok(!JSON.stringify(f.get('wait-backend-result')).includes(claimCode));
+  assert.match(f.get('wait-result').textContent, /现在可以关闭网页/);
+  assert.ok(!JSON.stringify(f.get('wait-result')).includes(claimCode));
+  finishWindow();
+  await run;
+  assert.match(f.get('wait-result').textContent, /请在原对话查看实际结果/);
+  assert.equal(f.get('wait-modes').disabled, false);
+});
+
+test('one wait UI switches modes and locks the browser controls during each run', {
+  skip: !playwrightModule, timeout: 30000,
+}, async t => {
+  const handoffs = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === route + '/backend-wait') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      handoffs.push({ body: JSON.parse(Buffer.concat(chunks)), headers: req.headers });
+      res.writeHead(202).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ headless: true,
+    executablePath: process.env.FLOPS_BROWSER_TEST_CHROMIUM || chromium.executablePath() });
+  t.after(() => browser.close());
+
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    const calls = window.demoCalls = [];
+    const lease = () => new Date(Date.now() + 60000).toISOString();
+    window.flops = {
+      waitNotificationVersion: 1,
+      waitForTask(options) {
+        calls.push(options.mode);
+        return new Promise(resolve => {
+          window.answerDemo = approved => resolve(!approved ? { success: false, reason: 'declined' }
+            : options.mode === 'frontend'
+              ? { success: true, waitId: 'synthetic-front', heartbeatIntervalMs: 1000, leaseExpiresAt: lease() }
+              : { success: true, endpoint: location.origin + '/api/external-waits', claimCode: 'synthetic-claim' });
+        });
+      },
+      heartbeatTask() {
+        calls.push('heartbeat');
+        return { success: true, leaseExpiresAt: lease() };
+      },
+      finishTask() {
+        calls.push('finish');
+        return { success: true };
+      },
+    };
+  });
+  await page.clock.install();
+  await page.goto('http://127.0.0.1:' + server.address().port + route);
+  const start = page.getByRole('button', { name: '开始测试', exact: true });
+  const finish = page.getByRole('button', { name: '提前结束', exact: true });
+  const frontend = page.getByRole('radio', { name: '前端模式' });
+  const backend = page.getByRole('radio', { name: '后端模式' });
+  const duration = page.locator('#wait-duration');
+  const status = page.locator('#wait-result');
+  const calls = () => page.evaluate(() => window.demoCalls);
+
+  assert.equal(await frontend.isChecked(), true);
+  await duration.fill('25');
+  // Bypass Playwright actionability so the second click really hits a disabled DOM button.
+  await start.evaluate(button => { button.click(); button.click(); });
+  assert.deepEqual(await calls(), ['frontend']);
+  assert.equal(await backend.isDisabled(), true);
+  await backend.evaluate(input => input.click());
+  assert.equal(await frontend.isChecked(), true);
+  await page.evaluate(() => window.answerDemo(false));
+  await status.getByText(/前端模式.*declined/).waitFor();
+  assert.equal(await backend.isEnabled(), true);
+
+  await backend.check();
+  assert.equal(await duration.inputValue(), '100');
+  assert.equal(await duration.isDisabled(), true);
+  assert.equal(await finish.isDisabled(), true);
+  await start.click();
+  await page.evaluate(() => window.answerDemo(false));
+  await status.getByText(/后端模式.*declined/).waitFor();
+  assert.equal(handoffs.length, 0);
+
+  await frontend.check();
+  assert.equal(await duration.inputValue(), '25');
+  await start.click();
+  await page.evaluate(() => window.answerDemo(true));
+  await finish.waitFor();
+  await page.clock.runFor(1200);
+  assert.deepEqual((await calls()).slice(-2), ['frontend', 'heartbeat']);
+  assert.equal(await backend.isDisabled(), true);
+  await finish.click();
+  await status.getByText(/前端模式.*完成回执已送达/).waitFor();
+  assert.equal((await calls()).at(-1), 'finish');
+  assert.equal(handoffs.length, 0);
+
+  await backend.check();
+  await start.evaluate(button => { button.click(); button.click(); });
+  assert.equal(await frontend.isDisabled(), true);
+  await page.evaluate(() => window.answerDemo(true));
+  await status.getByText(/后端模式.*现在可以关闭网页/).waitFor();
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await finish.isDisabled(), true);
+  assert.equal(handoffs.length, 1);
+  assert.deepEqual(handoffs[0].body, { claimCode: 'synthetic-claim' });
+  assert.equal(handoffs[0].headers.cookie, undefined);
+  assert.equal(handoffs[0].headers['sec-fetch-site'], 'same-origin');
+  assert.doesNotMatch(await page.locator('#wait-test, #event-log').allTextContents().then(parts => parts.join()), /synthetic-claim/);
+  await page.clock.runFor(100001);
+  await status.getByText(/后端模式.*请在原对话查看实际结果/).waitFor();
+  assert.equal(await frontend.isEnabled(), true);
+  assert.deepEqual(await calls(), ['frontend', 'backend', 'frontend', 'heartbeat', 'finish', 'backend']);
 });
