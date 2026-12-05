@@ -8,6 +8,7 @@ import {
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
 } from '../utils/ttsVoices.js';
+import { TtsVoicePreviewPlayer } from '../utils/ttsPreviewPlayer.js';
 
 const INITIAL_STATE = normalizeTtsVoicesState({
   default_speaker: DEFAULT_TTS_SPEAKER,
@@ -22,12 +23,32 @@ export default function TtsVoiceSettings() {
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [previewState, setPreviewState] = useState({ state: 'idle', speaker: '' });
+  const [previewError, setPreviewError] = useState('');
   const mountedRef = useRef(true);
+  const authHeadersRef = useRef(getAuthHeaders);
+  const playerRef = useRef(null);
+
+  useEffect(() => {
+    authHeadersRef.current = getAuthHeaders;
+  }, [getAuthHeaders]);
 
   useEffect(() => {
     mountedRef.current = true;
+    const player = new TtsVoicePreviewPlayer({
+      getAuthHeaders: () => authHeadersRef.current?.() || {},
+      onStateChange: (next) => {
+        if (mountedRef.current) setPreviewState(next);
+      },
+      onError: (msg) => {
+        if (mountedRef.current) setPreviewError(msg);
+      },
+    });
+    playerRef.current = player;
     return () => {
       mountedRef.current = false;
+      player.dispose();
+      playerRef.current = null;
     };
   }, []);
 
@@ -60,9 +81,9 @@ export default function TtsVoiceSettings() {
     [voiceState.voices, voiceState.effectiveSpeaker],
   );
 
-  const handleSelectChange = useCallback(
-    async (event) => {
-      const nextSpeaker = event.target.value;
+  const handleSelectVoice = useCallback(
+    async (nextSpeaker) => {
+      if (saving || !token || nextSpeaker === voiceState.effectiveSpeaker) return;
       const previous = voiceState;
       setVoiceState({
         ...previous,
@@ -84,33 +105,85 @@ export default function TtsVoiceSettings() {
         if (mountedRef.current) setSaving(false);
       }
     },
-    [voiceState, getAuthHeaders],
+    [voiceState, saving, token, getAuthHeaders],
+  );
+
+  const handlePreviewToggle = useCallback(
+    (speakerId) => {
+      const player = playerRef.current;
+      if (!player || !token) return;
+      setPreviewError('');
+      if (previewState.speaker === speakerId && previewState.state !== 'idle') {
+        player.stop();
+        return;
+      }
+      // 必须在点击同步栈内启动，保证 AudioContext 解锁且绝不改变账号偏好
+      player.start({ speaker: speakerId });
+    },
+    [token, previewState.speaker, previewState.state],
   );
 
   return (
     <section className="settings-card">
       <h2 className="settings-card-title">朗读音色</h2>
       <p className="settings-card-desc">
-        选择朗读音色。偏好按账号跨端保存（Web / 桌面端 / 移动端同步），下一次语音合成自动生效。
+        选择朗读音色。偏好按账号跨端保存（Web / 桌面端 / 移动端同步），下一次语音合成自动生效；可直接点击「试听」即时流式播放，不改变当前账号音色。
       </p>
       <div className="settings-timezone-form">
-        <label className="settings-timezone-label" htmlFor="settings-tts-voice-select">
-          朗读音色
-        </label>
-        <div className="settings-timezone-controls">
-          <select
-            id="settings-tts-voice-select"
-            className="settings-timezone-input"
-            value={voiceState.effectiveSpeaker}
-            onChange={handleSelectChange}
-            disabled={loading || saving || !token}
-          >
-            {voiceState.voices.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.name}
-              </option>
-            ))}
-          </select>
+        <div
+          role="radiogroup"
+          aria-label="朗读音色"
+          style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+        >
+          {voiceState.voices.map((v) => {
+            const isSelected = voiceState.effectiveSpeaker === v.id;
+            const isPreviewing = previewState.speaker === v.id && previewState.state !== 'idle';
+            const isConnecting = isPreviewing && previewState.state === 'connecting';
+            return (
+              <div
+                key={v.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  padding: '8px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-color, rgba(127,127,127,0.22))',
+                }}
+              >
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    cursor: loading || saving || !token ? 'default' : 'pointer',
+                    flex: 1,
+                    margin: 0,
+                  }}
+                >
+                  <input
+                    type="radio"
+                    name="settings-tts-voice"
+                    value={v.id}
+                    checked={isSelected}
+                    disabled={loading || saving || !token}
+                    onChange={() => handleSelectVoice(v.id)}
+                  />
+                  <span>{v.name}</span>
+                </label>
+                <button
+                  type="button"
+                  className="settings-btn-secondary"
+                  disabled={!token || voiceState.configured === false}
+                  onClick={() => handlePreviewToggle(v.id)}
+                  style={{ padding: '4px 12px', minWidth: '72px' }}
+                >
+                  {isConnecting ? '连接中…' : isPreviewing ? '停止' : '试听'}
+                </button>
+              </div>
+            );
+          })}
         </div>
         <p className="settings-rate-line">
           当前生效：<strong>{effectiveVoice ? effectiveVoice.name : '音色 A'}</strong>
@@ -128,6 +201,11 @@ export default function TtsVoiceSettings() {
         {errorMsg ? (
           <p className="settings-error-text" style={{ margin: 0 }} role="alert">
             {errorMsg}
+          </p>
+        ) : null}
+        {previewError ? (
+          <p className="settings-error-text" style={{ margin: 0 }} role="alert">
+            试听失败：{previewError}
           </p>
         ) : null}
       </div>

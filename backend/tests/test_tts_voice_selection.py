@@ -514,3 +514,102 @@ def test_admin_tts_audition_routes_removed():
     assert "/api/admin/tts/voices" not in paths
     assert "/api/admin/tts/preview" not in paths
     assert "/api/ws/admin/tts/preview" not in paths
+
+
+def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: pytest.MonkeyPatch):
+    """User preview via WS /api/ws/tts?preview=1 and GET /api/tts/preview.mp3 enforces auth, A/B only, and never mutates prefs."""
+    fake_r = _MemoryRedis()
+    monkeypatch.setattr(redis_clients, "redis_client_user", fake_r)
+    monkeypatch.setattr(tts_api, "get_user_id_from_token", lambda token, _r: "u_prev" if token == "usr-tok" else None)
+    monkeypatch.setattr(
+        VolcTTSSettings,
+        "from_config",
+        classmethod(
+            lambda cls: cls(
+                app_key="mock-app-key",
+                access_key="mock-access-key",
+                resource_id=V2_RESOURCE_ID,
+                speaker="zh_female_vv_uranus_bigtts",
+            )
+        ),
+    )
+
+    # User currently has Voice B saved; auditioning Voice A must NEVER modify saved preference.
+    fake_r.set(
+        "user_layout_preferences:u_prev",
+        json.dumps({TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID}),
+    )
+
+    captured_sockets: List[_FakeVolcWS] = []
+
+    async def fake_ws_connect(url: str, headers: Dict[str, str]) -> _FakeVolcWS:
+        ws = _FakeVolcWS(url, headers)
+        captured_sockets.append(ws)
+        return ws
+
+    monkeypatch.setattr(volc_client, "_ws_connect", fake_ws_connect)
+
+    app = _make_app("u_prev")
+    client = TestClient(app)
+
+    # 1) WS preview rejects unauth and non-A/B speakers
+    with pytest.raises(Exception):
+        with client.websocket_connect(f"/api/ws/tts?preview=1&speaker={VOICE_A_SPEAKER_ID}"):
+            pass
+    with pytest.raises(Exception):
+        with client.websocket_connect("/api/ws/tts?access_token=usr-tok&preview=1&speaker=zh_female_vv_uranus_bigtts"):
+            pass
+
+    # 2) WS preview streams Voice A without changing saved Voice B
+    with client.websocket_connect(
+        f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={VOICE_A_SPEAKER_ID}"
+    ) as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "ready"
+        assert ready["speaker"] == VOICE_A_SPEAKER_ID
+        ws.send_json({"type": "preview"})
+        pcm = ws.receive_bytes()
+        assert len(pcm) > 0
+        done = ws.receive_json()
+        assert done["type"] == "done"
+
+    ws_start = [p for ev, _, p in captured_sockets[-1].decoded_events if ev == proto.EVENT_START_SESSION][0]
+    assert ws_start["req_params"]["speaker"] == VOICE_A_SPEAKER_ID
+    assert ws_start["req_params"]["audio_params"]["format"] == "pcm"
+
+    # 3) HTTP MP3 preview enforces auth and A/B only, streams MP3 with X-Accel-Buffering: no
+    assert client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}").status_code == 401
+    assert (
+        client.get(
+            "/api/tts/preview.mp3?speaker=zh_female_vv_uranus_bigtts&access_token=usr-tok"
+        ).status_code
+        == 400
+    )
+    res_mp3 = client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok")
+    assert res_mp3.status_code == 200
+    assert res_mp3.headers["content-type"].startswith("audio/mpeg")
+    assert res_mp3.headers["x-accel-buffering"] == "no"
+    assert res_mp3.headers["x-tts-speaker"] == VOICE_A_SPEAKER_ID
+    assert len(res_mp3.content) > 0
+    mp3_start = [p for ev, _, p in captured_sockets[-1].decoded_events if ev == proto.EVENT_START_SESSION][0]
+    assert mp3_start["req_params"]["speaker"] == VOICE_A_SPEAKER_ID
+    assert mp3_start["req_params"]["audio_params"]["format"] == "mp3"
+
+    # 4) Account preference MUST remain Voice B
+    raw_after = fake_r.get("user_layout_preferences:u_prev")
+    assert raw_after is not None
+    assert json.loads(raw_after)[TTS_SPEAKER_PREF_KEY] == VOICE_B_SPEAKER_ID
+
+    # 5) Unconfigured credentials surface clear error on both WS preview and MP3 preview
+    monkeypatch.setattr(
+        VolcTTSSettings,
+        "from_config",
+        classmethod(lambda cls: cls(app_key="", access_key="", resource_id=V2_RESOURCE_ID)),
+    )
+    assert client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok").status_code == 503
+    with client.websocket_connect(
+        f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={VOICE_A_SPEAKER_ID}"
+    ) as ws:
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["code"] == "not_configured"

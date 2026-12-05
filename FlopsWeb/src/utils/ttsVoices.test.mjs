@@ -150,15 +150,134 @@ test('saveTtsSpeakerPreference persists A/B to /api/user/layout-preferences', as
   ]);
 });
 
-test('Web Settings UI shows only Voice A / B and Admin TTS audition UI is completely removed', () => {
+test('Web Settings UI shows Voice A / B with direct preview and Admin TTS audition UI is removed', () => {
   const settingsSrc = fs.readFileSync(path.join(__dirname, '../components/TtsVoiceSettings.jsx'), 'utf8');
   assert.doesNotMatch(settingsSrc, /跟随服务端默认/);
   assert.doesNotMatch(settingsSrc, /服务端默认/);
   assert.doesNotMatch(settingsSrc, /<optgroup/);
+  assert.match(settingsSrc, /TtsVoicePreviewPlayer/);
+  assert.match(settingsSrc, /试听/);
 
   const adminSrc = fs.readFileSync(path.join(__dirname, '../pages/Admin.jsx'), 'utf8');
   assert.doesNotMatch(adminSrc, /AdminTtsVoiceTest/);
   assert.doesNotMatch(adminSrc, /ttsTest/);
   assert.equal(fs.existsSync(path.join(__dirname, '../components/AdminTtsVoiceTest.jsx')), false);
   assert.equal(fs.existsSync(path.join(__dirname, '../utils/adminTtsStreamPlayer.js')), false);
+});
+
+test('TtsVoicePreviewPlayer unlocks AudioContext on click, plays first chunk before done, and stops on switch', async () => {
+  const { TtsVoicePreviewPlayer, buildTtsPreviewWsUrl } = await import('./ttsPreviewPlayer.js');
+
+  assert.equal(
+    buildTtsPreviewWsUrl({
+      speaker: VOICE_B_SPEAKER_ID,
+      token: 'user-tok',
+      locationObj: { protocol: 'https:', host: 'flops.xenotech.studio' },
+    }),
+    `wss://flops.xenotech.studio/api/ws/tts?preview=1&speaker=${VOICE_B_SPEAKER_ID}&access_token=user-tok`,
+  );
+  assert.throws(() => buildTtsPreviewWsUrl({ speaker: 'zh_female_vv_uranus_bigtts' }));
+
+  const createdSockets = [];
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      this.closed = false;
+      createdSockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  let resumeCalls = 0;
+  const startedSources = [];
+  const stoppedSources = [];
+  class FakeAudioContext {
+    constructor() {
+      this.state = 'suspended';
+      this.currentTime = 1.0;
+      this.destination = {};
+    }
+    resume() {
+      resumeCalls += 1;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    createBuffer(_ch, len, sr) {
+      return {
+        length: len,
+        sampleRate: sr,
+        copyToChannel() {},
+      };
+    }
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start(when) {
+          startedSources.push({ when, len: this.buffer.length });
+        },
+        stop() {
+          stoppedSources.push(src);
+        },
+      };
+      return src;
+    }
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  const states = [];
+  const errors = [];
+  const player = new TtsVoicePreviewPlayer({
+    getAuthHeaders: () => ({ Authorization: 'Bearer tok-preview' }),
+    WebSocketImpl: FakeWS,
+    AudioContextImpl: FakeAudioContext,
+    locationObj: { protocol: 'https:', host: 'flops.xenotech.studio' },
+    onStateChange: (s) => states.push(s),
+    onError: (e) => errors.push(e),
+  });
+
+  // Start Voice A: AudioContext unlocked synchronously on click
+  player.start({ speaker: VOICE_A_SPEAKER_ID });
+  assert.equal(resumeCalls, 1);
+  assert.equal(createdSockets.length, 1);
+  assert.match(createdSockets[0].url, new RegExp(`speaker=${VOICE_A_SPEAKER_ID}`));
+
+  // Ready triggers {"type":"preview"}
+  createdSockets[0].onmessage({
+    data: JSON.stringify({ type: 'ready', sample_rate: 24000, speaker: VOICE_A_SPEAKER_ID }),
+  });
+  assert.deepEqual(createdSockets[0].sent, [{ type: 'preview' }]);
+
+  // Chunk #1 arrives BEFORE done -> AudioBufferSourceNode.start() fires immediately
+  createdSockets[0].onmessage({ data: new Uint8Array(960).buffer });
+  assert.equal(startedSources.length, 1);
+  assert.equal(states[states.length - 1].state, 'playing');
+
+  // Switch to Voice B mid-stream -> stops old source, sends cancel to old WS, opens new WS
+  player.start({ speaker: VOICE_B_SPEAKER_ID });
+  assert.equal(stoppedSources.length, 1);
+  assert.deepEqual(createdSockets[0].sent[createdSockets[0].sent.length - 1], { type: 'cancel' });
+  assert.equal(createdSockets[0].closed, true);
+  assert.equal(createdSockets.length, 2);
+  assert.match(createdSockets[1].url, new RegExp(`speaker=${VOICE_B_SPEAKER_ID}`));
+
+  // Error frame surfaces clearly
+  createdSockets[1].onmessage({
+    data: JSON.stringify({ type: 'error', code: 'not_configured', message: '未配置凭据' }),
+  });
+  assert.deepEqual(errors, ['未配置凭据']);
+  assert.equal(states[states.length - 1].state, 'idle');
+  player.dispose();
 });

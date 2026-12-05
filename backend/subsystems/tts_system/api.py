@@ -21,13 +21,20 @@ query 传 Flops access_token。
 import asyncio
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Set, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Set, cast
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 
 from infra import redis_clients
-from subsystems.tts_system.voices import build_voices_payload, resolve_user_tts_settings
+from subsystems.tts_system.voices import (
+    build_voices_payload,
+    get_voice_preview_text,
+    normalize_speaker,
+    resolve_user_tts_settings,
+)
 from subsystems.tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
 from subsystems.user_system import get_user_id_from_token
 from subsystems.auth_system.current_user import get_current_user_id, ws_access_token
@@ -60,6 +67,33 @@ def _token_from_query(websocket: WebSocket) -> str:
     return ws_access_token(websocket) or ""
 
 
+def _resolve_preview_user_id(
+    authorization: Optional[str],
+    estore_access_token: Optional[str],
+    access_token: Optional[str],
+) -> str:
+    """解析用户试听请求身份（Bearer / query access_token / SSO Cookie），与 /api/ws/tts 鉴权一致。"""
+    candidates: List[str] = []
+    if authorization and authorization.strip().lower().startswith("bearer "):
+        candidates.append(authorization.strip()[7:].strip())
+    if access_token and access_token.strip():
+        candidates.append(access_token.strip())
+    if estore_access_token and estore_access_token.strip():
+        candidates.append(estore_access_token.strip())
+
+    r = redis_clients.redis_client_user
+    if r is None:
+        raise HTTPException(status_code=503, detail="Auth service not ready")
+    for tok in candidates:
+        try:
+            uid = get_user_id_from_token(tok, r)  # pyright: ignore[reportArgumentType] —— user_system 标的是 redis.Redis；同一份 redis-py 实例满足两边
+            if uid:
+                return uid
+        except Exception:
+            continue
+    raise HTTPException(status_code=401, detail="Not authenticated")
+
+
 @router.get("/api/tts/voices")
 async def list_tts_voices(
     user_id: str = Depends(get_current_user_id),
@@ -68,10 +102,93 @@ async def list_tts_voices(
     return await asyncio.to_thread(build_voices_payload, user_id)
 
 
+@router.get("/api/tts/preview.mp3")
+async def stream_tts_voice_preview_mp3(
+    speaker: str = Query(..., description="仅支持音色 A 或音色 B"),
+    access_token: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+    estore_access_token: Optional[str] = Cookie(None),
+) -> StreamingResponse:
+    """登录用户流式试听音色 A / B（MP3 分片流式返回，固定短文案，绝不修改账号偏好）。"""
+    user_id = await asyncio.to_thread(
+        _resolve_preview_user_id, authorization, estore_access_token, access_token
+    )
+    valid_speaker = normalize_speaker(speaker)
+    if valid_speaker is None:
+        raise HTTPException(status_code=400, detail="仅支持试听音色 A 或音色 B")
+
+    settings = await asyncio.to_thread(
+        resolve_user_tts_settings, user_id, override_speaker=valid_speaker
+    )
+    if not settings.configured:
+        raise HTTPException(status_code=503, detail="当前服务端尚未配置语音合成凭据")
+
+    mp3_settings = replace(settings, audio_format="mp3")
+    preview_text = get_voice_preview_text(valid_speaker)
+    session = VolcTTSSession(mp3_settings, uid=f"tts_preview_{user_id}")
+    events_iter = session.events()
+    first_chunk: Optional[bytes] = None
+    try:
+        await asyncio.wait_for(session.connect(), timeout=10.0)
+        await session.send_text(preview_text)
+        await session.finish()
+        while True:
+            try:
+                ev = await asyncio.wait_for(events_iter.__anext__(), timeout=15.0)
+            except StopAsyncIteration:
+                break
+            if ev.kind == "audio" and ev.audio:
+                first_chunk = ev.audio
+                break
+    except VolcTTSError as exc:
+        await session.close()
+        raise HTTPException(status_code=502, detail=f"语音合成失败：{exc.message or exc}") from exc
+    except asyncio.TimeoutError as exc:
+        await session.close()
+        raise HTTPException(status_code=504, detail="语音试听连接超时") from exc
+    except Exception as exc:
+        await session.close()
+        raise HTTPException(status_code=502, detail=f"语音试听失败：{exc}") from exc
+
+    if not first_chunk:
+        await session.close()
+        raise HTTPException(status_code=502, detail="语音合成未返回有效音频")
+
+    initial_audio = first_chunk
+
+    async def _stream_mp3() -> AsyncIterator[bytes]:
+        try:
+            yield initial_audio
+            while True:
+                try:
+                    ev = await asyncio.wait_for(events_iter.__anext__(), timeout=15.0)
+                except StopAsyncIteration:
+                    break
+                if ev.kind == "audio" and ev.audio:
+                    yield ev.audio
+        except (asyncio.CancelledError, VolcTTSError, asyncio.TimeoutError):
+            return
+        except Exception as exc:
+            logger.warning("tts preview mp3 stream error user=%s: %s", user_id, exc)
+        finally:
+            await session.close()
+
+    return StreamingResponse(
+        _stream_mp3(),
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "X-TTS-Speaker": mp3_settings.speaker,
+        },
+    )
+
+
 @router.websocket("/api/ws/tts")
 async def ws_tts(websocket: WebSocket) -> None:
     token = _token_from_query(websocket)
     requested_speaker = _query_param(websocket, "speaker")
+    preview_mode = _query_param(websocket, "preview").lower() in ("1", "true", "yes")
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:
@@ -82,12 +199,35 @@ async def ws_tts(websocket: WebSocket) -> None:
         await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
         return
 
-    settings = await asyncio.to_thread(
-        resolve_user_tts_settings, user_id, override_speaker=requested_speaker
-    )
-    if not settings.configured:
-        await websocket.close(code=1011, reason="VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY not configured")
-        return
+    if preview_mode:
+        valid_preview_speaker = normalize_speaker(requested_speaker)
+        if valid_preview_speaker is None:
+            await websocket.close(code=4400, reason="Only Voice A or Voice B is supported for preview")
+            return
+        settings = await asyncio.to_thread(
+            resolve_user_tts_settings, user_id, override_speaker=valid_preview_speaker
+        )
+        if not settings.configured:
+            await websocket.accept()
+            try:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "not_configured",
+                        "message": "当前服务端尚未配置语音合成凭据",
+                    }
+                )
+            except Exception:
+                pass
+            await websocket.close()
+            return
+    else:
+        settings = await asyncio.to_thread(
+            resolve_user_tts_settings, user_id, override_speaker=requested_speaker
+        )
+        if not settings.configured:
+            await websocket.close(code=1011, reason="VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY not configured")
+            return
 
     await websocket.accept()
     session = VolcTTSSession(settings, uid=user_id)
@@ -116,10 +256,11 @@ async def ws_tts(websocket: WebSocket) -> None:
         }
     )
     cancelled = False
+    finished_input = False
 
     async def from_client():
-        """客户端文本 → 火山。返回时要么 finish 已发出,要么连接断了。"""
-        nonlocal cancelled
+        """客户端文本 → 火山；finish/preview 后继续监听 cancel 与断连。"""
+        nonlocal cancelled, finished_input
         try:
             while True:
                 msg = await websocket.receive()
@@ -135,27 +276,36 @@ async def ws_tts(websocket: WebSocket) -> None:
                 except json.JSONDecodeError:
                     continue
                 mtype = data.get("type")
-                if mtype == "text":
+                if mtype == "cancel":
+                    cancelled = True
+                    await session.close()  # 解除 from_volc 的 recv 阻塞
+                    return
+                if finished_input:
+                    continue
+                if mtype == "preview":
+                    finished_input = True
+                    await session.send_text(get_voice_preview_text(settings.speaker))
+                    await session.finish()
+                elif mtype == "text":
+                    if preview_mode:
+                        continue
                     chunk = data.get("text") or ""
                     if chunk:
                         await session.send_text(chunk)
                 elif mtype == "finish":
+                    finished_input = True
                     await session.finish()
-                    return
-                elif mtype == "cancel":
-                    cancelled = True
-                    await session.close()  # 解除 from_volc 的 recv 阻塞
-                    return
         except WebSocketDisconnect:
-            pass
+            cancelled = True
+            await session.close()
+            return
+        except asyncio.CancelledError:
+            return
         except Exception as e:
             logger.warning("tts relay from_client error user=%s: %s", user_id, e)
-        # 客户端没发 finish 就断了:补一个结束标记,让火山把已收文本合成完
-        # (音频无人接收也无妨,events 循环会随连接关闭退出)
-        try:
-            await session.finish()
-        except Exception:
-            pass
+        # 客户端断连:立即终止上游合成
+        cancelled = True
+        await session.close()
 
     async def from_volc():
         try:
@@ -176,13 +326,20 @@ async def ws_tts(websocket: WebSocket) -> None:
                 await websocket.send_json({"type": "error", "code": e.code, "message": e.message})
             except Exception:
                 pass
-        except (WebSocketDisconnect, RuntimeError):
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
             pass  # 客户端先断开,send_* 失败
         except Exception as e:
             logger.warning("tts relay from_volc error user=%s: %s", user_id, e)
 
+    client_task = asyncio.create_task(from_client())
+    volc_task = asyncio.create_task(from_volc())
     try:
-        await asyncio.gather(from_client(), from_volc())
+        _done, pending = await asyncio.wait(
+            [client_task, volc_task], return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
     finally:
         await session.close()
         try:
