@@ -722,6 +722,7 @@ def test_long_windowed_background_anchor_and_event_loop_tail_helpers(isolated_re
                 lambda *a, **kw: [{"kind": "subagent", "notification_id": "n-non-wait"}],
             )
             monkeypatch.setattr(runner, "_sync_messages_and_touch", _noop_async)
+            monkeypatch.setattr(runner, "emit", _noop_async)
 
             await runner._assemble_run_context()
             assert runner.context.background_event_anchor == ""

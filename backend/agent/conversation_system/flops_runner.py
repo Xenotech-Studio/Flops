@@ -1234,17 +1234,18 @@ class FlopsRunner(Runner):
                                 if message.get("_msg_id") in wait_event_ids
                             ), "")
                         self.context.background_event_anchor = anchor_id
-                if self.background_trigger and len(self.chat_messages) > before_drain_len:
-                    # 仅在入场 drain 实际把新消息落库时（如加密对话无法在入队期预写）通知客户端刷新历史；
-                    # 不向流内发 task_event 帧，避免与独立历史卡同屏双卡（对齐 subagent_done/wechat_message）。
-                    try:
-                        await self.emit(_ev.ProductEvent(
-                            "history_revision",
-                            {"type": "history_revision", "conversation_id": self.conversation_id},
-                            ensure_ascii=False,
-                        ))
-                    except Exception:
-                        pass
+                if self.background_trigger or len(self.chat_messages) > before_drain_len:
+                    # Read the durable card before rendering this run's response.
+                    # The same card may already have been published before the wake.
+                    await self.emit(_ev.ProductEvent(
+                        "history_revision",
+                        {
+                            "type": "history_revision",
+                            "conversation_id": self.conversation_id,
+                            "before_output": True,
+                        },
+                        ensure_ascii=False,
+                    ))
 
     async def _activate_protected_wait_events(self, events: List[Any]) -> None:
         """Record standard run ownership and upgrade run crypto for protected wait events."""

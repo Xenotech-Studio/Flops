@@ -4238,6 +4238,7 @@ async def _maybe_spawn_background_run_for_task(
                         _persist_pending_task_events_now, user_id, conversation_id
                     )
                     if _sp_n:
+                        await _inbox_sse_notify_conversation_history_changed(user_id, conversation_id)
                         _bg_trigger_log.info(
                             "WRITE(挂起中即时写%s) conv=%s events=%s（消息按序落库，不攒到续起）",
                             "·加密" if _sp_enc else "·非加密", conversation_id, _sp_n,
@@ -4356,6 +4357,7 @@ async def _maybe_spawn_background_run_for_task(
                 _persist_pending_task_events_now, user_id, conversation_id
             )
             if _pre_n:
+                await _inbox_sse_notify_conversation_history_changed(user_id, conversation_id)
                 _bg_trigger_log.info(
                     "WRITE(入队即写%s) conv=%s events=%s（消息已落库；随后仍 SPAWN 驱动 agent）",
                     "·加密 keystash-K_conv" if _enc else "·非加密", conversation_id, _pre_n,
@@ -13594,19 +13596,7 @@ async def ws_executor(websocket: WebSocket):
                                  "session_id": data.get("session_id"), "spawner_conversation_id": conv_id_from_event,
                                  "device_id": ev_did, "cwd": data.get("agent_cwd"),
                                  "requested_model": data.get("requested_model")}
-                if _sa_assoc:
-                    _can_wake: Optional[Callable[[], bool]] = None
-                    if ev_route is not None and ev_route.shared:
-                        from functools import partial
-                        _sa_assoc = {**_sa_assoc, "device_id": ev_did, "spawner_conversation_id": conv_id_from_event}
-                        _can_wake = partial(_executor_event_can_wake, ev_uid, ev_did, bg_tid)
-                    try:
-                        asyncio.create_task(_subagent_cli_task_finished_with_models(
-                            ev_uid, bg_tid, dict(_sa_assoc), dict(data), can_wake=_can_wake,
-                        ))
-                    except Exception as _e:
-                        logger.warning(f"subagent task_finished handle failed task={bg_tid}: {_e}")
-                else:
+                if not _sa_assoc:
                     try:
                         push_pending_task_event(
                             redis_client_user,
@@ -13655,34 +13645,32 @@ async def ws_executor(websocket: WebSocket):
                         )
                     except Exception as _e:
                         logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
-                # 任务结束：从会话运行集移除 + 广播 task_status（final）——让 tab ⏳ / pill 实时熄灯。
-                # 幂等：SETNX dedup 保证重连重发不会重复走到这里，SREM 本身也幂等。
+                # Publish terminal task state before any wake can start producing output.
                 try:
-                    remove_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
-                except Exception as _e:
-                    logger.warning(f"remove_running_bg_task failed task={bg_tid}: {_e}")
-                # 设备反向索引双删（与会话 SET 同步）。
-                try:
-                    remove_running_bg_task_device_index(
-                        redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
-                    )
-                except Exception as _e:
-                    logger.warning(f"remove device index failed task={bg_tid}: {_e}")
-                try:
-                    asyncio.create_task(
-                        _inbox_sse_notify_executor_task(
-                            ev_uid,
-                            conversation_id=conv_id_from_event,
-                            task_id=bg_tid,
-                            status=(data.get("status") or "exited"),
-                            device_id=ev_did,
-                            description=data.get("description") or "",
-                            exit_code=data.get("exit_code"),
-                            clear_legacy_id=True,
-                        )
+                    await _inbox_sse_notify_executor_task(
+                        ev_uid,
+                        conversation_id=conv_id_from_event,
+                        task_id=bg_tid,
+                        status=(data.get("status") or "exited"),
+                        device_id=ev_did,
+                        description=data.get("description") or "",
+                        exit_code=data.get("exit_code"),
+                        clear_legacy_id=True,
                     )
                 except Exception as _e:
                     logger.warning(f"notify task_status(final) failed task={bg_tid}: {_e}")
+                if _sa_assoc:
+                    _can_wake: Optional[Callable[[], bool]] = None
+                    if ev_route is not None and ev_route.shared:
+                        from functools import partial
+                        _sa_assoc = {**_sa_assoc, "device_id": ev_did, "spawner_conversation_id": conv_id_from_event}
+                        _can_wake = partial(_executor_event_can_wake, ev_uid, ev_did, bg_tid)
+                    try:
+                        asyncio.create_task(_subagent_cli_task_finished_with_models(
+                            ev_uid, bg_tid, dict(_sa_assoc), dict(data), can_wake=_can_wake,
+                        ))
+                    except Exception as _e:
+                        logger.warning(f"subagent task_finished handle failed task={bg_tid}: {_e}")
                 # 自主触发：会话空闲就起一个 background_trigger run 让 agent 立刻处理；
                 # 有活跃 run 则不起（tool-loop drain 当穿插）。executor 随事件带来的
                 # k_conv_wire / k_agent_wire 用于加密对话现场提供 K_conv。
