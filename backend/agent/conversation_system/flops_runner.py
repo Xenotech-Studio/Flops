@@ -80,6 +80,7 @@ from agent.tools.tool_defs import (
     SUSPENDED_USER_INPUT_TTL_SECONDS,
     SUSPEND_RESUME_USER_INPUT,
 )
+from subsystems.inbox_system import emitters
 from subsystems.push_system.apns import push_event as apns_push_event, spawn_push
 from .chatv2_state_impl import ChatV2RunStore
 from . import run_memory_snapshot
@@ -1356,6 +1357,11 @@ class FlopsRunner(Runner):
             messages = durable_input.deliver(item, session=self.session,
                 key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user,
                 run_id=self.chat_run_id, arrival=arrival)
+            notify = emitters.conversation_history_changed
+            if notify is not None and any(m.get("role") == "user" and not m.get("isMeta") for m in messages):
+                # Delivery committed the input and its receipt in one transaction.
+                # Invalidate history even if the chat subscriber missed this run.
+                self._notify_delivered_input(notify)
             if messages and getattr(self, "_thinking_selection", None) is not None:
                 # This input was admitted transactionally for this run. A queued
                 # choice takes effect now, not when some later UI value changes.
@@ -1372,6 +1378,21 @@ class FlopsRunner(Runner):
             if client_msg_id is not None:
                 return []
             skipped.append(item['client_msg_id'])
+
+    def _notify_delivered_input(
+        self, notify: Callable[[str, str], Awaitable[None]],
+    ) -> None:
+        async def publish() -> None:
+            try:
+                await notify(self.user_id, self.conversation_id)
+            except Exception:
+                logger.warning("Unable to publish committed conversation history invalidation")
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(publish())
 
     def _pop_send_queue_head_as_trigger(self) -> List[Dict[str, Any]]:
         return self._deliver_durable_input(arrival="trigger")

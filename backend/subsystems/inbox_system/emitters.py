@@ -4,7 +4,7 @@ signature 一律 ``async (user_id: str, ...) -> None``；未注入（None）时�
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 #: 让同 user 的所有侧栏长连发一条 sidebar_refresh（其它标签页 silent-refresh 列表/项目/文件夹）。
 #: ``(user_id, reason="structure")``
@@ -21,3 +21,6 @@ remote_mic_invite_emitter: Optional[Callable[..., Any]] = None
 #: 内建浏览器在线代理方案/激活变更广播（方案更新、激活切换、分享 token 撤销）。
 #: ``(user_id, payload)``
 cobrowser_proxy_preference_emitter: Optional[Callable[..., Any]] = None
+
+#: Invalidate persisted message history for every inbox connection owned by the user.
+conversation_history_changed: Optional[Callable[[str, str], Awaitable[None]]] = None

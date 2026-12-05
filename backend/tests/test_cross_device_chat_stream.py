@@ -107,6 +107,14 @@ async def test_open_inbox_follow_and_reconnect(monkeypatch):
                         run = started["run_id"]
                         before = (await phone.get(path)).json()
                         assert before["active_chat_v2_run_id"] == run
+                        # The receiver has opened the conversation but has not subscribed to the
+                        # run. An inbox history signal must make the input observable on its own.
+                        changed = await asyncio.wait_for(until(
+                            inbox, lambda e: e.get("type") == "conversation_history_changed",
+                        ), 5)
+                        assert set(changed) == {"type", "conversation_id"}
+                        persisted = (await phone.get(path)).json()["messages"]
+                        assert [m["role"] for m in persisted if not m.get("isMeta")] == ["user"]
                         subscribe = {"subscribe_only": True, "run_id": run}
                         async with phone.stream("POST", chat, json=subscribe) as stream:
                             events = frames(stream)

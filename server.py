@@ -12679,6 +12679,9 @@ async def _inbox_sse_notify_conversation_history_changed(
     await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps(payload)}\n\n")
 
 
+emitters.conversation_history_changed = _inbox_sse_notify_conversation_history_changed
+
+
 async def _inbox_sse_notify_reply_update(
     user_id: str, conversation_id: str, protected: bool, *, authorization_changed: bool = False,
 ) -> None:
