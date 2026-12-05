@@ -117,6 +117,134 @@ test('Admin wires ttsTest tab to AdminTtsVoiceTest and preview never touches lay
 
   const previewSrc = fs.readFileSync(path.join(__dirname, '../components/AdminTtsVoiceTest.jsx'), 'utf8');
   assert.match(previewSrc, /\/api\/admin\/tts\/voices/);
-  assert.match(previewSrc, /\/api\/admin\/tts\/preview/);
+  assert.match(previewSrc, /AdminTtsStreamPlayer/);
+  assert.doesNotMatch(previewSrc, /<audio\b/);
   assert.doesNotMatch(previewSrc, /layout-preferences/);
+  assert.match(previewSrc, /已经可以试听了/);
+});
+
+test('AdminTtsStreamPlayer unlocks AudioContext on click, plays first chunk before done, and cancels on switch', async () => {
+  const { AdminTtsStreamPlayer } = await import('./adminTtsStreamPlayer.js');
+
+  const sockets = [];
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(payload) {
+      this.sent.push(JSON.parse(payload));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  const startedSources = [];
+  let resumeCalls = 0;
+  class FakeAudioCtx {
+    constructor() {
+      this.state = 'suspended';
+      this.currentTime = 1.0;
+      this.destination = {};
+    }
+    resume() {
+      resumeCalls += 1;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    createBuffer(_ch, len, sr) {
+      const data = new Float32Array(len);
+      return {
+        duration: len / sr,
+        getChannelData: () => data,
+      };
+    }
+    createBufferSource() {
+      const node = {
+        buffer: null,
+        startedAt: null,
+        stopped: false,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start(when) {
+          this.startedAt = when;
+          startedSources.push(this);
+        },
+        stop() {
+          this.stopped = true;
+        },
+      };
+      return node;
+    }
+    close() {
+      this.state = 'closed';
+      return Promise.resolve();
+    }
+  }
+
+  const states = [];
+  const errors = [];
+  let latestMetrics = null;
+  const player = new AdminTtsStreamPlayer({
+    getAuthHeaders: () => ({ Authorization: 'Bearer adm-123' }),
+    WebSocketImpl: FakeWS,
+    AudioContextImpl: FakeAudioCtx,
+    locationObj: { protocol: 'https:', host: 'flops.xenotech.studio' },
+    onStateChange: (s) => states.push(s),
+    onMetrics: (m) => { latestMetrics = m; },
+    onError: (e) => errors.push(e),
+  });
+
+  // 1) Start voice A: AudioContext unlocked synchronously, WS connects with token
+  player.start({ speaker: 'zh_female_vv_uranus_bigtts', name: 'Vivi 2.0', text: '第一句。第二句。' });
+  assert.equal(resumeCalls, 1);
+  assert.equal(sockets.length, 1);
+  assert.equal(
+    sockets[0].url,
+    'wss://flops.xenotech.studio/api/ws/admin/tts/preview?access_token=adm-123',
+  );
+  sockets[0].onopen();
+  assert.deepEqual(sockets[0].sent[0], {
+    type: 'preview',
+    speaker: 'zh_female_vv_uranus_bigtts',
+    text: '第一句。第二句。',
+  });
+
+  // 2) Ready + chunk #1 arrives BEFORE done -> starts playing immediately
+  sockets[0].onmessage({ data: JSON.stringify({ type: 'ready', sample_rate: 24000, resource_id: 'seed-tts-2.0', logid: 'log-a' }) });
+  sockets[0].onmessage({ data: new Uint8Array(960).buffer });
+  assert.equal(startedSources.length, 1);
+  assert.equal(states[states.length - 1].state, 'playing');
+  assert.equal(latestMetrics.doneReceivedAt, null);
+  assert.ok(latestMetrics.firstChunkAt != null);
+
+  // 3) Switching to voice B immediately cancels old WS and stops old AudioBufferSourceNode
+  player.start({ speaker: 'zh_male_m191_uranus_bigtts', name: '云舟 2.0', text: '切换新音色。' });
+  assert.equal(startedSources[0].stopped, true);
+  assert.deepEqual(sockets[0].sent[1], { type: 'cancel' });
+  assert.equal(sockets[0].closed, true);
+  assert.equal(sockets.length, 2);
+
+  // 4) Error frame surfaces clearly
+  sockets[1].onopen();
+  sockets[1].onmessage({
+    data: JSON.stringify({
+      type: 'error',
+      status_code: 502,
+      error_code: 55000000,
+      detail: 'upstream mismatch',
+      logid: 'log-err',
+    }),
+  });
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, 55000000);
+  assert.equal(errors[0].detail, 'upstream mismatch');
+  assert.equal(states[states.length - 1].state, 'idle');
+  player.dispose();
 });

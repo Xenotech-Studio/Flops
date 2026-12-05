@@ -634,3 +634,171 @@ def test_admin_tts_voices_and_preview_auth_and_non_mutation(monkeypatch: pytest.
     )
     assert res_unconf.status_code == 503
     assert "凭据" in res_unconf.json()["detail"]
+
+
+def test_ws_admin_tts_preview_streams_first_chunk_before_synthesis_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify WS /api/ws/admin/tts/preview enforces admin auth, streams chunk #1 before done, and preserves prefs."""
+    import time as _time
+    from subsystems.admin_system import api as admin_api
+
+    fake_r = _MemoryRedis()
+    monkeypatch.setattr(redis_clients, "redis_client_user", fake_r)
+    monkeypatch.setattr(admin_api, "redis_client_user", fake_r, raising=False)
+    monkeypatch.setattr(admin_api, "ADMIN_USER_IDS", {"admin_ws"}, raising=False)
+    monkeypatch.setattr(
+        admin_api,
+        "_get_user_id_from_token",
+        lambda tok, _r: "admin_ws" if tok == "adm-tok" else ("normal_ws" if tok == "usr-tok" else None),
+    )
+    monkeypatch.setattr(
+        VolcTTSSettings,
+        "from_config",
+        classmethod(
+            lambda cls: cls(
+                app_key="mock-app-key",
+                access_key="mock-access-key",
+                resource_id="seed-tts-2.0",
+                speaker="zh_female_vv_uranus_bigtts",
+            )
+        ),
+    )
+    fake_r.set(
+        "user_layout_preferences:admin_ws",
+        json.dumps({TTS_SPEAKER_PREF_KEY: "zh_female_xiaohe_uranus_bigtts"}),
+    )
+
+    class _DelayedMultiChunkVolcWS(_FakeVolcWS):
+        def __init__(self, url: str, headers: Dict[str, str]) -> None:
+            super().__init__(url, headers)
+            self._task_idx = 0
+            self._delayed_tasks: List[asyncio.Task[None]] = []
+
+        async def send(self, data: bytes) -> None:
+            self.sent_frames.append(data)
+            event, sid, payload = _decode_client_event_frame(data)
+            self.decoded_events.append((event, sid, payload))
+            if event == proto.EVENT_START_CONNECTION:
+                await self._incoming.put(
+                    _build_server_frame(msg_type=proto.MSG_TYPE_FULL_SERVER, event=proto.EVENT_CONNECTION_STARTED)
+                )
+            elif event == proto.EVENT_START_SESSION:
+                await self._incoming.put(
+                    _build_server_frame(
+                        msg_type=proto.MSG_TYPE_FULL_SERVER,
+                        event=proto.EVENT_SESSION_STARTED,
+                        session_id=sid or "",
+                        body=b"{}",
+                    )
+                )
+            elif event == proto.EVENT_TASK_REQUEST:
+                self._task_idx += 1
+                idx = self._task_idx
+                if idx == 1:
+                    # First sentence audio arrives immediately
+                    await self._incoming.put(
+                        _build_server_frame(
+                            msg_type=proto.MSG_TYPE_AUDIO_ONLY,
+                            event=proto.EVENT_TTS_RESPONSE,
+                            session_id=sid or "",
+                            body=b"\x01\x00" * 480,
+                        )
+                    )
+                else:
+                    async def _emit_later(session_id_val: str) -> None:
+                        await asyncio.sleep(0.15)
+                        await self._incoming.put(
+                            _build_server_frame(
+                                msg_type=proto.MSG_TYPE_AUDIO_ONLY,
+                                event=proto.EVENT_TTS_RESPONSE,
+                                session_id=session_id_val,
+                                body=b"\x02\x00" * 480,
+                            )
+                        )
+
+                    self._delayed_tasks.append(asyncio.create_task(_emit_later(sid or "")))
+            elif event == proto.EVENT_FINISH_SESSION:
+                async def _finish_later(session_id_val: str) -> None:
+                    if self._delayed_tasks:
+                        await asyncio.gather(*self._delayed_tasks, return_exceptions=True)
+                    await self._incoming.put(
+                        _build_server_frame(
+                            msg_type=proto.MSG_TYPE_FULL_SERVER,
+                            event=proto.EVENT_SESSION_FINISHED,
+                            session_id=session_id_val,
+                            body=b"{}",
+                        )
+                    )
+
+                asyncio.create_task(_finish_later(sid or ""))
+
+    captured: List[_DelayedMultiChunkVolcWS] = []
+
+    async def fake_ws_connect(url: str, headers: Dict[str, str]) -> _DelayedMultiChunkVolcWS:
+        ws = _DelayedMultiChunkVolcWS(url, headers)
+        captured.append(ws)
+        return ws
+
+    monkeypatch.setattr(volc_client, "_ws_connect", fake_ws_connect)
+
+    app = FastAPI()
+    app.include_router(admin_api.router)
+    client = TestClient(app)
+
+    # Unauthenticated -> 4401, non-admin -> 4403
+    with pytest.raises(Exception):
+        with client.websocket_connect("/api/ws/admin/tts/preview"):
+            pass
+    with pytest.raises(Exception):
+        with client.websocket_connect("/api/ws/admin/tts/preview?access_token=usr-tok"):
+            pass
+
+    # Admin streams 2 sentences and receives chunk #1 clearly before done
+    with client.websocket_connect("/api/ws/admin/tts/preview?access_token=adm-tok") as ws:
+        ws.send_json(
+            {
+                "type": "preview",
+                "speaker": "zh_male_m191_uranus_bigtts",
+                "text": "第一句马上开始播放。第二句随后继续到达。",
+            }
+        )
+        ready = ws.receive_json()
+        assert ready["type"] == "ready"
+        assert ready["speaker"] == "zh_male_m191_uranus_bigtts"
+        assert ready["sample_rate"] == 24000
+
+        chunk1 = ws.receive_bytes()
+        t_chunk1 = _time.monotonic()
+        assert len(chunk1) == 960
+
+        chunk2 = ws.receive_bytes()
+        t_chunk2 = _time.monotonic()
+        assert len(chunk2) == 960
+
+        done = ws.receive_json()
+        t_done = _time.monotonic()
+        assert done["type"] == "done"
+        assert done["chunk_count"] == 2
+        assert done["total_pcm_bytes"] == 1920
+        assert (t_done - t_chunk1) >= 0.10
+        assert t_chunk1 < t_chunk2 <= t_done
+        assert done["first_chunk_ms"] < done["elapsed_ms"]
+
+    # Saved account preference must remain unchanged
+    saved_after = json.loads(fake_r.get("user_layout_preferences:admin_ws") or "{}")
+    assert saved_after[TTS_SPEAKER_PREF_KEY] == "zh_female_xiaohe_uranus_bigtts"
+
+    # Invalid speaker returns structured error frame
+    with client.websocket_connect("/api/ws/admin/tts/preview?access_token=adm-tok") as ws:
+        ws.send_json(
+            {
+                "type": "preview",
+                "speaker": "zh_female_wanwanxiaohe_moon_bigtts",
+                "text": "测试",
+            }
+        )
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert err["status_code"] == 400
+        assert "不支持的音色" in err["detail"]

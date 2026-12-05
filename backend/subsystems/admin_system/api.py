@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tupl
 import httpx
 from fastapi.responses import JSONResponse, Response
 from fastapi import (
-    APIRouter, BackgroundTasks, Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request,
+    APIRouter, BackgroundTasks, Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect,
 )
 
 if TYPE_CHECKING:
@@ -53,9 +53,10 @@ from subsystems.admin_system.llm_probe import ProbeCompletion, collect_completio
 from agent.llm_system.auxiliary_model import get_litellm_model_and_kwargs as _get_litellm_model_and_kwargs
 from agent.llm_system.auxiliary_model import temperature_kwargs as _temperature_kwargs
 from agent.llm_system.wire_prep import materialize_image_urls_as_base64_for_model
+from subsystems.auth_system.current_user import ws_access_token as _ws_access_token
 from subsystems.auth_system.data import user_mutation
 from subsystems.auth_system.user_mirror import publish_user_revision
-from subsystems.user_system import self_userinfo_keys_mask
+from subsystems.user_system import get_user_id_from_token as _get_user_id_from_token, self_userinfo_keys_mask
 
 # 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
 # 由 create_get_current_user_id_dependency(app) 工厂产出（server.py 持有）。路由装饰器
@@ -81,6 +82,7 @@ from subsystems.admin_system.tts_preview import (
     AdminTtsPreviewError,
     DEFAULT_ADMIN_TTS_PREVIEW_TEXT,
     MAX_ADMIN_TTS_PREVIEW_CHARS,
+    iter_admin_tts_preview_stream,
     synthesize_admin_tts_preview,
 )
 from subsystems.tts_system.voices import build_voices_payload
@@ -3088,3 +3090,109 @@ async def admin_preview_tts_voice(
             "X-TTS-Logid": result.logid,
         },
     )
+
+
+@router.websocket("/api/ws/admin/tts/preview")
+async def ws_admin_preview_tts_voice(websocket: WebSocket) -> None:
+    """管理员真流式豆包 TTS 试听端点（边合成边推 s16le PCM 二进制帧，绝不修改账号音色偏好）。"""
+    token = _ws_access_token(websocket) or ""
+    user_id = None
+    if token:
+        try:
+            user_id = _get_user_id_from_token(token, redis_client_user)  # pyright: ignore[reportArgumentType]
+        except Exception:
+            user_id = None
+    if not user_id:
+        await websocket.close(code=4401, reason="Missing or invalid access_token")
+        return
+    if user_id not in ADMIN_USER_IDS:
+        await websocket.close(code=4403, reason="Access denied. Admin only.")
+        return
+
+    await websocket.accept()
+    try:
+        init_raw = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+        init_data = json.loads(init_raw)
+    except (WebSocketDisconnect, asyncio.TimeoutError, Exception):
+        try:
+            await websocket.close(code=4400, reason="Missing preview request")
+        except Exception:
+            pass
+        return
+
+    if not isinstance(init_data, dict):
+        try:
+            await websocket.send_json({"type": "error", "status_code": 400, "detail": "Invalid preview payload"})
+            await websocket.close()
+        except Exception:
+            pass
+        return
+
+    init_dict = cast(Dict[str, Any], init_data)
+    speaker = init_dict.get("speaker")
+    text = init_dict.get("text", "")
+
+    cancelled = asyncio.Event()
+
+    async def _watch_client() -> None:
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    cancelled.set()
+                    return
+                raw = msg.get("text")
+                if not raw:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(data, dict) and cast(Dict[str, Any], data).get("type") == "cancel":
+                    cancelled.set()
+                    return
+        except WebSocketDisconnect:
+            cancelled.set()
+        except Exception:
+            cancelled.set()
+
+    async def _stream_audio() -> None:
+        try:
+            async for ev in iter_admin_tts_preview_stream(
+                speaker,
+                text,
+                uid=f"admin_preview_{user_id}",
+            ):
+                if cancelled.is_set():
+                    return
+                if ev.kind == "ready" and ev.meta:
+                    await websocket.send_json({"type": "ready", **ev.meta})
+                elif ev.kind == "audio" and ev.audio:
+                    await websocket.send_bytes(ev.audio)
+                elif ev.kind == "done" and ev.meta:
+                    await websocket.send_json({"type": "done", **ev.meta})
+        except AdminTtsPreviewError as exc:
+            if not cancelled.is_set():
+                try:
+                    await websocket.send_json(
+                        {"type": "error", "status_code": exc.status_code, **exc.to_payload()}
+                    )
+                except Exception:
+                    pass
+        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+            pass
+
+    watcher = asyncio.create_task(_watch_client())
+    streamer = asyncio.create_task(_stream_audio())
+    try:
+        _done, pending = await asyncio.wait(
+            [watcher, streamer], return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass

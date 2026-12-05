@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AdminTtsStreamPlayer } from '../utils/adminTtsStreamPlayer.js';
 import './AdminTtsVoiceTest.css';
 
 const API_ADMIN_TTS_VOICES = '/api/admin/tts/voices';
-const API_ADMIN_TTS_PREVIEW = '/api/admin/tts/preview';
-const DEFAULT_PREVIEW_TEXT = '你好，我是豆包语音，现在正在试听这个音色。';
-const DEFAULT_MAX_CHARS = 200;
+const DEFAULT_PREVIEW_TEXT =
+  '已经可以试听了。打开 Admin 音色试听，或从管理面板进入统计与监控、音色试听，点击任意音色旁的试听。也可以自定义试听文本，试听不会改变账号的朗读音色。音色选择里的跟随服务端默认也已移除，默认音色现在和其他音色一样显示。Mac 桌面端如果还是旧界面，按一次 Command R 刷新即可。生产环境已实测生成两种音色的音频，但尚未验证浏览器实际点击和扬声器播放。';
+const DEFAULT_MAX_CHARS = 500;
 
 const SAMPLE_PRESETS = [
-  { label: '中文日常', text: '你好，我是豆包语音，现在正在试听这个音色。' },
-  { label: '中英双语', text: '欢迎使用 Flops，我们可以在这里测试 Doubao TTS 的中英文朗读效果。' },
-  { label: '播报长句', text: '今天傍晚有阵雨，出门记得带伞；后台任务完成后我会第一时间为你播报最新进展。' },
+  { label: '默认文案', text: DEFAULT_PREVIEW_TEXT },
+  { label: '中英双语', text: '欢迎使用 Flops，我们可以在这里流式试听 Doubao TTS 的中英文朗读效果。' },
+  { label: '播报短句', text: '今天傍晚有阵雨，出门记得带伞；后台任务完成后我会第一时间为你播报最新进展。' },
 ];
 
 function genderLabel(gender) {
@@ -25,58 +26,40 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
   const [previewText, setPreviewText] = useState(DEFAULT_PREVIEW_TEXT);
   const [genderFilter, setGenderFilter] = useState('all');
 
-  const [activeSpeaker, setActiveSpeaker] = useState('');
-  const [synthesizingSpeaker, setSynthesizingSpeaker] = useState('');
-  const [playingSpeaker, setPlayingSpeaker] = useState('');
-  const [audioUrl, setAudioUrl] = useState('');
-  const [lastResult, setLastResult] = useState(null);
+  const [streamState, setStreamState] = useState({ state: 'idle', speaker: '', name: '' });
+  const [streamMetrics, setStreamMetrics] = useState(null);
   const [previewError, setPreviewError] = useState(null);
 
-  const audioRef = useRef(null);
-  const abortRef = useRef(null);
-  const audioUrlRef = useRef('');
+  const getAuthHeadersRef = useRef(getAuthHeaders);
+  getAuthHeadersRef.current = getAuthHeaders;
+  const playerRef = useRef(null);
 
-  const revokeAudioUrl = useCallback(() => {
-    if (audioUrlRef.current) {
-      try {
-        URL.revokeObjectURL(audioUrlRef.current);
-      } catch {
-        /* ignore */
-      }
-      audioUrlRef.current = '';
+  const getPlayer = useCallback(() => {
+    if (!playerRef.current) {
+      playerRef.current = new AdminTtsStreamPlayer({
+        getAuthHeaders: () => getAuthHeadersRef.current(),
+        onStateChange: (next) => setStreamState(next),
+        onMetrics: (next) => setStreamMetrics(next),
+        onError: (err) => setPreviewError(err),
+      });
     }
-  }, []);
-
-  const stopPlayback = useCallback(() => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
-    const el = audioRef.current;
-    if (el) {
-      try {
-        el.pause();
-        el.currentTime = 0;
-      } catch {
-        /* ignore */
-      }
-    }
-    setSynthesizingSpeaker('');
-    setPlayingSpeaker('');
+    return playerRef.current;
   }, []);
 
   useEffect(() => {
     return () => {
-      if (abortRef.current) abortRef.current.abort();
-      revokeAudioUrl();
+      if (playerRef.current) {
+        playerRef.current.dispose();
+        playerRef.current = null;
+      }
     };
-  }, [revokeAudioUrl]);
+  }, []);
 
   const loadCatalog = useCallback(async () => {
     setLoading(true);
     setLoadError('');
     try {
-      const res = await fetch(API_ADMIN_TTS_VOICES, { headers: getAuthHeaders() });
+      const res = await fetch(API_ADMIN_TTS_VOICES, { headers: getAuthHeadersRef.current() });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(typeof data?.detail === 'string' ? data.detail : `加载失败 (HTTP ${res.status})`);
@@ -90,7 +73,7 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
     } finally {
       setLoading(false);
     }
-  }, [getAuthHeaders]);
+  }, []);
 
   useEffect(() => {
     loadCatalog();
@@ -107,104 +90,27 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
     return voices.filter((v) => v.gender === genderFilter);
   }, [voices, genderFilter]);
 
-  const activeVoiceObj = useMemo(
-    () => voices.find((v) => v.id === activeSpeaker) || null,
-    [voices, activeSpeaker],
-  );
+  const stopAudition = useCallback(() => {
+    if (playerRef.current) {
+      playerRef.current.stop();
+    }
+  }, []);
 
   const handleAudition = useCallback(
-    async (voice) => {
+    (voice) => {
       if (!voice?.id) return;
-      stopPlayback();
-      setActiveSpeaker(voice.id);
-      setSynthesizingSpeaker(voice.id);
       setPreviewError(null);
-
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      try {
-        const res = await fetch(API_ADMIN_TTS_PREVIEW, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...getAuthHeaders(),
-          },
-          body: JSON.stringify({
-            speaker: voice.id,
-            text: previewText.trim() || DEFAULT_PREVIEW_TEXT,
-          }),
-          signal: controller.signal,
-        });
-
-        if (!res.ok) {
-          let errBody = {};
-          try {
-            errBody = await res.json();
-          } catch {
-            /* ignore */
-          }
-          setPreviewError({
-            status: res.status,
-            speaker: voice.id,
-            name: voice.name,
-            code: errBody?.error_code ?? null,
-            detail: errBody?.detail || `合成失败 (HTTP ${res.status})`,
-            logid: errBody?.logid || '',
-          });
-          setLastResult(null);
-          return;
-        }
-
-        const blob = await res.blob();
-        if (controller.signal.aborted) return;
-
-        revokeAudioUrl();
-        const nextUrl = URL.createObjectURL(blob);
-        audioUrlRef.current = nextUrl;
-        setAudioUrl(nextUrl);
-        setLastResult({
-          speaker: res.headers.get('X-TTS-Speaker') || voice.id,
-          name: voice.name,
-          resourceId: res.headers.get('X-TTS-Resource-Id') || catalog?.resource_id || '',
-          sampleRate: Number(res.headers.get('X-TTS-Sample-Rate') || 24000),
-          durationMs: Number(res.headers.get('X-TTS-Duration-Ms') || 0),
-          elapsedMs: Number(res.headers.get('X-TTS-Elapsed-Ms') || 0),
-          logid: res.headers.get('X-TTS-Logid') || '',
-          bytes: blob.size,
-        });
-
-        // Wait one tick so <audio src={audioUrl}> picks up the new object URL before play()
-        setTimeout(() => {
-          const el = audioRef.current;
-          if (!el) return;
-          el.load();
-          const p = el.play();
-          if (p && typeof p.catch === 'function') {
-            p.catch(() => {
-              /* 浏览器拦截自动播放时保留 audio 控件供手动点播 */
-            });
-          }
-        }, 0);
-      } catch (err) {
-        if (err?.name === 'AbortError') return;
-        setPreviewError({
-          status: 0,
-          speaker: voice.id,
-          name: voice.name,
-          code: null,
-          detail: err?.message || '网络请求失败',
-          logid: '',
-        });
-      } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null;
-        }
-        setSynthesizingSpeaker((cur) => (cur === voice.id ? '' : cur));
-      }
+      const player = getPlayer();
+      player.start({
+        speaker: voice.id,
+        name: voice.name,
+        text: previewText.trim() || DEFAULT_PREVIEW_TEXT,
+      });
     },
-    [stopPlayback, getAuthHeaders, previewText, revokeAudioUrl, catalog],
+    [getPlayer, previewText],
   );
+
+  const isBusy = streamState.state === 'connecting' || streamState.state === 'playing';
 
   return (
     <div className="admin-tts-test">
@@ -213,7 +119,7 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
           <div>
             <h2 className="admin-tts-title">豆包朗读音色试听测试</h2>
             <p className="admin-tts-subtitle">
-              直接调用服务端真实火山引擎 TTS 合成每个可用音色并播放；试听过程不会读取或修改任何账号的朗读音色偏好。
+              点击任意音色旁的「试听」立即流式合成并边播边传（无需二次点击）；试听过程不会读取或修改任何账号的朗读音色偏好。
             </p>
           </div>
           <button
@@ -276,60 +182,25 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
           <span className="admin-tts-char-count">
             {previewText.length} / {maxChars} 字
           </span>
-          {activeVoiceObj ? (
-            <button
-              type="button"
-              className="admin-rn-btn admin-rn-btn--primary"
-              disabled={Boolean(synthesizingSpeaker)}
-              onClick={() => handleAudition(activeVoiceObj)}
-            >
-              {synthesizingSpeaker === activeVoiceObj.id
-                ? '合成中…'
-                : `重新试听：${activeVoiceObj.name}`}
-            </button>
+          {isBusy ? (
+            <div className="admin-tts-live-status" role="status">
+              <span>
+                {streamState.state === 'connecting'
+                  ? `正在连接并合成：${streamState.name}…`
+                  : `正在流式播放：${streamState.name}`}
+                {streamMetrics?.firstChunkMs != null ? ` · 首段 ${streamMetrics.firstChunkMs}ms` : ''}
+                {streamMetrics?.chunkCount ? ` · 已收 ${streamMetrics.chunkCount} 段` : ''}
+              </span>
+              <button
+                type="button"
+                className="admin-rn-btn admin-rn-btn--secondary"
+                onClick={stopAudition}
+              >
+                停止
+              </button>
+            </div>
           ) : null}
         </div>
-      </section>
-
-      <section className="admin-tts-player-card">
-        <div className="admin-tts-player-row">
-          <div className="admin-tts-player-info">
-            <strong>
-              {synthesizingSpeaker
-                ? `正在合成：${activeVoiceObj?.name || synthesizingSpeaker}`
-                : lastResult
-                  ? `当前试听：${lastResult.name}`
-                  : '点击下方任意音色的「试听」开始真实合成'}
-            </strong>
-            {lastResult ? (
-              <span className="admin-tts-char-count">
-                <code className="admin-tts-speaker-code">{lastResult.speaker}</code>
-                {' · '}音频 {(lastResult.durationMs / 1000).toFixed(2)}s
-                {' · '}合成耗时 {lastResult.elapsedMs}ms
-                {' · '}大小 {(lastResult.bytes / 1024).toFixed(1)} KB
-                {lastResult.logid ? ` · logid: ${lastResult.logid}` : ''}
-              </span>
-            ) : null}
-          </div>
-          <audio
-            ref={audioRef}
-            className="admin-tts-player-audio"
-            controls
-            src={audioUrl || undefined}
-            onPlay={() => setPlayingSpeaker(activeSpeaker)}
-            onPause={() => setPlayingSpeaker('')}
-            onEnded={() => setPlayingSpeaker('')}
-          />
-          <button
-            type="button"
-            className="admin-rn-btn admin-rn-btn--secondary"
-            onClick={stopPlayback}
-            disabled={!synthesizingSpeaker && !playingSpeaker}
-          >
-            停止
-          </button>
-        </div>
-
         {previewError ? (
           <div className="admin-tts-status-error" role="alert">
             <strong>
@@ -379,13 +250,12 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
             </thead>
             <tbody>
               {filteredVoices.map((voice) => {
-                const isSynthesizing = synthesizingSpeaker === voice.id;
-                const isPlaying = playingSpeaker === voice.id;
-                const isActive = activeSpeaker === voice.id;
+                const isActiveRow = streamState.speaker === voice.id && isBusy;
+                const isConnecting = isActiveRow && streamState.state === 'connecting';
                 return (
                   <tr
                     key={voice.id}
-                    className={isActive ? 'admin-tts-row--active' : undefined}
+                    className={isActiveRow ? 'admin-tts-row--active' : undefined}
                   >
                     <td><strong>{voice.name}</strong></td>
                     <td>{genderLabel(voice.gender)} · {voice.language || 'zh'}</td>
@@ -399,22 +269,21 @@ export default function AdminTtsVoiceTest({ getAuthHeaders }) {
                       <code className="admin-tts-speaker-code">{voice.id}</code>
                     </td>
                     <td>
-                      {isPlaying ? (
+                      {isActiveRow ? (
                         <button
                           type="button"
                           className="admin-rn-btn admin-rn-btn--secondary"
-                          onClick={stopPlayback}
+                          onClick={stopAudition}
                         >
-                          停止
+                          {isConnecting ? '连接中 · 停止' : '停止'}
                         </button>
                       ) : (
                         <button
                           type="button"
                           className="admin-rn-btn admin-rn-btn--primary"
-                          disabled={Boolean(synthesizingSpeaker)}
                           onClick={() => handleAudition(voice)}
                         >
-                          {isSynthesizing ? '合成中…' : '试听'}
+                          试听
                         </button>
                       )}
                     </td>
