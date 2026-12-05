@@ -12,8 +12,11 @@
  *   s.cancel();        // 放弃:发 cancel 并立即拆除
  */
 
+import { acquireVoiceMicGuard, releaseVoiceMicGuard } from './voiceSynthesis.js';
+
 const TARGET_SAMPLE_RATE = 16000;
 const CHUNK_BYTES = 6400; // 200ms @ 16k/16bit/mono
+let _micGuardSeq = 0;
 
 const WORKLET_SOURCE = `
 class FlopsAsrTap extends AudioWorkletProcessor {
@@ -68,11 +71,14 @@ export class VoiceDictationSession {
     this._pendingBeforeReady = []; // ready 之前攒的 PCM ArrayBuffer
     this._byteCarry = new Uint8Array(0); // 不足一个 chunk 的尾巴
     this._doneTimer = null;
+    this._micGuardId = `web-dictation-${++_micGuardSeq}`;
   }
 
   async start() {
     if (this.state !== 'idle') return;
     this.state = 'starting';
+    // 开麦准备说话瞬间立即停止本机正在播放的朗读并屏蔽后续新朗读（不等 getUserMedia 完成）。
+    acquireVoiceMicGuard(this._micGuardId);
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('当前浏览器不支持麦克风采集(需 HTTPS)');
@@ -281,6 +287,7 @@ export class VoiceDictationSession {
   }
 
   _stopCapture() {
+    releaseVoiceMicGuard(this._micGuardId);
     try { this._stream?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
     try { this._tapNode?.disconnect(); } catch { /* ignore */ }
     try { this._sourceNode?.disconnect(); } catch { /* ignore */ }

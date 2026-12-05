@@ -246,6 +246,7 @@ async def ws_audio(websocket: WebSocket) -> None:
     token = _token_from_query(websocket)
     conversation_id = _query_param(websocket, "conversation_id")
     client = (_query_param(websocket, "client") or "web").lower()
+    device_id = _query_param(websocket, "device_id")
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:
@@ -273,14 +274,28 @@ async def ws_audio(websocket: WebSocket) -> None:
     )
 
     ctype = ChannelType.MOBILE_SINGLE if client == "mobile" else ChannelType.WEB
-    ch = audio_hub.register(user_id, ctype, {conversation_id})
+    ch = audio_hub.register(user_id, ctype, {conversation_id}, device_id=device_id)
 
     async def reader():
-        """纯订阅端点：客户端一般不发内容，仅靠此感知断连（收到 disconnect 即返回）。"""
+        """接收可选控制帧（activate / stop_playback），并感知断连。旧客户端不发内容时行为不变。"""
         while True:
             msg = await websocket.receive()
             if msg.get("type") == "websocket.disconnect":
                 return
+            raw = msg.get("text")
+            if not raw:
+                continue
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            mtype = data.get("type")
+            if mtype == "activate":
+                audio_hub.activate(user_id, ch)
+            elif mtype == "stop_playback" and audio_hub.is_winner(user_id, ch):
+                from subsystems.tts_system.audio_broker import abort_playback
+                cid = data.get("conversation_id") or conversation_id
+                abort_playback(user_id, str(cid) if cid else None)
 
     # pump 带心跳：socket 死时 _pump_channel 提前返回 → FIRST_COMPLETED 收网。
     pump_task = asyncio.create_task(_pump_channel(websocket, ch))
@@ -318,6 +333,7 @@ async def ws_audio_global(websocket: WebSocket) -> None:
     是否真收到语音由 AudioHub 优先级裁决决定（Mobile 播报压制 Desktop；Mobile 不在场 Desktop 才收）。
     """
     token = _token_from_query(websocket)
+    query_device_id = _query_param(websocket, "device_id")
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:
@@ -381,15 +397,18 @@ async def ws_audio_global(websocket: WebSocket) -> None:
                     ctype = ChannelType.DESKTOP
                 else:
                     continue  # 未知注册：忽略，等合法 register
-                ch = audio_hub.register(user_id, ctype, interest)
+                dev_id = str(data.get("device_id") or query_device_id or "").strip()
+                ch = audio_hub.register(user_id, ctype, interest, device_id=dev_id)
                 pump_task = asyncio.create_task(pump(ch))
             elif mtype == "interest" and ch is not None:
                 cids = data.get("conversation_ids")
                 if isinstance(cids, list):
                     audio_hub.update_interest(ch, set(str(c) for c in cast(List[Any], cids)))
-            elif mtype == "stop_playback":
-                # 用户点「停止朗读」：abort 该对话当前合成器 → 立即释放说话档，排队的下一个对话开说。
-                # 不带 conversation_id 则 abort 该用户全部（兜底）。abort 会触发 speak_end 回落前端态。
+            elif mtype == "activate" and ch is not None:
+                audio_hub.activate(user_id, ch)
+            elif mtype == "stop_playback" and ch is not None and audio_hub.is_winner(user_id, ch):
+                # 用户点「停止朗读」或当前获胜端开麦：仅当前获胜渠道可 abort 对应合成器 →
+                # 立即释放说话档，避免被压制端误伤另一台正在正常播报的设备。
                 from subsystems.tts_system.audio_broker import abort_playback
                 cid = data.get("conversation_id")
                 abort_playback(user_id, str(cid) if cid else None)

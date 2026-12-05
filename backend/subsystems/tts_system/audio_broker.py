@@ -94,7 +94,11 @@ class Channel:
     queue: "asyncio.Queue[QueueItem]"
     ctype: ChannelType
     interest: Interest  # _ALL 或 set/frozenset[conversation_id]
+    device_id: str = ""  # 可选设备身份（用于日志/诊断与同端重连区分）
+    seq: int = 0         # 注册单调序号（同优先级 tie-break）
+    last_active_seq: int = 0  # 最近激活/聚焦单调序号（同优先级优先最近活跃设备）
     active: Optional[bool] = None  # 最近一次已通知本渠道的"是否获胜"状态（None=尚未通知）
+    suppressed_by: Optional[str] = None  # 最近一次已通知的压制方标签（active=True 时为 None）
 
     def wants(self, conversation_id: str) -> bool:
         return self.interest is _ALL or conversation_id in self.interest  # type: ignore[operator]
@@ -102,9 +106,10 @@ class Channel:
 
 # ────────────────────────────── AudioHub ──────────────────────────────
 class AudioHub:
-    """按 user 维护所有音频 WS 渠道，publish 时按**优先级裁决**只投给获胜渠道类型。
+    """按 user 维护所有音频 WS 渠道，publish 时按**优先级裁决**只投给唯一获胜渠道。
 
-    裁决是每 user 全局的：Mobile 在场（broadcast/single）就整体压制 Desktop/Web；见设计 §3/§4。
+    裁决是每 user 全局的：先按既有渠道优先级（MOBILE_BROADCAST > MOBILE_SINGLE > DESKTOP > WEB），
+    同优先级存在多台已启用朗读设备/多连接时，按最近活跃序号选出**唯一**播放渠道，避免多端同时播报。
     is_delivered 同时驱动合成闸门（不合成不会被投递的对话）与投递，避免"合成了没人收"。
 
     队列项统一为 (conversation_id, frame)：per-conv pump 忽略 conv（它自知），global pump 用它给
@@ -112,12 +117,32 @@ class AudioHub:
 
     def __init__(self) -> None:
         self._channels: Dict[str, Set[Channel]] = {}
+        self._seq: int = 0
 
-    def register(self, user_id: str, ctype: ChannelType, interest: Interest) -> Channel:
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def register(
+        self,
+        user_id: str,
+        ctype: ChannelType,
+        interest: Interest,
+        *,
+        device_id: str = "",
+    ) -> Channel:
         q: "asyncio.Queue[QueueItem]" = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
-        ch = Channel(queue=q, ctype=ctype, interest=interest)
+        seq = self._next_seq()
+        ch = Channel(
+            queue=q,
+            ctype=ctype,
+            interest=interest,
+            device_id=device_id.strip()[:128],
+            seq=seq,
+            last_active_seq=seq,
+        )
         self._channels.setdefault(user_id, set()).add(ch)
-        # 新渠道加入可能改变本 user 的获胜渠道类型；同步各渠道的 channel_status。新渠道 active=None，
+        # 新渠道加入可能改变本 user 的获胜渠道；同步各渠道的 channel_status。新渠道 active=None，
         # 必得一帧初始状态（即便获胜方未变——如 Mobile 在场时新连的 Desktop 立刻收到 suppressed）。
         self._sync_status(user_id)
         return ch
@@ -133,25 +158,46 @@ class AudioHub:
                 self._sync_status(user_id)
 
     def update_interest(self, ch: Channel, interest: Interest) -> None:
-        # interest 只影响"投递哪些对话"，不影响获胜渠道类型 → 不触发 channel_status。
+        # interest 只影响"投递哪些对话"，不影响获胜渠道 → 不触发 channel_status。
         ch.interest = interest
 
-    def _sync_status(self, user_id: str) -> None:
-        """重算本 user 获胜渠道类型（on_winning_change），把状态变化推给受影响的渠道。
-
-        每渠道的 active = 它是否属于获胜渠道类型。仅在与上次已通知值不同时才入队一帧 channel_status，
-        避免重复。被压制时 suppressed_by 携带获胜方标签，供前端区分是被播报还是被单对话手机压制。"""
-        win = self._winning_ctype(user_id)
-        if win is None:
+    def activate(self, user_id: str, ch: Channel) -> None:
+        """客户端窗口聚焦/可见时上报活跃：仅在同优先级渠道间打破平局，绝不越级覆盖高优先级渠道。"""
+        s = self._channels.get(user_id)
+        if not s or ch not in s:
             return
-        suppressor = _CTYPE_LABEL.get(win)
+        ch.last_active_seq = self._next_seq()
+        self._sync_status(user_id)
+
+    def _winning_channel(self, user_id: str) -> Optional[Channel]:
+        """选出该 user 当前唯一的获胜渠道：先比 ctype（越小越高），同级取最近活跃/最新注册。"""
+        chans = self._channels.get(user_id)
+        if not chans:
+            return None
+        return min(chans, key=lambda ch: (ch.ctype, -ch.last_active_seq, -ch.seq))
+
+    def is_winner(self, user_id: str, ch: Channel) -> bool:
+        """判断某连接此刻是否为该用户的唯一获胜播放渠道（用于 stop_playback 权限保护）。"""
+        return self._winning_channel(user_id) is ch
+
+    def _sync_status(self, user_id: str) -> None:
+        """重算本 user 唯一获胜渠道（on_winning_change），把状态变化推给受影响的渠道。
+
+        每渠道的 active = 它是否为当前唯一获胜渠道。仅在 active 或 suppressed_by 变化时才入队
+        一帧 channel_status，避免重复。被压制时 suppressed_by 携带获胜方标签，供前端准确提示。"""
+        winner = self._winning_channel(user_id)
+        if winner is None:
+            return
+        suppressor = _CTYPE_LABEL.get(winner.ctype)
         for ch in self._channels.get(user_id, ()):  # type: ignore[union-attr]
-            active = ch.ctype == win
-            if ch.active is active:
+            active = ch is winner
+            expected_sup = None if active else suppressor
+            if ch.active is active and ch.suppressed_by == expected_sup:
                 continue
             ch.active = active
+            ch.suppressed_by = expected_sup
             meta: Dict[str, Any] = {"active": active}
-            if not active:
+            if not active and suppressor:
                 meta["suppressed_by"] = suppressor
             self._enqueue(ch, ("", AudioFrame(kind="channel_status", meta=meta)))
 
@@ -168,32 +214,22 @@ class AudioHub:
                 pass
 
     def _winning_ctype(self, user_id: str) -> Optional[ChannelType]:
-        chans = self._channels.get(user_id)
-        if not chans:
-            return None
-        return min(ch.ctype for ch in chans)  # IntEnum：数值最小=优先级最高
+        winner = self._winning_channel(user_id)
+        return winner.ctype if winner is not None else None
 
     def is_delivered(self, user_id: str, conversation_id: str) -> bool:
-        """本对话此刻是否会被投递（= 该 user 获胜渠道类型里有渠道想听它）。合成闸门与投递共用。"""
-        win = self._winning_ctype(user_id)
-        if win is None:
+        """本对话此刻是否会被投递（= 该 user 唯一获胜渠道想听它）。合成闸门与投递共用。"""
+        winner = self._winning_channel(user_id)
+        if winner is None:
             return False
-        for ch in self._channels.get(user_id, ()):  # type: ignore[union-attr]
-            if ch.ctype == win and ch.wants(conversation_id):
-                return True
-        return False
+        return winner.wants(conversation_id)
 
     def publish(self, user_id: str, conversation_id: str, frame: AudioFrame) -> None:
-        chans = self._channels.get(user_id)
-        if not chans:
+        winner = self._winning_channel(user_id)
+        if winner is None or not winner.wants(conversation_id):
             return
-        win = min(ch.ctype for ch in chans)
-        item = (conversation_id, frame)
-        for ch in list(chans):
-            if ch.ctype != win or not ch.wants(conversation_id):
-                continue
-            # 慢客户端：_enqueue 丢最旧一帧腾位再塞（丢音频而非丢连接/堆内存）
-            self._enqueue(ch, item)
+        # 慢客户端：_enqueue 丢最旧一帧腾位再塞（丢音频而非丢连接/堆内存）
+        self._enqueue(winner, (conversation_id, frame))
 
 
 # ─────────────────────────── UserSpeechScheduler ───────────────────────────

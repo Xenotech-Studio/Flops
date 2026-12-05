@@ -98,6 +98,7 @@ import {
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
 import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
+import { getVoiceDeviceId } from '../utils/ttsDevicePreference.js';
 import VoiceToggleButton from '../components/VoiceToggleButton.jsx';
 import ThemeToggleButton from '../components/ThemeToggleButton.jsx';
 import '../flops-chat-ui/chat-ui.css';
@@ -933,23 +934,34 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const pollResumeRunRef = useRef(null);
   streamingRef.current = streaming;
 
-  /* —— 服务端驱动 TTS：纯订阅者（见 utils/voiceSynthesis.js + backend/tts_system/audio_broker.py）——
-   * 架构翻转：切句/合成都在后端做，本端只在开关开启时连 /api/ws/audio 收 PCM 播放。
-   * 开关状态存后端用户偏好（DisplaySettings，跨设备同步），localStorage 仅缓存兜底，默认关闭。
-   * 开=连 WS（本对话音频订阅者）；关/切会话/卸载=断 WS。全程静默容错，绝不阻塞文字显示。 */
+  /* —— 服务端驱动 TTS：纯订阅者（见 utils/voiceSynthesis.js + backend/subsystems/tts_system/audio_broker.py）——
+   * 本机独立开关（DisplaySettings 存浏览器 localStorage，不跨设备同步，默认关闭）。
+   * 开=连 WS（带本机 device_id，进入智能选声机制）；关/切会话/卸载=断 WS。全程静默容错。 */
   const audioSubRef = useRef(null);
+  const [voiceSuppressed, setVoiceSuppressed] = useState(false);
+  const [voiceSuppressedBy, setVoiceSuppressedBy] = useState('');
+  const [voiceConnState, setVoiceConnState] = useState('idle');
   const toggleTtsAutoplay = useCallback(() => {
-    setTtsAutoplay(!ttsAutoplay); // 乐观更新 + 存后端偏好 + 写本地缓存；下方 effect 据此连/断
+    setTtsAutoplay(!ttsAutoplay); // 本机即时生效并持久化；下方 effect 据此连/断
   }, [ttsAutoplay, setTtsAutoplay]);
   // 连/断由 [ttsAutoplay, conversationId, token] 驱动：开启即订阅本对话音频，切会话带新 id 重连。
   // connect() 在开关点击引发的 effect 内运行，仍处用户手势的 sticky activation 窗口内，AudioContext 可 resume。
   useEffect(() => {
     if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
+    setVoiceSuppressed(false);
+    setVoiceSuppressedBy('');
+    setVoiceConnState('idle');
     if (ttsAutoplay && conversationId && token) {
       try {
         const sub = new VoiceAudioSubscriber({
           token,
           conversationId,
+          deviceId: getVoiceDeviceId(),
+          onStateChange: (nextState) => setVoiceConnState(nextState),
+          onStatusChange: ({ suppressed, suppressedBy }) => {
+            setVoiceSuppressed(Boolean(suppressed));
+            setVoiceSuppressedBy(suppressedBy || '');
+          },
           // 音频落库完成推送：给该 run 的 assistant 消息即时注入 metadata.audio → 播放按钮立刻出现，
           // 不用等下次刷新（persist 是异步的，晚于流结束的 done-refetch）。
           onAudioSaved: (runId, audio) => {
@@ -971,6 +983,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
     };
   }, [ttsAutoplay, conversationId, token]);
+  useEffect(() => {
+    if (!ttsAutoplay) return undefined;
+    const onActive = () => {
+      if (document.visibilityState === 'visible') {
+        audioSubRef.current?.notifyActive();
+      }
+    };
+    window.addEventListener('focus', onActive);
+    document.addEventListener('visibilitychange', onActive);
+    return () => {
+      window.removeEventListener('focus', onActive);
+      document.removeEventListener('visibilitychange', onActive);
+    };
+  }, [ttsAutoplay]);
 
   /** P2 待发队列：agent 跑时发的消息排这里（服务端存），本段结束后自动作触发发；每条可「立刻穿插」。
    *  每项 { id, text, pending? }。 */
@@ -9002,7 +9028,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             </div>
           </div>
           <div className="header-actions">
-            <VoiceToggleButton enabled={ttsAutoplay} onToggle={toggleTtsAutoplay} />
+            <VoiceToggleButton
+              enabled={ttsAutoplay}
+              suppressed={ttsAutoplay && voiceSuppressed}
+              suppressedBy={voiceSuppressedBy}
+              connState={ttsAutoplay ? voiceConnState : 'idle'}
+              onToggle={toggleTtsAutoplay}
+            />
             <ConversationHeaderMenu
               conversation={conversation}
               hasKUser={(() => {

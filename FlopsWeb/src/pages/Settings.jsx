@@ -340,6 +340,8 @@ export default function Settings({ onClose }) {
     setUsageCurrencyDisplay,
     colorThemeMode,
     setColorThemeMode,
+    ttsAutoplay,
+    setTtsAutoplay,
     timeZone,
     setTimeZone,
     prefsLoaded,
@@ -2109,6 +2111,21 @@ export default function Settings({ onClose }) {
                     disabled={!prefsLoaded}
                   />
                   <span>隐藏 3 秒以内的短思考</span>
+                </label>
+              </section>
+
+              <section className="settings-card">
+                <h2 className="settings-card-title">本机语音朗读</h2>
+                <p className="settings-card-desc">
+                  仅控制当前浏览器是否启用自动朗读，不会同步或影响其他设备（默认关闭，离线也可切换）。多台已启用朗读的设备同时在线时，系统仍会按智能选声规则只选一台设备播放。
+                </p>
+                <label className="settings-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={ttsAutoplay}
+                    onChange={(e) => setTtsAutoplay(e.target.checked)}
+                  />
+                  <span>本机启用自动朗读</span>
                 </label>
               </section>
 

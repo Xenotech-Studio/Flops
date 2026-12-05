@@ -13,6 +13,11 @@ import {
   writeStoredColorThemeMode,
 } from '../utils/colorTheme.js';
 import { setCurrentUserTimeZone } from '../utils/timeZoneState.js';
+import {
+  readLocalTtsEnabled,
+  subscribeLocalTtsEnabled,
+  writeLocalTtsEnabled,
+} from '../utils/ttsDevicePreference.js';
 
 const DisplaySettingsContext = createContext(null);
 
@@ -30,22 +35,8 @@ function validateTimeZone(value) {
   }
 }
 
-// TTS 语音自动播放开关：后端用户偏好为准，localStorage 仅作离线/首帧缓存。默认关闭。
-const TTS_AUTOPLAY_CACHE_KEY = 'flops_tts_autoplay';
-function readCachedTtsAutoplay() {
-  try {
-    return window.localStorage?.getItem(TTS_AUTOPLAY_CACHE_KEY) === 'on';
-  } catch {
-    return false;
-  }
-}
-function writeCachedTtsAutoplay(enabled) {
-  try {
-    window.localStorage?.setItem(TTS_AUTOPLAY_CACHE_KEY, enabled ? 'on' : 'off');
-  } catch {
-    /* localStorage 不可用：仅本次会话生效 */
-  }
-}
+// TTS 朗读开关：本机独立偏好（不随账号跨端同步，默认关闭）。
+// 历史账号级 layout-preferences.tts_autoplay 留给未升级旧客户端兼容，本端不再读写。
 
 export function DisplaySettingsProvider({ children }) {
   const { token, getAuthHeaders } = useAuthContext();
@@ -53,7 +44,7 @@ export function DisplaySettingsProvider({ children }) {
   const [hideShortThinking, setHideShortThinkingState] = useState(true);
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
-  const [ttsAutoplay, setTtsAutoplayState] = useState(() => readCachedTtsAutoplay());
+  const [ttsAutoplay, setTtsAutoplayState] = useState(() => readLocalTtsEnabled());
   const identity = String(token || '');
   const [timeZoneRecord, setTimeZoneRecord] = useState({ identity: '', value: DEFAULT_TIME_ZONE });
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -73,7 +64,7 @@ export function DisplaySettingsProvider({ children }) {
       setHideShortThinkingState(true);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
-      setTtsAutoplayState(readCachedTtsAutoplay());
+      setTtsAutoplayState(readLocalTtsEnabled());
       setTimeZoneRecord({ identity: '', value: DEFAULT_TIME_ZONE });
       setPrefsLoaded(true);
       return;
@@ -107,10 +98,6 @@ export function DisplaySettingsProvider({ children }) {
           const next = normalizeColorThemeMode(prefs.color_theme);
           setColorThemeModeState(next);
           writeStoredColorThemeMode(next);
-        }
-        if (typeof prefs.tts_autoplay === 'boolean') {
-          setTtsAutoplayState(prefs.tts_autoplay);
-          writeCachedTtsAutoplay(prefs.tts_autoplay);
         }
         }
       }
@@ -230,24 +217,14 @@ export function DisplaySettingsProvider({ children }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [colorThemeMode, setColorThemeMode]);
 
-  const setTtsAutoplay = useCallback(
-    async (value) => {
-      const next = !!value;
-      setTtsAutoplayState(next);
-      writeCachedTtsAutoplay(next); // 缓存兜底，但后端为准（下次 fetchPrefs 会覆盖）
-      if (!token) return;
-      try {
-        await fetch(API_PREFS, {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tts_autoplay: next }),
-        });
-      } catch {
-        /* ignore：本地已更新，下次进入会从后端对齐 */
-      }
-    },
-    [token, getAuthHeaders],
-  );
+  useEffect(() => subscribeLocalTtsEnabled((enabled) => {
+    setTtsAutoplayState(enabled);
+  }), []);
+
+  const setTtsAutoplay = useCallback((value) => {
+    const next = writeLocalTtsEnabled(value);
+    setTtsAutoplayState(next);
+  }, []);
 
   const setTimeZone = useCallback(
     async (value) => {
