@@ -17549,7 +17549,7 @@ async def get_conversation(
     # 供客户端展示「截至…」；从未跑过 run / 快照未落地 → plaintext_available False，客户端用
     # SSE 缓存（lastGoodProjectionRef）兜底。
     _cur_model = await asyncio.to_thread(
-        lambda: get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
+        _read_only_conversation_model_for_display, user_id, conversation,
     )
     _proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))
     if isinstance(_proj_snap, dict) and (
@@ -17828,8 +17828,8 @@ async def get_conversation_meta(
         _usage_view["messages"] = [{"_msg_id": _last_id}] if _last_id else []
     out["context_usage"] = await asyncio.to_thread(
         context_usage_for_api, _usage_view, user_id=user_id, conversation_id=conversation_id,
-        selected_model_id=(await asyncio.to_thread(get_conversation_model, user_id, conversation)
-                           or str(conversation.get("model") or "")),
+        selected_model_id=await asyncio.to_thread(
+            _read_only_conversation_model_for_display, user_id, conversation),
     )
     out.pop("context_usage_snapshot", None)
     # 挂起/恢复：与全量 GET 对称，附带"待确认"交互态供 resume 重建可点内嵌卡片（四类统一）。
@@ -21270,6 +21270,19 @@ register_auth_verify_routes(
 
 from agent.member_proxy_system import router as _member_proxy_router
 app.include_router(_member_proxy_router)
+
+
+def _read_only_conversation_model_for_display(user_id: str, conversation: Dict[str, Any]) -> str:
+    """Resolve model id solely for read-only GET detail/meta context display.
+
+    X-research subagent sessions legitimately store an xai/* model and must remain
+    readable (e.g. GET /meta for encrypted-child key minting and detail viewing)
+    without relaxing chat, model-selection, or capability-test guards in
+    get_conversation_model.
+    """
+    if conversation.get("purpose") == "x_research":
+        return str(conversation.get("model") or "")
+    return get_conversation_model(user_id, conversation) or str(conversation.get("model") or "")
 
 
 def _apply_uvicorn_default_graceful_shutdown() -> None:
