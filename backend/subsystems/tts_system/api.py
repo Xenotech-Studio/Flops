@@ -21,15 +21,16 @@ query 传 Flops access_token。
 import asyncio
 import json
 import logging
-from typing import TYPE_CHECKING, Any, List, Set, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Set, cast
 from urllib.parse import unquote
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
 from infra import redis_clients
+from subsystems.tts_system.voices import build_voices_payload, resolve_user_tts_settings
 from subsystems.tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
 from subsystems.user_system import get_user_id_from_token
-from subsystems.auth_system.current_user import ws_access_token
+from subsystems.auth_system.current_user import get_current_user_id, ws_access_token
 
 if TYPE_CHECKING:
     from subsystems.tts_system.audio_broker import AudioFrame, Channel, Interest
@@ -59,9 +60,18 @@ def _token_from_query(websocket: WebSocket) -> str:
     return ws_access_token(websocket) or ""
 
 
+@router.get("/api/tts/voices")
+async def list_tts_voices(
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """返回当前服务端支持的豆包朗读音色目录及该账号当前的音色偏好。"""
+    return await asyncio.to_thread(build_voices_payload, user_id)
+
+
 @router.websocket("/api/ws/tts")
 async def ws_tts(websocket: WebSocket) -> None:
     token = _token_from_query(websocket)
+    requested_speaker = _query_param(websocket, "speaker")
     user_id = None
     if token and redis_clients.redis_client_user is not None:
         try:
@@ -72,7 +82,9 @@ async def ws_tts(websocket: WebSocket) -> None:
         await websocket.close(code=4401, reason="Missing or invalid access_token (query)")
         return
 
-    settings = VolcTTSSettings.from_config()
+    settings = await asyncio.to_thread(
+        resolve_user_tts_settings, user_id, override_speaker=requested_speaker
+    )
     if not settings.configured:
         await websocket.close(code=1011, reason="VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY not configured")
         return
@@ -100,6 +112,7 @@ async def ws_tts(websocket: WebSocket) -> None:
             "sample_rate": settings.sample_rate,
             "format": settings.audio_format,
             "channels": 1,
+            "speaker": settings.speaker,
         }
     )
     cancelled = False

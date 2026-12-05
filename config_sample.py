@@ -258,6 +258,8 @@ FILE_TO_URL_MAX_CONCURRENT = 8
 # 复用上面 ASR 的同一个火山账号：不填 VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY 时回退到 VOLC_ASR_*。
 # 需在控制台为应用开通「语音合成大模型」；speaker 必须是本账号已开通的音色 ID。
 # VOLC_TTS_SPEAKER = "zh_female_wanwanxiaohe_moon_bigtts"
+# 可选：限定客户端可选音色列表（列表或逗号分隔字符串）；留空则开放内置官方豆包 1.0 音色目录
+# VOLC_TTS_ALLOWED_SPEAKERS = ["zh_female_wanwanxiaohe_moon_bigtts", "zh_female_shuangkuaisisi_moon_bigtts"]
 # 资源 ID（默认大模型双向流式）
 # VOLC_TTS_RESOURCE_ID = "volc.service_type.10029"
 # 端点

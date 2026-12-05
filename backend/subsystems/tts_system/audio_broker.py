@@ -28,6 +28,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
+from subsystems.tts_system.voices import resolve_user_tts_settings
 from subsystems.tts_system.volc_client import VolcTTSSession, VolcTTSSettings
 
 logger = logging.getLogger(__name__)
@@ -393,7 +394,7 @@ class RunTtsSynthesizer:
             if not self._hub.is_delivered(self._user_id, self._conversation_id):
                 self._disabled = True
                 return
-            settings = VolcTTSSettings.from_config()
+            settings = await asyncio.to_thread(resolve_user_tts_settings, self._user_id)
             if not settings.configured:
                 self._disabled = True
                 return

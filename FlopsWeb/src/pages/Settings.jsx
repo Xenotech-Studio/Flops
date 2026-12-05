@@ -51,6 +51,7 @@ import {
 } from '../utils/colorTheme.js';
 import SettingsSkillsSection from './SettingsSkillsSection.jsx';
 import GithubIntegrationPanel from './GithubIntegrationPanel.jsx';
+import TtsVoiceSettings from '../components/TtsVoiceSettings.jsx';
 import { getTransportPubkey } from '../userSystem/index.js';
 // 客户端消息加密原语已从 userSystem 搬到 chat-ui(K_agent / AES primitive)。
 import {
@@ -2173,6 +2174,8 @@ export default function Settings({ onClose }) {
                   当前固定汇率：<strong>1 USD = {USD_TO_CNY_FIXED} CNY</strong>
                 </p>
               </section>
+
+              <TtsVoiceSettings />
             </div>
           ) : null}
 
