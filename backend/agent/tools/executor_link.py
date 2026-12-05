@@ -11,7 +11,10 @@ server.py 的 ``ws_executor`` 把执行端每条消息交给 ``link.receive``，
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import threading
+import time
 from typing import Any, Dict, Optional
 
 from flops_agent import ExecutorLink
@@ -19,6 +22,45 @@ from flops_agent import ExecutorLink
 from infra import redis_clients
 
 _TTL_SECONDS = 3600
+_EPHEMERAL_TASK_PREFIXES = ("web_bg_tasks_", "web_bg_task_detail_")
+_MAX_EPHEMERAL_TRACK = 4096
+
+_ephemeral_lock = threading.Lock()
+_ephemeral_tasks: "OrderedDict[str, float]" = OrderedDict()
+
+
+def mark_ephemeral(task_id: str) -> None:
+    """登记临时只读 RPC 的 task_id：超时后若旧执行端迟到重放，不写入 Redis park，但仍回 ack。"""
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    now = time.monotonic()
+    with _ephemeral_lock:
+        _ephemeral_tasks[tid] = now
+        _ephemeral_tasks.move_to_end(tid)
+        cutoff = now - _TTL_SECONDS
+        while _ephemeral_tasks and (
+            len(_ephemeral_tasks) > _MAX_EPHEMERAL_TRACK
+            or next(iter(_ephemeral_tasks.values())) < cutoff
+        ):
+            _ephemeral_tasks.popitem(last=False)
+
+
+def is_ephemeral(task_id: str) -> bool:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    if tid.startswith(_EPHEMERAL_TASK_PREFIXES):
+        return True
+    now = time.monotonic()
+    with _ephemeral_lock:
+        ts = _ephemeral_tasks.get(tid)
+        if ts is None:
+            return False
+        if now - ts > _TTL_SECONDS:
+            _ephemeral_tasks.pop(tid, None)
+            return False
+        return True
 
 
 def _dedup_key(task_id: str) -> str:
@@ -50,6 +92,8 @@ class RedisDispatchLedger:
         r.set(_dedup_key(task_id), "1", ex=_TTL_SECONDS)
 
     def park(self, task_id: str, outcome: Dict[str, Any]) -> None:
+        if is_ephemeral(task_id):
+            return
         r = self._client()
         if r is None or not task_id:
             return
@@ -71,4 +115,4 @@ class RedisDispatchLedger:
 #: 进程唯一的投递中枢（传输层与执行器路由共用）。
 link = ExecutorLink(ledger=RedisDispatchLedger())
 
-__all__ = ["link", "RedisDispatchLedger"]
+__all__ = ["link", "RedisDispatchLedger", "mark_ephemeral", "is_ephemeral"]

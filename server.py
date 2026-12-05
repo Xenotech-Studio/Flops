@@ -77,7 +77,10 @@ from agent.conversation_system.flops_runner import (
     CHAT_INTERRUPT_MARK,
     set_conversation_store as _set_flops_runner_conversation_store,
 )
-from agent.tools.executor_link import link as _executor_link
+from agent.tools.executor_link import (
+    link as _executor_link,
+    mark_ephemeral as _executor_link_mark_ephemeral,
+)
 from flops_agent.executor import protocol as _executor_protocol
 from urllib.parse import urlparse
 
@@ -2559,21 +2562,25 @@ async def _execute_via_executor_inner(
             function_name, args, k_conv_blob=_bg_kcb, k_agent_blob=_bg_kab,
             **({"k_conv_escrow": _bg_escrow} if _bg_escrow else {}),
         )
-    if function_name == "local_task_list" and isinstance(result, dict) and _xshare.is_shared_id(active_device_id):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
-        # 共享执行端的任务表是整机的：只把发起方自己对话的任务给它的 agent 看。
-        _tl_ref = _xref(user_id, active_device_id)
-        _mine = set(await asyncio.to_thread(
-            _xshare.actor_conversation_ids, redis_client_user, _tl_ref.owner, _tl_ref.device_id, user_id,
-        ))
+    if function_name == "local_task_list" and isinstance(result, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
         _raw_tl = result.get("tasks")
         if isinstance(_raw_tl, list):
-            _kept: List[Any] = [
-                t for t in cast(List[Any], _raw_tl)
-                if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("conversation_id") or "") in _mine
+            _sanitized_tl: List[Any] = [
+                _strip_bg_task_heavy_fields(t) for t in cast(List[Any], _raw_tl)
             ]
+            if _xshare.is_shared_id(active_device_id):
+                # 共享执行端的任务表是整机的：只把发起方自己对话的任务给它的 agent 看。
+                _tl_ref = _xref(user_id, active_device_id)
+                _mine = set(await asyncio.to_thread(
+                    _xshare.actor_conversation_ids, redis_client_user, _tl_ref.owner, _tl_ref.device_id, user_id,
+                ))
+                _sanitized_tl = [
+                    t for t in _sanitized_tl
+                    if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("conversation_id") or "") in _mine
+                ]
             _filtered: Dict[str, Any] = dict(result)
-            _filtered["tasks"] = _kept
-            _filtered["count"] = len(_kept)
+            _filtered["tasks"] = _sanitized_tl
+            _filtered["count"] = len(_sanitized_tl)
             result = _filtered
     if function_name in ("local_task_detail", "local_task_wait"):
         result = await _subagent_task_result_with_models(user_id, str(args.get("task_id") or ""), result)
@@ -12082,6 +12089,7 @@ async def stop_executor_ws_log() -> None:
 def _log_executor_ws(
     event: str, conn_id: str, started: float, *, previous_id: Optional[str] = None,
     close_code: Optional[int] = None, error_kind: Optional[str] = None,
+    device_id: Optional[str] = None,
 ) -> None:
     events = _executor_ws_log_queue
     if events is None:
@@ -12091,6 +12099,7 @@ def _log_executor_ws(
             "at": datetime.now(timezone.utc).isoformat(),
             "event": event,
             "conn_id": conn_id,
+            "device_id": device_id,
             "previous_id": previous_id,
             "close_code": close_code,
             "error_kind": error_kind,
@@ -12100,14 +12109,16 @@ def _log_executor_ws(
         pass
 
 
-async def _close_executor_ws(ws: WebSocket, conn_id: str, event: str) -> None:
+async def _close_executor_ws(
+    ws: WebSocket, conn_id: str, event: str, *, device_id: Optional[str] = None,
+) -> None:
     started = time.monotonic()
     try:
         await asyncio.wait_for(ws.close(), timeout=5)
     except Exception as exc:
-        _log_executor_ws(event, conn_id, started, error_kind=type(exc).__name__)
+        _log_executor_ws(event, conn_id, started, error_kind=type(exc).__name__, device_id=device_id)
     else:
-        _log_executor_ws(event, conn_id, started, close_code=1000)
+        _log_executor_ws(event, conn_id, started, close_code=1000, device_id=device_id)
 
 # -------------------- Interactive Terminal: 浏览器 xterm.js ↔ 云端中继 ↔ 执行端 PTY --------------------
 # term_id -> {
@@ -13321,12 +13332,12 @@ async def _register_executor_ws(
             try:
                 clear_executor_pending_death(redis_client_user, user_id, device_id)
             except Exception as _e:
-                _log_executor_ws("clear_pending_failed", conn_id, started, error_kind=type(_e).__name__)
+                _log_executor_ws("clear_pending_failed", conn_id, started, error_kind=type(_e).__name__, device_id=device_id)
         _executor_ws_connections[key] = websocket
         _executor_ws_ids[key] = conn_id
     if previous is not None:
-        _log_executor_ws("takeover", conn_id, started, previous_id=previous_id)
-        closer = asyncio.create_task(_close_executor_ws(previous, previous_id or conn_id, "takeover_close"))
+        _log_executor_ws("takeover", conn_id, started, previous_id=previous_id, device_id=device_id)
+        closer = asyncio.create_task(_close_executor_ws(previous, previous_id or conn_id, "takeover_close", device_id=device_id))
         _executor_ws_closers.add(closer)
         closer.add_done_callback(_executor_ws_closers.discard)
 
@@ -13351,14 +13362,14 @@ async def _unregister_executor_ws(
                     payload["updated_at"] = datetime.now(timezone.utc).isoformat()
                     redis_client_user.set(executor_key, json.dumps(payload))
             except Exception as exc:
-                _log_executor_ws("offline_write_failed", conn_id, started, error_kind=type(exc).__name__)
+                _log_executor_ws("offline_write_failed", conn_id, started, error_kind=type(exc).__name__, device_id=device_id)
             # 给网络抖动和热重载留出对账宽限期。
             try:
                 mark_executor_pending_death(
                     redis_client_user, user_id, device_id, pending_death_deadline(time.time()),
                 )
             except Exception as exc:
-                _log_executor_ws("mark_pending_failed", conn_id, started, error_kind=type(exc).__name__)
+                _log_executor_ws("mark_pending_failed", conn_id, started, error_kind=type(exc).__name__, device_id=device_id)
         return True
 
 
@@ -13368,6 +13379,7 @@ async def ws_executor(websocket: WebSocket):
     conn_id = uuid.uuid4().hex
     started = time.monotonic()
     key: Optional[Tuple[str, str]] = None
+    authed_device_id: Optional[str] = None
     close_code: Optional[int] = None
     error_kind: Optional[str] = None
     try:
@@ -13401,8 +13413,9 @@ async def ws_executor(websocket: WebSocket):
             return
         await _register_executor_ws((user_id, device_id), websocket, conn_id, started, msg, eff_core_ver)
         key = (user_id, device_id)
+        authed_device_id = device_id
         await websocket.send_json({"type": "auth_ok", "device_id": device_id})
-        _log_executor_ws("auth_ok", conn_id, started)
+        _log_executor_ws("auth_ok", conn_id, started, device_id=authed_device_id)
 
         while _executor_ws_connections.get(key) is websocket:
             raw = await websocket.receive_text()
@@ -13756,10 +13769,10 @@ async def ws_executor(websocket: WebSocket):
         superseded = key is not None and not await _unregister_executor_ws(key, websocket, conn_id, started)
         _log_executor_ws(
             "superseded" if superseded else "disconnect", conn_id, started,
-            close_code=close_code, error_kind=error_kind,
+            close_code=close_code, error_kind=error_kind, device_id=authed_device_id,
         )
         if not superseded:
-            await _close_executor_ws(websocket, conn_id, "close")
+            await _close_executor_ws(websocket, conn_id, "close", device_id=authed_device_id)
 
 
 async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
@@ -15063,6 +15076,19 @@ def _bg_task_key_blobs(user_id: str, conversation_id: str) -> Tuple[Optional[str
     return kcb, kab
 
 
+_BG_TASK_HEAVY_FIELDS = frozenset({"agent_blocks", "stdout", "response"})
+
+
+def _strip_bg_task_heavy_fields(task: Any) -> Any:
+    """防御旧版 Core 回包携带完整 agent_blocks/stdout/response 撑爆列表响应或对话上下文。"""
+    if not isinstance(task, dict):
+        return task
+    task_dict = cast(Dict[str, Any], task)
+    if not any(k in task_dict for k in _BG_TASK_HEAVY_FIELDS):
+        return task_dict
+    return {k: v for k, v in task_dict.items() if k not in _BG_TASK_HEAVY_FIELDS}
+
+
 async def _send_run_tool_and_wait_stream(
     user_id: str,
     device_id: str,
@@ -15076,6 +15102,7 @@ async def _send_run_tool_and_wait_stream(
     k_agent_blob: Optional[str] = None,
     resume: bool = False,
     k_conv_escrow: Optional[bytes] = None,
+    ephemeral: bool = False,
 ) -> Dict[str, Any]:
     """经 WebSocket 派发 run_tool 并等 stream_chunk + result（框架 ExecutorLink.dispatch 的 WS 接线）。
 
@@ -15103,6 +15130,9 @@ async def _send_run_tool_and_wait_stream(
         return {"success": False, "error": f"Executor {device_id} is offline (no WebSocket)"}
     from infra.device_attribution import current_origin_device_id
     extra: Dict[str, Any] = {"origin_device_id": current_origin_device_id()}
+    if ephemeral:
+        extra["delivery"] = "ephemeral"
+        _executor_link_mark_ephemeral(task_id)
     if tool_name in {"local_codex_agent", "local_claude_agent", "local_cursor_agent", "local_agy_agent"}:
         extra["owner_dispatched"] = not ref.shared and user_id == ref.owner
     if conversation_id:
@@ -15378,6 +15408,8 @@ async def rename_local_executor(
 async def list_local_executor_bg_tasks(
     device_id: str,
     running_only: bool = True,
+    limit: Optional[int] = None,
+    offset: int = 0,
     user_id: str = Depends(get_current_user_id),
 ):
     """查询某台执行端当前内存中的后台任务（local_task_list 工具的 HTTP 包装）。
@@ -15408,16 +15440,23 @@ async def list_local_executor_bg_tasks(
     task_id = f"web_bg_tasks_{uuid.uuid4().hex[:12]}"
     indexed = (get_running_bg_tasks_for_device(redis_client_user, user_id, device_id)
                if running_only else [])
+    rpc_args: Dict[str, Any] = {"running_only": bool(running_only)}
+    if not running_only:
+        eff_limit = max(1, min(int(limit if limit is not None else 200), 500))
+        eff_offset = max(0, int(offset or 0))
+        rpc_args["limit"] = eff_limit
+        rpc_args["offset"] = eff_offset
     try:
         result = await _send_run_tool_and_wait_stream(
             user_id=user_id,
             device_id=device_id,
             task_id=task_id,
             tool_name="local_task_list",
-            arguments={"running_only": bool(running_only)},
+            arguments=rpc_args,
             stream_sink=None,
             timeout_seconds=6.0,
             conversation_id=None,
+            ephemeral=True,
         )
     except Exception as exc:
         out["ok"] = False
@@ -15427,9 +15466,14 @@ async def list_local_executor_bg_tasks(
         if result.get("success") is False or result.get("ok") is False:
             out["ok"] = False
             out["error"] = str(result.get("error") or "executor reported failure")
+            if result.get("error_code"):
+                out["error_code"] = str(result.get("error_code"))
         else:
             raw_tasks = result.get("tasks")
-            tasks: List[Any] = cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else []
+            tasks: List[Any] = [
+                _strip_bg_task_heavy_fields(t)
+                for t in (cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else [])
+            ]
             _list_ref = _xref(user_id, device_id)
             if _list_ref.shared:
                 # 执行端的任务表是整机的：被授权方只看自己对话发起的任务（主人的任务不外露给他）。
@@ -15443,6 +15487,10 @@ async def list_local_executor_bg_tasks(
             rows = logical_executor_task_rows(tasks, device_id) if running_only else tasks
             out["tasks"] = rows
             out["count"] = len(rows)
+            if not _list_ref.shared:
+                for _meta_key in ("total_count", "offset", "limit", "has_more", "truncated"):
+                    if _meta_key in result:
+                        out[_meta_key] = result[_meta_key]
             # 顺手对账（消 task_finished 迟到窗口内的 tab/pill 分歧）：这次 RPC 拿回的是该执行端「当前
             # running 全量」（list_tasks include_running_only=True 与重连 task_snapshot 同性质、是全量）。
             # 服务端运行集/设备索引里有、而执行端 live 集里没有的 task = 已完成但 task_finished 迟到
@@ -15538,7 +15586,7 @@ async def get_local_executor_bg_task_detail(
             lookup = await _send_run_tool_and_wait_stream(
                 user_id=user_id, device_id=device_id, task_id=rpc_task_id + "_resolve",
                 tool_name="local_task_list", arguments={"running_only": False}, stream_sink=None,
-                timeout_seconds=6.0, conversation_id=None,
+                timeout_seconds=6.0, conversation_id=None, ephemeral=True,
             )
             resolved_list = lookup
             lookup_tasks = lookup.get("tasks")
@@ -15563,6 +15611,7 @@ async def get_local_executor_bg_task_detail(
                 stream_sink=None,
                 timeout_seconds=6.0,
                 conversation_id=None,
+                ephemeral=True,
             )
         elif resolved_list is not None:
             result = resolved_list
@@ -15576,6 +15625,7 @@ async def get_local_executor_bg_task_detail(
                 stream_sink=None,
                 timeout_seconds=6.0,
                 conversation_id=None,
+                ephemeral=True,
             )
     except Exception as exc:
         out["ok"] = False
@@ -15588,17 +15638,20 @@ async def get_local_executor_bg_task_detail(
     if result.get("success") is False or result.get("ok") is False:
         out["ok"] = False
         out["error"] = str(result.get("error") or "executor reported failure")
+        if result.get("error_code"):
+            out["error_code"] = str(result.get("error_code"))
         return out
     if supports_detail:
         task = result.get("task")
-        out["task"] = task if isinstance(task, dict) else None
+        out["task"] = _strip_bg_task_heavy_fields(task) if isinstance(task, dict) else None
     else:
         raw_tasks = result.get("tasks")
         tasks: List[Any] = cast(List[Any], raw_tasks) if isinstance(raw_tasks, list) else []
-        out["task"] = next(
+        matched_task = next(
             (cast(Dict[str, Any], t) for t in tasks if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("task_id") or "") == task_id),
             None,
         )
+        out["task"] = _strip_bg_task_heavy_fields(matched_task) if matched_task is not None else None
     _detail_ref = _xref(user_id, device_id)
     if out["task"] is not None and _detail_ref.shared:
         _mine = set(await asyncio.to_thread(
