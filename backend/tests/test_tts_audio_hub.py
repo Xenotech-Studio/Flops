@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from threading import Event
 from typing import Any, List, Tuple
 
 from subsystems.tts_system.audio_broker import (
@@ -169,57 +170,69 @@ def test_ws_audio_global_winner_guarded_stop_and_activate(monkeypatch: Any) -> N
 
     fresh_hub = AudioHub()
     aborted: List[Tuple[str, Any]] = []
+    stopped = Event()
+
+    def abort(uid: str, cid: Any = None) -> int:
+        aborted.append((uid, cid))
+        stopped.set()
+        return 1
 
     monkeypatch.setattr(audio_broker, "audio_hub", fresh_hub)
-    monkeypatch.setattr(
-        audio_broker,
-        "abort_playback",
-        lambda uid, cid=None: aborted.append((uid, cid)) or 1,
-    )
+    monkeypatch.setattr(audio_broker, "abort_playback", abort)
     monkeypatch.setattr(tts_api, "ws_access_token", lambda _ws: "tok-1")
     monkeypatch.setattr(tts_api, "get_user_id_from_token", lambda _tok, _r: "u-ws")
     monkeypatch.setattr(tts_api.redis_clients, "redis_client_user", object())
+    monkeypatch.setattr(tts_api, "_WS_PING_INTERVAL", 0.05)
 
     app = FastAPI()
     app.include_router(tts_api.router)
-    client = TestClient(app)
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/ws/audio/global?access_token=tok-1&device_id=dev_1") as ws1:
+            assert _receive_control(ws1)["type"] == "ready"
+            ws1.send_json({"type": "register", "client": "desktop", "conversation_ids": ["c1"]})
+            assert _receive_control(ws1) == {"type": "channel_status", "active": True}
+            assert ws1.receive_json() == {"type": "ping"}
 
-    with client.websocket_connect("/api/ws/audio/global?access_token=tok-1&device_id=dev_1") as ws1:
-        assert ws1.receive_json()["type"] == "ready"
-        ws1.send_json({"type": "register", "client": "desktop", "conversation_ids": ["c1"]})
-        assert ws1.receive_json() == {"type": "channel_status", "active": True}
+            with client.websocket_connect("/api/ws/audio/global?access_token=tok-1") as ws2:
+                assert _receive_control(ws2)["type"] == "ready"
+                ws2.send_json({
+                    "type": "register",
+                    "client": "desktop",
+                    "device_id": "dev_2",
+                    "conversation_ids": ["c1"],
+                })
+                assert _receive_control(ws2) == {"type": "channel_status", "active": True}
+                assert _receive_control(ws1) == {
+                    "type": "channel_status",
+                    "active": False,
+                    "suppressed_by": "desktop",
+                }
 
-        with client.websocket_connect("/api/ws/audio/global?access_token=tok-1") as ws2:
-            assert ws2.receive_json()["type"] == "ready"
-            ws2.send_json({
-                "type": "register",
-                "client": "desktop",
-                "device_id": "dev_2",
-                "conversation_ids": ["c1"],
-            })
-            assert ws2.receive_json() == {"type": "channel_status", "active": True}
-            assert ws1.receive_json() == {
-                "type": "channel_status",
-                "active": False,
-                "suppressed_by": "desktop",
-            }
-
-            # Suppressed ws1 cannot abort ws2's playback.
-            ws1.send_json({"type": "stop_playback", "conversation_id": "c1"})
-            # Winning ws2 can abort playback.
-            ws2.send_json({"type": "stop_playback", "conversation_id": "c1"})
-            # Activating ws1 promotes ws1 and suppresses ws2.
-            ws1.send_json({"type": "activate"})
-            assert ws1.receive_json() == {"type": "channel_status", "active": True}
-            assert ws2.receive_json() == {
-                "type": "channel_status",
-                "active": False,
-                "suppressed_by": "desktop",
-            }
+                # Suppressed ws1 cannot abort ws2's playback.
+                ws1.send_json({"type": "stop_playback", "conversation_id": "c1"})
+                # Winning ws2 can abort playback.
+                ws2.send_json({"type": "stop_playback", "conversation_id": "c1"})
+                assert stopped.wait(timeout=2)
+                # Activating ws1 promotes ws1 and suppresses ws2.
+                ws1.send_json({"type": "activate"})
+                assert _receive_control(ws1) == {"type": "channel_status", "active": True}
+                assert _receive_control(ws2) == {
+                    "type": "channel_status",
+                    "active": False,
+                    "suppressed_by": "desktop",
+                }
 
     assert aborted == [("u-ws", "c1")]
     # Both sockets closed -> hub is empty.
     assert asyncio.run(_is_empty(fresh_hub, "u-ws"))
+
+
+def _receive_control(ws: Any) -> dict[str, Any]:
+    for _ in range(20):
+        frame = ws.receive_json()
+        if frame["type"] != "ping":
+            return frame
+    raise AssertionError("No audio control frame after 20 heartbeats")
 
 
 async def _is_empty(hub: AudioHub, uid: str) -> bool:

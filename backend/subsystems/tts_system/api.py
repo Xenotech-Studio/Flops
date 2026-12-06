@@ -411,6 +411,7 @@ async def ws_audio(websocket: WebSocket) -> None:
         二进制帧（s16le PCM）
         {"type":"speak_end","conversation_id":...,"run_id":...}
         {"type":"audio_saved","conversation_id":...,"run_id":...,"audio":{...}}
+    普通手机可加 fresh_only=1。服务端在 ready 中回 fresh_only=true 确认按注册截止线过滤旧段。
     鉴权同 /api/ws/tts：query 传 Flops access_token。
     """
     token = _token_from_query(websocket)
@@ -433,18 +434,21 @@ async def ws_audio(websocket: WebSocket) -> None:
     from subsystems.tts_system.audio_broker import audio_hub, ChannelType
 
     settings = VolcTTSSettings.from_config()
-    await websocket.accept()
-    await websocket.send_json(
-        {
-            "type": "ready",
-            "sample_rate": settings.sample_rate,
-            "format": settings.audio_format,
-            "channels": 1,
-        }
-    )
-
     ctype = ChannelType.MOBILE_SINGLE if client == "mobile" else ChannelType.WEB
-    ch = audio_hub.register(user_id, ctype, {conversation_id}, device_id=device_id)
+    fresh_only = ctype == ChannelType.MOBILE_SINGLE and _query_param(websocket, "fresh_only") == "1"
+    await websocket.accept()
+    ch = audio_hub.register(user_id, ctype, {conversation_id}, device_id=device_id, fresh_only=fresh_only)
+    ready: dict[str, Any] = {
+        "type": "ready", "sample_rate": settings.sample_rate,
+        "format": settings.audio_format, "channels": 1,
+    }
+    if fresh_only:
+        ready["fresh_only"] = True
+    try:
+        await websocket.send_json(ready)
+    except BaseException:
+        audio_hub.unregister(user_id, ch)
+        raise
 
     async def reader():
         """接收可选控制帧（activate / stop_playback），并感知断连。旧客户端不发内容时行为不变。"""
@@ -462,10 +466,12 @@ async def ws_audio(websocket: WebSocket) -> None:
             mtype = data.get("type")
             if mtype == "activate":
                 audio_hub.activate(user_id, ch)
-            elif mtype == "stop_playback" and audio_hub.is_winner(user_id, ch):
+            elif mtype == "stop_playback":
                 from subsystems.tts_system.audio_broker import abort_playback
                 cid = data.get("conversation_id") or conversation_id
-                abort_playback(user_id, str(cid) if cid else None)
+                allowed, target = audio_hub.stop_target(user_id, ch, str(cid) if cid else None)
+                if allowed:
+                    abort_playback(user_id, target)
 
     # pump 带心跳：socket 死时 _pump_channel 提前返回 → FIRST_COMPLETED 收网。
     pump_task = asyncio.create_task(_pump_channel(websocket, ch))
@@ -573,15 +579,17 @@ async def ws_audio_global(websocket: WebSocket) -> None:
             elif mtype == "interest" and ch is not None:
                 cids = data.get("conversation_ids")
                 if isinstance(cids, list):
-                    audio_hub.update_interest(ch, set(str(c) for c in cast(List[Any], cids)))
+                    audio_hub.update_interest(user_id, ch, set(str(c) for c in cast(List[Any], cids)))
             elif mtype == "activate" and ch is not None:
                 audio_hub.activate(user_id, ch)
-            elif mtype == "stop_playback" and ch is not None and audio_hub.is_winner(user_id, ch):
+            elif mtype == "stop_playback" and ch is not None:
                 # 用户点「停止朗读」或当前获胜端开麦：仅当前获胜渠道可 abort 对应合成器 →
                 # 立即释放说话档，避免被压制端误伤另一台正在正常播报的设备。
                 from subsystems.tts_system.audio_broker import abort_playback
                 cid = data.get("conversation_id")
-                abort_playback(user_id, str(cid) if cid else None)
+                allowed, target = audio_hub.stop_target(user_id, ch, str(cid) if cid else None)
+                if allowed:
+                    abort_playback(user_id, target)
 
     reader_task = asyncio.create_task(reader())
     try:

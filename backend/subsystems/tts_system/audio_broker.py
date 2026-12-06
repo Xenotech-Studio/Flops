@@ -98,6 +98,7 @@ class Channel:
     device_id: str = ""  # 可选设备身份（用于日志/诊断与同端重连区分）
     seq: int = 0         # 注册单调序号（同优先级 tie-break）
     last_active_seq: int = 0  # 最近激活/聚焦单调序号（同优先级优先最近活跃设备）
+    start_after_seq: Optional[int] = None  # 普通手机只接收本连接注册后开始产出文本的合成段
     active: Optional[bool] = None  # 最近一次已通知本渠道的"是否获胜"状态（None=尚未通知）
     suppressed_by: Optional[str] = None  # 最近一次已通知的压制方标签（active=True 时为 None）
 
@@ -119,10 +120,23 @@ class AudioHub:
     def __init__(self) -> None:
         self._channels: Dict[str, Set[Channel]] = {}
         self._seq: int = 0
+        self._active_bursts: Dict[str, Tuple[str, int]] = {}
 
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
+
+    def mark_text(self) -> int:
+        """文本到达切句器与 WS 注册共用事件循环内顺序，无需跨设备时钟。"""
+        return self._next_seq()
+
+    def begin_burst(self, user_id: str, conversation_id: str, first_text_seq: int) -> None:
+        self._active_bursts[user_id] = (conversation_id, first_text_seq)
+        self._sync_status(user_id)
+
+    def end_burst(self, user_id: str) -> None:
+        self._active_bursts.pop(user_id, None)
+        self._sync_status(user_id)
 
     def register(
         self,
@@ -131,6 +145,7 @@ class AudioHub:
         interest: Interest,
         *,
         device_id: str = "",
+        fresh_only: bool = False,
     ) -> Channel:
         q: "asyncio.Queue[QueueItem]" = asyncio.Queue(maxsize=_QUEUE_MAXSIZE)
         seq = self._next_seq()
@@ -141,6 +156,7 @@ class AudioHub:
             device_id=device_id.strip()[:128],
             seq=seq,
             last_active_seq=seq,
+            start_after_seq=seq if fresh_only and ctype == ChannelType.MOBILE_SINGLE else None,
         )
         self._channels.setdefault(user_id, set()).add(ch)
         # 新渠道加入可能改变本 user 的获胜渠道；同步各渠道的 channel_status。新渠道 active=None，
@@ -158,9 +174,9 @@ class AudioHub:
                 # 有渠道退出可能让获胜方回落（如 Mobile 断开 → Desktop 变 winner）；通知留存渠道。
                 self._sync_status(user_id)
 
-    def update_interest(self, ch: Channel, interest: Interest) -> None:
-        # interest 只影响"投递哪些对话"，不影响获胜渠道 → 不触发 channel_status。
+    def update_interest(self, user_id: str, ch: Channel, interest: Interest) -> None:
         ch.interest = interest
+        self._sync_status(user_id)
 
     def activate(self, user_id: str, ch: Channel) -> None:
         """客户端窗口聚焦/可见时上报活跃：仅在同优先级渠道间打破平局，绝不越级覆盖高优先级渠道。"""
@@ -170,26 +186,47 @@ class AudioHub:
         ch.last_active_seq = self._next_seq()
         self._sync_status(user_id)
 
-    def _winning_channel(self, user_id: str) -> Optional[Channel]:
-        """选出该 user 当前唯一的获胜渠道：先比 ctype（越小越高），同级取最近活跃/最新注册。"""
-        chans = self._channels.get(user_id)
-        if not chans:
-            return None
-        return min(chans, key=lambda ch: (ch.ctype, -ch.last_active_seq, -ch.seq))
+    def _winning_channel(
+        self, user_id: str, *, text_seq: Optional[int] = None
+    ) -> Optional[Channel]:
+        """在可接收该段的渠道里按原有优先级和最近活跃顺序裁决。"""
+        return min(
+            (
+                ch for ch in self._channels.get(user_id, ())
+                if text_seq is None or ch.start_after_seq is None or text_seq > ch.start_after_seq
+            ),
+            key=lambda ch: (ch.ctype, -ch.last_active_seq, -ch.seq),
+            default=None,
+        )
+
+    def _recipient(self, user_id: str, conversation_id: str, text_seq: Optional[int]) -> Optional[Channel]:
+        winner = self._winning_channel(user_id, text_seq=text_seq)
+        if winner is not None and winner.wants(conversation_id):
+            return winner
+        return None
+
+    def _playback_channel(self, user_id: str) -> Optional[Channel]:
+        burst = self._active_bursts.get(user_id)
+        return self._recipient(user_id, *burst) if burst is not None else self._winning_channel(user_id)
 
     def is_winner(self, user_id: str, ch: Channel) -> bool:
-        """判断某连接此刻是否为该用户的唯一获胜播放渠道（用于 stop_playback 权限保护）。"""
-        return self._winning_channel(user_id) is ch
+        return self._playback_channel(user_id) is ch
+
+    def stop_target(
+        self, user_id: str, ch: Channel, conversation_id: Optional[str],
+    ) -> Tuple[bool, Optional[str]]:
+        """播放期间只允许实际接收端停止当前段，空闲时沿用获胜端的停止权限。"""
+        burst = self._active_bursts.get(user_id)
+        if burst is not None:
+            active_conversation, _ = burst
+            return self.is_winner(user_id, ch) and conversation_id in (None, active_conversation), active_conversation
+        # 新协议手机空闲时还没有获得任何段，不能停止其他设备等待接力的旧段。
+        allowed = ch.start_after_seq is None and self.is_winner(user_id, ch)
+        return allowed, conversation_id
 
     def _sync_status(self, user_id: str) -> None:
-        """重算本 user 唯一获胜渠道（on_winning_change），把状态变化推给受影响的渠道。
-
-        每渠道的 active = 它是否为当前唯一获胜渠道。仅在 active 或 suppressed_by 变化时才入队
-        一帧 channel_status，避免重复。被压制时 suppressed_by 携带获胜方标签，供前端准确提示。"""
-        winner = self._winning_channel(user_id)
-        if winner is None:
-            return
-        suppressor = _CTYPE_LABEL.get(winner.ctype)
+        winner = self._playback_channel(user_id)
+        suppressor = _CTYPE_LABEL.get(winner.ctype) if winner is not None else None
         for ch in self._channels.get(user_id, ()):  # type: ignore[union-attr]
             active = ch is winner
             expected_sup = None if active else suppressor
@@ -218,16 +255,21 @@ class AudioHub:
         winner = self._winning_channel(user_id)
         return winner.ctype if winner is not None else None
 
-    def is_delivered(self, user_id: str, conversation_id: str) -> bool:
-        """本对话此刻是否会被投递（= 该 user 唯一获胜渠道想听它）。合成闸门与投递共用。"""
-        winner = self._winning_channel(user_id)
-        if winner is None:
-            return False
-        return winner.wants(conversation_id)
+    def is_delivered(self, user_id: str, conversation_id: str, *, text_seq: Optional[int] = None) -> bool:
+        """按该段首文本序号判断合成结果是否有接收端。"""
+        return self._recipient(user_id, conversation_id, text_seq) is not None
 
     def publish(self, user_id: str, conversation_id: str, frame: AudioFrame) -> None:
-        winner = self._winning_channel(user_id)
-        if winner is None or not winner.wants(conversation_id):
+        # 回放元数据沿用原投递路径。
+        if frame.kind == "audio_saved":
+            winner = self._recipient(user_id, conversation_id, None)
+        else:
+            burst = self._active_bursts.get(user_id)
+            if burst is not None and burst[0] != conversation_id:
+                return
+            # 缺少段边界的实时音频对新协议手机默认静默。
+            winner = self._recipient(user_id, conversation_id, burst[1] if burst is not None else 0)
+        if winner is None:
             return
         # 慢客户端：_enqueue 丢最旧一帧腾位再塞（丢音频而非丢连接/堆内存）
         self._enqueue(winner, (conversation_id, frame))
@@ -308,7 +350,8 @@ class RunTtsSynthesizer:
         self._k_conv = k_conv                # 加密对话本 run 的 32B K_conv（非加密=None），落库加密 mp3 用
 
         self._buf = ""                       # 未成句的尾巴（切句用）
-        self._text_q: "asyncio.Queue[Any]" = asyncio.Queue()  # 已成句文本 str 或 _SENTINEL，喂给火山
+        self._buf_text_seq = 0               # 未成句文本中首个 token 的序号
+        self._text_q: "asyncio.Queue[Any]" = asyncio.Queue()  # (文本, 首 token 序号) 或 _SENTINEL
         self._started = False                # drain task 已起
         self._disabled = False               # 无订阅者 / 未配置 / 出错 → 停用
         self._finished_feeding = False       # 文本流已收尾
@@ -326,12 +369,17 @@ class RunTtsSynthesizer:
         """喂一个 LLM 文本 token（可为半句/多句）。凑满整句即入队。"""
         if self._disabled or self._aborted or self._finished_feeding or not token:
             return
+        text_seq = self._hub.mark_text()
+        if not self._buf.strip():
+            self._buf_text_seq = text_seq
         self._buf += token
         idx = self._last_boundary_index(self._buf)
         if idx >= 0:
             complete = self._buf[: idx + 1]
             self._buf = self._buf[idx + 1 :]
-            self._enqueue_sentence(complete)
+            self._enqueue_sentence(complete, self._buf_text_seq)
+            # 上次留下的尾巴没有标点，本次切句后的余量都来自当前 token。
+            self._buf_text_seq = text_seq
 
     def finish(self) -> None:
         """文本流结束：把残余半句也入队，再放哨兵通知合成侧收尾。"""
@@ -341,7 +389,7 @@ class RunTtsSynthesizer:
         tail = self._buf
         self._buf = ""
         if tail.strip():
-            self._enqueue_sentence(tail)
+            self._enqueue_sentence(tail, self._buf_text_seq)
         try:
             self._text_q.put_nowait(_SENTINEL)
         except Exception:
@@ -361,12 +409,12 @@ class RunTtsSynthesizer:
         self._registry.pop_if(self._key, self)
 
     # -------- 内部 --------
-    def _enqueue_sentence(self, text: str) -> None:
+    def _enqueue_sentence(self, text: str, text_seq: int) -> None:
         t = text.strip()
         if not t:
             return
         try:
-            self._text_q.put_nowait(t)
+            self._text_q.put_nowait((t, text_seq))
         except Exception:
             return
         if not self._started:
@@ -390,8 +438,15 @@ class RunTtsSynthesizer:
         """
         lock = self._scheduler.slot(self._user_id)
         try:
-            # 无订阅者：直接停用，绝不连火山（按量计费闸门）。此判断不占锁。
-            if not self._hub.is_delivered(self._user_id, self._conversation_id):
+            first = await self._text_q.get()
+            if first is _SENTINEL or self._aborted:
+                return
+            _, first_text_seq = first
+            # 只有旧段被截止线挡住时，仍保留同一 run 后续段的机会。
+            if not (
+                self._hub.is_delivered(self._user_id, self._conversation_id, text_seq=first_text_seq)
+                or self._hub.is_delivered(self._user_id, self._conversation_id)
+            ):
                 self._disabled = True
                 return
             settings = await asyncio.to_thread(resolve_user_tts_settings, self._user_id)
@@ -412,14 +467,16 @@ class RunTtsSynthesizer:
                     self._persist_audio = False
 
             while not self._aborted and not self._disabled:
-                # 等本 burst 首句（不占锁；工具执行期 / burst 之间就停在这里，别的对话可抢档）。
+                first_text, first_text_seq = first
+                run_done = await self._synthesize_burst(lock, settings, sr, first_text, first_text_seq)
+                if run_done or self._disabled or self._aborted:
+                    break
+                # 结束标记可能已被发送侧读走，随后接收侧才报错。
+                if self._finished_feeding and self._text_q.empty():
+                    break
+                # 工具执行期间不持锁，等下一段首句或整个 run 的结束标记。
                 first = await self._text_q.get()
-                if first is _SENTINEL:      # 整 run 文本流收尾
-                    break
-                if self._aborted:
-                    break
-                run_done = await self._synthesize_burst(lock, settings, sr, first)
-                if run_done:                # burst 内收到 _SENTINEL：run 结束
+                if first is _SENTINEL:
                     break
         except asyncio.CancelledError:
             raise
@@ -461,16 +518,36 @@ class RunTtsSynthesizer:
         self._persist_tasks.add(t)
         t.add_done_callback(self._persist_tasks.discard)
 
+    async def _feed_burst(self, first_text: str, session: Optional[VolcTTSSession]) -> bool:
+        """按静默窗口收尾；没有接收端时也用相同边界丢弃旧段。"""
+        if session is not None:
+            await session.send_text(first_text)
+        saw_sentinel = False
+        while True:
+            try:
+                item = await asyncio.wait_for(self._text_q.get(), timeout=_BURST_IDLE_GRACE)
+            except asyncio.TimeoutError:
+                break
+            if item is _SENTINEL:
+                saw_sentinel = True
+                break
+            if session is not None:
+                text, _ = item
+                await session.send_text(text)
+        if session is not None:
+            await session.finish()
+        return saw_sentinel
+
     async def _synthesize_burst(
-        self, lock: asyncio.Lock, settings: VolcTTSSettings, sr: int, first_text: str
+        self, lock: asyncio.Lock, settings: VolcTTSSettings, sr: int, first_text: str, first_text_seq: int
     ) -> bool:
         """跑一个 agent 循环的合成：抢档 → 建连 → 发文本（含 first_text）→ 静默 grace 收尾 → 播放
         延时 → 放档。返回 True 表示本 burst 末尾收到 _SENTINEL（整 run 结束）。"""
         session: Optional[VolcTTSSession] = None
         slot_held = False
+        burst_started = False
         speak_started = False
         cancelled = False        # 被 abort（regen 抢占）→ 收尾跳过播放延时，让新 run 立刻接手
-        saw_sentinel = False     # 本 burst 是否读到 _SENTINEL（整 run 收尾）
         total_bytes = 0          # 本 burst 已扇出的 PCM 总字节数，用于按播放时长延时放档
         burst_pcm: List[bytes] = []  # 本 burst 扇出的 PCM（仅落库开启时累积），burst 结束后编码上传
         try:
@@ -478,9 +555,20 @@ class RunTtsSynthesizer:
             await lock.acquire()
             slot_held = True
             # 抢到档可能已排队很久：再确认订阅者仍在、未被抢占
-            if self._aborted or not self._hub.is_delivered(self._user_id, self._conversation_id):
-                self._disabled = True
+            if self._aborted:
                 return False
+            if not self._hub.is_delivered(self._user_id, self._conversation_id, text_seq=first_text_seq):
+                if not self._hub.is_delivered(self._user_id, self._conversation_id):
+                    self._disabled = True
+                    return False
+                # 只有恢复连接的手机想听，整段跳过。让其他对话先用说话档。
+                lock.release()
+                slot_held = False
+                return await self._feed_burst(first_text, None)
+            # 本段后续文本按 FIFO 追加，火山 PCM 不提供句子边界。整段沿用首文本序号，
+            # 避免把旧句和新句混在同一段时，把旧音频从段中间交给重连的手机。
+            self._hub.begin_burst(self._user_id, self._conversation_id, first_text_seq)
+            burst_started = True
             session = VolcTTSSession(settings, uid=self._user_id)
             await asyncio.wait_for(session.connect(), timeout=_CONNECT_TIMEOUT)
 
@@ -489,20 +577,6 @@ class RunTtsSynthesizer:
                 AudioFrame(kind="speak_start", run_id=self._run_id, sample_rate=sr),
             )
             speak_started = True
-
-            async def _sender() -> None:
-                nonlocal saw_sentinel
-                await session.send_text(first_text)
-                while True:
-                    try:
-                        item = await asyncio.wait_for(self._text_q.get(), timeout=_BURST_IDLE_GRACE)
-                    except asyncio.TimeoutError:
-                        break               # 文本静默超过 grace：本 burst 产出结束（进入工具执行等）
-                    if item is _SENTINEL:
-                        saw_sentinel = True
-                        break
-                    await session.send_text(item)
-                await session.finish()      # 通知火山把积压文本合成完并结束会话
 
             async def _receiver() -> None:
                 nonlocal total_bytes
@@ -516,7 +590,16 @@ class RunTtsSynthesizer:
                         if self._persist_audio:
                             burst_pcm.append(ev.audio)  # 落库用：攒本 burst 全部 PCM
 
-            await asyncio.gather(_sender(), _receiver())
+            sender = asyncio.create_task(self._feed_burst(first_text, session))
+            receiver = asyncio.create_task(_receiver())
+            try:
+                saw_sentinel, _ = await asyncio.gather(sender, receiver)
+            finally:
+                # gather 遇异常会先返回，释放说话档前必须等同段另一侧停下。
+                for task in (sender, receiver):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(sender, receiver, return_exceptions=True)
             # 本 burst 合成完：非加密对话 → 后台编码 mp3 + 上传 COS + 挂到 assistant 消息（不占说话档）。
             if self._persist_audio and burst_pcm:
                 self._spawn_audio_persist(b"".join(burst_pcm), sr)
@@ -547,25 +630,22 @@ class RunTtsSynthesizer:
                     )
                 except Exception:
                     pass
-            if session is not None:
-                try:
-                    await session.close()
-                except Exception:
-                    pass
-            # 播放延时放档：火山吐完（合成完）远早于客户端播完——客户端把 PCM 按 _playhead 预排到未来
-            # 时间线上。若此刻就 release，另一路会在本段还在播时抢档切入 → 同设备叠音。故按已扇出 PCM
-            # 的总时长再压一会儿锁（raw s16le：bytes/(sample_rate*2) 秒，略高估更安全）。
-            # 被 abort（regen 抢占）不延时；延时期间再被新一轮 abort 则立即让位。
-            if slot_held:
-                if total_bytes > 0 and not cancelled:
+            try:
+                if session is not None:
                     try:
-                        await asyncio.sleep(total_bytes / (sr * 2))
-                    except asyncio.CancelledError:
-                        pass  # 延时中被同对话新 run abort：吞掉取消，正常收尾放档让其接手
-                try:
-                    lock.release()
-                except Exception:
-                    pass
+                        await session.close()
+                    except Exception:
+                        pass
+                # 服务端可能比客户端更早收完音频，按 PCM 时长延迟放档。
+                if total_bytes > 0 and not cancelled:
+                    await asyncio.sleep(total_bytes / (sr * 2))
+            finally:
+                if slot_held:
+                    try:
+                        if burst_started:
+                            self._hub.end_burst(self._user_id)
+                    finally:
+                        lock.release()
 
 
 # ─────────────────────────── 模块级单例 + 工厂 ───────────────────────────
