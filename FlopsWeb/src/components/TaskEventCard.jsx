@@ -415,11 +415,13 @@ export default function TaskEventCard({
       ) : (
         <span className="task-event-dot" aria-hidden="true" />
       )}
-      <span className="task-event-title">{title}</span>
-      <span className="task-event-desc">{desc}</span>
-      {isSubagentDone && saCloud ? <span className="tool-card-executor-icon tool-card-cloud-agent"><Cloud size={12} aria-hidden="true" /><span>云端 Agent</span></span> : null}
-      <span className="task-event-status">{summary}</span>
-      {protectedRunStatus && <span className="task-event-status" role="status">{protectedRunStatus}</span>}
+      <span className="task-event-text">
+        <span className="task-event-title">{title}</span>
+        {desc && <span className="task-event-desc">{desc}</span>}
+        {isSubagentDone && saCloud ? <span className="tool-card-executor-icon tool-card-cloud-agent"><Cloud size={12} aria-hidden="true" /><span>云端 Agent</span></span> : null}
+        {summary && <span className="task-event-status">{summary}</span>}
+        {protectedRunStatus && <span className="task-event-status" role="status">{protectedRunStatus}</span>}
+      </span>
       {hasHeadButtons ? null : headCaret}
     </button>
   );
@@ -427,7 +429,7 @@ export default function TaskEventCard({
   // 有入口按钮时：head(标题…摘要, flex:1) + 紧凑按钮组（打开原对话 / 查看对话 / 箭头，箭头最右）；
   // 否则头部原样。按钮组用 .task-event-actions 收拢（小间距），与 head 之间由 headrow 的 gap 拉开。
   const headBlock = hasHeadButtons ? (
-    <div className="task-event-headrow" data-cloud-agent={isSubagentDone && saCloud || undefined}>
+    <div className="task-event-headrow">
       {head}
       <span className="task-event-actions">
         {openBtn}

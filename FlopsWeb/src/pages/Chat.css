@@ -4468,11 +4468,13 @@ html[data-theme="dark"] .slash-skill-menu {
 /* 子 agent 完成卡：头部与「查看对话」图标按钮并排（按钮靠右） */
 .task-event-headrow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 4px 6px;
 }
 .task-event-headrow > .task-event-head {
-  flex: 1 1 auto;
+  flex: 1 1 min(12ch, 100%);
   min-width: 0;
 }
 /* 灰卡（穿插 injection / 独立默认，非 trigger）带操作按钮时：药丸外观（边框/底/圆角/内边距）本来挂在
@@ -4521,6 +4523,8 @@ html[data-theme="dark"] .slash-skill-menu {
 /* 三个图标按钮的紧凑组：小间距挨在一起；与 head(标题/摘要) 之间由 headrow 的 gap 拉开 */
 .task-event-actions {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
@@ -4585,20 +4589,34 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   flex-shrink: 0;
   line-height: 0;
 }
+/* Wrap metadata within the card's text area, even in a split-pane conversation. */
+.task-event-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+  white-space: normal;
+}
+.task-event-title,
+.task-event-status {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .task-event-title {
-  flex-shrink: 0;
   font-weight: 600;
   color: var(--color-text, #171717);
 }
 .task-event-desc {
-  flex: 1 1 auto;
+  flex: 1 1 min(6ch, 100%);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .task-event-status {
-  flex-shrink: 0;
   opacity: 0.85;
 }
 .task-event-row--failed .task-event-status {
@@ -4631,16 +4649,19 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 }
 .task-event-field {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 2px 8px;
   align-items: baseline;
 }
 .task-event-key {
   flex-shrink: 0;
-  min-width: 76px;
+  min-width: min(76px, 100%);
+  max-width: 100%;
+  overflow-wrap: anywhere;
   opacity: 0.8;
 }
 .task-event-val {
-  flex: 1 1 auto;
+  flex: 1 1 min(10ch, 100%);
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -4690,6 +4711,7 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   object-fit: contain;
 }
 .task-event-hint {
+  overflow-wrap: anywhere;
   opacity: 0.7;
   font-size: 12px;
   margin-top: 2px;
@@ -4813,11 +4835,6 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   padding: 8px 12px;
 }
 .task-event-head--trigger {
-  /* 黑底触发气泡是 shrink-to-fit（.bubble max-width:78% + .user-bubble-wrap align-items:flex-end，无定宽）。
-     若这里沿用 .task-event-head 的 width:100%，head 会占满整行，flex-shrink:0 的 .task-event-actions 图标组
-     无处安放 → 被挤出气泡右上角外侧。改用 width:auto，让 headrow 的 flex:1 1 auto(min-width:0) 主导：head
-     grow 填满、把三个按钮推到最右且留在气泡内，空间不足时 head 先收（desc 省略号）——与灰卡(.task-event-row
-     定宽 100%)一致。 */
   width: auto;
   background: transparent;
   border: none;
