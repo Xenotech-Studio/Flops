@@ -29,15 +29,7 @@ VOICE_A_SPEAKER_ID = "zh_female_cancan_uranus_bigtts"  # 知性灿灿 2.0
 VOICE_B_SPEAKER_ID = "zh_male_m191_uranus_bigtts"  # 云舟 2.0
 DEFAULT_TTS_SPEAKER = VOICE_A_SPEAKER_ID
 
-VOICE_PREVIEW_TEXTS: Dict[str, str] = {
-    VOICE_A_SPEAKER_ID: "你好，这是音色 A 的朗读试听效果，切换后下一次朗读会自动生效。",
-    VOICE_B_SPEAKER_ID: "你好，这是音色 B 的朗读试听效果，切换后下一次朗读会自动生效。",
-}
-
-
-def get_voice_preview_text(speaker_id: str) -> str:
-    """返回指定音色（A 或 B）对应的固定短试听文案。"""
-    return VOICE_PREVIEW_TEXTS.get(speaker_id, VOICE_PREVIEW_TEXTS[VOICE_A_SPEAKER_ID])
+VOICE_PREVIEW_TEXT = "嗨，来 Flops 听听我的声音吧。咱们聊点轻松的，咖啡还热着呢。"
 
 
 @dataclass(frozen=True)
@@ -62,7 +54,7 @@ class TTSVoice:
             "description": self.description,
             "resource_id": self.resource_id,
             "is_default": is_default,
-            "preview_text": get_voice_preview_text(self.id),
+            "preview_text": VOICE_PREVIEW_TEXT,
         }
 
 

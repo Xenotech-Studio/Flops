@@ -31,8 +31,8 @@ from fastapi.responses import StreamingResponse
 
 from infra import redis_clients
 from subsystems.tts_system.voices import (
+    VOICE_PREVIEW_TEXT,
     build_voices_payload,
-    get_voice_preview_text,
     normalize_speaker,
     normalize_speech_rate,
     resolve_user_tts_settings,
@@ -137,13 +137,12 @@ async def stream_tts_voice_preview_mp3(
         raise HTTPException(status_code=503, detail="当前服务端尚未配置语音合成凭据")
 
     mp3_settings = replace(settings, audio_format="mp3")
-    preview_text = get_voice_preview_text(valid_speaker)
     session = VolcTTSSession(mp3_settings, uid=f"tts_preview_{user_id}")
     events_iter = session.events()
     first_chunk: Optional[bytes] = None
     try:
         await asyncio.wait_for(session.connect(), timeout=10.0)
-        await session.send_text(preview_text)
+        await session.send_text(VOICE_PREVIEW_TEXT)
         await session.finish()
         while True:
             try:
@@ -303,7 +302,7 @@ async def ws_tts(websocket: WebSocket) -> None:
                     continue
                 if mtype == "preview":
                     finished_input = True
-                    await session.send_text(get_voice_preview_text(settings.speaker))
+                    await session.send_text(VOICE_PREVIEW_TEXT)
                     await session.finish()
                 elif mtype == "text":
                     if preview_mode:

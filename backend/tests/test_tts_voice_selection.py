@@ -546,7 +546,10 @@ def test_admin_tts_audition_routes_removed():
     assert "/api/ws/admin/tts/preview" not in paths
 
 
-def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("preview_speaker", (VOICE_A_SPEAKER_ID, VOICE_B_SPEAKER_ID))
+def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(
+    monkeypatch: pytest.MonkeyPatch, preview_speaker: str,
+):
     """User preview via WS /api/ws/tts?preview=1 and GET /api/tts/preview.mp3 enforces auth, A/B only, and never mutates prefs."""
     fake_r = _MemoryRedis()
     monkeypatch.setattr(redis_clients, "redis_client_user", fake_r)
@@ -599,13 +602,18 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
         f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok&speech_rate=0.5"
     ).status_code == 422
 
-    # 2) WS preview streams Voice A without changing saved Voice B
+    preview_text = "嗨，来 Flops 听听我的声音吧。咱们聊点轻松的，咖啡还热着呢。"
+    assert [voice["preview_text"] for voice in client.get("/api/tts/voices").json()["voices"]] == [
+        preview_text, preview_text,
+    ]
+
+    # 2) WS preview streams the requested voice without changing saved Voice B
     with client.websocket_connect(
-        f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={VOICE_A_SPEAKER_ID}&speech_rate=-50"
+        f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={preview_speaker}&speech_rate=-50"
     ) as ws:
         ready = ws.receive_json()
         assert ready["type"] == "ready"
-        assert ready["speaker"] == VOICE_A_SPEAKER_ID
+        assert ready["speaker"] == preview_speaker
         ws.send_json({"type": "preview"})
         pcm = ws.receive_bytes()
         assert len(pcm) > 0
@@ -613,28 +621,38 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
         assert done["type"] == "done"
 
     ws_start = [p for ev, _, p in captured_sockets[-1].decoded_events if ev == proto.EVENT_START_SESSION][0]
-    assert ws_start["req_params"]["speaker"] == VOICE_A_SPEAKER_ID
+    assert ws_start["req_params"]["speaker"] == preview_speaker
     assert ws_start["req_params"]["audio_params"]["format"] == "pcm"
     assert ws_start["req_params"]["audio_params"]["speech_rate"] == -50
+    assert [
+        p["req_params"]["text"]
+        for ev, _, p in captured_sockets[-1].decoded_events
+        if ev == proto.EVENT_TASK_REQUEST
+    ] == [preview_text]
 
     # 3) HTTP MP3 preview enforces auth and A/B only, streams MP3 with X-Accel-Buffering: no
-    assert client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}").status_code == 401
+    assert client.get(f"/api/tts/preview.mp3?speaker={preview_speaker}").status_code == 401
     assert (
         client.get(
             "/api/tts/preview.mp3?speaker=zh_female_vv_uranus_bigtts&access_token=usr-tok"
         ).status_code
         == 400
     )
-    res_mp3 = client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok&speech_rate=0")
+    res_mp3 = client.get(f"/api/tts/preview.mp3?speaker={preview_speaker}&access_token=usr-tok&speech_rate=0")
     assert res_mp3.status_code == 200
     assert res_mp3.headers["content-type"].startswith("audio/mpeg")
     assert res_mp3.headers["x-accel-buffering"] == "no"
-    assert res_mp3.headers["x-tts-speaker"] == VOICE_A_SPEAKER_ID
+    assert res_mp3.headers["x-tts-speaker"] == preview_speaker
     assert len(res_mp3.content) > 0
     mp3_start = [p for ev, _, p in captured_sockets[-1].decoded_events if ev == proto.EVENT_START_SESSION][0]
-    assert mp3_start["req_params"]["speaker"] == VOICE_A_SPEAKER_ID
+    assert mp3_start["req_params"]["speaker"] == preview_speaker
     assert mp3_start["req_params"]["audio_params"]["format"] == "mp3"
     assert mp3_start["req_params"]["audio_params"]["speech_rate"] == 0
+    assert [
+        p["req_params"]["text"]
+        for ev, _, p in captured_sockets[-1].decoded_events
+        if ev == proto.EVENT_TASK_REQUEST
+    ] == [preview_text]
 
     # 4) Account preference MUST remain Voice B
     raw_after = fake_r.get("user_layout_preferences:u_prev")
