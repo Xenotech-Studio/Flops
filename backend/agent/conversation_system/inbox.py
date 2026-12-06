@@ -17,9 +17,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Dict, List, cast
 
-from redis.asyncio import Redis
-from redis.connection import SSLConnection
 from infra import redis_clients
+from infra.redis_pubsub import async_redis_for_pubsub
 from agent.conversation_system.data import inbound
 from agent.conversation_system.store import pending_user_injection_key
 
@@ -45,20 +44,7 @@ class FlopsInbox:
         r = cast(Any, redis_clients.redis_client_user)
         if not user_id or not conversation_id or r is None:
             raise RuntimeError("steer notification storage unavailable")
-        pool = r.connection_pool
-        opts = pool.connection_kwargs
-        # Reuse this process's configured Redis connection (including isolated
-        # test sockets). Never log connection kwargs or copy auth to framework.
-        kwargs: Dict[str, Any] = {k: opts[k] for k in (
-            "host", "port", "db", "username", "password", "socket_connect_timeout",
-            "ssl_keyfile", "ssl_certfile", "ssl_cert_reqs", "ssl_ca_certs",
-            "ssl_ca_data", "ssl_check_hostname",
-        ) if k in opts}
-        if opts.get("path"):
-            kwargs["unix_socket_path"] = opts["path"]
-        if issubclass(pool.connection_class, SSLConnection):
-            kwargs["ssl"] = True
-        async with Redis(**kwargs) as connection:
+        async with async_redis_for_pubsub(r) as connection:
             client = cast(Any, connection)  # redis-py pubsub stubs leave callbacks/notice values unknown
             async with client.pubsub() as subscriber:
                 subscription = asyncio.create_task(

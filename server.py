@@ -12,6 +12,7 @@ _ordinary_account_redis = load_local_account_runtime("flops")
 
 from infra.transport_key import TRANSPORT_KEY
 
+from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header, Depends, Request, WebSocket, WebSocketDisconnect, Query, Body
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -346,6 +347,8 @@ from agent.conversation_system.store import (
     is_conversation_subscribed,
     purge_conversation_subscriptions,
 )
+from agent.conversation_system import archive_events
+from agent.conversation_system.data import archives as conversation_archives
 from subsystems.user_prefs_system import patch_pins, read_pins
 from agent.llm_system.cowriter_layout import (
     BUCKETLESS_MODES,
@@ -12619,6 +12622,28 @@ async def _inbox_sse_broadcast_line(user_id: str, line: str) -> None:
             pass
 
 
+@app.get("/api/user/conversation-archives")
+async def get_conversation_archives(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    return await asyncio.to_thread(conversation_archives.snapshot, user_id)
+
+
+@app.put("/api/user/conversation-archives/{conversation_id}")
+async def put_conversation_archive(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    archived = body.get("archived")
+    if not isinstance(archived, bool) or not conversation_id.strip() or len(conversation_id) > 200:
+        raise HTTPException(status_code=422, detail="Invalid archive operation")
+    changed = await asyncio.to_thread(conversation_archives.set_archived, user_id, conversation_id, archived)
+    if changed is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if changed:
+        await asyncio.to_thread(archive_events.publish, redis_client_user, user_id)
+    return await asyncio.to_thread(conversation_archives.snapshot, user_id)
+
+
 @app.get("/api/user/conversation-pins")
 async def get_conversation_pins(user_id: str = Depends(get_current_user_id)):
     if not redis_client_user:
@@ -17190,6 +17215,26 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                 return None
 
         q = await _inbox_sse_register(user_id)
+        archive_wake_pending = False
+
+        def wake_archives() -> None:
+            nonlocal archive_wake_pending
+            if not archive_wake_pending:
+                archive_wake_pending = True
+                q.put_nowait("")  # Internal signal; never emitted as an SSE frame.
+
+        shutdown_event = _chatv2_shutdown_event
+
+        async def wake_for_shutdown(event: asyncio.Event) -> None:
+            await event.wait()
+            q.put_nowait("")
+
+        listener = asyncio.create_task(archive_events.listen(redis_client_user, user_id, wake_archives))
+        shutdown_watcher = (
+            asyncio.create_task(wake_for_shutdown(shutdown_event)) if shutdown_event is not None else None
+        )
+        archive_revision: conversation_archives.Revision | None = None
+        archive_reconcile_at = 0.0
         try:
             snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
             base_incomplete = snap_run is None or snap_tasks is None
@@ -17199,7 +17244,14 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
             reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
-            while True:
+            while shutdown_event is None or not shutdown_event.is_set():
+                now = time.monotonic()
+                if now >= archive_reconcile_at:
+                    state = await asyncio.to_thread(conversation_archives.read, user_id, archive_revision)
+                    archive_reconcile_at = now + archive_events.RECONCILE_SECONDS
+                    if state is not None:
+                        archive_revision = (str(state["epoch"]), int(state["seq"]))
+                        yield f"data: {json.dumps({'type': 'conversation_archives', **state})}\n\n"
                 # A live SSE socket does not prove every completion broadcast
                 # arrived. Reconcile read-only from queue/run facts, even while
                 # unrelated events keep the connection busy. Never reap tasks.
@@ -17214,12 +17266,27 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                         yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
                     reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
                 try:
-                    line = await asyncio.wait_for(q.get(), timeout=max(0.001, reconcile_at - time.monotonic()))
-                    yield line
+                    deadline = min(reconcile_at, archive_reconcile_at)
+                    line = await asyncio.wait_for(q.get(), timeout=max(0.001, deadline - time.monotonic()))
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        break
+                    if line:
+                        yield line
+                    else:
+                        archive_wake_pending = False
+                        archive_reconcile_at = 0.0
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    if time.monotonic() >= reconcile_at:
+                        yield ": keepalive\n\n"
         finally:
-            await _inbox_sse_unregister(user_id, q)
+            with CancelScope(shield=True):
+                tasks = [listener]
+                if shutdown_watcher is not None:
+                    tasks.append(shutdown_watcher)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await _inbox_sse_unregister(user_id, q)
 
     return StreamingResponse(
         event_stream(),
@@ -20928,7 +20995,7 @@ async def delete_conversation(
     def _delete_conversation_sync() -> Tuple[str, Any]:
         assert redis_client_user is not None
         raw_meta = redis_client_user.get(key)
-        if not raw_meta:
+        if not raw_meta and not hybrid_store.conversation_exists(conversation_id, user_id):
             return ("not_found", None)
 
         # S9 删父护栏：若本对话是某些加密 flops 子对话的「密钥托管父」且这些 child 尚未升级 direct，
@@ -20943,10 +21010,14 @@ async def delete_conversation(
             for _cid in _unupgraded:
                 try:
                     _ck = f"conversation:{user_id}:{_cid}"
-                    delete_conversation_completely(redis_client_user, _ck)
+                    delete_conversation_completely(redis_client_user, _ck, sqlite_first=True)
                     redis_client_user.srem(f"conversations:{user_id}", _cid)
                 except Exception:
                     logging.getLogger(__name__).warning("cascade delete child failed cid=%s", _cid)
+        # Commit the owned SQLite row and its archive removal before mutating
+        # the parent's legacy Redis indexes so a storage failure can be retried.
+        delete_conversation_completely(redis_client_user, key, sqlite_first=True)
+        archive_events.publish(redis_client_user, user_id)
         # 清掉本对话作为父的「未升级 child」索引 key（无论是否级联）
         try:
             redis_client_user.delete(subagent_children_index_key(user_id, conversation_id))
@@ -20979,8 +21050,6 @@ async def delete_conversation(
         except Exception:
             pass
 
-        # 彻底删除：根 meta + 已知子键 + SQLite FK ON DELETE CASCADE
-        delete_conversation_completely(redis_client_user, key)
         pins_val = patch_pins(redis_client_user, user_id, [{"op": "remove", "id": conversation_id}])
 
         # 从用户对话列表中移除

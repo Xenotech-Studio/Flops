@@ -17,6 +17,7 @@ import threading
 from typing import Any, Callable, Dict, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
+from agent.conversation_system.data import archives
 
 # 这些字段由授权事务独占更新；普通会话的旧内存快照不得撤销或扩大授权。
 CONVERSATION_GRANT_FIELDS = (
@@ -123,7 +124,7 @@ def init_schema() -> None:
         if _schema_ready:
             return
         conn = get_conn()
-        for stmt in _SCHEMA:
+        for stmt in (*_SCHEMA, *archives.SCHEMA):
             conn.execute(stmt)
         # Existing databases gain revision/head columns without changing activity timestamps.
         # Note: existing rows receive NULL history_rev so load_head_state lazily
@@ -322,7 +323,7 @@ def recommendation_root_state(user_id: str, conv_id: str) -> dict[str, Any] | No
     return dict(row) if row is not None else None
 
 
-def delete_conversation(conv_id: str) -> bool:
+def delete_conversation(conv_id: str, *, user_id: str | None = None) -> bool:
     """Delete by id. Returns True iff a row was removed.
 
     Sibling messages / compactions rows go away via their FK ON DELETE
@@ -330,7 +331,10 @@ def delete_conversation(conv_id: str) -> bool:
     """
     _require_nonempty_str(conv_id, "conv_id")
     with transaction() as conn:
-        cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+        if user_id is None:
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+        else:
+            cur = conn.execute("DELETE FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user_id))
         return cur.rowcount > 0
 
 

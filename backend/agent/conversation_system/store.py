@@ -1300,7 +1300,7 @@ def _write_messages(
     _hs_trim_orphan_msgs(conversation_id, _canonical_ids)
 
 
-def delete_conversation_completely(r: Any, conv_key: str) -> int:
+def delete_conversation_completely(r: Any, conv_key: str, *, sqlite_first: bool = False) -> int:
     """彻底删除一个 conv：根 meta + 顺序 list + 已知 compaction:* / 遗留 message:* 子键 + SQLite 级联删。
 
     不再做全 Redis DB ``SCAN``：单消息 Redis 键 ``message:{uid}:{cid}:*`` 已在 SQLite 化后停写，
@@ -1311,6 +1311,9 @@ def delete_conversation_completely(r: Any, conv_key: str) -> int:
     if not parsed:
         return 0
     user_id, conversation_id = parsed
+    if sqlite_first:
+        # Leave Redis metadata available for a retry if the canonical delete fails.
+        _hs.delete_conversation(conversation_id, user_id=user_id)
     deleted = 0
     msg_order_k = message_order_key(user_id, conversation_id)
     comp_order_k = compaction_order_key(user_id, conversation_id)
@@ -1349,7 +1352,8 @@ def delete_conversation_completely(r: Any, conv_key: str) -> int:
                 except Exception:
                     pass
     # SQLite cascade-delete (best-effort). FK ON DELETE CASCADE removes msgs + comps + child tables.
-    _hs_double_write_delete_conv(conversation_id)
+    if not sqlite_first:
+        _hs_double_write_delete_conv(conversation_id)
     return deleted
 
 

@@ -179,7 +179,14 @@ def save_conversation(conv: dict[str, Any]) -> None:
 
 
 
-def delete_conversation(conv_id: str) -> bool:
+def conversation_exists(conv_id: str, user_id: str) -> bool:
+    """Check canonical ownership even when the legacy Redis root is missing."""
+    return get_conn().execute(
+        "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?", (conv_id, user_id),
+    ).fetchone() is not None
+
+
+def delete_conversation(conv_id: str, *, user_id: str | None = None) -> bool:
     """Delete a conversation. SQLite FK CASCADE removes its messages and
     compactions atomically; Redis cache + ZSET cleanup is best-effort.
 
@@ -192,6 +199,8 @@ def delete_conversation(conv_id: str) -> bool:
     if conv is None:
         return False
     uid = conv["user_id"]
+    if user_id is not None and uid != user_id:
+        return False
 
     # Collect child ids BEFORE the cascade wipes them — needed for the
     # Redis cleanup below.
@@ -203,7 +212,7 @@ def delete_conversation(conv_id: str) -> bool:
         "SELECT id FROM compactions WHERE conversation_id = ?", (conv_id,)
     )]
 
-    removed = conversation_data.delete_conversation(conv_id)
+    removed = conversation_data.delete_conversation(conv_id, user_id=user_id)
     if not removed:
         return False
 
