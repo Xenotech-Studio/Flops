@@ -400,13 +400,19 @@ export default function TaskEventCard({
     </button>
   );
 
+  const primaryStatus = protectedRunStatus || (!isSubagentDone ? summary : '');
+  const secondaryStatus = primaryStatus === summary ? '' : summary;
+  const cloudLabel = isSubagentDone && saCloud ? '云端 Agent' : '';
+  const headLabel = [title, cloudLabel, desc, secondaryStatus, primaryStatus].filter(Boolean).join(' · ');
+
   const head = (
     <button
       type="button"
       className={variant === 'trigger' ? 'task-event-head task-event-head--trigger' : 'task-event-head'}
       onClick={() => setOpen((v) => !v)}
       aria-expanded={open}
-      title={desc || title}
+      title={headLabel}
+      aria-label={headLabel}
     >
       {isWechat ? (
         <span className="task-event-wxicon" aria-hidden="true">
@@ -416,11 +422,17 @@ export default function TaskEventCard({
         <span className="task-event-dot" aria-hidden="true" />
       )}
       <span className="task-event-text">
-        <span className="task-event-title">{title}</span>
-        {desc && <span className="task-event-desc">{desc}</span>}
-        {isSubagentDone && saCloud ? <span className="tool-card-executor-icon tool-card-cloud-agent"><Cloud size={12} aria-hidden="true" /><span>云端 Agent</span></span> : null}
-        {summary && <span className="task-event-status">{summary}</span>}
-        {protectedRunStatus && <span className="task-event-status" role="status">{protectedRunStatus}</span>}
+        <span className="task-event-main">
+          <span className="task-event-title">{title}</span>
+          {(cloudLabel || desc || secondaryStatus) && (
+            <span className="task-event-preview">
+              {cloudLabel && <span className="tool-card-cloud-agent task-event-cloud"><Cloud size={12} aria-hidden="true" />{cloudLabel}</span>}
+              {desc && <span className="task-event-desc">{desc}</span>}
+              {secondaryStatus && <span className="task-event-status">{secondaryStatus}</span>}
+            </span>
+          )}
+        </span>
+        {primaryStatus && <span className="task-event-status task-event-status--primary" role={protectedRunStatus ? 'status' : undefined}>{primaryStatus}</span>}
       </span>
       {hasHeadButtons ? null : headCaret}
     </button>
