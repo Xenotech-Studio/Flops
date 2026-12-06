@@ -602,7 +602,7 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(
         f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok&speech_rate=0.5"
     ).status_code == 422
 
-    preview_text = "嗨，来 Flops 听听我的声音吧。咱们聊点轻松的，咖啡还热着呢。"
+    preview_text = "嗨，我是 Flops，你的智能助手。很高兴认识你，以后有什么事，就交给我吧。"
     assert [voice["preview_text"] for voice in client.get("/api/tts/voices").json()["voices"]] == [
         preview_text, preview_text,
     ]

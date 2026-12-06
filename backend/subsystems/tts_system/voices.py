@@ -29,7 +29,7 @@ VOICE_A_SPEAKER_ID = "zh_female_cancan_uranus_bigtts"  # 知性灿灿 2.0
 VOICE_B_SPEAKER_ID = "zh_male_m191_uranus_bigtts"  # 云舟 2.0
 DEFAULT_TTS_SPEAKER = VOICE_A_SPEAKER_ID
 
-VOICE_PREVIEW_TEXT = "嗨，来 Flops 听听我的声音吧。咱们聊点轻松的，咖啡还热着呢。"
+VOICE_PREVIEW_TEXT = "嗨，我是 Flops，你的智能助手。很高兴认识你，以后有什么事，就交给我吧。"
 
 
 @dataclass(frozen=True)
