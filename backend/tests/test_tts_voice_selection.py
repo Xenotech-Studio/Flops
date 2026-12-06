@@ -7,6 +7,7 @@ import struct
 from typing import Any, Dict, List, Optional
 
 import pytest
+import redis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -20,6 +21,7 @@ from subsystems.tts_system.voices import (
     DEFAULT_TTS_SPEAKER,
     SUPPORTED_TTS_VOICES,
     TTS_SPEAKER_PREF_KEY,
+    TTS_SPEECH_RATE_PREF_KEY,
     V2_RESOURCE_ID,
     VOICE_A_SPEAKER_ID,
     VOICE_B_SPEAKER_ID,
@@ -200,7 +202,7 @@ def test_voice_catalog_and_normalization():
 
 
 def test_http_voices_and_layout_preferences_roundtrip(monkeypatch: pytest.MonkeyPatch):
-    fake_r = _MemoryRedis()
+    fake_r = redis.Redis(db=7, decode_responses=True)
     monkeypatch.setattr(redis_clients, "redis_client_user", fake_r)
     monkeypatch.setattr(
         VolcTTSSettings,
@@ -229,6 +231,7 @@ def test_http_voices_and_layout_preferences_roundtrip(monkeypatch: pytest.Monkey
     assert d0["preference_scope"] == "account"
     assert d0["default_speaker"] == VOICE_A_SPEAKER_ID
     assert d0["selected_speaker"] is None
+    assert d0["effective_speech_rate"] == 0
     assert d0["effective_speaker"] == VOICE_A_SPEAKER_ID
     assert [(v["id"], v["name"], v["is_default"]) for v in d0["voices"]] == [
         (VOICE_A_SPEAKER_ID, "音色 A", True),
@@ -238,12 +241,17 @@ def test_http_voices_and_layout_preferences_roundtrip(monkeypatch: pytest.Monkey
     # Save Voice B via layout-preferences
     save_res = client.post("/api/user/layout-preferences", json={TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID})
     assert save_res.status_code == 200
+    rate_res = client.post("/api/user/layout-preferences", json={TTS_SPEECH_RATE_PREF_KEY: 100})
+    assert rate_res.status_code == 200
+    for invalid in (True, "25", 1.5, -51, 101):
+        assert client.post("/api/user/layout-preferences", json={TTS_SPEECH_RATE_PREF_KEY: invalid}).status_code == 422
 
     r1 = client.get("/api/tts/voices")
     assert r1.status_code == 200
     d1 = r1.json()
     assert d1["selected_speaker"] == VOICE_B_SPEAKER_ID
     assert d1["effective_speaker"] == VOICE_B_SPEAKER_ID
+    assert d1["effective_speech_rate"] == 100
 
     # Empty string resets back to Voice A
     reset_res = client.post("/api/user/layout-preferences", json={TTS_SPEAKER_PREF_KEY: ""})
@@ -267,6 +275,26 @@ def test_http_voices_and_layout_preferences_roundtrip(monkeypatch: pytest.Monkey
         assert payload["effective_speaker"] == VOICE_A_SPEAKER_ID
         resolved = resolve_user_tts_settings("test_voice_user", redis_client=fake_r)
         assert resolved.speaker == VOICE_A_SPEAKER_ID
+
+
+def test_layout_preference_retry_preserves_other_device_write(monkeypatch: pytest.MonkeyPatch):
+    client = redis.Redis(db=7, decode_responses=True)
+    key = "user_layout_preferences:tts_rate_concurrency_test"
+    read = prefs_api._read_json_pref
+    intervened = False
+
+    def read_with_concurrent_update(pipe, watched_key, default_factory):
+        nonlocal intervened
+        value = read(pipe, watched_key, default_factory)
+        if not intervened:
+            intervened = True
+            client.set(key, json.dumps({TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID}))
+        return value
+
+    monkeypatch.setattr(prefs_api, "_read_json_pref", read_with_concurrent_update)
+    saved = prefs_api._merge_layout_preferences(client, key, {TTS_SPEECH_RATE_PREF_KEY: 30})
+    assert saved == {TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID, TTS_SPEECH_RATE_PREF_KEY: 30}
+    assert json.loads(client.get(key)) == saved
 
 
 def test_run_tts_synthesizer_forwards_user_speaker_to_volc_wire_protocol(monkeypatch: pytest.MonkeyPatch):
@@ -295,7 +323,7 @@ def test_run_tts_synthesizer_forwards_user_speaker_to_volc_wire_protocol(monkeyp
 
     monkeypatch.setattr(volc_client, "_ws_connect", fake_ws_connect)
 
-    async def _run_case(expected_speaker: str, conv_id: str, run_id: str) -> None:
+    async def _run_case(expected_speaker: str, expected_rate: int, conv_id: str, run_id: str) -> None:
         hub = audio_broker.AudioHub()
         scheduler = audio_broker.UserSpeechScheduler()
         registry = audio_broker.SynthRegistry()
@@ -324,6 +352,8 @@ def test_run_tts_synthesizer_forwards_user_speaker_to_volc_wire_protocol(monkeyp
         assert len(start_events) == 1
         assert len(task_events) == 1
         assert start_events[0]["req_params"]["speaker"] == expected_speaker
+        assert start_events[0]["req_params"]["audio_params"]["speech_rate"] == expected_rate
+        assert task_events[0]["req_params"]["audio_params"]["speech_rate"] == expected_rate
         assert task_events[0]["req_params"]["speaker"] == expected_speaker
         assert task_events[0]["req_params"]["text"] == "你好，这是音色传递测试。"
 
@@ -332,14 +362,14 @@ def test_run_tts_synthesizer_forwards_user_speaker_to_volc_wire_protocol(monkeyp
         "user_layout_preferences:u_wire",
         json.dumps({TTS_SPEAKER_PREF_KEY: "zh_female_vv_uranus_bigtts"}),
     )
-    asyncio.run(_run_case(VOICE_A_SPEAKER_ID, "c1", "r1"))
+    asyncio.run(_run_case(VOICE_A_SPEAKER_ID, 0, "c1", "r1"))
 
     # 2) Switching preference to Voice B takes effect on the next run
     fake_r.set(
         "user_layout_preferences:u_wire",
-        json.dumps({TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID}),
+        json.dumps({TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID, TTS_SPEECH_RATE_PREF_KEY: -50}),
     )
-    asyncio.run(_run_case(VOICE_B_SPEAKER_ID, "c1", "r2"))
+    asyncio.run(_run_case(VOICE_B_SPEAKER_ID, -50, "c1", "r2"))
 
 
 def test_ws_tts_relay_uses_saved_speaker_and_optional_query_override(monkeypatch: pytest.MonkeyPatch):
@@ -537,7 +567,7 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
     # User currently has Voice B saved; auditioning Voice A must NEVER modify saved preference.
     fake_r.set(
         "user_layout_preferences:u_prev",
-        json.dumps({TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID}),
+        json.dumps({TTS_SPEAKER_PREF_KEY: VOICE_B_SPEAKER_ID, TTS_SPEECH_RATE_PREF_KEY: 12}),
     )
 
     captured_sockets: List[_FakeVolcWS] = []
@@ -560,9 +590,18 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
         with client.websocket_connect("/api/ws/tts?access_token=usr-tok&preview=1&speaker=zh_female_vv_uranus_bigtts"):
             pass
 
+    with pytest.raises(Exception):
+        with client.websocket_connect(
+            f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={VOICE_A_SPEAKER_ID}&speech_rate=101"
+        ):
+            pass
+    assert client.get(
+        f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok&speech_rate=0.5"
+    ).status_code == 422
+
     # 2) WS preview streams Voice A without changing saved Voice B
     with client.websocket_connect(
-        f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={VOICE_A_SPEAKER_ID}"
+        f"/api/ws/tts?access_token=usr-tok&preview=1&speaker={VOICE_A_SPEAKER_ID}&speech_rate=-50"
     ) as ws:
         ready = ws.receive_json()
         assert ready["type"] == "ready"
@@ -576,6 +615,7 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
     ws_start = [p for ev, _, p in captured_sockets[-1].decoded_events if ev == proto.EVENT_START_SESSION][0]
     assert ws_start["req_params"]["speaker"] == VOICE_A_SPEAKER_ID
     assert ws_start["req_params"]["audio_params"]["format"] == "pcm"
+    assert ws_start["req_params"]["audio_params"]["speech_rate"] == -50
 
     # 3) HTTP MP3 preview enforces auth and A/B only, streams MP3 with X-Accel-Buffering: no
     assert client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}").status_code == 401
@@ -585,7 +625,7 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
         ).status_code
         == 400
     )
-    res_mp3 = client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok")
+    res_mp3 = client.get(f"/api/tts/preview.mp3?speaker={VOICE_A_SPEAKER_ID}&access_token=usr-tok&speech_rate=0")
     assert res_mp3.status_code == 200
     assert res_mp3.headers["content-type"].startswith("audio/mpeg")
     assert res_mp3.headers["x-accel-buffering"] == "no"
@@ -594,11 +634,13 @@ def test_user_voice_preview_ws_and_mp3_strict_ab_and_non_mutation(monkeypatch: p
     mp3_start = [p for ev, _, p in captured_sockets[-1].decoded_events if ev == proto.EVENT_START_SESSION][0]
     assert mp3_start["req_params"]["speaker"] == VOICE_A_SPEAKER_ID
     assert mp3_start["req_params"]["audio_params"]["format"] == "mp3"
+    assert mp3_start["req_params"]["audio_params"]["speech_rate"] == 0
 
     # 4) Account preference MUST remain Voice B
     raw_after = fake_r.get("user_layout_preferences:u_prev")
     assert raw_after is not None
     assert json.loads(raw_after)[TTS_SPEAKER_PREF_KEY] == VOICE_B_SPEAKER_ID
+    assert json.loads(raw_after)[TTS_SPEECH_RATE_PREF_KEY] == 12
 
     # 5) Unconfigured credentials surface clear error on both WS preview and MP3 preview
     monkeypatch.setattr(

@@ -8,6 +8,7 @@ import json
 from typing import Any, Callable, Dict, List, cast
 
 from fastapi import APIRouter, Depends, HTTPException
+from redis.exceptions import WatchError
 
 from infra import redis_clients
 from infra.time_policy import get_user_time_zone, set_user_time_zone
@@ -33,9 +34,10 @@ def _read_json_pref(
     if raw is None:
         return default_factory()
     try:
-        return cast(Dict[str, Any], json.loads(raw))
+        loaded: object = json.loads(raw)
     except Exception:
         return default_factory()
+    return cast(Dict[str, Any], loaded) if isinstance(loaded, dict) else default_factory()
 
 
 @router.get("/api/user/timezone")
@@ -85,17 +87,28 @@ async def save_layout_preferences(
     if not r:
         raise HTTPException(status_code=503, detail="Redis not ready")
     key = f"user_layout_preferences:{user_id}"
-    current: Dict[str, Any] = {}
-    if r.exists(key):
-        try:
-            loaded = json.loads(r.get(key))
-            if isinstance(loaded, dict):
-                current = cast(Dict[str, Any], loaded)
-        except Exception:
-            pass
-    current.update(prefs)
-    r.set(key, json.dumps(current))
+    if "tts_speech_rate" in prefs:
+        rate = prefs["tts_speech_rate"]
+        if type(rate) is not int or not -50 <= rate <= 100:
+            raise HTTPException(status_code=422, detail="朗读语速必须是 -50 到 100 的整数")
+    current = await asyncio.to_thread(_merge_layout_preferences, r, key, prefs)
     return {"message": "ok", "preferences": current}
+
+
+def _merge_layout_preferences(r: Any, key: str, prefs: Dict[str, Any]) -> Dict[str, Any]:
+    for _ in range(8):
+        try:
+            with r.pipeline() as pipe:
+                pipe.watch(key)
+                current = _read_json_pref(pipe, key, dict)
+                current.update(prefs)
+                pipe.multi()
+                pipe.set(key, json.dumps(current))
+                pipe.execute()
+                return current
+        except WatchError:
+            continue
+    raise HTTPException(status_code=409, detail="Preferences changed concurrently. Please retry.")
 
 
 # ── 跨设备 Applet 偏好（my_applets）──────────────────────────────────────────

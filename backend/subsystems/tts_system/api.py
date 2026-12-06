@@ -21,6 +21,7 @@ query 传 Flops access_token。
 import asyncio
 import json
 import logging
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Set, cast
 from urllib.parse import unquote
@@ -33,6 +34,7 @@ from subsystems.tts_system.voices import (
     build_voices_payload,
     get_voice_preview_text,
     normalize_speaker,
+    normalize_speech_rate,
     resolve_user_tts_settings,
 )
 from subsystems.tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
@@ -60,6 +62,12 @@ def _query_param(websocket: WebSocket, name: str) -> str:
         if part.startswith(prefix):
             return unquote(part.split("=", 1)[1])
     return ""
+
+
+def _parse_preview_speech_rate(raw: str) -> Optional[int]:
+    if re.fullmatch(r"-?[0-9]{1,3}", raw) is None:
+        return None
+    return normalize_speech_rate(int(raw))
 
 
 def _token_from_query(websocket: WebSocket) -> str:
@@ -105,6 +113,7 @@ async def list_tts_voices(
 @router.get("/api/tts/preview.mp3")
 async def stream_tts_voice_preview_mp3(
     speaker: str = Query(..., description="仅支持音色 A 或音色 B"),
+    speech_rate: Optional[str] = Query(None),
     access_token: Optional[str] = Query(None),
     authorization: Optional[str] = Header(None),
     estore_access_token: Optional[str] = Cookie(None),
@@ -117,8 +126,12 @@ async def stream_tts_voice_preview_mp3(
     if valid_speaker is None:
         raise HTTPException(status_code=400, detail="仅支持试听音色 A 或音色 B")
 
+    rate = _parse_preview_speech_rate(speech_rate) if speech_rate is not None else None
+    if speech_rate is not None and rate is None:
+        raise HTTPException(status_code=422, detail="speech_rate 必须是 -50 到 100 的整数")
     settings = await asyncio.to_thread(
-        resolve_user_tts_settings, user_id, override_speaker=valid_speaker
+        resolve_user_tts_settings, user_id, override_speaker=valid_speaker,
+        override_speech_rate=rate,
     )
     if not settings.configured:
         raise HTTPException(status_code=503, detail="当前服务端尚未配置语音合成凭据")
@@ -200,12 +213,18 @@ async def ws_tts(websocket: WebSocket) -> None:
         return
 
     if preview_mode:
+        raw_rate = websocket.query_params.get("speech_rate")
+        speech_rate = _parse_preview_speech_rate(raw_rate) if raw_rate is not None else None
+        if raw_rate is not None and speech_rate is None:
+            await websocket.close(code=4400, reason="speech_rate must be an integer between -50 and 100")
+            return
         valid_preview_speaker = normalize_speaker(requested_speaker)
         if valid_preview_speaker is None:
             await websocket.close(code=4400, reason="Only Voice A or Voice B is supported for preview")
             return
         settings = await asyncio.to_thread(
-            resolve_user_tts_settings, user_id, override_speaker=valid_preview_speaker
+            resolve_user_tts_settings, user_id, override_speaker=valid_preview_speaker,
+            override_speech_rate=speech_rate,
         )
         if not settings.configured:
             await websocket.accept()

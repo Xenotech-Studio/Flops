@@ -13,6 +13,7 @@ import {
   fetchTtsVoicesState,
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
+  saveTtsSpeechRatePreference,
 } from './ttsVoices.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -150,6 +151,20 @@ test('saveTtsSpeakerPreference persists A/B to /api/user/layout-preferences', as
   ]);
 });
 
+test('new servers expose the rate and saving sends only the rate field', async () => {
+  assert.equal(normalizeTtsVoicesState({}).speechRate, null);
+  assert.equal(normalizeTtsVoicesState({ effective_speech_rate: 0 }).speechRate, 0);
+  assert.equal(normalizeTtsVoicesState({ effective_speech_rate: -50 }).speechRate, -50);
+  assert.throws(() => saveTtsSpeechRatePreference(100.5), RangeError);
+  assert.equal(await saveTtsSpeechRatePreference(100, {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, '/api/user/layout-preferences');
+      assert.deepEqual(JSON.parse(init.body), { tts_speech_rate: 100 });
+      return { ok: true };
+    },
+  }), 100);
+});
+
 test('Web Settings UI shows Voice A / B with direct preview and Admin TTS audition UI is removed', () => {
   const settingsSrc = fs.readFileSync(path.join(__dirname, '../components/TtsVoiceSettings.jsx'), 'utf8');
   assert.doesNotMatch(settingsSrc, /跟随服务端默认/);
@@ -249,10 +264,12 @@ test('TtsVoicePreviewPlayer unlocks AudioContext on click, plays first chunk bef
   });
 
   // Start Voice A: AudioContext unlocked synchronously on click
-  player.start({ speaker: VOICE_A_SPEAKER_ID });
+  player.start({ speaker: VOICE_A_SPEAKER_ID, speechRate: 0 });
   assert.equal(resumeCalls, 1);
   assert.equal(createdSockets.length, 1);
   assert.match(createdSockets[0].url, new RegExp(`speaker=${VOICE_A_SPEAKER_ID}`));
+
+  assert.equal(new URL(createdSockets[0].url).searchParams.get('speech_rate'), '0');
 
   // Ready triggers {"type":"preview"}
   createdSockets[0].onmessage({

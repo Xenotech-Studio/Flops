@@ -7,6 +7,9 @@ import {
   findVoiceById,
   normalizeTtsVoicesState,
   saveTtsSpeakerPreference,
+  saveTtsSpeechRatePreference,
+  TTS_SPEECH_RATE_MIN,
+  TTS_SPEECH_RATE_MAX,
 } from '../utils/ttsVoices.js';
 import { TtsVoicePreviewPlayer } from '../utils/ttsPreviewPlayer.js';
 
@@ -21,6 +24,9 @@ export default function TtsVoiceSettings() {
   const [voiceState, setVoiceState] = useState(INITIAL_STATE);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [draftRate, setDraftRate] = useState(null);
+  const speechRate = draftRate ?? voiceState.speechRate;
+  const previewRateRef = useRef(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [previewState, setPreviewState] = useState({ state: 'idle', speaker: '' });
@@ -73,6 +79,7 @@ export default function TtsVoiceSettings() {
   }, [token, getAuthHeaders]);
 
   useEffect(() => {
+    setDraftRate(null);
     loadVoices();
   }, [loadVoices]);
 
@@ -108,19 +115,39 @@ export default function TtsVoiceSettings() {
     [voiceState, saving, token, getAuthHeaders],
   );
 
+  const handleSaveSpeechRate = async () => {
+    if (!token || saving || speechRate == null) return;
+    setSaving(true);
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await saveTtsSpeechRatePreference(speechRate, { headers: getAuthHeaders() });
+      if (mountedRef.current) {
+        setVoiceState((previous) => ({ ...previous, speechRate }));
+        setDraftRate(null);
+        setStatusMsg('语速已保存，下轮朗读生效');
+      }
+    } catch (err) {
+      if (mountedRef.current) setErrorMsg(`语速保存失败：${err?.message || '请重试'}`);
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  };
+
   const handlePreviewToggle = useCallback(
     (speakerId) => {
       const player = playerRef.current;
       if (!player || !token) return;
       setPreviewError('');
-      if (previewState.speaker === speakerId && previewState.state !== 'idle') {
+      if (previewState.speaker === speakerId && previewState.state !== 'idle' && previewRateRef.current === speechRate) {
         player.stop();
         return;
       }
       // 必须在点击同步栈内启动，保证 AudioContext 解锁且绝不改变账号偏好
-      player.start({ speaker: speakerId });
+      previewRateRef.current = speechRate;
+      player.start({ speaker: speakerId, speechRate });
     },
-    [token, previewState.speaker, previewState.state],
+    [token, previewState.speaker, previewState.state, speechRate],
   );
 
   return (
@@ -130,6 +157,25 @@ export default function TtsVoiceSettings() {
         选择朗读音色。偏好按账号跨端保存（Web / 桌面端 / 移动端同步），下一次语音合成自动生效；可直接点击「试听」即时流式播放，不改变当前账号音色。
       </p>
       <div className="settings-timezone-form">
+        {voiceState.speechRate != null && (
+          <div>
+            <label htmlFor="tts-speech-rate">朗读语速 {speechRate}</label>
+            <input
+              id="tts-speech-rate"
+              type="range"
+              min={TTS_SPEECH_RATE_MIN}
+              max={TTS_SPEECH_RATE_MAX}
+              step={1}
+              value={speechRate}
+              disabled={loading || saving || !token}
+              onChange={(event) => setDraftRate(event.currentTarget.valueAsNumber)}
+            />
+            <button type="button" onClick={handleSaveSpeechRate}
+              disabled={loading || saving || !token || speechRate === voiceState.speechRate}>
+              保存语速
+            </button>
+          </div>
+        )}
         <div
           role="radiogroup"
           aria-label="朗读音色"
@@ -137,7 +183,7 @@ export default function TtsVoiceSettings() {
         >
           {voiceState.voices.map((v) => {
             const isSelected = voiceState.effectiveSpeaker === v.id;
-            const isPreviewing = previewState.speaker === v.id && previewState.state !== 'idle';
+            const isPreviewing = previewState.speaker === v.id && previewState.state !== 'idle' && previewRateRef.current === speechRate;
             const isConnecting = isPreviewing && previewState.state === 'connecting';
             return (
               <div

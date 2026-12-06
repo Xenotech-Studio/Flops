@@ -18,7 +18,7 @@ export function extractBearerToken(headers) {
   return m ? m[1] : '';
 }
 
-export function buildTtsPreviewWsUrl({ speaker, token = '', locationObj = null } = {}) {
+export function buildTtsPreviewWsUrl({ speaker, speechRate, token = '', locationObj = null } = {}) {
   const validSpeaker = normalizeSelectedSpeaker(speaker);
   if (!validSpeaker) {
     throw new Error('仅支持试听音色 A 或音色 B');
@@ -27,6 +27,7 @@ export function buildTtsPreviewWsUrl({ speaker, token = '', locationObj = null }
   const proto = loc && loc.protocol === 'https:' ? 'wss:' : 'ws:';
   const host = (loc && loc.host) || 'localhost';
   const params = new URLSearchParams({ preview: '1', speaker: validSpeaker });
+  if (speechRate != null) params.set('speech_rate', String(speechRate));
   if (token) {
     params.set('access_token', token);
   }
@@ -166,7 +167,7 @@ export class TtsVoicePreviewPlayer {
   }
 
   /** 必须在点击事件同步调用栈内触发，确保浏览器自动播放解锁生效。 */
-  start({ speaker }) {
+  start({ speaker, speechRate }) {
     this.stop();
     const gen = this._gen;
     const validSpeaker = normalizeSelectedSpeaker(speaker);
@@ -199,7 +200,7 @@ export class TtsVoicePreviewPlayer {
     let url;
     try {
       const token = extractBearerToken(this._getAuthHeaders());
-      url = buildTtsPreviewWsUrl({ speaker: validSpeaker, token, locationObj: this._locationObj });
+      url = buildTtsPreviewWsUrl({ speaker: validSpeaker, speechRate, token, locationObj: this._locationObj });
     } catch (err) {
       this._emitError(err?.message || '试听地址构造失败');
       this._emitState('idle', '');

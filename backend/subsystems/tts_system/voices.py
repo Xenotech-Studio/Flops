@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, cast
 from infra import redis_clients
 from subsystems.tts_system.volc_client import VolcTTSSettings
 
+TTS_SPEECH_RATE_PREF_KEY = "tts_speech_rate"
 TTS_SPEAKER_PREF_KEY = "tts_speaker"
 _USER_LAYOUT_PREFS_KEY_PREFIX = "user_layout_preferences:"
 V2_RESOURCE_ID = "seed-tts-2.0"
@@ -121,37 +122,40 @@ def normalize_speaker(raw: Any) -> Optional[str]:
     return candidate if candidate in _VALID_SPEAKER_IDS else None
 
 
-def read_user_preferred_speaker(
-    user_id: str,
-    *,
-    redis_client: Any = None,
-) -> Optional[str]:
-    """从账号偏好 `user_layout_preferences:{user_id}` 读取并校验 `tts_speaker`。
+def normalize_speech_rate(raw: Any) -> Optional[int]:
+    if type(raw) is int and -50 <= raw <= 100:
+        return raw
+    return None
 
-    任何 Redis 缺失、坏 JSON、空值或历史/未知音色 ID 均安全降级返回 None（回退至音色 A），
-    绝不抛出阻塞合成或 LLM。
-    """
+
+def _read_user_tts_preferences(user_id: str, redis_client: Any = None) -> Dict[str, Any]:
     uid = str(user_id or "").strip()
     if not uid:
-        return None
+        return {}
     r = redis_client if redis_client is not None else redis_clients.redis_client_user
     if r is None:
-        return None
+        return {}
     try:
         raw = r.get(f"{_USER_LAYOUT_PREFS_KEY_PREFIX}{uid}")
     except Exception:
-        return None
+        return {}
     if not raw:
-        return None
+        return {}
     try:
         if isinstance(raw, (bytes, bytearray)):
             raw = raw.decode("utf-8", errors="replace")
         loaded = json.loads(raw)
     except Exception:
-        return None
+        return {}
     if not isinstance(loaded, dict):
-        return None
-    prefs = cast(Dict[str, Any], loaded)
+        return {}
+    return cast(Dict[str, Any], loaded)
+
+
+def read_user_preferred_speaker(
+    user_id: str, *, redis_client: Any = None,
+) -> Optional[str]:
+    prefs = _read_user_tts_preferences(user_id, redis_client)
     return normalize_speaker(prefs.get(TTS_SPEAKER_PREF_KEY))
 
 
@@ -159,6 +163,7 @@ def resolve_user_tts_settings(
     user_id: str,
     *,
     override_speaker: Any = None,
+    override_speech_rate: Optional[int] = None,
     redis_client: Any = None,
     base_settings: Optional[VolcTTSSettings] = None,
 ) -> VolcTTSSettings:
@@ -170,16 +175,16 @@ def resolve_user_tts_settings(
     base = base_settings or VolcTTSSettings.from_config()
     resource_id = _resolve_resource_id(base)
 
-    explicit = normalize_speaker(override_speaker)
-    if explicit is not None:
-        return replace(base, speaker=explicit, resource_id=resource_id)
-
-    preferred = read_user_preferred_speaker(
-        user_id,
-        redis_client=redis_client,
+    prefs = _read_user_tts_preferences(user_id, redis_client)
+    speaker = (
+        normalize_speaker(override_speaker)
+        or normalize_speaker(prefs.get(TTS_SPEAKER_PREF_KEY))
+        or DEFAULT_TTS_SPEAKER
     )
-    resolved_speaker = preferred or DEFAULT_TTS_SPEAKER
-    return replace(base, speaker=resolved_speaker, resource_id=resource_id)
+    rate = normalize_speech_rate(override_speech_rate)
+    if rate is None:
+        rate = normalize_speech_rate(prefs.get(TTS_SPEECH_RATE_PREF_KEY))
+    return replace(base, speaker=speaker, resource_id=resource_id, speech_rate=rate or 0)
 
 
 def build_voices_payload(
@@ -192,10 +197,9 @@ def build_voices_payload(
     base = base_settings or VolcTTSSettings.from_config()
     resource_id = _resolve_resource_id(base)
     voices = get_available_voices(base)
-    selected = read_user_preferred_speaker(
-        user_id,
-        redis_client=redis_client,
-    )
+    prefs = _read_user_tts_preferences(user_id, redis_client)
+    selected = normalize_speaker(prefs.get(TTS_SPEAKER_PREF_KEY))
+    rate = normalize_speech_rate(prefs.get(TTS_SPEECH_RATE_PREF_KEY))
     default_speaker = DEFAULT_TTS_SPEAKER
     effective_speaker = selected or default_speaker
     return {
@@ -207,5 +211,6 @@ def build_voices_payload(
         "default_speaker": default_speaker,
         "selected_speaker": selected,
         "effective_speaker": effective_speaker,
+        "effective_speech_rate": rate or 0,
         "voices": [v.to_dict(is_default=(v.id == default_speaker)) for v in voices],
     }
