@@ -1,3 +1,4 @@
+import process from 'node:process'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -23,11 +24,27 @@ export default defineConfig({
   base: flopsWebBase(),
   build: {
     assetsDir: 'fw-assets',
+    rollupOptions: {
+      input: {
+        app: path.resolve(__dirname, 'index.html'),
+        plyPreview: path.resolve(__dirname, 'ply-preview.html'),
+      },
+    },
   },
   define: {
     __WEB_VERSION__: WEB_VERSION,
   },
-  plugins: [react()],
+  plugins: [react(), {
+    name: 'holo-engine-runtime-license',
+    apply: 'build',
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'fw-assets/holo-engine-runtime-MIT.txt',
+        source: readFileSync(path.resolve(__dirname, 'src/holo-engine-runtime/LICENSE')),
+      });
+    },
+  }],
   resolve: {
     alias: {
       '@flops/overlay-events': path.resolve(__dirname, 'src/flowtask-core/ui/overlay/overlayEvents.js'),

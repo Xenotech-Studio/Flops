@@ -1,0 +1,38 @@
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+body {
+  background: #111;
+  color: #fff;
+  font: 14px system-ui, sans-serif;
+}
+#root {
+  display: grid;
+  place-items: center;
+  position: relative;
+}
+canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+p, .timeline {
+  position: relative;
+  margin: 12px;
+  padding: 8px 12px;
+  background: #252525;
+  border-radius: 6px;
+}
+.timeline {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  align-self: end;
+  width: min(320px, 82%);
+}
+.timeline input { flex: 1; min-width: 0; }
+.timeline button { min-height: 32px; }
