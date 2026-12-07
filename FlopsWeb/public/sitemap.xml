@@ -206,6 +206,11 @@
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference" />
   </url>
   <url>
+    <loc>https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/wait-for-task</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/wait-for-task" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/wait-for-task" />
+  </url>
+  <url>
     <loc>https://flops.xenotech.studio/cn/docs/build/resource-node</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/resource-node" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/resource-node" />
@@ -369,6 +374,11 @@
     <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference</loc>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/insert-reference" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference" />
+  </url>
+  <url>
+    <loc>https://flops.xenotech.studio/docs/build/cobrowser-web-api/wait-for-task</loc>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/wait-for-task" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://flops.xenotech.studio/docs/build/cobrowser-web-api/wait-for-task" />
   </url>
   <url>
     <loc>https://flops.xenotech.studio/docs/build/resource-node</loc>

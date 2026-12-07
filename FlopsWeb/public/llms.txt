@@ -32,6 +32,7 @@ Documentation pages contain full HTML without JavaScript. Agents can fetch raw M
 - [初识 Cobrowser Web API](https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api)
 - [API：跳转到本地文件](https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/show-document)
 - [API：引用内容到对话](https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/insert-reference)
+- [API：等待网站任务](https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/wait-for-task)
 - [接本机能力](https://flops.xenotech.studio/cn/docs/build/resource-node)
 - [微信新消息监听](https://flops.xenotech.studio/cn/docs/build/resource-node/wechat-listen)
 - [LLM 调用链路与供应商接入点](https://flops.xenotech.studio/cn/docs/contribute/llm-provider-integration)
@@ -62,6 +63,7 @@ Documentation pages contain full HTML without JavaScript. Agents can fetch raw M
 - [初识 Cobrowser Web API (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/cobrowser-web-api)
 - [API：跳转到本地文件 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/cobrowser-web-api/show-document)
 - [API：引用内容到对话 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/cobrowser-web-api/insert-reference)
+- [API：等待网站任务 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/cobrowser-web-api/wait-for-task)
 - [接本机能力 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/resource-node)
 - [微信新消息监听 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/resource-node/wechat-listen)
 - [LLM 调用链路与供应商接入点 (Chinese; translation pending)](https://flops.xenotech.studio/docs/contribute/llm-provider-integration)
@@ -93,6 +95,7 @@ Documentation pages contain full HTML without JavaScript. Agents can fetch raw M
 - [中文: 初识 Cobrowser Web API (Markdown)](https://flops.xenotech.studio/docs-source/cobrowser-web-api.md): Full source text.
 - [中文: API：跳转到本地文件 (Markdown)](https://flops.xenotech.studio/docs-source/cobrowser-web-api/show-document.md): Full source text.
 - [中文: API：引用内容到对话 (Markdown)](https://flops.xenotech.studio/docs-source/cobrowser-web-api/insert-reference.md): Full source text.
+- [中文: API：等待网站任务 (Markdown)](https://flops.xenotech.studio/docs-source/cobrowser-web-api/wait-for-task.md): Full source text.
 - [中文: 接本机能力 (Markdown)](https://flops.xenotech.studio/docs-source/resource-node.md): Full source text.
 - [中文: 微信新消息监听 (Markdown)](https://flops.xenotech.studio/docs-source/resource-node/wechat-listen.md): Full source text.
 - [中文: LLM 调用链路与供应商接入点 (Markdown)](https://flops.xenotech.studio/docs-source/llm-provider-integration.md): Full source text.

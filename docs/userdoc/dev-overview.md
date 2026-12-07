@@ -12,27 +12,31 @@ overview: true
 
 这里从网页接入开始，区分现在可以依赖的接口与尚未公开的方向，帮助你选择从哪里动手。
 
-目前可以使用的是 Cobrowser Web API：让桌面端内建浏览器中的网页，请求在 Cocoder 中打开文件或文件夹。
+目前可以使用的主要是 **Cobrowser Web API** 与 **资源节点** 两类公开接口：
 
 ## 现在能用什么
 
-[Cobrowser Web API](/docs/build/cobrowser-web-api) 适合为调试页、文档站或构建报告增加一个打开源码的入口：网页提出请求，由 Flops 在用户允许的范围内打开对应文件或文件夹。
+- [初识 Cobrowser Web API](/docs/build/cobrowser-web-api)：在 Flops 桌面端内建浏览器（CoBrowser）的顶层网页中，通过 `window.flops` 接入三类宿主能力：
+  - [API：跳转到本地文件](/docs/build/cobrowser-web-api/show-document)（`showDocument`）：在用户允许的范围内在 Cocoder 中打开本地文件或文件夹；
+  - [API：引用内容到对话](/docs/build/cobrowser-web-api/insert-reference)（`insertReference`）：把网页对象作为引用插入当前对话草稿；
+  - [API：等待网站任务](/docs/build/cobrowser-web-api/wait-for-task)（`waitForTask`）：让 Flops 等待网页前端或网站后端的异步任务完成并回报对话（含受保护会话与绑定加密 Agent 的动态完成文案 HPKE 密封）。
+- [资源节点：接本机能力](/docs/build/resource-node)：将本机能力（如 [微信新消息监听](/docs/build/resource-node/wechat-listen)）以受控方式接入 Flops。
 
-接口参数、可用性检测和失败处理以这篇公开规范为准。
+接口参数、可用性检测和失败处理以各自公开规范为准。
 
 ## 从这里开始
 
-先阅读 [Cobrowser Web API 规范](/docs/build/cobrowser-web-api)，在 Flops 桌面端的内建浏览器中打开你的网页，再按规范检查接口是否可用。先让一个明确的文件或文件夹打开请求跑通，并为用户取消或打开失败保留清楚的反馈。
+如果是网页接入，先阅读 [初识 Cobrowser Web API](/docs/build/cobrowser-web-api)，在 Flops 桌面端的内建浏览器中打开你的网页，按规范检查对应接口与能力标记是否可用；如需接入异步等待，直接查阅 [API：等待网站任务](/docs/build/cobrowser-web-api/wait-for-task) 中的前端模式与后端模式最小示例。
 
 ## 边界与前提
 
-目前这里公开的接入路径只有 Flops 桌面端的内建浏览器。网页需要是顶层的普通 HTML 页面，并通过 HTTP 或 HTTPS 打开；普通外部浏览器和子框架不支持这条路径，PDF 等特殊文档中接口也可能不可用。
+Cobrowser Web API 仅提供给 Flops 桌面端内建浏览器中的顶层普通 HTML 页面，并通过 HTTP 或 HTTPS 打开；普通外部浏览器和子框架不支持这条路径，PDF 等特殊文档中接口也可能不可用。
 
-打开请求需要用户授权：未获得对应站点授权时，会向用户请求确认；已有授权也不表示网页可以任意访问设备。目标路径仍需满足工作区和可访问性检查。具体限制与返回结果请以 API 规范为准。
+所有请求都需要用户授权：`showDocument` 与 `insertReference` 未获得站点授权时会向用户请求确认，且仍受工作区与路径检查约束；`waitForTask` 每次调用都必须由用户逐次确认，不受常驻授权覆盖。具体限制与返回结果请以各 API 规范为准。
 
 ## 还会有什么
 
-数据与小应用（如 FlowBase 一类）、资源节点接入和 SDK，是规划中的接入方向；相关开发者接口或指南尚未在这里公开，目前没有可据此依赖的契约，也没有发布时间表。
+数据与小应用（如 FlowBase 一类）以及独立发布的官方 npm / PyPI SDK 包，目前尚未公开，没有可据此依赖的契约，也没有发布时间表。
 
 ## 想自己搭建 agent
 
