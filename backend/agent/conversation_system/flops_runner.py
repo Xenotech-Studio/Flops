@@ -887,11 +887,12 @@ class FlopsRunner(Runner):
         self._online_executors: List[Dict[str, Any]] = []      # _step_tool_facts 刷新，available_capabilities 用
         self._online_resource_nodes: List[Dict[str, Any]] = []
         self._skill_overlay: List[str] = []
-        # ── dispatch 槽位态 ──────────────────────────────────────────────
+        # ── dispatch 槽位态（in_dispatch / dispatch_committed_count 由框架权威维护）──
         self.tool_calls_dict: List[Dict[str, Any]] = []
         self.assistant_msg: Any = None
-        self._dispatch_slot = 0
-        self._in_dispatch = False
+        self._active_tool_index: Optional[int] = None
+        self._cancel_messages_appended: bool = False
+        self._cancel_persisted: bool = False
         self.slot_index = 0
         self.tool_name: Any = None
         self.parsed_tool_args: Any = None
@@ -1448,8 +1449,7 @@ class FlopsRunner(Runner):
         self._context_overflow_recovery_status = ""
         self._context_overflow_compaction_outcome = ""
         self._step_failed_attempts = []
-        self._dispatch_slot = 0
-        self._in_dispatch = False
+        self._active_tool_index = None
         # 会话级字段刷新 + 可用工具（inline 14254-14293）
         try:
             self._refresh_meta_from_database()
@@ -1701,8 +1701,7 @@ class FlopsRunner(Runner):
         """dispatch 改写 + pre-dispatch save（框架 prepare_dispatch 覆写；inline
         15266-15390 等价）：静默开包 / invoke_skill 前后插，写回 assistant 轮 +
         pending_tool_calls hash。"""
-        self._dispatch_slot = 0
-        self._in_dispatch = True
+        self._active_tool_index = None
         self.pending_agent_vision_attachments = []
         self.pending_skill_user_injections = []
         tcd: List[Dict[str, Any]]
@@ -1840,7 +1839,9 @@ class FlopsRunner(Runner):
         self.had_tools = bool(self.tool_calls)
         if not self.had_tools:
             return
-        self._in_dispatch = False
+        self.tool_calls_dict = []
+        self.last_call_meta = None
+        self._active_tool_index = None
         for _skill_inj in self.pending_skill_user_injections or []:
             _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
             self.chat_messages.append(_meta_user)
@@ -2250,14 +2251,15 @@ class FlopsRunner(Runner):
         self.final_conversation = final_conversation
         self.final_messages = final_messages
 
-    async def _persist_cancel_snapshot(self) -> None:
-        """chat_v2 worker task.cancel() 收尾（内联 _persist_llm_stream_cancelled_snapshot
-        与 _persist_tool_execution_cancelled_from_slot 的 kernel 版）：按取消时所处阶段
-        （dispatch 中 / LLM 流中带 tool 分片 / 纯文本）落打断快照。
+    def _append_cancel_snapshot_messages(self) -> None:
+        """同步阶段：直接消费框架权威状态（``in_dispatch`` / ``dispatch_committed_count`` /
+        ``stream_acc``）把打断快照追加到内存 ``chat_messages``（零历史倒扫、无 await 挂起点）。
 
-        读 self.stream_acc（框架活体累积器）而非 self.assistant_text——流被打断时
-        stream_llm 永远不会走到"提交"那一句（CancelledError 直接上抛），self.assistant_text
-        仍是步顶重置的空值；stream_acc 是取消这一刻唯一还留着"攒到哪了"的地方。
+        框架保证：
+        - ``in_dispatch=True`` 严格对应已提交工具步的派发在途期，且 ``dispatch_committed_count``
+          在每次 ``session.append(tool_msg)`` 后同步自增（早于 ``on_tool_result`` 全部 await），
+          故未落盘槽位精确为 ``tcd[dispatch_committed_count:]``；
+        - ``stream_acc`` 非 None 严格对应尚未提交且未作废的活体 LLM 流。
         """
         _acc = self.stream_acc
         assistant_message = (_acc.text or "") if _acc is not None else ""
@@ -2265,21 +2267,22 @@ class FlopsRunner(Runner):
         reasoning_started_ts = self.reasoning_started_ts
         reasoning_ended_ts = self.reasoning_ended_ts
         _last_call_meta = self.last_call_meta
-        if self._in_dispatch:
-            # 工具执行期被打断：从当前槽起补 synthetic tool 行 + 尾注
-            tcd = self.tool_calls_dict or []
-            _slot = int((self._dispatch_slot or 0))
+        if self.in_dispatch:
+            # 工具执行期被打断：从框架已提交计数起补未落盘槽位的 synthetic tool 行 + 尾注
+            tcd = self.tool_calls_dict or self._tool_calls_to_dict(self.tool_calls)
+            _slot = int(self.dispatch_committed_count or 0)
             _partial: Optional[Dict[str, Any]] = None
-            try:
-                _p = finalize_exec_terminal_result(dict(self.acc_partial or {}))
-                if isinstance(_p, dict):
-                    _p = cast(Dict[str, Any], _p)
-                    _t0 = self._tool_started_at
-                    if _t0 and "executor_elapsed_seconds" not in _p:
-                        _p["executor_elapsed_seconds"] = max(0, int(time.time() - _t0))
-                    _partial = _p
-            except Exception:
-                _partial = None
+            if getattr(self, "_active_tool_index", None) == _slot:
+                try:
+                    _p = finalize_exec_terminal_result(dict(self.acc_partial or {}))
+                    if isinstance(_p, dict):
+                        _p = cast(Dict[str, Any], _p)
+                        _t0 = self._tool_started_at
+                        if _t0 and "executor_elapsed_seconds" not in _p:
+                            _p["executor_elapsed_seconds"] = max(0, int(time.time() - _t0))
+                        _partial = _p
+                except Exception:
+                    _partial = None
             for _off, _td in enumerate(tcd[_slot:]):
                 _tid = str((_td.get("id") or "")).strip()
                 if not _tid:
@@ -2291,7 +2294,9 @@ class FlopsRunner(Runner):
                        "content": json.dumps(_payload, ensure_ascii=False)}
                 self.chat_messages.append(_tm)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            await self._persist_after_interrupt()
+            self.stream_acc = None
+            self.in_dispatch = False
+            self._active_tool_index = None
             return
         _atc = _acc.tool_calls() if _acc is not None else []
         _tcd_snap: List[Dict[str, Any]] = []
@@ -2336,13 +2341,21 @@ class FlopsRunner(Runner):
                                               ensure_ascii=False)}
                 self.chat_messages.append(_tm2)
             self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
-            await self._persist_after_interrupt()
         else:
             _body = ((assistant_message + "\n\n" + CHAT_INTERRUPT_MARK)
                      if assistant_message else CHAT_INTERRUPT_MARK)
             _m_cancel = self._assistant_with_reasoning(_body, reasoning_message_content)
             self.chat_messages.append(_m_cancel)
-            await self._persist_after_interrupt()
+        self.stream_acc = None
+        self._active_tool_index = None
+
+    async def _persist_cancel_snapshot(self) -> None:
+        """chat_v2 worker task.cancel() 收尾：同步追加打断快照（幂等）并异步落库。"""
+        if not getattr(self, "_cancel_messages_appended", False):
+            self._append_cancel_snapshot_messages()
+            self._cancel_messages_appended = True
+        await self._persist_after_interrupt()
+        self._cancel_persisted = True
 
     # ── 落库与收束点 drain（原 RunLifecycleHooks 的四个方法，收进 runner）────────────
 
@@ -3347,7 +3360,7 @@ class FlopsRunner(Runner):
                             model_id=self.model_for_user, system=self._step_system_content,
                             tools=active_tools, primary_tokens=int(self.primary_tok or 0),
                             tools_tokens=int(self.tools_tok or 0),
-                            backfill=getattr(self, "_context_backfill", True), pending=bool(self._in_dispatch),
+                            backfill=getattr(self, "_context_backfill", True), pending=bool(self.in_dispatch),
                             primary_chars=int(self.primary_cc or 0), tools_chars=int(self.tools_cc or 0),
                             projection_model=self.main_model_for_compress,
                             inject_zwsp=bool(self.inject_zwsp_user_for_llm),
@@ -4290,6 +4303,7 @@ class FlopsRunner(Runner):
             'arguments': tool_args_text, 'index': index,
         }))
         # 打断快照用的原始输出累积器：本槽从零攒，emit 里每收到一条 ToolResultDelta 合并一次
+        self._active_tool_index = index
         self._tool_started_at = time.time()
         self.acc_partial = {}
         await self.emit(_ev.ToolResultDelta(index, {'set': {}}))
@@ -4349,7 +4363,7 @@ class FlopsRunner(Runner):
         if (
             self._attempt_visible
             or self._attempt_hosted
-            or self._in_dispatch
+            or self.in_dispatch
             or self._steer_output_started
             or bool(self._responses_display)
             or bool(getattr(self, "tool_calls", []))
@@ -4647,7 +4661,7 @@ class FlopsRunner(Runner):
     async def before_tool(self, call: Any) -> ToolGate:
         """per-slot staging（args 解析/malformed 判定）→ FlowDoc 门禁 / malformed 拒执行；
         DENY 槽补帧。"""
-        i = int((self._dispatch_slot or 0))
+        i = int(self.dispatch_committed_count or 0)
         self._stage_tool_slot(i)
         gate = await self._gate_tool(call)
         if gate.action is ToolAction.DENY:
@@ -4917,6 +4931,10 @@ class FlopsRunner(Runner):
             "run_id": self.chat_run_id,
             "content": json.dumps(result, ensure_ascii=False),
         }
+        # 本槽即将由框架同步 append 并递增 dispatch_committed_count，清空部分流缓冲防跨槽串味
+        self._active_tool_index = None
+        self.acc_partial = None
+        self._tool_started_at = None
         return msg
 
     @override
@@ -5034,21 +5052,30 @@ class FlopsRunner(Runner):
                     f"[{self.request_id}] {_time_offset(self.request_start_time)} "
                     f"skill isMeta user 注入失败: {_skill_inj_err}"
                 )
-        self._dispatch_slot = int((self._dispatch_slot or 0)) + 1
         await self._publish_context_usage()
 
     @override
     async def on_cancelled(self) -> None:
-        """取消收尾：流中/派发中 → 打断快照；步顶干净态 → 简单尾注 + 落库。"""
-        await self._stop_prefill_progress()
-        _acc = self.stream_acc
-        _acc_has_output = _acc is not None and (_acc.text or _acc.reasoning or _acc.tool_calls())
-        if self._in_dispatch or _acc_has_output:
-            await self._persist_cancel_snapshot()
+        """取消收尾：直接消费框架权威状态（``in_dispatch`` / ``dispatch_committed_count`` /
+        ``stream_acc``），不倒扫历史；两阶段幂等（内存追加幂等 + 落库完成幂等）应对在
+        ``await`` 挂起点遭硬取消重入。
+        """
+        if getattr(self, "_cancel_persisted", False):
             return
-        # 步顶干净态：补打断尾注 + 落库（原基类 on_cancelled 体）
-        self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
+        await self._stop_prefill_progress()
+        if not getattr(self, "_cancel_messages_appended", False):
+            _acc = self.stream_acc
+            _acc_has_output = _acc is not None and (_acc.text or _acc.reasoning or _acc.tool_calls())
+            if self.in_dispatch or _acc_has_output:
+                self._append_cancel_snapshot_messages()
+            else:
+                self.chat_messages.append({"role": "assistant", "content": CHAT_INTERRUPT_MARK})
+                self.stream_acc = None
+                self.in_dispatch = False
+                self._active_tool_index = None
+            self._cancel_messages_appended = True
         await self._persist_after_interrupt()
+        self._cancel_persisted = True
 
     @staticmethod
     def _tool_calls_to_dict(tool_calls: List[Any]) -> List[Dict[str, Any]]:

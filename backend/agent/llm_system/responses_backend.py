@@ -42,6 +42,7 @@ from contextlib import AsyncExitStack, aclosing
 
 from agent.llm_system.stream_lifetime import ClosingStream
 from agent.llm_system.cache_diagnostics import CacheProbe, CACHE_DIAGNOSTIC_KWARG
+from agent.llm_system.wire_prep import remap_duplicate_call_id
 
 import json
 import logging
@@ -451,9 +452,147 @@ def build_responses_payload(
     if config.payload_adapter is not None:
         config.payload_adapter(body, payload)
 
+    final_input = payload.get("input")
+    if isinstance(final_input, list):
+        payload["input"] = _ensure_unique_responses_call_ids(cast(List[Dict[str, Any]], final_input))
+
     handled = _HANDLED_CHAT_PARAMS | set(config.forward_params) | set(config.consumed_params)
     dropped = sorted(k for k in body if k not in handled)
     return (payload, dropped)
+
+
+def _ensure_unique_responses_call_ids(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Responses API 出口最后一道 call_id 唯一性防线。
+
+    正常路径（无重复）：单遍 O(K) 集合扫描直接原样返回，零拷贝、零 JSON 解析。
+    慢路径（仅当有调用方绕过 balance_tool_calls_for_wire 或原生 _responses_history 泄漏重复时）：
+    对后续重复的 (function_call, function_call_output) 确定性重映射；对无对应调用的重复
+    function_call_output 转为中性 user 文本保留，绝不丢弃真实输出也不触发 400 Duplicate 'call_id'。
+    """
+    seen_fc: set[str] = set()
+    seen_fco: set[str] = set()
+    has_dup = False
+    for item in items:
+        itype = item.get("type")
+        if itype == "function_call":
+            cid = str(item.get("call_id") or "").strip()
+            if cid:
+                if cid in seen_fc or cid in seen_fco:
+                    has_dup = True
+                    break
+                seen_fc.add(cid)
+        elif itype == "function_call_output":
+            cid = str(item.get("call_id") or "").strip()
+            if cid:
+                if cid in seen_fco:
+                    has_dup = True
+                    break
+                seen_fco.add(cid)
+    if not has_dup:
+        return items
+
+    used_ids: set[str] = set()
+    all_fc_ids: set[str] = set()
+    for item in items:
+        itype = item.get("type")
+        if itype in ("function_call", "function_call_output"):
+            cid = str(item.get("call_id") or "").strip()
+            if cid:
+                used_ids.add(cid)
+                if itype == "function_call":
+                    all_fc_ids.add(cid)
+
+    emitted_fc: set[str] = set()
+    emitted_fco: set[str] = set()
+    # active_calls[orig_cid] = (owner_turn_id, [mapped_id, ...])
+    # 同一批连续 function_call 共享同一个 turn_id（支持同轮并发重复 ID 按位顺序配对）；
+    # 一旦经过 message / reasoning / function_call_output 等非 function_call 项开启新轮，
+    # 同 ID 的新 function_call 会接管归属并关闭先前轮次的悬空未决调用，绝不 FIFO 跨轮错配。
+    active_calls: Dict[str, Tuple[int, List[str]]] = {}
+    remap_seq_hints: Dict[str, int] = {}
+    out: List[Dict[str, Any]] = []
+    remapped = 0
+    preserved_outputs = 0
+    turn_id = 0
+    prev_was_fc = False
+
+    def _append_preserved_output(item_obj: Dict[str, Any], orig_cid: str) -> None:
+        nonlocal preserved_outputs
+        raw_out = str(item_obj.get("output") or "")
+        out.append({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": f"[历史重复工具输出保留（无对应新调用，未猜测配对），原 call_id={orig_cid}]\n{raw_out}",
+            }],
+        })
+        preserved_outputs += 1
+
+    for item in items:
+        itype = item.get("type")
+        if itype == "function_call":
+            if not prev_was_fc:
+                turn_id += 1
+                prev_was_fc = True
+            cid = str(item.get("call_id") or "").strip()
+            if not cid:
+                out.append(item)
+                continue
+            if cid not in emitted_fc:
+                mapped_fc_id = cid
+                emitted_fc.add(mapped_fc_id)
+                out.append(item)
+            else:
+                mapped_fc_id = remap_duplicate_call_id(cid, used_ids, remap_seq_hints)
+                item_copy = dict(item)
+                item_copy["call_id"] = mapped_fc_id
+                emitted_fc.add(mapped_fc_id)
+                out.append(item_copy)
+                remapped += 1
+            prev_entry = active_calls.get(cid)
+            if prev_entry is not None and prev_entry[0] == turn_id:
+                prev_entry[1].append(mapped_fc_id)
+            else:
+                # 新轮次的同 ID 调用接管当前归属，关闭更早轮次遗留的悬空槽位
+                active_calls[cid] = (turn_id, [mapped_fc_id])
+        elif itype == "function_call_output":
+            prev_was_fc = False
+            cid = str(item.get("call_id") or "").strip()
+            if not cid:
+                out.append(item)
+                continue
+            entry = active_calls.get(cid)
+            if entry is not None and entry[1]:
+                mapped = entry[1].pop(0)
+                if not entry[1]:
+                    active_calls.pop(cid, None)
+                if mapped not in emitted_fco:
+                    emitted_fco.add(mapped)
+                    if mapped != cid:
+                        item_copy = dict(item)
+                        item_copy["call_id"] = mapped
+                        out.append(item_copy)
+                    else:
+                        out.append(item)
+                else:
+                    _append_preserved_output(item, cid)
+            elif cid in all_fc_ids or cid in emitted_fco:
+                # 早到孤立输出（位于调用前）或超出归属调用的多余重复输出：不抢占真实配对 ID，转为中性文本保留
+                _append_preserved_output(item, cid)
+            else:
+                emitted_fco.add(cid)
+                out.append(item)
+        else:
+            prev_was_fc = False
+            out.append(item)
+
+    logger.warning(
+        "RESPONSES_DUPLICATE_CALL_ID_GUARD remapped=%d preserved_outputs=%d",
+        remapped,
+        preserved_outputs,
+    )
+    return out
 
 
 # ── 响应转换：Responses 事件流 → chat.completion.chunk ────────────────────────

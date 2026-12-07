@@ -130,16 +130,16 @@ drive
 
 ## 第五站：run 开始的一次性装配
 
-[`async def _assemble_run_context(`](../../backend/agent/conversation_system/flops_runner.py#L1081)，`loop` 里只跑一次：
+[`async def _assemble_run_context(`](../../backend/agent/conversation_system/flops_runner.py#L1082)，`loop` 里只跑一次：
 
 1. 解析这场对话绑定的是哪个 agent（`self.bound_agent`）。
-2. [`_sys_text = await self._build_system_prompt_content(`](../../backend/agent/conversation_system/flops_runner.py#L1118)：按本步事实**预建一份 system**，量出字符数 / token 数
+2. [`_sys_text = await self._build_system_prompt_content(`](../../backend/agent/conversation_system/flops_runner.py#L1119)：按本步事实**预建一份 system**，量出字符数 / token 数
    （`primary_cc` / `primary_tok`）交给紧随其后的压缩规划；文本连同当时的事实存进 `_prebuilt_system_prompt` 给首步复用。
 3. tools schema 估长、上下文压缩规划、入口 drain。
 
 ## 第六站：每一步的准备
 
-[`async def _prepare_step(`](../../backend/agent/conversation_system/flops_runner.py#L1429)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../../backend/flops_agent/src/flops_agent/engine/runner.py#L339) 时进入产品的 `plan_step`，第一件事就是调它）：
+[`async def _prepare_step(`](../../backend/agent/conversation_system/flops_runner.py#L1430)（框架 `run_step` 执行到 [`plan = await self.plan_step()`](../../backend/flops_agent/src/flops_agent/engine/runner.py#L339) 时进入产品的 `plan_step`，第一件事就是调它）：
 
 1. `_step_tool_facts()`：本步事实 = 已开包、技能 overlay、有效工具域、在线执行端、在线资源节点。
 2. 据此算 `available_tools`、`tool_domains_current`。
@@ -179,13 +179,13 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L3416) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L3429) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3589)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
+- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3602)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
   （逐对话开关默认关闭。加密会话和受保护的 Agent run 会拦截明文请求归档）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L4170)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L4183)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来

@@ -3,8 +3,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
-from typing import Any, Dict, List, Optional, Set, cast
+import logging
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
+
+logger = logging.getLogger(__name__)
 
 from agent.llm_system.terminal_normalize import normalize_tool_result_terminal_fields
 from agent.llm_system.visual_widget_wire import strip_show_visual_widget_code
@@ -137,11 +141,453 @@ _DANGLING_TOOL_CALL_FILLER = json.dumps(
     ensure_ascii=False,
 )
 
+# 与 flops_runner.CHAT_INTERRUPT_MARK 保持字面一致，避免引入 conversation_system 反向依赖。
+_SYNTHETIC_CANCEL_MARK = "[用户手动打断回复]"
+_MAX_WIRE_CALL_ID_LEN = 64
+
+
+def remap_duplicate_call_id(
+    orig_id: str,
+    used_ids: Set[str],
+    seq_hints: Optional[Dict[str, int]] = None,
+) -> str:
+    """为冲突的重复 ``call_id`` 生成确定性且不碰撞的 wire 临时 ID（<=64 字符）。
+
+    仅作用于内存中的 wire 发送副本，不持久化。调用方负责把新 ID 同步写入配对的
+    ``assistant.tool_calls[*].id`` 与 ``tool.tool_call_id``，并将返回值加入 ``used_ids``。
+    传入 ``seq_hints`` 时同 ID 连续碰撞为均摊 O(1)（避免 O(K^2) 线性试探）。
+    """
+    base = orig_id.strip() or "call"
+    seq = seq_hints.get(base, 2) if seq_hints is not None else 2
+    while True:
+        cand = f"{base}__dup{seq}"
+        if len(cand) > _MAX_WIRE_CALL_ID_LEN:
+            digest = hashlib.sha256(f"{base}#dup{seq}".encode("utf-8")).hexdigest()[:24]
+            cand = f"c_{digest}"
+        if cand not in used_ids:
+            used_ids.add(cand)
+            if seq_hints is not None:
+                seq_hints[base] = seq + 1
+            return cand
+        seq += 1
+
+
+def _is_synthetic_nonreal_tool_result(msg: Any) -> bool:
+    """严格判定一条 ``role='tool'`` 消息是否仅为系统合成的取消/悬空占位（无真实工具输出）。"""
+    if not isinstance(msg, dict):
+        return False
+    m = cast(Dict[str, Any], msg)
+    if m.get("role") != "tool":
+        return False
+    content = m.get("content")
+    if not isinstance(content, str):
+        return False
+    if content == _DANGLING_TOOL_CALL_FILLER:
+        return True
+    try:
+        parsed = json.loads(content)
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    parsed_dict = cast(Dict[str, Any], parsed)
+    # 仅精确匹配纯取消占位（含 stdout/exit_code/executor_elapsed_seconds 等部分执行结果的均视作真实输出）
+    return (
+        set(parsed_dict.keys()) == {"cancelled", "error"}
+        and parsed_dict.get("cancelled") is True
+        and parsed_dict.get("error") == _SYNTHETIC_CANCEL_MARK
+    )
+
+
+def _canonical_tool_call_signature(tc: Dict[str, Any]) -> Tuple[str, str]:
+    """提取单条 tool_call 的 (name, 规范化 arguments)，仅在检测到重复 ID 的慢路径调用。"""
+    fn = tc.get("function")
+    fn_dict = cast(Dict[str, Any], fn) if isinstance(fn, dict) else {}
+    name = str(fn_dict.get("name") or "").strip()
+    raw_args = fn_dict.get("arguments")
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return (name, "{}")
+        try:
+            parsed = json.loads(stripped)
+            return (name, json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        except Exception:
+            return (name, stripped)
+    if isinstance(raw_args, (dict, list)):
+        raw_obj = cast(Any, raw_args)
+        try:
+            return (name, json.dumps(raw_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        except Exception:
+            return (name, str(raw_obj))
+    return (name, "{}")
+
+
+def _has_meaningful_assistant_content(content: Any) -> bool:
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return len(cast(List[Any], content)) > 0
+    return content is not None and bool(str(content).strip())
+
+
+def _strip_responses_history_markers(msg_copy: Dict[str, Any]) -> None:
+    """当 wire 副本的 assistant.tool_calls 被裁剪或改写后，剥离原生 Responses 历史以防旧 call_id 复活。"""
+    msg_copy.pop("_responses_history", None)
+    msg_copy.pop("_responses_history_key", None)
+    msg_copy.pop("_responses_history_extra_tokens", None)
+
+
+def _preserve_unpaired_duplicate_tool_msg(msg: Dict[str, Any], tid: str) -> Dict[str, Any]:
+    """无法明确归属且包含真实内容的重复 ``role='tool'`` 消息：不猜测配对、不丢内容，转为中性文本保留。"""
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        body = raw_content
+    else:
+        try:
+            body = json.dumps(raw_content, ensure_ascii=False)
+        except Exception:
+            body = str(raw_content or "")
+    return {
+        "role": "user",
+        "content": f"[历史重复工具输出保留（无对应新调用，未猜测配对），原 call_id={tid}]\n{body}",
+    }
+
+
+def _resolve_duplicate_call_ids_for_wire(messages: List[Any]) -> List[Any]:
+    """慢路径：仅当历史中存在重复 ``call_id``（assistant.tool_calls 或 tool.tool_call_id）时运行。
+
+    原则（只改发往模型的内存副本，绝不改 canonical 存储）：
+    1. 歧义不猜配：跨段归位绝不跨过另一个声明同 ID 的 assistant 抢占其响应；
+    2. 真实结果优先：同调用（同 name + 同规范化 arguments）的冗余系统合成取消/占位副件安全裁剪；
+    3. 不丢真实结果：不同调用撞 ID、或同调用但两边均为真实结果时，对后续对确定性重映射 call_id；
+    4. 无法归属的重复真实 tool 行转为中性文本保留，既不丢输出也不产出重复 call_id。
+    """
+    n = len(messages)
+    call_owners: Dict[str, List[int]] = {}
+    tool_indices: Dict[str, List[int]] = {}
+    all_used_ids: Set[str] = set()
+
+    for idx, raw in enumerate(messages):
+        if not isinstance(raw, dict):
+            continue
+        m = cast(Dict[str, Any], raw)
+        role = m.get("role")
+        if role == "tool":
+            tid = str(m.get("tool_call_id") or "").strip()
+            if tid:
+                tool_indices.setdefault(tid, []).append(idx)
+                all_used_ids.add(tid)
+        elif role == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in cast(List[Any], m["tool_calls"]):
+                if isinstance(tc, dict):
+                    tid = str(cast(Dict[str, Any], tc).get("id") or "").strip()
+                    if tid:
+                        call_owners.setdefault(tid, []).append(idx)
+                        all_used_ids.add(tid)
+
+    # 第一步：按段构建不跨界抢占的配对单元
+    # entries 元素形态：
+    #   ("segment", {"asst": dict, "pairs": list[dict], "rest": list[Any], "modified": bool})
+    #   ("standalone", Any)
+    entries: List[Tuple[str, Any]] = []
+    consumed_tools: Set[int] = set()
+    preserved_orphan_count = 0
+    i = 0
+    while i < n:
+        if i in consumed_tools:
+            i += 1
+            continue
+        m = messages[i]
+        m_dict = cast(Dict[str, Any], m) if isinstance(m, dict) else None
+        if (
+            m_dict is not None
+            and m_dict.get("role") == "assistant"
+            and isinstance(m_dict.get("tool_calls"), list)
+            and m_dict.get("tool_calls")
+        ):
+            raw_tcs = [
+                cast(Dict[str, Any], tc)
+                for tc in cast(List[Any], m_dict["tool_calls"])
+                if isinstance(tc, dict)
+            ]
+            want_ids_set: Set[str] = set()
+            for tc in raw_tcs:
+                _tid = str(tc.get("id") or "").strip()
+                if _tid:
+                    want_ids_set.add(_tid)
+
+            seg_end = i + 1
+            while seg_end < n and not (
+                isinstance(messages[seg_end], dict) and messages[seg_end].get("role") == "assistant"
+            ):
+                seg_end += 1
+
+            seg_tools_by_id: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+            rest_items: List[Any] = []
+            for j in range(i + 1, seg_end):
+                if j in consumed_tools:
+                    continue
+                mj = messages[j]
+                mj_dict = cast(Dict[str, Any], mj) if isinstance(mj, dict) else None
+                _tid = (
+                    str(mj_dict.get("tool_call_id") or "").strip()
+                    if mj_dict is not None and mj_dict.get("role") == "tool"
+                    else ""
+                )
+                if _tid and _tid in want_ids_set and mj_dict is not None:
+                    seg_tools_by_id.setdefault(_tid, []).append((j, mj_dict))
+                else:
+                    rest_items.append(mj)
+
+            # 统计本段内每个 tid 在 raw_tcs 里出现了几次（处理极少数同条 assistant 内 ID 重复）
+            tid_slots_needed: Dict[str, int] = {}
+            for tc in raw_tcs:
+                _tid = str(tc.get("id") or "").strip()
+                if _tid:
+                    tid_slots_needed[_tid] = tid_slots_needed.get(_tid, 0) + 1
+
+            # 从本段候选里为每个 tid 选出最匹配的响应：
+            # - 候选数 <= 槽位数：严格保持原槽位顺序，绝不重排并发工具的取消/真实结果；
+            # - 候选数 > 槽位数：先剔除多余合成取消/占位（保持剩余项原序），仍超出的真实输出转为中性保留注。
+            seg_assigned: Dict[str, List[Dict[str, Any]]] = {}
+            for _tid, cands in seg_tools_by_id.items():
+                need = tid_slots_needed.get(_tid, 1)
+                if len(cands) <= need:
+                    seg_assigned[_tid] = [msg_c for _, msg_c in cands]
+                    for idx_c, _ in cands:
+                        consumed_tools.add(idx_c)
+                    continue
+                to_drop = len(cands) - need
+                synth_flags = [_is_synthetic_nonreal_tool_result(msg_c) for _, msg_c in cands]
+                drop_positions: Set[int] = set()
+                for pos in range(len(cands) - 1, -1, -1):
+                    if to_drop <= 0:
+                        break
+                    if synth_flags[pos]:
+                        drop_positions.add(pos)
+                        to_drop -= 1
+                kept_cands: List[Tuple[int, Dict[str, Any]]] = []
+                extra_reals: List[Dict[str, Any]] = []
+                for pos, (idx_c, msg_c) in enumerate(cands):
+                    consumed_tools.add(idx_c)
+                    if pos in drop_positions:
+                        continue
+                    if len(kept_cands) < need:
+                        kept_cands.append((idx_c, msg_c))
+                    elif not synth_flags[pos]:
+                        extra_reals.append(msg_c)
+                seg_assigned[_tid] = [msg_c for _, msg_c in kept_cands]
+                for msg_c in extra_reals:
+                    # 同段内多出的真实 tool 输出：不丢内容，转为中性保留注
+                    preserved_orphan_count += 1
+                    rest_items.append(_preserve_unpaired_duplicate_tool_msg(msg_c, _tid))
+
+            pairs: List[Dict[str, Any]] = []
+            for tc in raw_tcs:
+                _tid = str(tc.get("id") or "").strip()
+                if not _tid:
+                    pairs.append({"tc": tc, "tid": "", "tool": None, "pruned": False})
+                    continue
+                assigned_list = seg_assigned.get(_tid)
+                if assigned_list:
+                    tool_msg = assigned_list.pop(0)
+                    pairs.append({"tc": tc, "tid": _tid, "tool": tool_msg, "pruned": False})
+                    continue
+                # (b) 段外归位（严守歧义不猜配：绝不越过下一个声明同 _tid 的 assistant 抢响应）
+                owners = call_owners.get(_tid, [])
+                next_owner = next((o for o in owners if o > i), n)
+                ext_cands = [
+                    gi for gi in tool_indices.get(_tid, [])
+                    if seg_end <= gi < next_owner and gi not in consumed_tools
+                ]
+                relocated_msg: Optional[Dict[str, Any]] = None
+                if len(ext_cands) == 1:
+                    gi = ext_cands[0]
+                    consumed_tools.add(gi)
+                    relocated_msg = cast(Dict[str, Any], messages[gi])
+                elif len(ext_cands) > 1:
+                    ext_reals = [
+                        gi for gi in ext_cands
+                        if not _is_synthetic_nonreal_tool_result(messages[gi])
+                    ]
+                    if len(ext_reals) == 1:
+                        gi = ext_reals[0]
+                        relocated_msg = cast(Dict[str, Any], messages[gi])
+                        for g_all in ext_cands:
+                            consumed_tools.add(g_all)
+                    # 多条真实段外响应时：歧义不猜配，走悬空占位，保留原位真实响应后续转为中性保留注
+                if relocated_msg is not None:
+                    pairs.append({"tc": tc, "tid": _tid, "tool": relocated_msg, "pruned": False})
+                else:
+                    pairs.append({
+                        "tc": tc,
+                        "tid": _tid,
+                        "tool": {"role": "tool", "tool_call_id": _tid, "content": _DANGLING_TOOL_CALL_FILLER},
+                        "pruned": False,
+                    })
+
+            entries.append((
+                "segment",
+                {"asst": m_dict, "pairs": pairs, "rest": rest_items, "modified": False},
+            ))
+            i = seg_end
+            continue
+
+        entries.append(("standalone", cast(Any, m)))
+        i += 1
+
+    # 第二步：跨段（及同段多槽）重复 call_id 三分类消解（惰性计算签名/合成判定，仅在真正撞 ID 时解析 JSON）
+    # seen_slots[orig_tid] = (entry_idx, pair_idx, sig_or_none, is_synth_or_none)
+    seen_slots: Dict[str, Tuple[int, int, Optional[Tuple[str, str]], Optional[bool]]] = {}
+    remap_seq_hints: Dict[str, int] = {}
+    pruned_count = 0
+    remapped_collision_count = 0
+    remapped_ambiguous_count = 0
+
+    for e_idx, (kind, data) in enumerate(entries):
+        if kind != "segment":
+            continue
+        seg = cast(Dict[str, Any], data)
+        pairs_list = cast(List[Dict[str, Any]], seg["pairs"])
+        for p_idx, pair in enumerate(pairs_list):
+            tid = str(pair["tid"] or "")
+            if not tid:
+                continue
+            if tid not in seen_slots:
+                seen_slots[tid] = (e_idx, p_idx, None, None)
+                continue
+
+            tc_dict = cast(Dict[str, Any], pair["tc"])
+            tool_msg = pair["tool"]
+            curr_sig = _canonical_tool_call_signature(tc_dict)
+            curr_synth = _is_synthetic_nonreal_tool_result(tool_msg)
+
+            prev_e, prev_p, prev_sig, prev_synth = seen_slots[tid]
+            if prev_sig is None or prev_synth is None:
+                prev_seg_lookup = cast(Dict[str, Any], entries[prev_e][1])
+                prev_pair_lookup = cast(List[Dict[str, Any]], prev_seg_lookup["pairs"])[prev_p]
+                prev_sig = _canonical_tool_call_signature(cast(Dict[str, Any], prev_pair_lookup["tc"]))
+                prev_synth = _is_synthetic_nonreal_tool_result(prev_pair_lookup["tool"])
+                seen_slots[tid] = (prev_e, prev_p, prev_sig, prev_synth)
+            same_call = prev_sig == curr_sig
+
+            if same_call and (not prev_synth) and curr_synth:
+                # 情形 A：前真后合成取消/占位 → 裁剪冗余合成副件，保留前真结果与前文 cache
+                pair["pruned"] = True
+                seg["modified"] = True
+                pruned_count += 1
+            elif same_call and prev_synth and (not curr_synth):
+                # 情形 A'：前合成占位、后同调用真结果 → 裁剪前合成副件，保留真实结果
+                prev_seg = cast(Dict[str, Any], entries[prev_e][1])
+                cast(List[Dict[str, Any]], prev_seg["pairs"])[prev_p]["pruned"] = True
+                prev_seg["modified"] = True
+                seen_slots[tid] = (e_idx, p_idx, curr_sig, False)
+                pruned_count += 1
+            elif same_call and prev_synth and curr_synth:
+                # 情形 A''：两条同调用且均为合成取消/占位 → 裁剪后一条冗余
+                pair["pruned"] = True
+                seg["modified"] = True
+                pruned_count += 1
+            else:
+                # 情形 B（不同调用撞 ID）或情形 C（同调用但两边均为真实结果）：保守重映射，绝不丢真实结果
+                new_id = remap_duplicate_call_id(tid, all_used_ids, remap_seq_hints)
+                tc_copy = dict(tc_dict)
+                tc_copy["id"] = new_id
+                pair["tc"] = tc_copy
+                pair["tid"] = new_id
+                if isinstance(tool_msg, dict):
+                    tool_copy = dict(cast(Dict[str, Any], tool_msg))
+                    tool_copy["tool_call_id"] = new_id
+                    pair["tool"] = tool_copy
+                seg["modified"] = True
+                if same_call:
+                    remapped_ambiguous_count += 1
+                else:
+                    remapped_collision_count += 1
+
+    # 第三步：产出最终 wire 副本，并对早到/乱序/孤立重复 role="tool" 兜底去重保真
+    # 先预收集全部保留段已配对的 tool_call_id，避免早到孤立 tool 在配对段之前裸放行
+    # 导致重复 call_id 并在 Responses 出口反把真实配对输出降级。
+    kept_pair_ids: Set[str] = set()
+    for kind, data in entries:
+        if kind != "segment":
+            continue
+        seg = cast(Dict[str, Any], data)
+        for p in cast(List[Dict[str, Any]], seg["pairs"]):
+            if p["pruned"]:
+                continue
+            p_tid = str(p["tid"] or "").strip()
+            if p_tid:
+                kept_pair_ids.add(p_tid)
+
+    out: List[Any] = []
+    emitted_tool_ids: Set[str] = set()
+
+    def _emit_non_pair(msg: Any) -> None:
+        nonlocal preserved_orphan_count, pruned_count
+        if isinstance(msg, dict) and cast(Dict[str, Any], msg).get("role") == "tool":
+            md = cast(Dict[str, Any], msg)
+            t_id = str(md.get("tool_call_id") or "").strip()
+            if t_id and (t_id in kept_pair_ids or t_id in emitted_tool_ids):
+                if _is_synthetic_nonreal_tool_result(md):
+                    pruned_count += 1
+                    return
+                preserved_orphan_count += 1
+                out.append(_preserve_unpaired_duplicate_tool_msg(md, t_id))
+                return
+            if t_id:
+                emitted_tool_ids.add(t_id)
+        out.append(msg)
+
+    for kind, data in entries:
+        if kind == "standalone":
+            _emit_non_pair(data)
+            continue
+        seg = cast(Dict[str, Any], data)
+        asst = cast(Dict[str, Any], seg["asst"])
+        kept_pairs = [p for p in cast(List[Dict[str, Any]], seg["pairs"]) if not p["pruned"]]
+        if not kept_pairs:
+            # 本段所有 tool_calls 均为冗余副件被裁：若 assistant 仍有实质正文则去 tool_calls 保留正文，否则整条移除
+            if _has_meaningful_assistant_content(asst.get("content")):
+                asst_copy = dict(asst)
+                asst_copy.pop("tool_calls", None)
+                _strip_responses_history_markers(asst_copy)
+                out.append(asst_copy)
+        else:
+            if seg["modified"]:
+                asst_copy = dict(asst)
+                asst_copy["tool_calls"] = [p["tc"] for p in kept_pairs]
+                _strip_responses_history_markers(asst_copy)
+                out.append(asst_copy)
+            else:
+                out.append(asst)
+            for p in kept_pairs:
+                t_msg = p["tool"]
+                if isinstance(t_msg, dict):
+                    t_id = str(cast(Dict[str, Any], t_msg).get("tool_call_id") or "").strip()
+                    if t_id:
+                        emitted_tool_ids.add(t_id)
+                    out.append(t_msg)
+        for r_msg in cast(List[Any], seg["rest"]):
+            _emit_non_pair(r_msg)
+
+    if pruned_count or remapped_collision_count or remapped_ambiguous_count or preserved_orphan_count:
+        logger.warning(
+            "WIRE_DUPLICATE_CALL_ID_RESOLVED pruned=%d remapped_collision=%d "
+            "remapped_ambiguous=%d preserved_orphan=%d",
+            pruned_count,
+            remapped_collision_count,
+            remapped_ambiguous_count,
+            preserved_orphan_count,
+        )
+    return out
+
 
 def balance_tool_calls_for_wire(messages: Any) -> Any:
-    """为每个 assistant.tool_calls 补齐/归位后继 tool 响应。
+    """为每个 assistant.tool_calls 补齐/归位后继 tool 响应，并在存在重复 call_id 时做无损兼容。
 
-    三类历史损伤都在这里就地修复（只改发往模型的副本，不改 canonical 存储）：
+    四类历史损伤都在这里就地修复（只改发往模型的副本，不改 canonical 存储）：
     1. 悬空 tool_calls：**全表**都找不到真实 tool 响应的 id 才补合成 tool 行；
     2. tool 响应被非 tool 消息切断（如旧版 skill 注入在并行 tool_calls 循环内插了
        isMeta user）：把本段（到下一条 assistant 为止）内 id 匹配的 tool 消息提前到
@@ -149,23 +595,46 @@ def balance_tool_calls_for_wire(messages: Any) -> Any:
     3. tool 响应被**中间的 assistant 消息**切到段外（如挂起提问的 answered 结果落在
        一条无 tool_calls 的 assistant 回复之后）：把段外那条真实响应提前归位到 assistant
        之后，并在原位跳过——避免既补「已取消」占位又留真实响应，两者并存（conv df1d151f
-       14:47 现象）。真实 answered 永远优先于合成占位。
+       14:47 现象）。真实 answered 永远优先于合成占位；
+    4. 重复 call_id（如历史打断快照误重复写入，或供应商不同调用短 ID 碰撞）：在现有预扫中
+       以 O(1) 集合检查分流——正常无重复请求走零额外解析的快路径；仅当检测到重复 ID 时进入
+       慢路径，区分冗余合成取消副件与真实碰撞，绝不丢弃真实结果且歧义不猜配。
     """
     if not isinstance(messages, list) or not messages:
         return cast(Any, messages)
     messages = cast(List[Any], messages)
     n = len(messages)
 
-    # 全表预扫：每个 tool_call_id 的首个真实 tool 响应下标（跨段）。
+    # 全表预扫：每个 tool_call_id 的首个真实 tool 响应下标（跨段），同步 O(1) 检测是否存在重复 call_id。
     first_resp_idx: Dict[str, int] = {}
+    seen_call_ids: Set[str] = set()
+    has_duplicate_id = False
     for idx in range(n):
         mj = messages[idx]
         if isinstance(mj, dict):
             mj = cast(Dict[str, Any], mj)
-            if mj.get("role") == "tool":
+            role = mj.get("role")
+            if role == "tool":
                 _tid = str(mj.get("tool_call_id") or "").strip()
-                if _tid and _tid not in first_resp_idx:
-                    first_resp_idx[_tid] = idx
+                if _tid:
+                    if _tid in first_resp_idx:
+                        has_duplicate_id = True
+                    else:
+                        first_resp_idx[_tid] = idx
+            elif role == "assistant":
+                tcs = mj.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in cast(List[Any], tcs):
+                        if isinstance(tc, dict):
+                            _cid = str(cast(Dict[str, Any], tc).get("id") or "").strip()
+                            if _cid:
+                                if _cid in seen_call_ids or _cid in first_resp_idx:
+                                    has_duplicate_id = True
+                                else:
+                                    seen_call_ids.add(_cid)
+
+    if has_duplicate_id:
+        return _resolve_duplicate_call_ids_for_wire(messages)
 
     out: List[Any] = []
     relocated: Set[int] = set()  # 已被提前归位的段外响应下标，遍历到原位时跳过
@@ -385,6 +854,7 @@ def convert_nonfirst_system_to_user_for_local_models(messages: Any, model_id: An
 
 __all__ = [
     "balance_tool_calls_for_wire",
+    "remap_duplicate_call_id",
     "strip_image_url_parts_for_nonvision_model",
     "materialize_image_urls_as_base64_for_model",
     "convert_nonfirst_system_to_user_for_local_models",
