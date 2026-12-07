@@ -33,6 +33,7 @@ backend/
     auth_system/          验证码通道（邮箱 / 手机）、鉴权依赖 current_user、transport 公钥、用户与 token 表、access token 读取
     presence_system/      设备在线目录（信标）
     port_relay_system/    Core 私有端口转发中继（内置 server:app，同账号已登记执行端之间转发回环开发端口）
+    server_health_system/ 只读主机健康采样缓存（生命周期后台 ~5s 有界读 metrics.jsonl 尾部缓存内存，供 Admin GET /api/admin/server-health 消费）
     push_system/          APNs 直连推送
     resource_node_system/ 资源节点（微信 / Ollama 等）接入 hub、LLM 代理、事件
     external_wait_system/ CoBrowser 网页任务租约、回执 outbox、用户桥与单任务凭据端点

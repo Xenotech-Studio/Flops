@@ -3763,6 +3763,11 @@ else:
 from subsystems.port_relay_system import install as _install_port_relay
 _install_port_relay(app)
 
+# 管理员主机健康采样缓存：应用生命周期内每 ~5s 非阻塞有界只读固定 metrics.jsonl 尾部并缓存内存，
+# 由 admin_system 的 GET /api/admin/server-health（需 Admin 鉴权）仅读内存缓存、不读盘、不触发采样。
+from subsystems.server_health_system import install as _install_server_health
+_install_server_health(app)
+
 # 对话准入：本进程拥有哪些对话分片、每个对话同一时刻只放一个准入（设计与部署现状见 admission 模块文档）。
 from agent.conversation_system import admission as _admission
 _admission_gate = _admission.AdmissionGate(_admission.ShardConfig.from_env())

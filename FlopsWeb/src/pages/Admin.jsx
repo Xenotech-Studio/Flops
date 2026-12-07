@@ -26,6 +26,12 @@ import ContextWindow from '../components/ContextWindow.jsx';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { formatUserDateTime, parseUserInstantEpoch } from '../utils/userTime.js';
 import { ADMIN_USER_IDS } from '../constants.js';
+import {
+  ADMIN_SERVER_HEALTH_ENDPOINT,
+  ADMIN_SERVER_HEALTH_POLL_MS,
+  deriveServerHealthView,
+  startVisiblePolling,
+} from './adminServerHealthModel.js';
 import './Admin.css';
 
 const API_BASE = '/api';
@@ -7001,6 +7007,10 @@ function ServerManagementPanel({ getAuthHeaders, timeZone }) {
   const [infoErr, setInfoErr] = useState(null);
   const [loading, setLoading] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
+  const [health, setHealth] = useState(null);
+  const [healthErr, setHealthErr] = useState(null);
+  const [healthLoading, setHealthLoading] = useState(true);
+  const manualHealthAbortRef = useRef(null);
 
   const fetchInfo = useCallback(async () => {
     setLoading(true);
@@ -7019,7 +7029,49 @@ function ServerManagementPanel({ getAuthHeaders, timeZone }) {
     }
   }, [getAuthHeaders]);
 
+  const fetchHealth = useCallback(async (signal) => {
+    setHealthLoading(true);
+    try {
+      const r = await fetch(ADMIN_SERVER_HEALTH_ENDPOINT, {
+        headers: getAuthHeaders(),
+        cache: 'no-store',
+        signal,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d?.detail || `HTTP ${r.status}`);
+      if (signal?.aborted) return null;
+      setHealth(d);
+      setHealthErr(null);
+      return d;
+    } catch (e) {
+      if (e?.name === 'AbortError' || signal?.aborted) return null;
+      setHealthErr(e?.message || String(e));
+      return null;
+    } finally {
+      if (!signal?.aborted) {
+        setHealthLoading(false);
+      }
+    }
+  }, [getAuthHeaders]);
+
+  const handleManualHealthRefresh = useCallback(() => {
+    manualHealthAbortRef.current?.abort();
+    const controller = new AbortController();
+    manualHealthAbortRef.current = controller;
+    void fetchHealth(controller.signal);
+  }, [fetchHealth]);
+
+  useEffect(() => () => {
+    manualHealthAbortRef.current?.abort();
+    manualHealthAbortRef.current = null;
+  }, []);
+
   useEffect(() => { void fetchInfo(); }, [fetchInfo]);
+
+  useEffect(() => startVisiblePolling({
+    intervalMs: ADMIN_SERVER_HEALTH_POLL_MS,
+    onPoll: fetchHealth,
+  }), [fetchHealth]);
 
   // 让 "上线 X 前" 自动滴答（每 15s 更新一次显示）；不重新请求 server-info。
   useEffect(() => {
@@ -7031,13 +7083,21 @@ function ServerManagementPanel({ getAuthHeaders, timeZone }) {
   const lastTrig = info?.last_reload_trigger;
   // nowTick 仅为重新计算"上线 X 前"
   const uptimeStr = useMemo(() => humanizeUptimeFromIso(info?.started_at), [info?.started_at, nowTick]);
+  const healthView = useMemo(
+    () => deriveServerHealthView(health, {
+      loading: healthLoading,
+      error: healthErr,
+      formatTime: (iso) => formatIsoLocal(iso, timeZone),
+    }),
+    [health, healthLoading, healthErr, timeZone],
+  );
 
   return (
     <div className="admin-sm-panel">
       <h2 className="admin-sm-title">服务器管理</h2>
       <AdminMobileDisclosure label="运维说明" className="admin-intro-disclosure">
                 <p className="admin-sm-lead">
-        整体的运维入口（不是按数据表分类的那种）。这里展示当前 worker 状态、内置技能清单，并可手动触发热加载——
+        整体的运维入口（不是按数据表分类的那种）。这里展示当前 worker 状态、主机健康状态、内置技能清单，并可手动触发热加载——
         让 server 重新读 <code>version.txt</code> 与 <code>backend/changelog.json</code> 并重启 worker。
       </p>
               </AdminMobileDisclosure>
@@ -7045,6 +7105,43 @@ function ServerManagementPanel({ getAuthHeaders, timeZone }) {
       {infoErr && (
         <div className="admin-sm-error">读取服务器信息失败：{infoErr}</div>
       )}
+
+      <section className="admin-sm-section" aria-labelledby="admin-sm-health-title">
+        <div className="admin-sm-section-head">
+          <h3 id="admin-sm-health-title" className="admin-sm-section-title">服务器健康状态</h3>
+          <span
+            className={`admin-sm-health-badge admin-sm-health-badge--${healthView.tone}`}
+            role="status"
+          >
+            {healthView.badgeLabel}
+          </span>
+          <button
+            type="button"
+            className="admin-sm-refresh-btn"
+            onClick={handleManualHealthRefresh}
+            disabled={healthLoading}
+          >
+            {healthLoading ? '刷新中…' : '刷新'}
+          </button>
+        </div>
+        {healthView.notice && (
+          <div className="admin-sm-health-notice">{healthView.notice}</div>
+        )}
+        <div className={`admin-sm-status-grid${healthView.isStale ? ' admin-sm-status-grid--stale' : ''}`}>
+          {healthView.cells.map((cell) => (
+            <div key={cell.label} className="admin-sm-status-cell">
+              <div className="admin-sm-status-label">{cell.label}</div>
+              <div className="admin-sm-status-value">{cell.value}</div>
+              <div className="admin-sm-status-sub">{cell.sub}</div>
+            </div>
+          ))}
+        </div>
+        <div className="admin-sm-health-meta">
+          <span>采样时间：{healthView.sampledAtDisplay}</span>
+          <span>新鲜度：{healthView.freshnessLabel}</span>
+          <span>每 10 秒自动刷新（仅页面可见时）</span>
+        </div>
+      </section>
 
       <section className="admin-sm-section">
         <div className="admin-sm-section-head">

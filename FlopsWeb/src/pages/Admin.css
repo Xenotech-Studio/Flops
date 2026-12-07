@@ -3328,6 +3328,59 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   -webkit-box-orient: vertical;
 }
 
+.admin-sm-status-grid--stale .admin-sm-status-value {
+  opacity: 0.65;
+}
+
+.admin-sm-health-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.admin-sm-health-badge--healthy {
+  color: #166534;
+  background: #dcfce7;
+  border-color: #bbf7d0;
+}
+
+.admin-sm-health-badge--degraded {
+  color: #92400e;
+  background: #fef3c7;
+  border-color: #fde68a;
+}
+
+.admin-sm-health-badge--unknown {
+  color: #475569;
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+
+.admin-sm-health-notice {
+  font-size: 12.5px;
+  color: var(--color-text-muted, #52525b);
+  background: var(--color-bg-muted, #f4f4f5);
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  line-height: 1.5;
+}
+
+.admin-sm-health-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border, #f0f0f2);
+  font-size: 12px;
+  color: var(--color-text-muted, #71717a);
+}
+
 .admin-sm-changelog-list {
   margin: 0;
   padding-left: 20px;
@@ -3476,11 +3529,27 @@ html[data-theme="dark"] .admin-container :is(
 
 html[data-theme="dark"] .admin-container :is(
   .admin-desktop-platform-card.is-ready,
-  .admin-fh-msg--ok
+  .admin-fh-msg--ok,
+  .admin-sm-health-badge--healthy
 ) {
   background: color-mix(in srgb, #166534 28%, var(--color-bg));
   border-color: #166534;
   color: #bbf7d0;
+}
+
+html[data-theme="dark"] .admin-container .admin-sm-health-badge--degraded {
+  background: color-mix(in srgb, #92400e 30%, var(--color-bg));
+  border-color: #92400e;
+  color: #fde68a;
+}
+
+html[data-theme="dark"] .admin-container :is(
+  .admin-sm-health-badge--unknown,
+  .admin-sm-health-notice
+) {
+  background: var(--color-bg-subtle);
+  border-color: var(--color-border);
+  color: var(--color-text-muted, #a1a1aa);
 }
 
 html[data-theme="dark"] .admin-container :is(

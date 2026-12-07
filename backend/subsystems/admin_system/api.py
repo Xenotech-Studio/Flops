@@ -55,6 +55,12 @@ from agent.llm_system.auxiliary_model import temperature_kwargs as _temperature_
 from agent.llm_system.wire_prep import materialize_image_urls_as_base64_for_model
 from subsystems.auth_system.data import user_mutation
 from subsystems.auth_system.user_mirror import publish_user_revision
+from subsystems.server_health_system import (
+    ADMIN_HEALTH_CACHE_CONTROL,
+    AdminServerHealth,
+    ServerHealthCache,
+    empty_admin_health_snapshot,
+)
 from subsystems.user_system import self_userinfo_keys_mask
 
 # 鉴权依赖：user_apis 里同名的那个是**会抛 NotImplementedError 的占位桩**，真实实现
@@ -283,6 +289,27 @@ async def admin_reload_server(
         "triggered_by": user_id,
         "triggered_at": triggered_at,
     }
+
+
+@router.get("/api/admin/server-health")
+async def admin_server_health(
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    """管理员只读主机健康状态：仅读后台生命周期缓存，不读盘、不触发采样。"""
+    if user_id not in ADMIN_USER_IDS:
+        raise HTTPException(status_code=403, detail="Access denied. Admin only.")
+    cache: Optional[ServerHealthCache] = getattr(
+        request.app.state, "server_health_cache", None
+    )
+    payload: AdminServerHealth = (
+        empty_admin_health_snapshot() if cache is None else cache.get_admin_snapshot()
+    )
+    return JSONResponse(
+        content=payload,
+        status_code=200,
+        headers={"Cache-Control": ADMIN_HEALTH_CACHE_CONTROL},
+    )
 
 
 @router.get("/api/admin/llm-analytics")
