@@ -42,6 +42,7 @@
     button:hover { background: var(--hover); }
     .primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
     .primary:hover { background: var(--primary-hover); }
+    button:disabled { opacity: .55; cursor: default; }
     :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
     label { display: block; margin: 12px 0 5px; }
     input[type="text"], textarea, select { width: 100%; border: 1px solid var(--control-border); border-radius: 6px; padding: 8px; background: var(--control); color: var(--text); }
@@ -227,6 +228,7 @@
     let instanceStartedAt;
     let pollTimer;
     let backendClock;
+    let backendHandoff;
     let pollGeneration = 0;
     let submitting = false;
     let selectedModeManually = false;
@@ -304,6 +306,7 @@
       pollGeneration += 1;
       if (pollTimer !== undefined) clearTimeout(pollTimer);
       pollTimer = undefined;
+      backendHandoff = undefined;
       seenBackend.clear();
       finishing.clear();
       activeBackend = [];
@@ -315,17 +318,19 @@
     }
 
     async function refreshBackend(onOpen = false) {
-      if (!canResumeBackend()) return;
+      const scoped = canResumeBackend();
+      if (!scoped && !backendHandoff) return;
       if (pollTimer !== undefined) clearTimeout(pollTimer);
       const generation = ++pollGeneration;
       try {
         const [response, instance] = await Promise.all([
-          window.flops.siteWaitControl(),
+          scoped ? window.flops.siteWaitControl() : null,
           fetch('/_dev/browser-test/backend-wait-instance', {
             credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000),
           }).then(r => r.ok ? r.json() : null).catch(() => null),
         ]);
         if (generation !== pollGeneration) return;
+        instanceStartedAt = Number.isSafeInteger(instance?.startedAtMs) ? instance.startedAtMs : undefined;
         if (!response?.success) throw new Error('lookup failed');
         const rows = response.waits;
         if (mode !== 'backend') {
@@ -334,7 +339,7 @@
           }
           return;
         }
-        instanceStartedAt = Number.isSafeInteger(instance?.startedAtMs) ? instance.startedAtMs : undefined;
+        if (backendHandoff && rows.some(row => row.wait_id === backendHandoff.waitId)) backendHandoff = undefined;
         activeBackend = rows.filter(row => row.state === 'active');
         for (const row of rows) {
           if (row.state === 'active') seenBackend.add(row.wait_id);
@@ -353,10 +358,11 @@
         waitFinish.hidden = false;
         lockWait(submitting);
         waitStart.disabled = true;
-        if (!submitting) waitResult.textContent = '后端模式 · 暂时无法确认任务状态。';
+        if (backendHandoff) updateBackendClock();
+        else if (!submitting) waitResult.textContent = '后端模式 · 暂时无法确认任务状态。';
       } finally {
-        if (generation === pollGeneration && mode === 'backend') {
-          pollTimer = setTimeout(() => void refreshBackend(), activeBackend.length ? 2000 : 5000);
+        if (generation === pollGeneration && mode === 'backend' && (scoped || backendHandoff)) {
+          pollTimer = setTimeout(() => void refreshBackend(), activeBackend.length || backendHandoff ? 2000 : 5000);
         }
       }
     }
@@ -378,9 +384,35 @@
       backendClock = undefined;
     }
 
+    function scheduleBackendClock() {
+      if (backendClock !== undefined) return;
+      backendClock = setTimeout(() => {
+        backendClock = undefined;
+        updateBackendClock();
+      }, 1000);
+    }
+
     function updateBackendClock() {
-      if (mode !== 'backend' || !activeBackend.length) {
+      if (mode !== 'backend') {
         stopBackendClock();
+        return;
+      }
+      if (!activeBackend.length && backendHandoff) {
+        const seconds = Math.ceil((backendHandoff.deadline - performance.now()) / 1000);
+        if (instanceStartedAt === backendHandoff.startedAt && seconds > 0) {
+          waitResult.textContent = '后端模式 · 已登记，站点预计剩余 ' + seconds + ' 秒';
+          lockWait(true);
+          scheduleBackendClock();
+        } else {
+          waitResult.textContent = instanceStartedAt === backendHandoff.startedAt
+            ? '后端模式 · 等待完成回执…' : '后端模式 · 暂时无法确认任务状态。';
+          if (seconds <= 0 || (instanceStartedAt !== undefined && instanceStartedAt !== backendHandoff.startedAt)) {
+            backendHandoff = undefined;
+            lockWait(submitting);
+            if (canResumeBackend()) waitStart.disabled = true;
+          }
+          stopBackendClock();
+        }
         return;
       }
       for (const row of activeBackend) {
@@ -394,12 +426,7 @@
         }
       }
       if (activeBackend.some(row => backendCanFinish(row) && backendRemaining(row) > 0)) {
-        if (backendClock === undefined) {
-          backendClock = setTimeout(() => {
-            backendClock = undefined;
-            updateBackendClock();
-          }, 1000);
-        }
+        scheduleBackendClock();
       } else {
         stopBackendClock();
       }
@@ -425,7 +452,7 @@
 
     function renderBackend(rows) {
       const visible = activeBackend.length ? activeBackend : rows.filter(row => seenBackend.has(row.wait_id)).slice(0, 1);
-      lockWait(submitting || activeBackend.length > 0);
+      lockWait(submitting || Boolean(backendHandoff) || activeBackend.length > 0);
       waitFinish.hidden = visible.length > 1;
       backendTasks.hidden = visible.length <= 1;
       if (visible.length <= 1) {
@@ -573,8 +600,8 @@
           await startBackendWait(api);
         } finally {
           submitting = false;
-          lockWait(activeBackend.length > 0);
-          if (canResumeBackend()) {
+          lockWait(Boolean(backendHandoff) || activeBackend.length > 0);
+          if (canResumeBackend() || backendHandoff) {
             waitStart.disabled = true;
             void refreshBackend();
           }
@@ -662,6 +689,7 @@
       }
       reportWait('正在交接给站点后台…');
       let status;
+      let receipt;
       try {
         const response = await fetch('/_dev/browser-test/backend-wait', {
           method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
@@ -670,6 +698,7 @@
           signal: AbortSignal.timeout(15000),
         });
         status = response.status;
+        if (status === 202 && typeof response.json === 'function') receipt = await response.json().catch(() => null);
       } catch {
         // The site may have registered before the response was lost.
       }
@@ -684,6 +713,16 @@
       reportWait(status === 202
         ? '已登记，站点后台运行中。现在可以关闭网页或退出 Desktop。'
         : '未确认登记，请在原对话查看回执。');
+      if ([receipt?.deadlineAtMs, receipt?.serverNowMs, receipt?.startedAtMs].every(Number.isSafeInteger)) {
+        const remaining = receipt.deadlineAtMs - receipt.serverNowMs;
+        if (remaining >= 0 && remaining <= backendSeconds * 1000) {
+          backendHandoff = { waitId: wait.waitId, deadline: performance.now() + remaining, startedAt: receipt.startedAtMs };
+          instanceStartedAt = receipt.startedAtMs;
+          if (typeof wait.waitId === 'string') seenBackend.add(wait.waitId);
+          updateBackendClock();
+          return;
+        }
+      }
       if (!canResumeBackend()) {
         await new Promise(resolve => setTimeout(resolve, backendSeconds * 1000));
         reportWait('请在原对话查看实际结果。');

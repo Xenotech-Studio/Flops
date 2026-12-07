@@ -33,7 +33,7 @@ class WaitSite:
         self.started_at_ms = time.time_ns() // 1_000_000
         self.origin = origin
         self.upstream = upstream
-        self.active = set()
+        self.active = {}
         self.lock = threading.Lock()
 
     def request(self, path, body, token=None):
@@ -73,10 +73,10 @@ class WaitSite:
         # The HTTP server serializes start requests. Only workers remove entries.
         with self.lock:
             if fingerprint in self.active:
-                return 202
+                return 202, self.active[fingerprint]
             if len(self.active) >= CAPACITY:
-                return 429
-            self.active.add(fingerprint)
+                return 429, None
+            self.active[fingerprint] = None
 
         launched = False
         try:
@@ -87,8 +87,8 @@ class WaitSite:
             })
             if status != 200:
                 if status in (404, 410):
-                    return 410
-                return 429 if status == 429 else 503
+                    return 410, None
+                return (429 if status == 429 else 503), None
 
             wait_id = result.get("wait_id")
             token = result.get("wait_token")
@@ -99,26 +99,29 @@ class WaitSite:
                     or type(lease) is not int or not 1 <= lease <= 900
                     or type(minimum) is not int or not 0 <= minimum < lease
                     or result.get("state") != "active"):
-                return 503
+                return 503, None
 
             interval = max(lease / 2, minimum + 0.25)
             client_finish = result.get("finish_requested") is not None
-            threading.Thread(target=self.run, args=(fingerprint, wait_id, token, interval, client_finish),
+            deadline = time.monotonic() + DURATION
+            deadline_at_ms = time.time_ns() // 1_000_000 + round(DURATION * 1000)
+            with self.lock:
+                self.active[fingerprint] = deadline_at_ms
+            threading.Thread(target=self.run, args=(fingerprint, wait_id, token, interval, client_finish, deadline),
                              daemon=True).start()
             launched = True
-            return 202
+            return 202, deadline_at_ms
         finally:
             if not launched:
                 self.release(fingerprint)
 
     def release(self, fingerprint):
         with self.lock:
-            self.active.remove(fingerprint)
+            del self.active[fingerprint]
 
-    def run(self, fingerprint, wait_id, token, interval, client_finish):
+    def run(self, fingerprint, wait_id, token, interval, client_finish, deadline):
         try:
             print("demo registered", flush=True)
-            deadline = time.monotonic() + DURATION
             next_heartbeat = time.monotonic() + interval
             next_check = time.monotonic() + 2 if client_finish else deadline
             while time.monotonic() < deadline:
@@ -168,24 +171,23 @@ class StartHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def reply(self, status):
+    def reply(self, status, payload=None):
+        body = json.dumps(payload).encode("ascii") if payload is not None else b""
         self.send_response(status)
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", "0")
+        if payload is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if body:
+            self.wfile.write(body)
 
     def do_GET(self):
         if self.path != INSTANCE_PATH:
             return self.reply(404)
         if self.headers.get_all("Sec-Fetch-Site") != ["same-origin"]:
             return self.reply(403)
-        body = json.dumps({"startedAtMs": self.server.site.started_at_ms}).encode("ascii")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        return self.reply(200, {"startedAtMs": self.server.site.started_at_ms})
 
     def do_POST(self):
         site = self.server.site
@@ -212,7 +214,11 @@ class StartHandler(BaseHTTPRequestHandler):
         claim = body["claimCode"]
         if not isinstance(claim, str) or not CLAIM.fullmatch(claim):
             return self.reply(400)
-        return self.reply(site.start(claim))
+        status, deadline_at_ms = site.start(claim)
+        if status != 202:
+            return self.reply(status)
+        return self.reply(202, {"deadlineAtMs": deadline_at_ms, "serverNowMs": time.time_ns() // 1_000_000,
+                                "startedAtMs": site.started_at_ms})
 
 
 class DemoServer(HTTPServer):

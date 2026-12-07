@@ -857,3 +857,59 @@ test('backend countdown ticks between reads, resumes from registration and waits
   assert.equal(await page.locator('#wait-start').isDisabled(), true);
   assert.doesNotMatch(await result.textContent(), /约剩|已完成/);
 });
+
+test('a legacy CoBrowser starts a visible countdown from the site receipt without exposing controls', {
+  skip: !playwrightModule, timeout: 30000,
+}, async t => {
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ headless: true,
+    executablePath: process.env.FLOPS_BROWSER_TEST_CHROMIUM || chromium.executablePath() });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.clock.install();
+  const address = 'http://127.0.0.1:41819';
+  const now = Date.now();
+  let instance = now - 1000;
+  let failHandoff = true;
+  let handoffs = 0;
+  await page.route(address + '/**', req => {
+    const path = new URL(req.request().url()).pathname;
+    if (path.endsWith('/backend-wait-instance')) return req.fulfill({ json: { startedAtMs: instance } });
+    if (path.endsWith('/backend-wait')) {
+      handoffs++;
+      if (failHandoff) return req.fulfill({ status: 429 });
+      return req.fulfill({ status: 202, json: { startedAtMs: instance, serverNowMs: now, deadlineAtMs: now + 7000 } });
+    }
+    return req.fulfill({ contentType: 'text/html', body: html });
+  });
+  await page.addInitScript(() => {
+    window.flops = { waitForTask: async () => ({
+      success: true, waitId: 'xw_' + 'd'.repeat(32),
+      endpoint: location.origin + '/api/external-waits', claimCode: 'synthetic-receipt',
+    }) };
+    localStorage.setItem('flops-browser-test-mode', 'backend');
+  });
+  await page.goto(address + route);
+  const start = page.locator('#wait-start');
+  const finish = page.locator('#wait-finish');
+  const result = page.locator('#wait-result');
+  assert.equal(await start.isEnabled(), true);
+  assert.equal(await finish.isDisabled(), true);
+  await start.click();
+  await result.getByText(/演示服务繁忙/).waitFor();
+  assert.equal(await start.isEnabled(), true);
+  failHandoff = false;
+  await start.evaluate(button => { button.click(); button.click(); });
+  await result.getByText(/站点预计剩余 7 秒/).waitFor();
+  assert.equal(handoffs, 2);
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await finish.isDisabled(), true);
+  assert.equal(await start.evaluate(button => getComputedStyle(button).opacity), '0.55');
+  await page.clock.runFor(1000);
+  await result.getByText(/站点预计剩余 6 秒/).waitFor();
+  instance = now + 1000;
+  await page.clock.runFor(2000);
+  await result.getByText(/暂时无法确认任务状态/).waitFor();
+  assert.equal(await finish.isDisabled(), true);
+  assert.doesNotMatch(await result.textContent(), /已完成|synthetic-receipt|xw_/);
+});

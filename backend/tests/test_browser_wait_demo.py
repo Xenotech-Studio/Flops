@@ -37,7 +37,10 @@ def post(port, path, body, headers):
         conn.request("POST", path, json.dumps(body), headers)
         with conn.getresponse() as rsp:
             assert rsp.getheader("Cache-Control") == "no-store"
-            assert not rsp.read()
+            body = rsp.read()
+            if rsp.status == 202:
+                return json.loads(body)
+            assert not body
             return rsp.status
     finally:
         conn.close()
@@ -50,7 +53,7 @@ def demo():
 
 def test_http_request_bounds_and_capacity(demo):
     site = demo["WaitSite"]("http://127.0.0.1:1")
-    site.active.update(bytes((i,)) for i in range(demo["CAPACITY"]))
+    site.active.update(dict.fromkeys(bytes((i,)) for i in range(demo["CAPACITY"])))
     server = demo["DemoServer"](("127.0.0.1", 0), demo["StartHandler"])
     server.site = site
     headers = {**ORIGIN_HEADERS, "Origin": site.origin}
@@ -97,8 +100,11 @@ def test_retries_use_the_same_credentials_and_completion_id(demo, monkeypatch, c
         headers = {**ORIGIN_HEADERS, "Origin": site.origin}
         claim = {"claimCode": "fxc_" + "b" * 43}
         with serving(server) as port:
-            assert post(port, START, claim, headers) == 202
-            assert post(port, START, claim, headers) == 202
+            first = post(port, START, claim, headers)
+            duplicate = post(port, START, claim, headers)
+            assert set(first) == {"deadlineAtMs", "serverNowMs", "startedAtMs"}
+            assert duplicate["deadlineAtMs"] == first["deadlineAtMs"]
+            assert 0 < first["deadlineAtMs"] - first["serverNowMs"] <= 1500
             assert done.wait(4)
             deadline = time.monotonic() + 1
             while site.active and time.monotonic() < deadline:
@@ -129,7 +135,7 @@ def test_upstream_redirect_is_never_followed(demo):
 
     with serving(HTTPServer(("127.0.0.1", 0), Redirect)) as upstream_port:
         site = demo["WaitSite"](f"http://127.0.0.1:{upstream_port}")
-        assert site.start("fxc_" + "c" * 43) == 503
+        assert site.start("fxc_" + "c" * 43) == (503, None)
     assert paths == ["/api/external-waits/register"]
     assert not site.active
 
