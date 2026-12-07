@@ -1,8 +1,9 @@
 import { reduceBackgroundTasks } from '../flops-chat-ui/backgroundTasks.js';
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, GitBranch, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Folder, FolderPlus, GitBranch, Mail, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useAuthContext } from '../userSystem/app/index.js';
 import {
   decryptConvListTitles,
@@ -92,6 +93,11 @@ export default function ConversationList({
   onNewChat,
   onOpenConversationInfo,
   onContinueConversation,
+  onMarkConversationUnread,
+  onClearActiveUnread,
+  onConversationUnreadEvent,
+  onInboxUnreadSnapshot,
+  onActiveConversationInboxState,
   expandArchivedSignal,
   activeFlowtaskProjectId,
   activeConversationId,
@@ -108,6 +114,12 @@ export default function ConversationList({
   onConversationRunRef.current = onConversationRun;
   const onConversationHistoryChangedRef = useRef(onConversationHistoryChanged);
   onConversationHistoryChangedRef.current = onConversationHistoryChanged;
+  const onConversationUnreadEventRef = useRef(onConversationUnreadEvent);
+  onConversationUnreadEventRef.current = onConversationUnreadEvent;
+  const onInboxUnreadSnapshotRef = useRef(onInboxUnreadSnapshot);
+  onInboxUnreadSnapshotRef.current = onInboxUnreadSnapshot;
+  const onActiveConversationInboxStateRef = useRef(onActiveConversationInboxState);
+  onActiveConversationInboxStateRef.current = onActiveConversationInboxState;
   const { authenticated, getAuthHeaders, user } = useAuthContext();
   const { timeZone } = useDisplaySettings();
   const userIdForCache = user?.id ? String(user.id) : null;
@@ -145,6 +157,60 @@ export default function ConversationList({
   const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
   const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
+  /** 侧栏对话项右键菜单：{ conv, archived, x, y } | null */
+  const [rowContextMenu, setRowContextMenu] = useState(null);
+  const rowContextMenuRef = useRef(null);
+
+  useEffect(() => {
+    const id = String(conversationId || '').trim();
+    onActiveConversationInboxStateRef.current?.({
+      conversationId: id,
+      unread: Boolean(id && chatV2UnreadByConv[id]),
+      running: Boolean(id && chatV2RunningByConv[id]),
+    });
+  }, [conversationId, chatV2UnreadByConv, chatV2RunningByConv]);
+
+  useEffect(() => {
+    const onOptimisticUnread = (ev) => {
+      const id = String(ev?.detail?.conversationId || '').trim();
+      if (!id) return;
+      const unread = Boolean(ev?.detail?.unread);
+      setChatV2UnreadByConv((prev) => {
+        if (unread) {
+          if (prev[id] === true) return prev;
+          return { ...prev, [id]: true };
+        }
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    };
+    window.addEventListener('flops-manual-unread-optimistic', onOptimisticUnread);
+    return () => window.removeEventListener('flops-manual-unread-optimistic', onOptimisticUnread);
+  }, []);
+
+  useEffect(() => {
+    if (!rowContextMenu) return undefined;
+    const onPointerDown = (e) => {
+      if (rowContextMenuRef.current?.contains(e.target)) return;
+      setRowContextMenu(null);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setRowContextMenu(null);
+    };
+    const onScrollOrResize = () => setRowContextMenu(null);
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [rowContextMenu]);
   /**
    * 各会话「运行中的后台任务」集合：`{ [cid]: { [taskId]: true } }`。
    *
@@ -454,9 +520,23 @@ export default function ConversationList({
                 msg.unread &&
                 typeof msg.unread === 'object'
               ) {
-                setChatV2UnreadByConv(
-                  Object.fromEntries(Object.entries(msg.unread).filter(([, v]) => v === true)),
+                const nextUnread = Object.fromEntries(
+                  Object.entries(msg.unread).filter(([, v]) => v === true),
                 );
+                const nextManualUnread =
+                  msg.manual_unread && typeof msg.manual_unread === 'object'
+                    ? Object.fromEntries(
+                        Object.entries(msg.manual_unread).filter(([, v]) => v === true),
+                      )
+                    : null;
+                // 必须在派发 flopsInboxReconnected 之前同步更新 Chat 层的手动未读保护集，
+                // 否则重连触发的 refetchConversationCanonical 会以默认 mark_read=true 把跨端手动未读洗掉。
+                try {
+                  onInboxUnreadSnapshotRef.current?.(nextUnread, nextManualUnread);
+                } catch {
+                  /* ignore */
+                }
+                setChatV2UnreadByConv(nextUnread);
               }
               if (['inbox_snapshot', 'cloud_background', 'task_status'].includes(msg.type)) {
                 setBgTaskIdsByConv(prev => reduceBackgroundTasks(prev, msg));
@@ -489,6 +569,15 @@ export default function ConversationList({
                   else delete next[id];
                   return next;
                 });
+                try {
+                  onConversationUnreadEventRef.current?.(
+                    id,
+                    Boolean(msg.unread),
+                    typeof msg.reason === 'string' ? msg.reason : undefined,
+                  );
+                } catch {
+                  /* ignore */
+                }
               } else if (msg.type === 'conversation_access_request' && msg.request_id) {
                 /* 档 B 授权解密桥：agent 想读一条它无权解的加密对话，服务端来问用户。
                    inbox 流是用户级的（发起方对话未必开着），这里只负责把事件转出去，
@@ -747,6 +836,10 @@ export default function ConversationList({
       e.preventDefault();
       openConversationInNewBrowserTab(id);
       return;
+    }
+    // 若用户再次显式点击当前正打开且手动标为未读的对话，释放保护并触发一次清未读。
+    if (id === conversationId && chatV2UnreadByConv[id]) {
+      onClearActiveUnread?.(id);
     }
     navigate(`/c/${id}`);
   };
@@ -1558,6 +1651,18 @@ export default function ConversationList({
       onClick={(ev) =>
         !archivingOut && !unarchiveIn && handleConversationClick(ev, conv.id)
       }
+      onContextMenu={(ev) => {
+        if (archivingOut || unarchiveIn) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const menuW = 176;
+        const menuH = 180;
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const x = Math.max(8, Math.min(ev.clientX, vw - menuW - 8));
+        const y = Math.max(8, Math.min(ev.clientY, vh - menuH - 8));
+        setRowContextMenu({ conv, archived: Boolean(archived), x, y });
+      }}
       onAnimationEnd={(ev) => {
         if (archivingOut) handleArchiveOutAnimationEnd(ev, conv.id);
         else if (unarchiveIn) handleUnarchiveInAnimationEnd(ev, conv.id);
@@ -2290,6 +2395,98 @@ export default function ConversationList({
         onCreated={handleFolderCreated}
         getAuthHeaders={getAuthHeaders}
       />
+      {rowContextMenu && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              ref={rowContextMenuRef}
+              className="tool-card-context-menu"
+              style={{ left: rowContextMenu.x, top: rowContextMenu.y }}
+              role="menu"
+              aria-label="对话菜单"
+            >
+              {!rowContextMenu.archived &&
+              onMarkConversationUnread &&
+              !chatV2UnreadByConv[rowContextMenu.conv.id] &&
+              !chatV2RunningByConv[rowContextMenu.conv.id] ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tool-card-context-menu-item"
+                  onClick={() => {
+                    const id = rowContextMenu.conv.id;
+                    setRowContextMenu(null);
+                    void onMarkConversationUnread(id);
+                  }}
+                >
+                  <Mail size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                  标为未读
+                </button>
+              ) : null}
+              {!rowContextMenu.archived && onContinueConversation ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tool-card-context-menu-item"
+                  onClick={() => {
+                    const target = rowContextMenu.conv;
+                    setRowContextMenu(null);
+                    try { onContinueConversation(target); } catch (err) {
+                      console.error('[continue conv]', err);
+                    }
+                  }}
+                >
+                  <GitBranch size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                  在新对话续聊
+                </button>
+              ) : null}
+              {rowContextMenu.archived ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="tool-card-context-menu-item"
+                  onClick={(e) => {
+                    const id = rowContextMenu.conv.id;
+                    setRowContextMenu(null);
+                    handleUnarchiveConversation(e, id);
+                  }}
+                >
+                  <ArchiveRestore size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                  取消归档
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="tool-card-context-menu-item"
+                    onClick={(e) => {
+                      const id = rowContextMenu.conv.id;
+                      setRowContextMenu(null);
+                      handleArchiveConversation(e, id);
+                    }}
+                  >
+                    <Archive size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                    归档
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="tool-card-context-menu-item"
+                    onClick={(e) => {
+                      const id = rowContextMenu.conv.id;
+                      setRowContextMenu(null);
+                      void handleDeleteConversation(e, id);
+                    }}
+                  >
+                    <Trash2 size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                    删除
+                  </button>
+                </>
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

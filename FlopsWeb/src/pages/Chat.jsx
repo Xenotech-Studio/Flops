@@ -184,6 +184,12 @@ import ConversationInfoModal from '../components/ConversationInfoModal';
 import SubagentViewModal from '../components/SubagentViewModal.jsx';
 import MessageDetailsModal from '../components/MessageDetailsModal.jsx';
 import ConversationDiagModal from '../components/ConversationDiagModal';
+import {
+  buildConversationGetUrlWithOptions,
+  shouldUseMarkReadFalseForRefetch,
+  applyInboxUnreadToWebHold,
+  applyInboxSnapshotToWebHold,
+} from '../utils/manualUnreadHold.js';
 import ConversationHeaderMenu from '../components/ConversationHeaderMenu';
 import EditableTitle from '../components/EditableTitle.jsx';
 import AccountMenu from '../components/AccountMenu';
@@ -355,9 +361,8 @@ function normalizeQueueContent(content) {
   return '';
 }
 
-function buildConversationGetUrl(conversationIdStr) {
-  const id = encodeURIComponent(String(conversationIdStr || '').trim());
-  return `${API_BASE}/conversations/${id}?messages_limit=${CHAT_MESSAGES_INITIAL_LIMIT}`;
+function buildConversationGetUrl(conversationIdStr, options) {
+  return buildConversationGetUrlWithOptions(API_BASE, conversationIdStr, CHAT_MESSAGES_INITIAL_LIMIT, options);
 }
 
 /** 只读会话级 meta（不含 messages）的轻量端点，用于只需 active_chat_v2_run_id 等顶层字段的探查。 */
@@ -4283,9 +4288,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         return;
       }
       try {
-        const reloadResponse = await fetch(buildConversationGetUrl(rid), {
-          headers: getAuthHeaders(),
-        });
+        const preserveManualUnread = shouldUseMarkReadFalseForRefetch(
+          rid,
+          manualUnreadHoldIdsRef.current,
+          options,
+        );
+        const reloadResponse = await fetch(
+          buildConversationGetUrl(rid, preserveManualUnread ? { markRead: false } : undefined),
+          {
+            headers: getAuthHeaders(),
+          },
+        );
         if (!reloadResponse.ok || conversationIdRef.current !== rid) return;
         const updatedConv = await reloadResponse.json();
         decryptIncomingMessagesIfNeeded(updatedConv);
@@ -4331,10 +4344,114 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 多半是后台事件自主触发的 run。拉取一次 conversation 元数据，active_chat_v2_run_id
    * 出现后，已有的 restore effect 会自动订阅并实时回放/续播（不需要刷新页面）。
    */
+  const manualUnreadHoldIdsRef = useRef(new Set());
+  const prevConvIdForManualUnreadRef = useRef('');
+  const [activeConvInboxState, setActiveConvInboxState] = useState({
+    conversationId: '',
+    unread: false,
+    running: false,
+  });
+
+  useEffect(() => {
+    const cur = String(conversationId || '').trim();
+    const prev = prevConvIdForManualUnreadRef.current;
+    prevConvIdForManualUnreadRef.current = cur;
+    if (prev && prev !== cur) {
+      manualUnreadHoldIdsRef.current.delete(prev);
+    }
+  }, [conversationId]);
+
+  const handleConversationUnreadEvent = useCallback((convId, unread, reason) => {
+    manualUnreadHoldIdsRef.current = applyInboxUnreadToWebHold(
+      manualUnreadHoldIdsRef.current,
+      { conversationId: convId, unread, reason },
+      conversationIdRef.current,
+    );
+  }, []);
+
+  const handleInboxUnreadSnapshot = useCallback((unreadSnapshot, manualUnreadSnapshot) => {
+    manualUnreadHoldIdsRef.current = applyInboxSnapshotToWebHold(
+      manualUnreadHoldIdsRef.current,
+      unreadSnapshot,
+      manualUnreadSnapshot,
+      conversationIdRef.current,
+    );
+  }, []);
+
+  const markConversationUnread = useCallback(
+    async (targetId) => {
+      const cid = String(targetId || conversationIdRef.current || '').trim();
+      if (!cid || !authenticated) return;
+      const isActive = cid === String(conversationIdRef.current || '').trim();
+      if (isActive) {
+        manualUnreadHoldIdsRef.current.add(cid);
+      }
+      try {
+        window.dispatchEvent(
+          new CustomEvent('flops-manual-unread-optimistic', {
+            detail: { conversationId: cid, unread: true },
+          }),
+        );
+      } catch {
+        /* ignore */
+      }
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/unread`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ unread: true }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data?.detail || `标为未读失败(${res.status})`);
+        }
+      } catch (err) {
+        if (isActive) {
+          manualUnreadHoldIdsRef.current.delete(cid);
+        }
+        try {
+          window.dispatchEvent(
+            new CustomEvent('flops-manual-unread-optimistic', {
+              detail: { conversationId: cid, unread: false },
+            }),
+          );
+        } catch {
+          /* ignore */
+        }
+        alert(err?.message || '标为未读失败，请重试');
+      }
+    },
+    [authenticated, getAuthHeaders],
+  );
+
+  const handleClearActiveUnread = useCallback(
+    (targetId) => {
+      const cid = String(targetId || '').trim();
+      if (!cid || !authenticated) return;
+      manualUnreadHoldIdsRef.current.delete(cid);
+      try {
+        window.dispatchEvent(
+          new CustomEvent('flops-manual-unread-optimistic', {
+            detail: { conversationId: cid, unread: false },
+          }),
+        );
+      } catch {
+        /* ignore */
+      }
+      void fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}?messages_limit=1`, {
+        headers: getAuthHeaders(),
+      }).catch(() => {});
+    },
+    [authenticated, getAuthHeaders],
+  );
+
   const handleInboxConversationRun = useCallback(
     (convId, running) => {
       const cid = String(convId || '').trim();
       if (!cid || cid !== conversationIdRef.current) return;
+      if (running) {
+        manualUnreadHoldIdsRef.current.delete(cid);
+      }
       if (streamingRef.current) return; // 已在流，由流的收束路径补历史。
       if (!running) {
         // A short or protected run can finish without a locally consumed stream.
@@ -8980,6 +9097,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         <ConversationList
           onNewChat={handleNewChat}
           onContinueConversation={requestContinueConversation}
+          onMarkConversationUnread={markConversationUnread}
+          onClearActiveUnread={handleClearActiveUnread}
+          onConversationUnreadEvent={handleConversationUnreadEvent}
+          onInboxUnreadSnapshot={handleInboxUnreadSnapshot}
+          onActiveConversationInboxState={setActiveConvInboxState}
           expandArchivedSignal={expandArchivedSeq}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
@@ -9200,6 +9322,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
               })()}
               onOpenInfo={openConversationInfoFromHeader}
+              onMarkUnread={
+                conversation &&
+                conversationId &&
+                !(activeConvInboxState.conversationId === conversationId && activeConvInboxState.unread) &&
+                !(activeConvInboxState.conversationId === conversationId && activeConvInboxState.running) &&
+                !streaming
+                  ? () => void markConversationUnread(conversationId)
+                  : undefined
+              }
               onOpenDiag={() => setDiagModalOpen(true)}
               onUpgrade={upgradeCurrentConvToEncrypted}
               onContinue={conversation ? () => requestContinueConversation() : undefined}

@@ -288,6 +288,27 @@ def count_user_conversations(user_id: str) -> int:
     return conversation_data.count_user_conversations(user_id)
 
 
+def list_user_unread_flags(user_id: str) -> dict[str, bool]:
+    """返回该用户在 SQLite 中记录为未读的会话 `{conv_id: is_manual}`（仅用于 Redis 缺键冷恢复兜底）。"""
+    return conversation_data.list_user_unread_flags(user_id)
+
+
+def patch_conversation_meta_fields(
+    conv_id: str,
+    user_id: str,
+    patch: dict[str, Any] | None = None,
+    *,
+    remove_fields: list[str] | tuple[str, ...] | None = None,
+) -> bool | None:
+    """SQLite 事务级 meta_json 增量 patch，提交后失效 conv:{cid} 缓存。"""
+    patched = conversation_data.patch_conversation_meta_fields(
+        conv_id, user_id, patch=patch, remove_fields=remove_fields
+    )
+    if patched is True:
+        invalidate_conversation_meta_cache(conv_id)
+    return patched
+
+
 def list_all_conversations(page: int = 1, page_size: int = 50) -> list[dict[str, Any]]:
     return conversation_data.list_all_conversations(page, page_size)
 

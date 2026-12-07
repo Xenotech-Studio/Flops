@@ -377,6 +377,7 @@ _CARD_META_SCALAR_FIELDS: tuple[str, ...] = (
     "active_device_id",
     "active_chat_v2_run_id",
     "chat_v2_unread",
+    "chat_v2_unread_manual",
     # 固定 80 字符左右的最后消息概括；和 title 一样由 K_conv 加密，列表只投影这两个小标量。
     "preview",
     "preview_ciphertext",
@@ -586,6 +587,96 @@ def count_user_conversations(user_id: str) -> int:
         "SELECT COUNT(*) AS n FROM conversations WHERE user_id = ?", (user_id,)
     ).fetchone()
     return int(row["n"]) if row is not None else 0
+
+
+def patch_conversation_meta_fields(
+    conv_id: str,
+    user_id: str,
+    patch: dict[str, Any] | None = None,
+    *,
+    remove_fields: list[str] | tuple[str, ...] | None = None,
+) -> bool | None:
+    """在 SQLite 写事务内对 meta_json 做字段级增量 patch/删除，不覆盖其他并发写者字段，也不改 updated_at。
+
+    返回 True（已写）、False（行存在且无变更）、None（SQLite 行不存在）。
+    """
+    _require_nonempty_str(conv_id, "conv_id")
+    _require_nonempty_str(user_id, "user_id")
+    if not patch and not remove_fields:
+        return False
+    with transaction() as conn:
+        # BEGIN 是 deferred；先取写锁，再读 meta_json，避免并发事务读到同一旧快照互相覆盖。
+        cur = conn.execute(
+            "UPDATE conversations SET updated_at = updated_at WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT meta_json FROM conversations WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            raw_meta: Any = json.loads(row["meta_json"] or "{}")
+            meta: dict[str, Any] = cast(dict[str, Any], raw_meta) if isinstance(raw_meta, dict) else {}
+        except (TypeError, ValueError):
+            meta = {}
+        changed = False
+        if patch:
+            for k, v in patch.items():
+                if meta.get(k) != v:
+                    meta[k] = v
+                    changed = True
+        if remove_fields:
+            for k in remove_fields:
+                if k in meta:
+                    meta.pop(k, None)
+                    changed = True
+        if not changed:
+            return False
+        meta_json = json.dumps(meta, ensure_ascii=False) if meta else None
+        conn.execute(
+            "UPDATE conversations SET meta_json = ? WHERE id = ? AND user_id = ?",
+            (meta_json, conv_id, user_id),
+        )
+        return True
+
+
+def list_user_unread_flags(user_id: str) -> dict[str, bool]:
+    """返回该用户在 SQLite meta_json 中标记为未读的会话：{conv_id: is_manual}。
+
+    仅用于 Redis 根 key 缺失（冷恢复/被驱逐）时的兜底补齐；存在 Redis 根 key 的会话仍以 Redis 为准。
+    """
+    _require_nonempty_str(user_id, "user_id")
+    try:
+        rows = get_conn().execute(
+            """
+            SELECT id, json_extract(meta_json, '$.chat_v2_unread_manual') AS manual
+            FROM conversations
+            WHERE user_id = ?
+              AND json_extract(meta_json, '$.chat_v2_unread') = 1
+            """,
+            (user_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        rows = get_conn().execute(
+            "SELECT id, meta_json FROM conversations WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        out_fb: dict[str, bool] = {}
+        for r in rows:
+            try:
+                m_raw: Any = json.loads(r["meta_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(m_raw, dict):
+                m_d = cast(dict[str, Any], m_raw)
+                if m_d.get("chat_v2_unread"):
+                    out_fb[str(r["id"])] = bool(m_d.get("chat_v2_unread_manual"))
+        return out_fb
+    return {str(r["id"]): bool(r["manual"]) for r in rows}
 
 
 def count_all_conversations() -> int:

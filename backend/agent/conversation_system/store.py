@@ -3110,42 +3110,304 @@ def patch_conversation_root_meta(
     if not parsed:
         return False
     user_id, conversation_id = parsed
-    raw = _decode_redis(r.get(conv_key))
-    if not raw:
-        return False
-    try:
-        meta = json.loads(raw)
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(meta, dict):
-        return False
-    meta = cast(Dict[str, Any], meta)
-    changed = False
-    if patch:
-        for k, v in patch.items():
-            if meta.get(k) != v:
-                if k == "bound_agent_id":
-                    meta["agent_binding_revision"] = uuid4().hex
-                meta[k] = v
-                changed = True
-    if remove_fields:
-        for k in remove_fields:
-            if k in meta:
-                if k == "bound_agent_id":
-                    meta["agent_binding_revision"] = uuid4().hex
-                meta.pop(k, None)
-                changed = True
-    if not changed:
-        return False
-    if encrypt_fields and bool(meta.get("encrypted")):
-        for f in encrypt_fields:
-            if patch and f in patch:
-                meta.pop(f"{f}_ciphertext", None)  # 丢旧密文，强制对新明文重新加密
-            _encrypt_conv_meta_string_field(meta, f)
-    r.set(conv_key, _serialize_root_meta(meta, conv_key))
-    # SQLite dual-write of conv meta（与 save_merged_conversation 收尾同款；messages/compactions 不动）。
-    _hs_double_write_conv(user_id, conversation_id, meta)
+
+    def _apply_to_raw(raw_val: Any) -> Optional[Tuple[Dict[str, Any], str, Dict[str, Any], List[str]]]:
+        raw_str = _decode_redis(raw_val)
+        if not raw_str:
+            return None
+        try:
+            meta_obj = json.loads(raw_str)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(meta_obj, dict):
+            return None
+        meta_d = cast(Dict[str, Any], meta_obj)
+        applied_patch: Dict[str, Any] = {}
+        applied_removes: List[str] = []
+        changed = False
+        if patch:
+            for k, v in patch.items():
+                if meta_d.get(k) != v:
+                    if k == "bound_agent_id":
+                        rev = uuid4().hex
+                        meta_d["agent_binding_revision"] = rev
+                        applied_patch["agent_binding_revision"] = rev
+                    meta_d[k] = v
+                    applied_patch[k] = v
+                    changed = True
+        if remove_fields:
+            for k in remove_fields:
+                if k in meta_d:
+                    if k == "bound_agent_id":
+                        rev = uuid4().hex
+                        meta_d["agent_binding_revision"] = rev
+                        applied_patch["agent_binding_revision"] = rev
+                    meta_d.pop(k, None)
+                    applied_removes.append(k)
+                    changed = True
+        if not changed:
+            return None
+        if encrypt_fields and bool(meta_d.get("encrypted")):
+            for f in encrypt_fields:
+                ct_key = f"{f}_ciphertext"
+                if patch and f in patch:
+                    meta_d.pop(ct_key, None)  # 丢旧密文，强制对新明文重新加密
+                elif ct_key in meta_d:
+                    # 未改动该加密字段且密文已存在：跳过，防止把 promoted 列（如 title/title_ciphertext）
+                    # 带入 applied_patch，导致加密对话的纯 meta patch 退化为整行 UPSERT 覆盖并发写者。
+                    continue
+                before_f = meta_d.get(f)
+                before_ct = meta_d.get(ct_key)
+                _encrypt_conv_meta_string_field(meta_d, f)
+                if meta_d.get(f) != before_f and f in meta_d:
+                    applied_patch[f] = meta_d[f]
+                if meta_d.get(ct_key) != before_ct and ct_key in meta_d:
+                    applied_patch[ct_key] = meta_d[ct_key]
+        return meta_d, _serialize_root_meta(meta_d, conv_key), applied_patch, applied_removes
+
+    committed: Optional[Tuple[Dict[str, Any], Dict[str, Any], List[str]]] = None
+    if hasattr(r, "pipeline"):
+        try:
+            from redis.exceptions import WatchError
+        except Exception:
+            WatchError = Exception  # type: ignore[assignment]
+        for _ in range(8):
+            try:
+                with r.pipeline() as pipe:
+                    pipe.watch(conv_key)
+                    res = _apply_to_raw(pipe.get(conv_key))
+                    if res is None:
+                        return False
+                    meta_d, serialized, applied_patch, applied_removes = res
+                    pipe.multi()
+                    pipe.set(conv_key, serialized)
+                    pipe.execute()
+                    committed = (meta_d, applied_patch, applied_removes)
+                    break
+            except WatchError:
+                continue
+        if committed is None:
+            raise RuntimeError(f"Root metadata busy for {conv_key}")
+    else:
+        res = _apply_to_raw(r.get(conv_key))
+        if res is None:
+            return False
+        meta_d, serialized, applied_patch, applied_removes = res
+        r.set(conv_key, serialized)
+        committed = (meta_d, applied_patch, applied_removes)
+
+    meta, applied_patch, applied_removes = committed
+    touched_keys = set(applied_patch.keys()) | set(applied_removes)
+    # 纯非 promoted meta 字段（如 chat_v2_unread / chat_v2_unread_manual / active_chat_v2_run_id 等）
+    # 直接走 SQLite 事务内字段级 patch，避免并发写者以略旧 Redis 快照整行覆盖 SQLite 其它列/meta。
+    meta_only_sqlite = bool(touched_keys) and not (touched_keys & (_CONV_PROMOTED | _CONV_DROP))
+    if meta_only_sqlite:
+        sealed_patch = _seal_pending_meta(applied_patch, (user_id, conversation_id))
+        from agent.conversation_system.data import conversation as _conv_dao
+        patched_sql = _conv_dao.patch_conversation_meta_fields(
+            conversation_id,
+            user_id,
+            patch=sealed_patch or None,
+            remove_fields=applied_removes or None,
+        )
+        if patched_sql is True:
+            _hs.invalidate_conversation_meta_cache(conversation_id)
+        # patched_sql is None 表示 SQLite 行不存在（如刚刚被 DELETE sqlite_first 删掉）：
+        # 纯 meta patch 绝不可回退 _hs_double_write_conv 整行 UPSERT，防止复活已删对话。
+    else:
+        # 涉及 promoted 列（如 title/model/updated_at）：沿用整行双写（保持 title_rev 等列更新逻辑）。
+        _hs_double_write_conv(user_id, conversation_id, meta)
     return True
+
+
+def sync_conversation_unread_flags(
+    r: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    unread: bool,
+    manual: bool = False,
+    remove_run_fields: bool = False,
+    restore_if_missing: bool = False,
+) -> Tuple[bool, bool]:
+    """以 SQLite 写事务为权威源，再用 Redis WATCH/MULTI/EXEC 镜像最新已提交的未读标记。
+
+    与 ``conversation_grants.py`` 同构，一次收口三类并发问题：
+    1) 同键并发（POST unread=true/false 与 GET mark_read=true 交错）：SQLite 写事务串行定序，
+       Redis CAS 循环每次重读 SQLite 最新已提交态并镜像，绝不出现 Redis/SQLite 状态反转；
+    2) 与 DELETE（sqlite_first=True）并发：SQLite 行已删则返回 (False, False)，不写 Redis、
+       不 SADD、不复活已删对话，也不产生虚假 200 / 误广播；
+    3) 加密对话零退化：仅触碰 chat_v2_unread / chat_v2_unread_manual（及可选 stale run 字段），
+       不碰 title / title_ciphertext / updated_at / messages。
+
+    返回 ``(exists, committed_unread)``。
+    """
+    from datetime import datetime, timezone
+    from agent.conversation_system.data import conversation as _conv_dao
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    sql_patch: Optional[Dict[str, Any]] = None
+    sql_removes: Optional[List[str]] = None
+    if unread:
+        sql_patch = {"chat_v2_unread": True}
+        if manual:
+            sql_patch["chat_v2_unread_manual"] = True
+        else:
+            sql_removes = ["chat_v2_unread_manual"]
+    else:
+        sql_removes = ["chat_v2_unread", "chat_v2_unread_manual"]
+    if remove_run_fields:
+        sql_removes = list(sql_removes or []) + ["active_chat_v2_run_id", "active_chat_v2_run_started_at"]
+
+    # Step 1: SQLite 事务内字段级原子提交（若已被删除或非本用户，返回 None）
+    patched_sql = _conv_dao.patch_conversation_meta_fields(
+        conversation_id,
+        user_id,
+        patch=sql_patch,
+        remove_fields=sql_removes,
+    )
+    if patched_sql is None:
+        return (False, False)
+    if patched_sql is True:
+        _hs.invalidate_conversation_meta_cache(conversation_id)
+
+    def _build_restored_payload(row: Dict[str, Any]) -> str:
+        raw_sub: Any = row.get("meta")
+        sub_meta: Dict[str, Any] = cast(Dict[str, Any], raw_sub) if isinstance(raw_sub, dict) else {}
+        meta: Dict[str, Any] = {**row, **sub_meta}
+        meta.pop("meta", None)
+        for ts_key in ("created_at", "updated_at"):
+            v: Any = meta.get(ts_key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                meta[ts_key] = datetime.fromtimestamp(float(v), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return json.dumps(meta, ensure_ascii=False)
+
+    def _extract_unread_pair(row: Dict[str, Any]) -> Tuple[bool, bool]:
+        raw_sub: Any = row.get("meta")
+        sub_meta: Dict[str, Any] = cast(Dict[str, Any], raw_sub) if isinstance(raw_sub, dict) else {}
+        u = bool(sub_meta.get("chat_v2_unread"))
+        return u, u and bool(sub_meta.get("chat_v2_unread_manual"))
+
+    def _mirror_meta_dict(meta_d: Dict[str, Any], latest_unread: bool, latest_manual: bool) -> bool:
+        changed = False
+        if latest_unread:
+            if meta_d.get("chat_v2_unread") is not True:
+                meta_d["chat_v2_unread"] = True
+                changed = True
+            if latest_manual:
+                if meta_d.get("chat_v2_unread_manual") is not True:
+                    meta_d["chat_v2_unread_manual"] = True
+                    changed = True
+            elif "chat_v2_unread_manual" in meta_d:
+                meta_d.pop("chat_v2_unread_manual", None)
+                changed = True
+        else:
+            if "chat_v2_unread" in meta_d:
+                meta_d.pop("chat_v2_unread", None)
+                changed = True
+            if "chat_v2_unread_manual" in meta_d:
+                meta_d.pop("chat_v2_unread_manual", None)
+                changed = True
+        if remove_run_fields:
+            for rk in ("active_chat_v2_run_id", "active_chat_v2_run_started_at"):
+                if rk in meta_d:
+                    meta_d.pop(rk, None)
+                    changed = True
+        return changed
+
+    # Step 2: Redis CAS 镜像 SQLite 最新已提交态
+    if hasattr(r, "pipeline"):
+        import random
+        import time as _time
+        try:
+            from redis.exceptions import WatchError
+        except Exception:
+            WatchError = Exception  # type: ignore[assignment]
+        for attempt in range(32):
+            if attempt > 0:
+                _time.sleep(min(0.01, 0.0005 * attempt) * (0.5 + random.random()))
+            try:
+                with r.pipeline() as pipe:
+                    pipe.watch(conv_key)
+                    raw = _decode_redis(pipe.get(conv_key))
+                    row = _conv_dao.get_conversation(conversation_id)
+                    if row is None or str(row.get("user_id") or "") != user_id:
+                        pipe.unwatch()
+                        return (False, False)
+                    latest_unread, latest_manual = _extract_unread_pair(row)
+                    if not raw:
+                        if not restore_if_missing:
+                            pipe.unwatch()
+                            return (True, latest_unread)
+                        restored_payload = _build_restored_payload(row)
+                        pipe.multi()
+                        pipe.set(conv_key, restored_payload, nx=True)
+                        pipe.sadd(f"conversations:{user_id}", conversation_id)
+                        pipe.execute()
+                        # 二次核验：防 DELETE 复活，也防冷恢复期间并发相反写导致 Redis/SQLite 状态倒挂
+                        verify_row = _conv_dao.get_conversation(conversation_id)
+                        if verify_row is None or str(verify_row.get("user_id") or "") != user_id:
+                            try:
+                                r.delete(conv_key)
+                                r.srem(f"conversations:{user_id}", conversation_id)
+                            except Exception:
+                                pass
+                            return (False, False)
+                        if _extract_unread_pair(verify_row) != (latest_unread, latest_manual):
+                            continue
+                        return (True, latest_unread)
+                    meta_obj = json.loads(raw)
+                    if not isinstance(meta_obj, dict):
+                        pipe.unwatch()
+                        return (True, latest_unread)
+                    meta_d = cast(Dict[str, Any], meta_obj)
+                    changed = _mirror_meta_dict(meta_d, latest_unread, latest_manual)
+                    # 防 Redis WATCH ABA：即便 changed=False（如线程 A 读到旧态未 EXEC、线程 B 提交相反值
+                    # 令 SQLite 回到原态导致 Redis 当前值恰好等于最新态），仍须对 conv_key 原样 SET
+                    # 使并发 watcher 的 WATCH 失效，否则线程 A 的陈旧 EXEC 会成功并反转镜像。
+                    payload_to_write = _serialize_root_meta(meta_d, conv_key) if changed else raw
+                    pipe.multi()
+                    pipe.set(conv_key, payload_to_write)
+                    if restore_if_missing:
+                        pipe.sadd(f"conversations:{user_id}", conversation_id)
+                    pipe.execute()
+                    # 二次核验：同时兜底 DELETE 复活与冷/热切换窗口内的并发状态推进（一次本地 SQLite 主键读）
+                    verify_row = _conv_dao.get_conversation(conversation_id)
+                    if verify_row is None or str(verify_row.get("user_id") or "") != user_id:
+                        if restore_if_missing:
+                            try:
+                                r.delete(conv_key)
+                                r.srem(f"conversations:{user_id}", conversation_id)
+                            except Exception:
+                                pass
+                        return (False, False)
+                    if _extract_unread_pair(verify_row) != (latest_unread, latest_manual):
+                        continue
+                    return (True, latest_unread)
+            except WatchError:
+                continue
+        raise RuntimeError(f"Unread mirror busy for {conv_key}")
+
+    # 极简无 pipeline mock 兜底
+    row = _conv_dao.get_conversation(conversation_id)
+    if row is None or str(row.get("user_id") or "") != user_id:
+        return (False, False)
+    latest_unread, latest_manual = _extract_unread_pair(row)
+    raw = _decode_redis(r.get(conv_key))
+    if raw:
+        meta_obj = json.loads(raw)
+        if isinstance(meta_obj, dict):
+            meta_d = cast(Dict[str, Any], meta_obj)
+            if _mirror_meta_dict(meta_d, latest_unread, latest_manual):
+                r.set(conv_key, _serialize_root_meta(meta_d, conv_key))
+    elif restore_if_missing:
+        r.set(conv_key, _build_restored_payload(row))
+    if restore_if_missing:
+        try:
+            r.sadd(f"conversations:{user_id}", conversation_id)
+        except Exception:
+            pass
+    return (True, latest_unread)
 
 
 def append_conversation_attachment_to_root_meta(

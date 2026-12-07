@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bug, GitBranch, Info, Lock } from 'lucide-react';
+import { Bug, GitBranch, Info, Lock, Mail } from 'lucide-react';
 import './ConversationHeaderMenu.css';
 
 const ITEM_ICON_PX = 15;
@@ -26,6 +26,7 @@ export default function ConversationHeaderMenu({
   conversation,
   hasKUser,
   onOpenInfo,
+  onMarkUnread,
   onOpenDiag,
   onUpgrade,
   onContinue,
@@ -93,6 +94,17 @@ export default function ConversationHeaderMenu({
             <Info size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
             <span>对话信息</span>
           </button>
+          {onMarkUnread ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="conv-header-menu-item"
+              onClick={handleItem(onMarkUnread)}
+            >
+              <Mail size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              <span>标为未读</span>
+            </button>
+          ) : null}
           {onContinue ? (
             <button
               type="button"

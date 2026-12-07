@@ -324,6 +324,7 @@ from agent.conversation_system.store import (
     remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
     patch_conversation_root_meta,
+    sync_conversation_unread_flags,
     encrypted_meta_sentinel,
     apply_client_context_meta,
     apply_flowdoc_auth_meta,
@@ -12829,8 +12830,16 @@ async def _inbox_sse_notify_cobrowser_shared_tabs_changed(user_id: str, conversa
     await _inbox_sse_broadcast_line(user_id, line)
 
 
-async def _inbox_sse_notify_conversation_unread(user_id: str, conversation_id: str, unread: bool) -> None:
-    payload = {"type": "conversation_unread", "conversation_id": conversation_id, "unread": unread}
+async def _inbox_sse_notify_conversation_unread(
+    user_id: str,
+    conversation_id: str,
+    unread: bool,
+    *,
+    reason: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {"type": "conversation_unread", "conversation_id": conversation_id, "unread": unread}
+    if reason:
+        payload["reason"] = reason
     line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
     await _inbox_sse_broadcast_line(user_id, line)
 
@@ -12844,14 +12853,20 @@ def _on_session_run_marked(session: Any, run_id: str) -> None:
     if not uid or not cid:
         return
     had_unread = False
+    had_manual = False
     try:
         if redis_client_user is not None:
             raw = redis_client_user.get(f"conversation:{uid}:{cid}")
             if raw:
                 _m: Dict[str, Any] = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
                 had_unread = bool(isinstance(_m, dict) and _m.get("chat_v2_unread"))  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
-        if had_unread and _kernel_database is not None:
-            _kernel_database.patch_meta(cid, {"chat_v2_unread": None}, owner_id=uid)
+                had_manual = bool(isinstance(_m, dict) and _m.get("chat_v2_unread_manual"))  # pyright: ignore[reportUnnecessaryIsInstance]
+        if (had_unread or had_manual) and _kernel_database is not None:
+            _kernel_database.patch_meta(
+                cid,
+                {"chat_v2_unread": None, "chat_v2_unread_manual": None},
+                owner_id=uid,
+            )
     except Exception:
         logger.exception("on_session_run_marked unread handling failed conv=%s", cid)
 
@@ -12927,7 +12942,11 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
     set_unread = reason != "stale"
     if set_unread and _kernel_database is not None:
         try:
-            _kernel_database.patch_meta(cid, {"chat_v2_unread": True}, owner_id=uid)
+            _kernel_database.patch_meta(
+                cid,
+                {"chat_v2_unread": True, "chat_v2_unread_manual": None},
+                owner_id=uid,
+            )
         except Exception:
             logger.exception("on_session_run_cleared unread handling failed conv=%s", cid)
 
@@ -13273,7 +13292,7 @@ emitters.cobrowser_proxy_preference_emitter = _inbox_sse_notify_cobrowser_proxy_
 #: inbox（侧栏 running/unread）真正会从根 blob 里读的顶层字段。两个调用方都只读这两个，
 #: 作为 _inbox_snapshot_conv_pairs(only_fields=...) 的实参跳过绝大多数 json.loads。
 #: 往覆盖循环里加字段时**必须**同步加到这里，否则新字段会恒为 None。
-_INBOX_FLAG_FIELDS: Tuple[str, ...] = ("active_chat_v2_run_id", "chat_v2_unread")
+_INBOX_FLAG_FIELDS: Tuple[str, ...] = ("active_chat_v2_run_id", "chat_v2_unread", "chat_v2_unread_manual")
 
 
 def _inbox_snapshot_conv_pairs(
@@ -17057,6 +17076,7 @@ async def _load_conversation_list(
             "chat_v2_running": False,
             # 可选：chat_v2 刚结束一轮后未打开会话读过（旧版可忽略）
             "chat_v2_unread": bool(conv_data.get("chat_v2_unread")),
+            "chat_v2_unread_manual": bool(conv_data.get("chat_v2_unread")) and bool(conv_data.get("chat_v2_unread_manual")),
             # CoWriter 布局与轻量宿主上下文（FlowDoc 侧栏按文档筛选历史）
             "cowriter_layout": _cl if isinstance(_cl, dict) else None,
             "client_context": _cc_slim,
@@ -17184,6 +17204,7 @@ async def _load_conversation_list(
                 continue
             _c["chat_v2_running"] = _chat_v2_run_is_live(_rd.get("active_chat_v2_run_id"))
             _c["chat_v2_unread"] = bool(_rd.get("chat_v2_unread"))
+            _c["chat_v2_unread_manual"] = bool(_rd.get("chat_v2_unread")) and bool(_rd.get("chat_v2_unread_manual"))
 
         # has_running_tasks：会话是否有运行中的后台任务（单次 SMEMBERS pipeline，避免每会话一次 RTT）。
         # 与 chat_v2_running 正交——后者是 agent 在跑，本字段是「agent 未跑但后台任务在跑」。
@@ -17233,28 +17254,45 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
         # connect() failed 111 + 进程满核）。与 _redis_get_conversation_json_for_api 同款处理。
         # 一次 MGET 同时算出 running / unread 两份，避免重复取数。
-        def _both_snapshots() -> Tuple[Optional[Dict[str, bool]], Dict[str, bool], Optional[Dict[str, List[str]]]]:
+        def _both_snapshots() -> Tuple[Optional[Dict[str, bool]], Dict[str, bool], Dict[str, bool], Optional[Dict[str, List[str]]]]:
             run_out: Dict[str, bool] = {}
             unread_out: Dict[str, bool] = {}
-            # 同样只读这两个字段：SSE 每次连接/重连都要跑这段，全量 parse 是纯浪费
+            manual_unread_out: Dict[str, bool] = {}
+            # 同样只读这几个字段：SSE 每次连接/重连都要跑这段，全量 parse 是纯浪费
             try:
                 pairs = _inbox_snapshot_conv_pairs(
                     user_id, only_fields=_INBOX_FLAG_FIELDS, raise_on_error=True,
                 )
             except Exception:
-                return None, unread_out, None
+                return None, unread_out, manual_unread_out, None
+            redis_seen_cids: set[str] = set()
             for conv_id, conv_data in pairs:
+                redis_seen_cids.add(conv_id)
                 # 活性判定（非「指针非空」）：陈旧 run_id 不再让侧栏永久转圈。
                 if _chat_v2_run_is_live(conv_data.get("active_chat_v2_run_id")):
                     run_out[conv_id] = True
                 if conv_data.get("chat_v2_unread"):
                     unread_out[conv_id] = True
+                    if conv_data.get("chat_v2_unread_manual"):
+                        manual_unread_out[conv_id] = True
+            # 冷恢复兜底：Redis 根 key 被驱逐/重启丢失时，补齐 SQLite 中仍未读（且含 manual 标记）的会话。
+            # Redis 中已存在的会话仍以 Redis 为准（与 GET /api/conversations 口径一致）。
+            try:
+                sqlite_unread = hybrid_store.list_user_unread_flags(user_id)
+                for conv_id, is_manual in sqlite_unread.items():
+                    if conv_id in redis_seen_cids:
+                        continue
+                    unread_out[conv_id] = True
+                    if is_manual:
+                        manual_unread_out[conv_id] = True
+            except Exception:
+                pass
             # 后台任务运行集：cid -> [task_id,...]（单次 SMEMBERS pipeline）。查询失败返回 None
             # （而非 {}），避免客户端将未知状态误判为“已确认无后台任务”。
             tasks_out = running_bg_task_ids_by_conversation_checked(
                 redis_client_user, user_id, [cid for cid, _ in pairs]
             )
-            return run_out, unread_out, tasks_out
+            return run_out, unread_out, manual_unread_out, tasks_out
 
         def _safe_cloud_projection() -> Optional[Dict[str, Dict[str, Any]]]:
             try:
@@ -17284,11 +17322,11 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         archive_revision: conversation_archives.Revision | None = None
         archive_reconcile_at = 0.0
         try:
-            snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
+            snap_run, snap_unread, snap_manual_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
             base_incomplete = snap_run is None or snap_tasks is None
             cloud_revision = str(time.time_ns())
             cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
-            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
             reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
@@ -17307,9 +17345,9 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                     revision = str(time.time_ns())
                     cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
                     if base_incomplete:
-                        snap_run, snap_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
+                        snap_run, snap_unread, snap_manual_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
                         base_incomplete = snap_run is None or snap_tasks is None
-                        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
                     else:
                         yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
                     reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
@@ -17373,10 +17411,6 @@ def _redis_get_conversation_json_for_api(
     return hybrid_store.load_merged_conversation(
         r, uid, cid, msg_start=msg_start, msg_end=msg_end, msg_tail_limit=msg_tail_limit
     )
-
-
-def _redis_set_conversation_json_for_api(r: "SyncRedisLike", key: str, conversation: Dict[str, Any]) -> None:
-    save_merged_conversation(r, key, conversation)
 
 
 # GET 会话 messages 分页：省略 messages_limit 时保持全量（旧客户端）；仍从 Redis 读整段 JSON，主要减少下行与浏览器解析。
@@ -17462,6 +17496,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
     # 对话误标 unread（本 bug 根因）。active_chat_v2_run_id 反向亦然（run 结束后 conversation 不该再留）。
     _root_mirror = (
         "chat_v2_unread",
+        "chat_v2_unread_manual",
         "active_chat_v2_run_id",
         "active_chat_v2_run_started_at",
         "pending_user_interaction",
@@ -17477,6 +17512,7 @@ def _merge_conv_meta_from_redis_meta_key(conversation: Dict[str, Any], r: "SyncR
         "agent_binding_revision",
         "flowdoc_auth_header",
         "chat_v2_unread",
+        "chat_v2_unread_manual",
         "active_chat_v2_run_id",
         "active_chat_v2_run_started_at",
         "pending_user_interaction",
@@ -17611,43 +17647,62 @@ async def get_conversation(
     # sanitize 会就地删掉 active_chat_v2_run_id；广播前先抓住它，否则 conversation_run 事件丢 run_id。
     _sanitize_run_id = str(conversation.get("active_chat_v2_run_id") or "").strip() or None
     dirty = False
+    had_unread = False
+    clear_unread_needed = False
     # mark_read=False：本次加载不是"用户打开会话"（Desktop 后台 tab 挂载 / done 回调刷内容），
     # 不清未读、不广播 unread=False —— 否则会把别端 run 结束刚点亮的绿点瞬间清掉（全用户 SSE 广播）。
-    if mark_read and "chat_v2_unread" in conversation:
-        conversation.pop("chat_v2_unread", None)
+    if mark_read and ("chat_v2_unread" in conversation or "chat_v2_unread_manual" in conversation):
+        had_unread = bool(conversation.pop("chat_v2_unread", None))
+        conversation.pop("chat_v2_unread_manual", None)
+        clear_unread_needed = True
         dirty = True
-        await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
     stale_run_cleared = await _chat_v2_sanitize_conversation_payload(conversation, user_id, conversation_id)
     if stale_run_cleared:
-        await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=_sanitize_run_id)
         dirty = True
+
+    persisted_ok = False
+    committed_unread = False
     if dirty:
-        # meta-only write: 只 persist root meta 字段变更（unread flag / stale run id），
-        # 不重写消息列表 —— 避免全量落库 ~数千条消息只为清一个布尔 flag。
-        def _clear_root_flags_sync() -> bool:
-            raw_root = redis_client_user.get(key)  # pyright: ignore[reportOptionalMemberAccess]
-            root_obj = json.loads(raw_root) if raw_root else None
-            if not isinstance(root_obj, dict):
-                return False
-            root_d = cast(Dict[str, Any], root_obj)
-            if mark_read:
-                root_d.pop("chat_v2_unread", None)
+        # 先持久化（SQLite 写事务 + Redis CAS 镜像），确认落盘后再向其它端广播 SSE，
+        # 避免持久化失败或慢写时提前广播 unread=False 造成多端状态倒挂。
+        def _clear_root_flags_sync() -> Tuple[bool, bool]:
+            if not mark_read:
+                if stale_run_cleared and redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess]
+                    patch_conversation_root_meta(
+                        redis_client_user,
+                        key,
+                        remove_fields=["active_chat_v2_run_id", "active_chat_v2_run_started_at"],
+                    )
+                return (True, False)
+            exists, latest_unread = sync_conversation_unread_flags(
+                redis_client_user,
+                user_id,
+                conversation_id,
+                unread=False,
+                remove_run_fields=stale_run_cleared,
+                restore_if_missing=False,
+            )
+            if exists:
+                return (True, latest_unread)
+            # 仅兼容无 SQLite 行的纯 Redis 遗留夹具；不创建/复活 SQLite 行
+            if redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess]
+                remove_keys = ["chat_v2_unread", "chat_v2_unread_manual"]
                 if stale_run_cleared:
-                    root_d.pop("active_chat_v2_run_id", None)
-                    root_d.pop("active_chat_v2_run_started_at", None)
-                redis_client_user.set(key, json.dumps(root_d, ensure_ascii=False))  # pyright: ignore[reportOptionalMemberAccess]
-            return True
+                    remove_keys.extend(["active_chat_v2_run_id", "active_chat_v2_run_started_at"])
+                patch_conversation_root_meta(redis_client_user, key, remove_fields=remove_keys)
+                return (True, False)
+            return (False, False)
 
         try:
-            root_ok = await asyncio.to_thread(_clear_root_flags_sync)
-            if not root_ok:
-                await asyncio.to_thread(
-                    _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType]
-                )
+            persisted_ok, committed_unread = await asyncio.to_thread(_clear_root_flags_sync)
         except Exception:
-            await asyncio.to_thread(
-                _redis_set_conversation_json_for_api, redis_client_user, key, conversation  # pyright: ignore[reportArgumentType]
-            )
+            logger.warning("clear root unread/stale flags failed user=%s conv=%s", user_id, conversation_id, exc_info=True)
+            persisted_ok, committed_unread = False, True
+
+    if clear_unread_needed and had_unread and persisted_ok and not committed_unread:
+        await _inbox_sse_notify_conversation_unread(user_id, conversation_id, False)
+    if stale_run_cleared and persisted_ok:
+        await _inbox_sse_notify_conversation_run(user_id, conversation_id, False, run_id=_sanitize_run_id)
     _g_sanitize = time.monotonic()
     ba = str(conversation.get("bound_agent_id") or "").strip()
     if ba and is_valid_bound_agent_id(ba):
@@ -18539,6 +18594,50 @@ async def post_conversation_title(
     except Exception:
         pass
     return {"ok": True, "title": new_title, "title_user_set": True}
+
+
+@app.post("/api/conversations/{conversation_id}/unread")
+async def set_conversation_unread(
+    conversation_id: str,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """显式设置会话未读标记（如用户看过之后手动重新标为未读）。
+
+    沿用既有 chat_v2_unread 语义与 inbox SSE 广播通道；不更新 updated_at（标未读不算对话本体活动）。
+    广播帧附带 reason="manual"，供正打开该会话的在线端避免立即被「活动会话即已读」守卫洗回已读。
+    """
+    cid = str(conversation_id or "").strip()
+    unread = body.get("unread")
+    if not cid or len(cid) > 200 or not isinstance(unread, bool):
+        raise HTTPException(status_code=422, detail="Invalid unread operation")
+    if redis_client_user is None:
+        raise HTTPException(status_code=503, detail="Storage unavailable")
+
+    def _apply_unread_sync() -> Tuple[bool, bool]:
+        return sync_conversation_unread_flags(
+            redis_client_user,
+            user_id,
+            cid,
+            unread=unread,
+            manual=unread,
+            restore_if_missing=True,
+        )
+
+    found, committed_unread = await asyncio.to_thread(_apply_unread_sync)
+    if not found:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    try:
+        await _inbox_sse_notify_conversation_unread(
+            user_id,
+            cid,
+            committed_unread,
+            reason="manual" if committed_unread == unread else None,
+        )
+    except Exception:
+        logger.warning("manual unread inbox notify failed user=%s conv=%s", user_id, cid, exc_info=True)
+    return {"ok": True, "conversation_id": cid, "unread": committed_unread}
 
 
 @app.get("/api/conversations/{conversation_id}/compact")

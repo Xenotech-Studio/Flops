@@ -303,11 +303,26 @@ def import_legacy_queues(redis: Any) -> int:
 
 def restore_conversation_cache(redis: Any, uid: str, cid: str) -> bool:
     """A missing disposable Redis root must not strand a durable pending input."""
+    from datetime import datetime, timezone
     from agent.conversation_system.data.conversation import get_conversation
     record = get_conversation(cid)
     if record is None or record['user_id'] != uid:
         return False
     meta = {**record, **record.get('meta', {})}
     meta.pop('meta', None)
-    redis.set('conversation:'+uid+':'+cid,json.dumps(meta,ensure_ascii=False))
+    for ts_key in ('created_at', 'updated_at'):
+        v = meta.get(ts_key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            meta[ts_key] = datetime.fromtimestamp(float(v), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    root_key = 'conversation:' + uid + ':' + cid
+    payload = json.dumps(meta, ensure_ascii=False)
+    try:
+        redis.set(root_key, payload, nx=True)
+    except TypeError:
+        if not redis.exists(root_key):
+            redis.set(root_key, payload)
+    try:
+        redis.sadd('conversations:' + uid, cid)
+    except Exception:
+        pass
     return True
