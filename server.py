@@ -12392,6 +12392,38 @@ def _chat_v2_run_is_live(run_id: Any) -> bool:
         return False
 
 
+def _resolve_active_run_continues_turn(
+    user_id: str,
+    conversation_id: str,
+    run_id: Any,
+) -> Optional[bool]:
+    """Return True iff the active run continues an existing assistant turn
+    (``resume_user_interaction`` / ``continue_agent``), False for independent
+    turns (``background`` / ``new_run`` / ``regenerate`` / ``send_queue``),
+    or None when unknown.
+    """
+    rid = str(run_id or "").strip()
+    if not rid:
+        return None
+    _pr = runtime.runs.get(rid)
+    if (
+        isinstance(_pr, _ChatV2Run)
+        and _pr.user_id == user_id
+        and _pr.conversation_id == conversation_id
+    ):
+        return bool(_pr.continues_turn)
+    try:
+        from agent.conversation_system.data import run_boundary as _run_boundary
+        row = _run_boundary.get(rid, user_id=user_id, conversation_id=conversation_id)
+        if isinstance(row, dict):
+            kind = str(row.get("trigger_kind") or "").strip()
+            if kind:
+                return kind in ("resume_user_interaction", "continue_agent")
+    except Exception:
+        pass
+    return None
+
+
 async def _chat_v2_sanitize_conversation_payload(
     conversation: Dict[str, Any],
     user_id: str,
@@ -17650,6 +17682,12 @@ async def get_conversation(
             out["pending_wake_needs_key"] = True
     except Exception:
         pass
+    if out.get("active_chat_v2_run_id"):
+        _active_continues = await asyncio.to_thread(
+            _resolve_active_run_continues_turn, user_id, conversation_id, out.get("active_chat_v2_run_id"),
+        )
+        if _active_continues is not None:
+            out["active_chat_v2_run_continues_turn"] = _active_continues
     # 执行端友好名（mentioned_devices[].device_name + executor_device_names）：只补 out，
     # 上面的 dirty 回写已经做完，派生字段不会跟着落库。一次 MGET，走线程池不钉事件循环。
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
@@ -17921,6 +17959,12 @@ async def get_conversation_meta(
         conversation["agent_profile"] = {"agent_id": "", "display_name": "", "call_name": ""}
 
     out = dict(conversation)
+    if out.get("active_chat_v2_run_id"):
+        _active_continues = await asyncio.to_thread(
+            _resolve_active_run_continues_turn, user_id, conversation_id, out.get("active_chat_v2_run_id"),
+        )
+        if _active_continues is not None:
+            out["active_chat_v2_run_continues_turn"] = _active_continues
     # 与全量 GET 对称：执行端友好名（Desktop resume 走本端点拿 meta，徽章兜底同样要名字）
     await asyncio.to_thread(_augment_conversation_executor_names, out, user_id)
     # Meta-only callers still need the same public context-usage contract as the
@@ -19684,6 +19728,7 @@ async def protected_wait_turn(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
+        run.continues_turn = False
         await run.initialize_store()
     return {"state": "accepted", "run_id": run_id, "run_status": "running"}
 
@@ -20193,6 +20238,7 @@ async def _chat_stream(
             _run_boundary_trigger = "regenerate"
         elif _req.continue_agent:
             await asyncio.to_thread(lambda: prepare_continue(_req, **_cenv))             # 尾部形态校验（400）+ meta patch
+            _run_boundary_trigger = "continue_agent"
         elif _req.internal_resume:
             prepare_internal_resume(_req, **_cenv)      # reload 恢复：可续检查
         elif _req.background_trigger:
@@ -20206,8 +20252,9 @@ async def _chat_stream(
                 except MessageNotFound:
                     _run_start_exclusive_end = len(session.messages)
         elif _req.send_queue_trigger:
-            pass   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
+            _run_boundary_trigger = "send_queue"   # 待发队列自起 run：队首在 run 入场消费（_assemble_run_context），端点无贡献
         elif _req.resume_user_interaction:
+            _run_boundary_trigger = "resume_user_interaction"
             resume_marker: Dict[str, Any] = session.meta.get(session.suspended_field) or {}
             marker_scope = resume_marker.get("protected_agent_run")
             if isinstance(marker_scope, dict):
@@ -20301,6 +20348,18 @@ async def _chat_stream(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
+        _continues_turn = bool(_req.resume_user_interaction or _req.continue_agent)
+        if _req.internal_resume and not _continues_turn:
+            try:
+                from agent.conversation_system.data import run_boundary as _run_boundary
+                _rb = await asyncio.to_thread(
+                    _run_boundary.get, run_id, user_id=user_id, conversation_id=conversation_id,
+                )
+                if isinstance(_rb, dict):
+                    _continues_turn = _rb.get("trigger_kind") in ("resume_user_interaction", "continue_agent")
+            except Exception:
+                pass
+        run.continues_turn = _continues_turn
 
         if _chat_has_shared_run_store():
             await run.initialize_store()

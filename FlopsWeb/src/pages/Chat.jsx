@@ -4208,8 +4208,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           if (!metaResponse.ok || conversationIdRef.current !== rid) return;
           const meta = await metaResponse.json();
           const activeRunId = meta?.active_chat_v2_run_id ?? null;
+          const activeRunContinuesTurn =
+            activeRunId && typeof meta?.active_chat_v2_run_continues_turn === 'boolean'
+              ? meta.active_chat_v2_run_continues_turn
+              : null;
           setConversation((prev) =>
-            prev ? { ...prev, active_chat_v2_run_id: activeRunId } : prev,
+            prev
+              ? {
+                  ...prev,
+                  active_chat_v2_run_id: activeRunId,
+                  active_chat_v2_run_continues_turn: activeRunContinuesTurn,
+                }
+              : prev,
           );
         } catch {
           /* meta 探查失败不阻断流式 */
@@ -9395,6 +9405,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     }
                     streaming={streaming}
                     streamingFromResume={streamingFromResume}
+                    activeRunContinuesTurn={
+                      typeof conversation?.active_chat_v2_run_continues_turn === 'boolean'
+                        ? conversation.active_chat_v2_run_continues_turn
+                        : null
+                    }
                     loading={loading}
                     currentAssistantBlocks={currentAssistantBlocks}
                     streamBlocks={streamBlocks}

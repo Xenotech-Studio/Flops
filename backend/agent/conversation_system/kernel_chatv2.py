@@ -41,6 +41,7 @@ class KernelChatV2Run(Run):
 
     user_id: str = ""
     conversation_id: str = ""
+    continues_turn: bool = False
 
     # ── 外围沿用的面（registry / abort / sanitize / shutdown 清扫）──────────
 

@@ -18,6 +18,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.messageKeyOffset === next.messageKeyOffset &&
     prev.streaming === next.streaming &&
     prev.streamingFromResume === next.streamingFromResume &&
+    prev.activeRunContinuesTurn === next.activeRunContinuesTurn &&
     prev.loading === next.loading &&
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.streamBlocks === next.streamBlocks &&
@@ -65,6 +66,7 @@ function ChatMessagesThreadInner({
   messages,
   streaming,
   streamingFromResume,
+  activeRunContinuesTurn = null,
   loading,
   currentAssistantBlocks,
   streamBlocks,
@@ -276,6 +278,7 @@ function ChatMessagesThreadInner({
           loading={loading}
           streaming={streaming}
           streamingFromResume={streamingFromResume}
+          activeRunContinuesTurn={activeRunContinuesTurn}
           currentAssistantBlocks={withoutPersistedInjections(currentAssistantBlocks, messages)}
           streamBlocks={withoutPersistedInjections(streamBlocks, messages)}
           liveInjections={liveInjections}

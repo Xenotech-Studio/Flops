@@ -17,6 +17,7 @@ import {
   mergeDocumentBlocks,
 } from './messageTransform.js';
 import { injectionBlock, upsertInjection } from './injectionIdentity.mjs';
+import { isRawTaskEventInRunInjection } from '../flops-chat-ui/utils/assistantTurnBoundary.js';
 
 /**
  * Exact pre-optimization reference implementation of messageTransform.js
@@ -58,8 +59,8 @@ function refTaskEventToBlock(msg) {
   };
 }
 
-function refRawTaskEventIsInjection(msg) {
-  return rawUserMessageIsTaskEvent(msg) && msg.arrival === 'injection';
+function refRawTaskEventIsInjection(rawMessages, index, assistantGroup) {
+  return isRawTaskEventInRunInjection(rawMessages, index, assistantGroup);
 }
 
 function refRawUserMessageIsInjection(msg) {
@@ -238,7 +239,7 @@ function refRawMessagesToLocal(rawMessages) {
         continue;
       }
       if (rawUserMessageIsTaskEvent(msg)) {
-        if (refRawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+        if (refRawTaskEventIsInjection(arr, i, assistantGroup) && assistantGroup.length > 0) {
           assistantGroup.push(msg);
           pendingMetadata = null;
           continue;
@@ -309,7 +310,7 @@ function refMapRawMessageIndexToLocalBubbleIndex(rawMessages) {
         continue;
       }
       if (rawUserMessageIsTaskEvent(msg)) {
-        if (refRawTaskEventIsInjection(msg) && assistantGroup.length > 0) {
+        if (refRawTaskEventIsInjection(arr, i, assistantGroup) && assistantGroup.length > 0) {
           assistantGroup.push({ msg, rawIndex: i });
           pendingMetadata = null;
           continue;
@@ -335,6 +336,12 @@ function refMapRawMessageIndexToLocalBubbleIndex(rawMessages) {
       continue;
     }
     if (msg.role === 'assistant' || msg.role === 'tool') {
+      if (msg.role === 'assistant' && assistantGroup.length > 0 && msg.run_id != null) {
+        const _gr = assistantGroup.find((x) => x.msg.role === 'assistant' && x.msg.run_id != null);
+        if (_gr && String(_gr.msg.run_id) !== String(msg.run_id)) {
+          flushAssistantGroup();
+        }
+      }
       assistantGroup.push({ msg, rawIndex: i });
       continue;
     }
@@ -383,8 +390,16 @@ function refExtractAssistantGroupContainingRawIndex(arr, e) {
     if (!msg || typeof msg.role !== 'string') continue;
     if (msg.role === 'system') continue;
     if (msg.role === 'user') {
-      if ((refRawTaskEventIsInjection(msg) || refRawUserMessageIsInjection(msg)) && assistantGroup.length > 0) {
+      if ((refRawTaskEventIsInjection(arr, i, assistantGroup) || refRawUserMessageIsInjection(msg)) && assistantGroup.length > 0) {
         assistantGroup.push({ msg, rawIndex: i });
+        continue;
+      }
+      if (rawUserMessageIsTaskEvent(msg)) {
+        if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+        assistantGroup = [];
+        continue;
+      }
+      if (rawUserMessageIsMetaOnly(msg)) {
         continue;
       }
       if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
@@ -392,6 +407,13 @@ function refExtractAssistantGroupContainingRawIndex(arr, e) {
       continue;
     }
     if (msg.role === 'assistant' || msg.role === 'tool') {
+      if (msg.role === 'assistant' && assistantGroup.length > 0 && msg.run_id != null) {
+        const _gr = assistantGroup.find((x) => x.msg.role === 'assistant' && x.msg.run_id != null);
+        if (_gr && String(_gr.msg.run_id) !== String(msg.run_id)) {
+          if (assistantGroup.some((x) => x.rawIndex === e)) return assistantGroup;
+          assistantGroup = [];
+        }
+      }
       assistantGroup.push({ msg, rawIndex: i });
       continue;
     }

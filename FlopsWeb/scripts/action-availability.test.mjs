@@ -15,6 +15,7 @@ const bubble = readFileSync(resolve(root, 'src/flops-chat-ui/UserMessageBubbleRo
 const loadHelper = async file => import(`data:text/javascript,${encodeURIComponent(readFileSync(resolve(root, 'src/flops-chat-ui', file), 'utf8'))}`);
 const edits = await loadHelper('userMessageEditUtils.js');
 const refs = await loadHelper('flopsRefsState.js');
+const turnBoundary = await loadHelper('utils/assistantTurnBoundary.js');
 function named(source, name) {
   let found;
   function visit(n) {
@@ -36,7 +37,9 @@ function fixture(messages, flags = {}) {
   const events = [];
   const noop = () => {};
   const scope = {
-    ...edits, ...refs, resolveRegenerateAnchor, messages, userCountBefore: [0, 1],
+    ...edits, ...refs, ...turnBoundary, resolveRegenerateAnchor, messages, userCountBefore: [0, 1],
+    activeRunContinuesTurn: null,
+    lastAssistantUsageDisplay: { segmentTiny: '', segmentUsageHoverBase: '' },
     conversationId: 'test-availability', loading: false, streaming: false, conversationFetchLoading: false,
     lastAssistantMessageIndex: messages.length - 1, canContinueAgentTail: true,
     requestContinueAgent: () => events.push('continue'), requestRegenerate: (...args) => events.push(['regenerate', ...args]),
@@ -148,4 +151,48 @@ test('editing an injection cannot submit its preceding reply as the edit target'
   assert.equal(props.editDisabled, false);
   assert.equal(pencil(scope, props).props.disabled, false);
   assert.equal(props.regenDisabled, true);
+});
+
+test('background trigger keeps prior completed replies standard end toolbar on Web while next run streams', () => {
+  const messages = [
+    { role: 'user', _msg_id: 'u1', content: 'start' },
+    {
+      role: 'assistant',
+      _msg_id: 'a1',
+      run_id: 'r1',
+      content: 'Launched subagent',
+      blocks: [
+        { type: 'text', content: 'Launched subagent' },
+        { type: 'tool', tool_name: 'subagent_create', status: 'completed' },
+      ],
+    },
+    { role: 'task_event', _msg_id: 'te1', arrival: 'trigger', task_event: { kind: 'subagent_done', notification_id: 'sa1' }, content: 'done' },
+    {
+      role: 'assistant',
+      _msg_id: 'a2',
+      run_id: 'r2',
+      content: 'Second completed reply',
+      blocks: [{ type: 'text', content: 'Second completed reply' }],
+    },
+    { role: 'task_event', _msg_id: 'te2', arrival: 'trigger', task_event: { kind: 'external_wait', phase: 'registered', notification_id: 'xw1' }, content: 'queued' },
+  ];
+  const { scope } = fixture(messages, {
+    lastAssistantMessageIndex: 3,
+    loading: true,
+    streaming: true,
+    streamingFromResume: true,
+    canContinueAgentTail: false,
+    activeRunContinuesTurn: false,
+    lastAssistantUsageDisplay: { segmentTiny: '', segmentUsageHoverBase: '' },
+  });
+  const reply1 = nodes(scope.renderAssistantAtIdx(1)).find(n => n.tag === 'MarkdownContent');
+  assert.ok(reply1, 'tool-ending completed reply must render standard MarkdownContent toolbar');
+  assert.equal(reply1.props.showCopyButton, true);
+  assert.equal(reply1.props.copyTextOverride, 'Launched subagent');
+  assert.equal(reply1.props.showRegenerateButton, true);
+
+  const reply2 = nodes(scope.renderAssistantAtIdx(3)).find(n => n.tag === 'block-actions');
+  assert.ok(reply2, 'text-ending completed reply before external_wait must keep standard end toolbar');
+  assert.equal(reply2.props.showCopyButton, true);
+  assert.equal(reply2.props.showRegenerateButton, true);
 });
