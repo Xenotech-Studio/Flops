@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 
 START_PATH = "/_dev/browser-test/backend-wait"
+INSTANCE_PATH = "/_dev/browser-test/backend-wait-instance"
 EXTERNAL_PATH = "/api/external-waits"
 DURATION = 100
 CAPACITY = 4
@@ -29,6 +30,7 @@ class WaitSite:
                 or not (upstream.scheme == "https"
                         or (upstream.scheme == "http" and upstream.hostname == "127.0.0.1"))):
             raise ValueError("expected an HTTPS origin or an isolated HTTP loopback origin")
+        self.started_at_ms = time.time_ns() // 1_000_000
         self.origin = origin
         self.upstream = upstream
         self.active = set()
@@ -157,6 +159,19 @@ class StartHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_GET(self):
+        if self.path != INSTANCE_PATH:
+            return self.reply(404)
+        if self.headers.get_all("Sec-Fetch-Site") != ["same-origin"]:
+            return self.reply(403)
+        body = json.dumps({"startedAtMs": self.server.site.started_at_ms}).encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         site = self.server.site

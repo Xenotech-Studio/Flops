@@ -86,9 +86,11 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
   assert.match(html, /color-scheme:\s*light dark\s*;/);
   assert.match(html, /@media\s*\(prefers-color-scheme:\s*dark\)/);
   assert.doesNotMatch(html, /<(?:script|img|iframe)\b[^>]*\bsrc=|<link[^>]*stylesheet/i);
-  assert.doesNotMatch(script, /\b(?:XMLHttpRequest|WebSocket|navigator|localStorage|sessionStorage)\b|document\.cookie|innerHTML/);
+  assert.doesNotMatch(script, /\b(?:XMLHttpRequest|WebSocket|navigator|sessionStorage)\b|document\.cookie|innerHTML/);
+  assert.deepEqual([...script.matchAll(/localStorage\.(\w+)/g)].map(match => match[1]).sort(), ['getItem', 'setItem']);
   assert.equal([...html.matchAll(/<script\b/g)].length, 1);
   for (const [tag, href] of html.matchAll(/<a\b[^>]*href="([^"]+)"/g)) {
+    if (/\bid="wait-history-login"/.test(tag)) { assert.equal(href, '/login'); continue; }
     if (/\bid="wechat-link"/.test(tag)) { assert.equal(href, 'weixin://'); continue; }
     for (const base of [`${route}`, `${route}/`, `${route}/index.html`]) {
       const target = new URL(href, `https://fixture.invalid${base}`);
@@ -737,4 +739,70 @@ test('one wait UI switches modes and locks the browser controls during each run'
   await status.getByText(/后端模式.*请在原对话查看实际结果/).waitFor();
   assert.equal(await frontend.isEnabled(), true);
   assert.deepEqual(await calls(), ['frontend', 'backend', 'frontend', 'heartbeat', 'finish', 'backend']);
+});
+
+test('reload restores a same-user backend list and reads terminal state from Flops', {
+  skip: !playwrightModule, timeout: 30000,
+}, async t => {
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ headless: true,
+    executablePath: process.env.FLOPS_BROWSER_TEST_CHROMIUM || chromium.executablePath() });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const local = 'http://127.0.0.1:41819';
+  const now = Date.now();
+  const first = 'xw_' + '1'.repeat(32);
+  const second = 'xw_' + '2'.repeat(32);
+  let instance = now - 10000;
+  let state = 'active';
+  let authorized = true;
+  const iso = offset => new Date(now + offset).toISOString();
+  const conversations = Array.from({ length: 25 }, (_, i) => ({ id: 'conv-' + i, updated_at: 25 - i }));
+  const wait = (id, cid, status) => ({
+    wait_id: id, conversation_id: cid, mode: 'backend', origin: local, state: status,
+    lease_seconds: 60, registered_at: iso(-5000), max_deadline: iso(175000), lease_expires_at: iso(50000),
+  });
+  const methods = [];
+  await page.route(local + '/**', async request => {
+    const url = new URL(request.request().url());
+    methods.push(request.request().method());
+    if (url.pathname === route) return request.fulfill({ contentType: 'text/html', body: html });
+    if (url.pathname.endsWith('backend-wait-instance')) {
+      assert.equal(request.request().headers().cookie, undefined);
+      return request.fulfill({ json: { startedAtMs: instance } });
+    }
+    if (!authorized) return request.fulfill({ status: 401 });
+    if (url.pathname.endsWith('/index')) return request.fulfill({ json: conversations });
+    const cid = url.searchParams.get('conversation_id');
+    const rows = cid === 'conv-0' ? [wait(first, cid, state), wait(second, 'someone-else', 'succeeded')]
+      : cid === 'conv-24' ? [wait(second, cid, 'succeeded')] : [];
+    return request.fulfill({ json: { waits: rows } });
+  });
+  await page.goto(local + route);
+  await page.getByRole('radio', { name: '后端模式' }).check();
+  const result = page.locator('#wait-result');
+  await result.getByText(/预计剩余/).waitFor();
+  assert.equal(await page.locator('#wait-history-task option').count(), 1);
+  await page.getByRole('button', { name: '继续查找' }).click();
+  const choices = page.locator('#wait-history-task');
+  await choices.locator(`option[value="${second}"]`).waitFor({ state: 'attached' });
+  await choices.selectOption(second);
+  await result.getByText(/已完成/).waitFor();
+
+  instance = now + 1000;
+  await page.reload();
+  await result.getByText(/站点进程已重启/).waitFor();
+  state = 'expired';
+  await page.getByRole('button', { name: '刷新列表' }).click();
+  await result.getByText(/续租已过期/).waitFor();
+  state = 'failed';
+  await page.getByRole('button', { name: '刷新列表' }).click();
+  await result.getByText(/失败/).waitFor();
+  authorized = false;
+  await page.getByRole('button', { name: '刷新列表' }).click();
+  await page.getByRole('link', { name: '登录 Flops' }).waitFor();
+  assert.equal(await choices.locator('option').count(), 0);
+  assert.match(await result.textContent(), /状态未知/);
+  assert.deepEqual(await page.evaluate(() => ({ ...localStorage })), { 'flops-browser-test-mode': 'backend' });
+  assert.ok(methods.every(method => method === 'GET'));
 });

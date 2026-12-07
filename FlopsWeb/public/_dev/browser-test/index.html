@@ -168,6 +168,16 @@
         <button id="wait-start" type="button" class="primary">开始测试</button>
         <button id="wait-finish" type="button" disabled>提前结束</button>
       </div>
+      <div id="wait-history" hidden>
+        <label for="wait-history-task">已有后端测试</label>
+        <select id="wait-history-task" disabled></select>
+        <div class="actions">
+          <button id="wait-history-refresh" type="button">刷新列表</button>
+          <button id="wait-history-more" type="button" hidden>继续查找</button>
+          <a id="wait-history-login" href="/login" hidden>登录 Flops</a>
+        </div>
+        <p id="wait-history-note" class="muted" aria-live="polite"></p>
+      </div>
       <output id="wait-result" aria-live="polite">尚未开始</output>
     </section>
 
@@ -217,6 +227,29 @@
     const modeInputs = { frontend: byId('wait-frontend'), backend: byId('wait-backend') };
     const modeLabels = { frontend: '前端模式', backend: '后端模式' };
     const backendSeconds = 100;
+    const modePreference = 'flops-browser-test-mode';
+    const historyPanel = byId('wait-history');
+    const historySelect = byId('wait-history-task');
+    const historyRefresh = byId('wait-history-refresh');
+    const historyMore = byId('wait-history-more');
+    const historyLogin = byId('wait-history-login');
+    const historyNote = byId('wait-history-note');
+    const historyTasks = new Map();
+    const historyPageSize = 24;
+    let historyController;
+    let historyTimer;
+    const checkedConversations = new Set();
+    let instanceStartedAt;
+    let selectedWaitId;
+    let requestedWaitId;
+    let lastPeerRefresh = 0;
+    const historyChannel = typeof BroadcastChannel === 'function'
+      ? new BroadcastChannel('flops-browser-test-waits') : null;
+    historyChannel?.addEventListener('message', event => {
+      if (event.data !== 'registered' || historyController || Date.now() - lastPeerRefresh < 5000) return;
+      lastPeerRefresh = Date.now();
+      void loadHistory('reset');
+    });
     const reportWait = detail => result('wait-result', '等待任务测试', modeLabels[mode] + ' · ' + detail);
     const waitReasons = new Set([
       'declined', 'cancelled', 'timeout', 'busy', 'no_conversation', 'quota', 'invalid_params',
@@ -246,6 +279,21 @@
       waitFinish.disabled = true;
     }
 
+    function setWaitMode(value) {
+      if (mode !== value && mode === 'frontend') frontendDuration = waitDuration.value;
+      mode = value;
+      modeInputs[mode].checked = true;
+      waitDuration.value = mode === 'backend' ? String(backendSeconds) : frontendDuration;
+      byId('wait-mode-note').textContent = mode === 'backend'
+        ? '固定 100 秒，无法提前结束。看到「已登记」后可以关页，请在原对话查看回执。'
+        : '登记后请留在此页。倒计时结束或点击「提前结束」会发送完成回执。';
+      lockWait(false);
+      resetWaitStatus();
+      stopHistory();
+      historyPanel.hidden = mode !== 'backend';
+      if (mode === 'backend') void loadHistory('reset');
+    }
+
     for (const [value, input] of Object.entries(modeInputs)) {
       input.addEventListener('change', () => {
         if (waitStart.disabled) {
@@ -253,19 +301,182 @@
           return;
         }
         if (!input.checked || mode === value) return;
-        if (mode === 'frontend') frontendDuration = waitDuration.value;
-        mode = value;
-        waitDuration.value = mode === 'backend' ? String(backendSeconds) : frontendDuration;
-        byId('wait-mode-note').textContent = mode === 'backend'
-          ? '固定 100 秒，无法提前结束。看到「已登记」后可以关闭网页或退出 Desktop，请在原对话查看回执。'
-          : '登记后请留在此页。倒计时结束或点击「提前结束」会发送完成回执。';
-        lockWait(false);
-        resetWaitStatus();
+        try { localStorage.setItem(modePreference, value); } catch {}
+        setWaitMode(value);
       });
     }
-    modeInputs.frontend.checked = true;
-    lockWait(false);
-    resetWaitStatus();
+    historyRefresh.addEventListener('click', () => void loadHistory('reset'));
+    historyMore.addEventListener('click', () => void loadHistory('more'));
+    historySelect.addEventListener('change', () => {
+      selectedWaitId = historySelect.value;
+      requestedWaitId = undefined;
+      renderHistoryStatus();
+    });
+    document.addEventListener?.('visibilitychange', () => {
+      if (mode !== 'backend') return;
+      historyChannel?.postMessage('registered');
+      if (document.visibilityState === 'visible') void loadHistory('reset');
+      else {
+        stopHistory();
+        if (selectedWaitId) waitResult.textContent = '后端模式 · 返回页面后重新核验任务状态。';
+      }
+    });
+    let initialMode = 'frontend';
+    try {
+      if (localStorage.getItem(modePreference) === 'backend') initialMode = 'backend';
+    } catch {}
+    setWaitMode(initialMode);
+
+    function stopHistory() {
+      historyController?.abort();
+      historyController = undefined;
+      if (historyTimer) clearTimeout(historyTimer);
+      historyTasks.clear();
+      historySelect.replaceChildren();
+      historySelect.disabled = true;
+      historyMore.hidden = historyLogin.hidden = true;
+      checkedConversations.clear();
+      instanceStartedAt = undefined;
+    }
+
+    async function historyGet(path, signal, credentials = 'same-origin') {
+      const response = await fetch(path, {
+        credentials, cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+      });
+      if (response.status === 401 || response.status === 403) throw new Error('login');
+      if (!response.ok) throw new Error('unavailable');
+      return response.json();
+    }
+
+    function isDemoWait(wait, conversationId) {
+      // Flops intentionally discards titles. Match the existing demo authorization profile.
+      return wait?.conversation_id === conversationId && wait.mode === 'backend'
+        && wait.origin === new URL(window.location.href).origin && wait.lease_seconds === 60
+        && /^xw_[a-f0-9]{32}$/.test(wait.wait_id) && Number.isFinite(Date.parse(wait.registered_at))
+        && Math.abs(Date.parse(wait.max_deadline) - Date.parse(wait.registered_at) - 180000) <= 1;
+    }
+
+    async function loadHistory(kind) {
+      if (mode !== 'backend' || document.visibilityState !== 'visible') return;
+      if (historyController && kind !== 'reset') return;
+      if (kind === 'reset') {
+        stopHistory();
+        historyNote.textContent = '正在核验 Flops 登录和任务归属…';
+        if (selectedWaitId) waitResult.textContent = '后端模式 · 正在重新核验任务状态…';
+      }
+      historyController = new AbortController();
+      const { signal } = historyController;
+      clearTimeout(historyTimer);
+      historyRefresh.disabled = historyMore.disabled = true;
+      try {
+        const siteInfo = historyGet('/_dev/browser-test/backend-wait-instance', signal, 'omit').catch(() => null);
+        const index = kind === 'poll' ? [] : await historyGet('/api/conversations/index', signal);
+        const page = [...new Set(index.sort((a, b) => b.updated_at - a.updated_at).map(row => row.id))]
+          .filter(id => typeof id === 'string' && id.length > 0 && id.length <= 128 && !checkedConversations.has(id))
+          .slice(0, historyPageSize);
+        const activeConversations = [...historyTasks.values()].filter(wait => wait.state === 'active')
+          .map(wait => wait.conversation_id);
+        const conversations = [...new Set([...page, ...activeConversations])];
+        const found = new Map();
+        for (let i = 0; i < conversations.length; i += 3) {
+          await Promise.all(conversations.slice(i, i + 3).map(async cid => {
+            const params = new URLSearchParams({ conversation_id: cid, include_ended: 'true' });
+            const result = await historyGet('/api/cobrowser/waits?' + params, signal);
+            found.set(cid, result.waits.filter(wait => isDemoWait(wait, cid)));
+          }));
+        }
+        const [instance, owned] = await Promise.all([siteInfo,
+          historyGet('/api/conversations/index', signal)]);
+        if (signal.aborted) return;
+        const ownedIds = new Set(owned.map(row => row.id));
+        instanceStartedAt = Number.isSafeInteger(instance?.startedAtMs) ? instance.startedAtMs : undefined;
+        for (const [id, wait] of historyTasks) {
+          if (found.has(wait.conversation_id) || !ownedIds.has(wait.conversation_id)) historyTasks.delete(id);
+        }
+        for (const [cid, waits] of found) {
+          if (!ownedIds.has(cid)) continue;
+          for (const wait of waits) historyTasks.set(wait.wait_id, wait);
+        }
+        for (const cid of checkedConversations) {
+          if (!ownedIds.has(cid)) checkedConversations.delete(cid);
+        }
+        for (const cid of found.keys()) {
+          if (ownedIds.has(cid)) checkedConversations.add(cid);
+        }
+        historyMore.hidden = checkedConversations.size >= ownedIds.size;
+        historyNote.textContent = '已检查 ' + checkedConversations.size + ' / ' + ownedIds.size + ' 个对话'
+          + (historyTasks.size ? '。' : '，当前范围内没有已登记的后端测试。');
+        renderHistory();
+      } catch (error) {
+        if (signal.aborted) return;
+        historyTasks.clear();
+        historySelect.replaceChildren();
+        historySelect.disabled = true;
+        historyMore.hidden = true;
+        historyLogin.hidden = error.message !== 'login';
+        historyNote.textContent = error.message === 'login'
+          ? '请在当前浏览器登录 Flops，以核验任务归属。'
+          : '暂时无法读取 Flops 状态，请刷新列表重试。';
+        if (selectedWaitId) waitResult.textContent = '后端模式 · 任务状态未知。';
+      } finally {
+        if (!signal.aborted) {
+          historyController = undefined;
+          historyRefresh.disabled = historyMore.disabled = false;
+          if (historyTasks.size) {
+            const hasActive = [...historyTasks.values()].some(wait => wait.state === 'active');
+            historyTimer = setTimeout(() => void loadHistory('poll'), hasActive ? 5000 : 15000);
+          }
+        }
+      }
+    }
+
+    function renderHistory() {
+      const waits = [...historyTasks.values()].sort((a, b) => {
+        return Number(b.state === 'active') - Number(a.state === 'active')
+          || Date.parse(b.registered_at) - Date.parse(a.registered_at);
+      });
+      historySelect.replaceChildren();
+      historySelect.disabled = !waits.length;
+      for (const wait of waits) {
+        const option = document.createElement('option');
+        option.value = wait.wait_id;
+        option.textContent = wait.wait_id + ' · 对话 ' + wait.conversation_id
+          + ' · ' + new Date(wait.registered_at).toLocaleString();
+        historySelect.append(option);
+      }
+      if (!waitStart.disabled && !historyTasks.has(requestedWaitId)) requestedWaitId = undefined;
+      const preferredWait = requestedWaitId || selectedWaitId;
+      const hadSelection = Boolean(selectedWaitId);
+      selectedWaitId = historyTasks.has(preferredWait) ? preferredWait : waits[0]?.wait_id;
+      if (selectedWaitId) {
+        historySelect.value = selectedWaitId;
+        renderHistoryStatus();
+      } else if (hadSelection) {
+        waitResult.textContent = '后端模式 · 当前列表中找不到先前选择的任务。';
+      }
+    }
+
+    function renderHistoryStatus() {
+      const wait = historyTasks.get(selectedWaitId);
+      if (mode !== 'backend' || !wait || (requestedWaitId && requestedWaitId !== selectedWaitId)) return;
+      const identity = '后端模式 · ' + wait.wait_id + '\n';
+      const states = new Map([
+        ['succeeded', '已完成'], ['failed', '失败'], ['cancelled', '已取消'],
+        ['expired', '续租已过期'], ['timed_out', '已超时'], ['revoked', '已撤销'], ['void', '登记已取消'],
+      ]);
+      let detail = states.get(wait.state) || '状态未知';
+      if (wait.state === 'active') {
+        const remaining = Math.ceil((Date.parse(wait.registered_at) + backendSeconds * 1000 - Date.now()) / 1000);
+        if (instanceStartedAt === undefined) detail = '状态未知 · 无法确认站点运行状态。';
+        else if (Date.parse(wait.registered_at) < instanceStartedAt) detail = '状态未知 · 站点进程已重启，等待 Flops 核定租约。';
+        else if (Date.parse(wait.lease_expires_at) <= Date.now()) detail = '等待 Flops 核定租约。';
+        else detail = remaining > 0
+          ? '已登记，Flops 等待中，预计剩余 ' + remaining + ' 秒。可以关闭网页。'
+          : '演示时间已过，等待 Flops 确认结果。';
+      }
+      waitResult.textContent = identity + detail;
+    }
 
     waitFinish.addEventListener('click', () => {
       if (waitFinish.disabled) return;
@@ -455,12 +666,16 @@
         reportWait('认领码已失效，请查看对话回执后再测试。');
         return;
       }
+      requestedWaitId = wait.waitId;
       reportWait(status === 202
         ? '已登记，站点后台运行中。现在可以关闭网页或退出 Desktop。'
         : '未确认登记。站点可能已接单，请查看原对话回执。');
+      historyChannel?.postMessage('registered');
+      if (document.visibilityState === 'visible') void loadHistory('reset');
       await new Promise(resolve => setTimeout(resolve, backendSeconds * 1000));
-      reportWait(status === 202 ? '100 秒演示时间已过，请在原对话查看实际结果。'
-        : '登记仍未确认，请在原对话查看是否有回执。');
+      requestedWaitId = undefined;
+      if (historyTasks.has(selectedWaitId)) renderHistoryStatus();
+      else reportWait('请在原对话查看实际结果，或刷新已有后端测试列表。');
     }
 
     byId('wechat-link').addEventListener('click', () => {

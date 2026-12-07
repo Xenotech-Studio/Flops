@@ -132,3 +132,23 @@ def test_upstream_redirect_is_never_followed(demo):
         assert site.start("fxc_" + "c" * 43) == 503
     assert paths == ["/api/external-waits/register"]
     assert not site.active
+
+
+def test_instance_endpoint_exposes_only_process_start_time(demo):
+    site = demo["WaitSite"]("http://127.0.0.1:1")
+    server = demo["DemoServer"](("127.0.0.1", 0), demo["StartHandler"])
+    server.site = site
+    with serving(server) as port:
+        for source, status in (("cross-site", 403), ("same-origin", 200)):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                conn.request("GET", demo["INSTANCE_PATH"], headers={"Sec-Fetch-Site": source})
+                with conn.getresponse() as rsp:
+                    assert rsp.status == status
+                    assert rsp.getheader("Cache-Control") == "no-store"
+                    if status == 200:
+                        assert json.load(rsp) == {"startedAtMs": site.started_at_ms}
+                    else:
+                        assert not rsp.read()
+            finally:
+                conn.close()
