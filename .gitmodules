@@ -34,6 +34,3 @@ url = git@github.com:Xenotech-Studio/FlowUploadModule.git
 [submodule "backend/flops_agent"]
 	path = backend/flops_agent
 	url = git@github.com:Xenotech-Studio/flops-agent.git
-[submodule "FlopsWeb/src/holo-engine-runtime"]
-	path = FlopsWeb/src/holo-engine-runtime
-	url = git@github.com:Xenotech-Studio/HoloEngineRuntime.git
