@@ -72,7 +72,9 @@ function ModelCanvas({ model }) {
         // Keep large models from queueing frames faster than the GPU can draw them.
         if (submittedFrame) {
           const status = gl.clientWaitSync(submittedFrame, 0, 0);
-          if (status === gl.TIMEOUT_EXPIRED) {
+          // Some software WebGL implementations report TIMEOUT_EXPIRED
+          // until the next frame. Bound the wait so playback can still advance.
+          if (status === gl.TIMEOUT_EXPIRED && now - lastFrame < 150) {
             frame = requestAnimationFrame(draw);
             return;
           }
