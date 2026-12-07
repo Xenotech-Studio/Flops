@@ -196,3 +196,13 @@ document.getElementById('wait').onclick = async () => {
 本机缺钥时无法加密新文案，保留最小回执。后端网站没有用于加密新完成文案的对话密钥或任务公钥。等待凭据仍只用于该任务的状态和结果报告。
 
 本地隔离验收使用 `python backend/tests/external_wait_e2e_harness.py --electron --encrypted-notifications`，真实 Electron 与隔离服务端使用合成的本机密钥提供器。普通回执回归使用 `--electron`。
+
+### 站点托管任务的提前完成
+
+更新后的 CoBrowser 提供 `siteWaitControl()`。可信桥通过当前呈现对话和顶层页面来源查询
+已由站点开放控制的等待。调用 `siteWaitControl(waitId)` 请求提前完成对应等待。该调用只
+记录用户意图，网站收到后仍要用自己的等待凭据调用 `complete` 才产生完成回执。
+
+站点在 `register` 中附上 `client_finish: true` 来启用控制。登记重试保持此字段和原登记
+secret 一致。站点使用自己的 Bearer 查询等待状态并检查 `finish_requested`。未启用控制的
+旧站点和旧 CoBrowser 仍可按原契约运行。撤销与租约过期仍由 Flops 判定。

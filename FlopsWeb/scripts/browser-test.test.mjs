@@ -90,7 +90,6 @@ test('standalone Chinese HTML has no external dependencies or business entry poi
   assert.deepEqual([...script.matchAll(/localStorage\.(\w+)/g)].map(match => match[1]).sort(), ['getItem', 'setItem']);
   assert.equal([...html.matchAll(/<script\b/g)].length, 1);
   for (const [tag, href] of html.matchAll(/<a\b[^>]*href="([^"]+)"/g)) {
-    if (/\bid="wait-history-login"/.test(tag)) { assert.equal(href, '/login'); continue; }
     if (/\bid="wechat-link"/.test(tag)) { assert.equal(href, 'weixin://'); continue; }
     for (const base of [`${route}`, `${route}/`, `${route}/index.html`]) {
       const target = new URL(href, `https://fixture.invalid${base}`);
@@ -741,7 +740,7 @@ test('one wait UI switches modes and locks the browser controls during each run'
   assert.deepEqual(await calls(), ['frontend', 'backend', 'frontend', 'heartbeat', 'finish', 'backend']);
 });
 
-test('reload restores a same-user backend list and reads terminal state from Flops', {
+test('the recovery UI uses only the presenting bridge and keeps task IDs out of the DOM', {
   skip: !playwrightModule, timeout: 30000,
 }, async t => {
   const { chromium } = await import(playwrightModule);
@@ -749,60 +748,46 @@ test('reload restores a same-user backend list and reads terminal state from Flo
     executablePath: process.env.FLOPS_BROWSER_TEST_CHROMIUM || chromium.executablePath() });
   t.after(() => browser.close());
   const page = await browser.newPage();
-  const local = 'http://127.0.0.1:41819';
-  const now = Date.now();
-  const first = 'xw_' + '1'.repeat(32);
-  const second = 'xw_' + '2'.repeat(32);
-  let instance = now - 10000;
-  let state = 'active';
-  let authorized = true;
-  const iso = offset => new Date(now + offset).toISOString();
-  const conversations = Array.from({ length: 25 }, (_, i) => ({ id: 'conv-' + i, updated_at: 25 - i }));
-  const wait = (id, cid, status) => ({
-    wait_id: id, conversation_id: cid, mode: 'backend', origin: local, state: status,
-    lease_seconds: 60, registered_at: iso(-5000), max_deadline: iso(175000), lease_expires_at: iso(50000),
-  });
+  const address = 'http://127.0.0.1:41819';
   const methods = [];
-  await page.route(local + '/**', async request => {
-    const url = new URL(request.request().url());
-    methods.push(request.request().method());
-    if (url.pathname === route) return request.fulfill({ contentType: 'text/html', body: html });
-    if (url.pathname.endsWith('backend-wait-instance')) {
-      assert.equal(request.request().headers().cookie, undefined);
-      return request.fulfill({ json: { startedAtMs: instance } });
+  await page.route(address + '/**', async routeRequest => {
+    methods.push(routeRequest.request().method());
+    if (routeRequest.request().url().endsWith('/backend-wait-instance')) {
+      return routeRequest.fulfill({ json: { startedAtMs: Date.now() - 60000 } });
     }
-    if (!authorized) return request.fulfill({ status: 401 });
-    if (url.pathname.endsWith('/index')) return request.fulfill({ json: conversations });
-    const cid = url.searchParams.get('conversation_id');
-    const rows = cid === 'conv-0' ? [wait(first, cid, state), wait(second, 'someone-else', 'succeeded')]
-      : cid === 'conv-24' ? [wait(second, cid, 'succeeded')] : [];
-    return request.fulfill({ json: { waits: rows } });
+    return routeRequest.fulfill({ contentType: 'text/html', body: html });
   });
-  await page.goto(local + route);
-  await page.getByRole('radio', { name: '后端模式' }).check();
-  const result = page.locator('#wait-result');
-  await result.getByText(/预计剩余/).waitFor();
-  assert.equal(await page.locator('#wait-history-task option').count(), 1);
-  await page.getByRole('button', { name: '继续查找' }).click();
-  const choices = page.locator('#wait-history-task');
-  await choices.locator(`option[value="${second}"]`).waitFor({ state: 'attached' });
-  await choices.selectOption(second);
-  await result.getByText(/已完成/).waitFor();
-
-  instance = now + 1000;
-  await page.reload();
-  await result.getByText(/站点进程已重启/).waitFor();
-  state = 'expired';
-  await page.getByRole('button', { name: '刷新列表' }).click();
-  await result.getByText(/续租已过期/).waitFor();
-  state = 'failed';
-  await page.getByRole('button', { name: '刷新列表' }).click();
-  await result.getByText(/失败/).waitFor();
-  authorized = false;
-  await page.getByRole('button', { name: '刷新列表' }).click();
-  await page.getByRole('link', { name: '登录 Flops' }).waitFor();
-  assert.equal(await choices.locator('option').count(), 0);
-  assert.match(await result.textContent(), /状态未知/);
-  assert.deepEqual(await page.evaluate(() => ({ ...localStorage })), { 'flops-browser-test-mode': 'backend' });
+  await page.addInitScript(() => {
+    const registered_at = new Date(Date.now() - 5000).toISOString();
+    const tasks = ['a', 'b'].map(suffix => ({
+      wait_id: 'xw_' + suffix.repeat(32), state: 'active', registered_at, finish_requested: false,
+    }));
+    window.waitCommands = [];
+    window.flops = {
+      siteWaitControl: async id => {
+        if (id) {
+          window.waitCommands.push(id);
+          tasks.find(task => task.wait_id === id).state = 'succeeded';
+        }
+        return { success: true, waits: tasks };
+      },
+      waitForTask: () => { throw new Error('Restoration never authorizes'); },
+    };
+  });
+  await page.goto(address + route);
+  const panel = page.locator('#wait-test');
+  await panel.getByText('2 项任务进行中', { exact: false }).waitFor();
+  assert.equal(await panel.locator('select').count(), 0);
+  assert.doesNotMatch(await panel.textContent(), /xw_|会话ID|继续查找|刷新列表/);
+  const first = page.locator('#wait-backend-tasks button').first();
+  await first.evaluate(button => { button.click(); button.click(); });
+  await panel.getByText('进行中 · 约剩', { exact: false }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.waitCommands), ['xw_' + 'a'.repeat(32)]);
+  const last = page.locator('#wait-finish');
+  await last.click();
+  await panel.getByText('已完成', { exact: false }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.waitCommands), [
+    'xw_' + 'a'.repeat(32), 'xw_' + 'b'.repeat(32),
+  ]);
   assert.ok(methods.every(method => method === 'GET'));
 });

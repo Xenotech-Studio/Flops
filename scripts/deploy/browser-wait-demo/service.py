@@ -46,7 +46,8 @@ class WaitSite:
             # Direct connection to the configured origin. No proxy, cookies or redirects.
             conn = connect(self.upstream.hostname, self.upstream.port, timeout=3)
             try:
-                conn.request("POST", EXTERNAL_PATH + path, json.dumps(body), headers)
+                conn.request("GET" if body is None else "POST", EXTERNAL_PATH + path,
+                             None if body is None else json.dumps(body), headers)
                 with conn.getresponse() as response:
                     status = response.status
                     if status == 429:
@@ -82,6 +83,7 @@ class WaitSite:
             status, result = self.request("/register", {
                 "claim_code": claim,
                 "registration_secret": secrets.token_urlsafe(32),
+                "client_finish": True,
             })
             if status != 200:
                 if status in (404, 410):
@@ -100,7 +102,8 @@ class WaitSite:
                 return 503
 
             interval = max(lease / 2, minimum + 0.25)
-            threading.Thread(target=self.run, args=(fingerprint, wait_id, token, interval),
+            client_finish = result.get("finish_requested") is not None
+            threading.Thread(target=self.run, args=(fingerprint, wait_id, token, interval, client_finish),
                              daemon=True).start()
             launched = True
             return 202
@@ -112,15 +115,27 @@ class WaitSite:
         with self.lock:
             self.active.remove(fingerprint)
 
-    def run(self, fingerprint, wait_id, token, interval):
+    def run(self, fingerprint, wait_id, token, interval, client_finish):
         try:
             print("demo registered", flush=True)
             deadline = time.monotonic() + DURATION
             next_heartbeat = time.monotonic() + interval
-            while next_heartbeat < deadline:
-                time.sleep(max(0, next_heartbeat - time.monotonic()))
-                if time.monotonic() >= deadline:
+            next_check = time.monotonic() + 2 if client_finish else deadline
+            while time.monotonic() < deadline:
+                time.sleep(max(0, min(deadline, next_heartbeat, next_check) - time.monotonic()))
+                now = time.monotonic()
+                if now >= deadline:
                     break
+                if now >= next_check:
+                    status, view = self.request(f"/{wait_id}", None, token)
+                    if status in (401, 404, 410) or (status == 200 and view.get("state") != "active"):
+                        print("demo lease ended", flush=True)
+                        return
+                    if status == 200 and view.get("finish_requested") is True:
+                        break
+                    next_check = time.monotonic() + 2
+                if time.monotonic() < next_heartbeat:
+                    continue
                 status, retry_after = self.request(f"/{wait_id}/heartbeat", {}, token)
                 delay = interval
                 if status == 200:
@@ -133,7 +148,6 @@ class WaitSite:
                     return
                 next_heartbeat = time.monotonic() + delay
 
-            time.sleep(max(0, deadline - time.monotonic()))
             status, _ = self.request(f"/{wait_id}/complete", {
                 "completion_id": "browser-wait-demo",
                 "outcome": "succeeded",

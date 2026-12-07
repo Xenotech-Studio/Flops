@@ -177,6 +177,26 @@ async def list_waits(conversation_id: str, include_ended: bool = False,
     return {"waits": rows}
 
 
+@router.post("/api/cobrowser/waits/site-control")
+async def site_control(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
+    try:
+        _require_bridge_bearer(request)
+        body = await _json_body(request, required=True)
+        if set(body) not in ({"conversation_id", "origin"}, {"conversation_id", "origin", "wait_id"}):
+            raise WaitError(400, "invalid_params")
+        cid = service.clean_text(body["conversation_id"], "conversation_id", max_chars=128, required=True)
+        origin = service.normalize_origin(body["origin"])
+        wait_id = service.clean_text(body["wait_id"], "wait_id", max_chars=64, required=True) if "wait_id" in body else None
+        if _probe is None or await asyncio.to_thread(_probe, user_id, cid) is None:
+            raise WaitError(404, "not_found")
+        rows, events = await asyncio.to_thread(data.site_control, user_id=user_id, conversation_id=cid,
+                                               origin=origin, wait_id=wait_id, now=data.now_ts())
+    except WaitError as exc:
+        return _error(exc, external=False)
+    _schedule(events)
+    return JSONResponse({"waits": rows}, headers={"Cache-Control": "no-store"})
+
+
 @router.post("/api/cobrowser/waits/cancel-authorization")
 async def cancel_authorization(request: Request, user_id: str = Depends(get_current_user_id)) -> JSONResponse:
     try:
@@ -246,8 +266,12 @@ async def external_register(request: Request) -> JSONResponse:
         body = await _json_body(request, required=True)
         if _NOTIFICATION_FIELDS.intersection(body) or _WIRE_FIELDS.intersection(body):
             raise WaitError(400, "invalid_params", field="notification")
+        client_finish = body.get("client_finish", False)
+        if type(client_finish) is not bool:
+            raise WaitError(400, "invalid_params", field="client_finish")
         result, events = await asyncio.to_thread(service.register, body.get("claim_code"),
-                                                 body.get("registration_secret"), now=data.now_ts(), probe=_notification_probe)
+                                                 body.get("registration_secret"), now=data.now_ts(),
+                                                 client_finish=client_finish, probe=_notification_probe)
     except WaitError as exc:
         return _error(exc, external=True)
     _schedule(events)

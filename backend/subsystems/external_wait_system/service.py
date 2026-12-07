@@ -303,7 +303,7 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
 
 
 def register(claim_code: Any, registration_secret: Any, *, now: float,
-             probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
+             client_finish: bool = False, probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     if not isinstance(claim_code, str) or not _CLAIM.match(claim_code):
         raise WaitError(404, "not_found")
@@ -318,7 +318,7 @@ def register(claim_code: Any, registration_secret: Any, *, now: float,
     try:
         view, events, idempotent = data.register(
             claim_hash=claim_hash, proof_hash=_proof_hash(registration_secret),
-            token_hash=data.digest(token), now=now, probe=probe)
+            token_hash=data.digest(token), now=now, client_finish=client_finish, probe=probe)
     except WaitError as exc:
         exc.extra["_events"] = settled
         raise

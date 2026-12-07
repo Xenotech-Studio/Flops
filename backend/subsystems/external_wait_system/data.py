@@ -105,6 +105,7 @@ _SCHEMA: Tuple[str, ...] = (
 _ADDED_COLUMNS: Dict[str, Dict[str, str]] = {
     "external_wait": {"registration_proof_hash": "TEXT", "notification_allowed": "INTEGER DEFAULT 0",
                       "registration_notification": "TEXT", "notification_agent_id": "TEXT",
+                      "client_finish": "INTEGER NOT NULL DEFAULT 0",
                       "notification_revoked": "INTEGER NOT NULL DEFAULT 0", "notification_binding_revision": "TEXT"},
     "external_wait_outbox": {"last_wake_at": "REAL"},
     "external_wait_protected_result": {"standard_run_id": "TEXT"},
@@ -192,6 +193,7 @@ def public_view(row: sqlite3.Row) -> Dict[str, Any]:
         "lease_seconds": int(row["lease_seconds"]),
         "lease_expires_at": _iso(row["lease_expires_at"]) if row["state"] == "active" else "",
         "max_deadline": _iso(row["max_deadline"]),
+        **({"finish_requested": row["client_finish"] == 2} if row["client_finish"] else {}),
     }
 
 
@@ -429,7 +431,7 @@ def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
 
 
 def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
-             probe: Optional[NotificationProbe] = None
+             client_finish: bool = False, probe: Optional[NotificationProbe] = None
              ) -> Tuple[Dict[str, Any], List[str], bool]:
     """Exchange a claim code + the backend's registration secret for the wait token.
 
@@ -454,6 +456,10 @@ def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
                          and protection == row["notification_agent_id"]))
             fresh, event = _activate(conn, row, now, token_hash=token_hash, proof_hash=proof_hash,
                                      allow_notification=allow)
+            if client_finish:
+                conn.execute("UPDATE external_wait SET client_finish=1 WHERE id=?", (fresh["id"],))
+                fresh = _row(conn, str(fresh["id"]))
+                assert fresh is not None
             return public_view(fresh), [*events, event], False
         if state == "void":
             raise WaitError(410, "claim_expired")
@@ -461,6 +467,8 @@ def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
             str(row["registration_proof_hash"]), proof_hash)
         if state == "active" and same_registration and row["claim_expires_at"] is not None \
                 and now < float(row["claim_expires_at"]):
+            if bool(row["client_finish"]) != client_finish:
+                raise WaitError(409, "registration_conflict", _events=events)
             return public_view(row), events, True
         # Already claimed by a registration this caller cannot prove, claim expired, or terminal.
         raise WaitError(410, "claim_used", state=state if state in TERMINAL_STATES else "active")
@@ -550,6 +558,32 @@ def status(*, wait_id: str, token_hash: Optional[str], now: float, user_id: Opti
 
 
 # ── owner operations ─────────────────────────────────────────────────────────
+
+def site_control(*, user_id: str, conversation_id: str, origin: str, now: float,
+                 wait_id: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Read or signal only this owner's opted-in waits from the presenting origin."""
+    with _write() as conn:
+        rows = conn.execute(
+            """SELECT * FROM external_wait WHERE user_id=? AND conversation_id=? AND origin=?
+                AND mode='backend' AND client_finish<>0
+                AND (id=? OR (? IS NULL AND (state='active' OR ended_at>=?)))
+                ORDER BY registered_at DESC LIMIT 200""",
+            (user_id, conversation_id, origin, wait_id, wait_id, now - 180),
+        ).fetchall()
+        if wait_id is not None and not rows:
+            raise WaitError(404, "not_found")
+        events: List[str] = []
+        result: List[Dict[str, Any]] = []
+        for row in rows:
+            row, expired = _settle_due(conn, row, now)
+            events.extend(expired)
+            if wait_id is not None and row["state"] == "active" and row["client_finish"] == 1:
+                conn.execute("UPDATE external_wait SET client_finish=2 WHERE id=?", (wait_id,))
+                row = _row(conn, wait_id)
+                assert row is not None
+            result.append({**public_view(row), "registered_at": _iso(row["registered_at"])})
+        return result, events
+
 
 def cancel_frontend_authorization(*, user_id: str, conversation_id: str, origin: str,
                                   request_id: str, now: float) -> List[str]:
