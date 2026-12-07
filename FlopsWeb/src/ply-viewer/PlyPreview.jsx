@@ -62,30 +62,17 @@ function ModelCanvas({ model }) {
     element.addEventListener('webglcontextlost', onError);
     let frame;
     let lastFrame;
-    let submittedFrame;
     try {
       const setup = dynamic ? loadAndSetupSplatObject : loadAndSetup3DGSObject;
       setup({ gl, textureData: model, targetObject: object,
         onFirstDepthSort: () => setReady(true), onWorkerError: onError, onWebGLError: onError });
 
       function draw(now) {
-        // Keep large models from queueing frames faster than the GPU can draw them.
-        if (submittedFrame) {
-          const status = gl.clientWaitSync(submittedFrame, 0, 0);
-          // Some software WebGL implementations report TIMEOUT_EXPIRED
-          // until the next frame. Bound the wait so playback can still advance.
-          if (status === gl.TIMEOUT_EXPIRED && now - lastFrame < 150) {
-            frame = requestAnimationFrame(draw);
-            return;
-          }
-          gl.deleteSync(submittedFrame);
-          submittedFrame = null;
-          if (status === gl.WAIT_FAILED) {
-            onError();
-            return;
-          }
+        const elapsed = lastFrame === undefined ? 1 : (now - lastFrame) / 1000;
+        if (elapsed < 1 / 24) {
+          frame = requestAnimationFrame(draw);
+          return;
         }
-        const elapsed = lastFrame === undefined ? 0 : (now - lastFrame) / 1000;
         if (object.ready && dynamic && !pausedRef.current) {
           timeRef.current = (timeRef.current + elapsed / duration) % 1;
         }
@@ -99,8 +86,6 @@ function ModelCanvas({ model }) {
         renderer.fourDGaussianTimeUser = timeRef.current;
         try {
           renderer.render(target);
-          submittedFrame = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-          gl.flush();
           if (positionLabel.current) positionLabel.current.value = String(timeRef.current);
         } catch {
           onError();
@@ -114,7 +99,6 @@ function ModelCanvas({ model }) {
     }
     return () => {
       cancelAnimationFrame(frame);
-      if (submittedFrame) gl.deleteSync(submittedFrame);
       element.removeEventListener('webglcontextlost', onError);
       target.dispose();
       renderer.dispose();
