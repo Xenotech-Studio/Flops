@@ -202,6 +202,19 @@
   font-size: var(--text-sm);
 }
 
+.docs-outline:not(.docs-mobile-outline) {
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.docs-outline:not(.docs-mobile-outline)::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 .docs-outline p {
   margin: 0 0 12px;
   color: var(--color-text-strong);
@@ -227,6 +240,20 @@
   padding-left: 24px;
 }
 
+.docs-page .docs-outline:not(.docs-mobile-outline) nav a {
+  padding-right: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+
+.docs-page .docs-outline:not(.docs-mobile-outline) nav a:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+
 .docs-page .docs-outline a:hover,
 .docs-page .docs-outline a[aria-current] {
   border-left-color: var(--color-text-strong);
@@ -235,6 +262,52 @@
 
 .docs-outline a[aria-current] {
   font-weight: var(--font-weight-semibold);
+}
+
+.docs-page .docs-outline > a.docs-outline-expanded {
+  position: fixed;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  width: max-content;
+  margin: 0;
+  padding: 7px 12px;
+  border: 1px solid var(--color-border);
+  border-left: 1px solid var(--color-text-strong);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-strong);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+  text-decoration: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+.docs-page .docs-outline > a.docs-outline-expanded[data-level="3"] {
+  padding-left: 24px;
+}
+
+.docs-page .docs-outline > a.docs-outline-expanded[data-current="true"] {
+  font-weight: var(--font-weight-semibold);
+}
+
+.docs-page .docs-outline > a.docs-outline-expanded[data-clamped="true"] {
+  padding-left: 12px;
+  border-radius: var(--radius-sm);
+}
+
+.docs-page .docs-outline > a.docs-outline-expanded[data-trigger="focus"] {
+  pointer-events: none;
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+html[data-theme="dark"] .docs-page .docs-outline > a.docs-outline-expanded {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
 }
 
 .docs-breadcrumb {
