@@ -211,6 +211,7 @@ from agent.llm_system.prompts import (
     format_active_skill,
     build_runtime_context_dict,
     format_executor_skills,
+    format_output_format_rules,
     format_platform_rules,
     format_runtime_context,
     format_tool_packages,
@@ -1667,6 +1668,13 @@ class FlopsRunner(Runner):
         active_skill = format_active_skill(self._runtime_ctx.get("active_skill_prompt"))
         system_prompt.append(active_skill)
 
+        # 输出格式约定：常驻聊天附件/图片/防混 FlowDoc 规则；basic/subagent 任一有效打开时同段追加代码引用格式。
+        output_format_rules = format_output_format_rules(
+            self._runtime_ctx.get("opened_tool_packages"),
+            self._runtime_ctx.get("skill_tool_package_overlay"),
+        )
+        system_prompt.append(output_format_rules)
+
         # 回复风格：谈吐要求，固定收尾。
         system_prompt.append(REPLY_STYLE_SECTION)
 
@@ -1676,7 +1684,12 @@ class FlopsRunner(Runner):
         self._step_system_token_layers = {
             "soul": estimate_tokens(agent_soul),
             "memory": estimate_tokens(agent_memory),
-            "platform": estimate_tokens(platform_rules) + estimate_tokens(tool_package_guide) + estimate_tokens(REPLY_STYLE_SECTION),
+            "platform": (
+                estimate_tokens(platform_rules)
+                + estimate_tokens(tool_package_guide)
+                + estimate_tokens(output_format_rules)
+                + estimate_tokens(REPLY_STYLE_SECTION)
+            ),
             "runtime": estimate_tokens(runtime_context),
             "skills": estimate_tokens(executor_skills) + estimate_tokens(active_skill),
         }

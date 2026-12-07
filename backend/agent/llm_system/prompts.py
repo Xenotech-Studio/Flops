@@ -404,6 +404,37 @@ def format_platform_rules(
 """ + glossary_block + catalog_section + """
 """
 
+_LOCAL_CODE_REF_PACKAGES = frozenset({
+    "/tools/on_executor/basic",
+    "/tools/subagent",
+})
+
+OUTPUT_FORMAT_BASE_SECTION = """## 输出格式约定
+
+- **文件附件卡片**：在聊天消息中写 `[文件名](URL)` 时，**仅当该 URL 已登记在当前对话的附件列表中**（例如用户上传的对话附件，或经 `local_file_to_attachment_url` 转存并登记到当前对话的链接），客户端才会将其渲染为可预览/下载的附件卡片；未登记的普通外部链接只按常规超链接处理，不保证渲染成附件卡片。
+- **内嵌图片**：在聊天消息中展示图片使用标准 Markdown `![图片说明](URL)`；该 URL 必须是客户端可直接访问的有效地址（如公网或 COS HTTPS 直链），不要填执行端本机文件路径。
+- **勿混淆 FlowDoc 语法**：上述规则仅适用于聊天消息正文；FlowDoc 文档专用语法（如 `flopsfile:` / `flowdoc-image:` 链接 title、`<!-- flowdoc-blank -->` 等）只用于 FlowDoc 工具参数，不要混写到聊天回复里。"""
+
+LOCAL_CODE_REF_RULE = """- **引用代码位置（`[[ref:]]` 代码引用格式，强制规则）**：凡是你的回复要把用户的注意力指向某处具体代码位置（文件 + 行号），只要已能确定绝对路径、行号与 device_id，就必须在回复中内嵌如下标记，而不是贴 markdown 代码块或写纯文字路径：`[[ref:/absolute/path.js:40-52:dev_abc123]]`。格式为：文件在目标设备上的绝对路径、行号区间（**1 基、含端点**，单行可写 `40-40`）、该文件所在的 **device_id**。**即使你刚 grep 到或读过该段内容，也不要改用代码块去"展示"它**——用引用标记。仅当无法确定路径/行号/device_id 时才退回文字描述。可选第 5 段指定显示模式：`[[ref:/absolute/path.js:40-52:dev_abc123:card]]` 会渲染成**代码片段卡片**（server 自动回读该行段当前内容作卡片正文，用户直接看到代码，无需你另贴代码块）；不带该段（或写 `:inline`）则是默认的**行内 pill**（只显示"文件名:行号"，点开才看内容）。要让用户一眼看到那几行代码就用 `:card`，只是顺带指路就用行内。"""
+
+
+def format_output_format_rules(
+    opened_tool_packages: Optional[List[Any]] = None,
+    skill_tool_package_overlay: Optional[List[Any]] = None,
+) -> str:
+    """常驻「输出格式约定」段落；当 /tools/on_executor/basic 或 /tools/subagent
+    任一有效打开（含 skill overlay）时，在同一段落内追加一次本地代码引用格式说明
+    （不新增独立标题，二者同时打开只出现一次，均未打开时不注入）。"""
+    effective = {
+        p.strip()
+        for p in (list(opened_tool_packages or []) + list(skill_tool_package_overlay or []))
+        if isinstance(p, str) and p.strip() and p.strip() != "/tools"
+    }
+    if effective & _LOCAL_CODE_REF_PACKAGES:
+        return f"{OUTPUT_FORMAT_BASE_SECTION}\n{LOCAL_CODE_REF_RULE}"
+    return OUTPUT_FORMAT_BASE_SECTION
+
+
 # 末尾块：先「如何回复」指引（开包/技能），再谈吐要求（由 server 在运行时简报之后拼接），便于模型在生成回复前最后看到
 REPLY_STYLE_SECTION = """
 
@@ -793,6 +824,10 @@ def build_chat_system_platform_tail(
         format_executor_skills(runtime_dict.get("online_executors")),
         RUNTIME_CONTEXT_HEADING + format_runtime_context(runtime_dict, opened_package_prompts=opened_package_prompts or ""),
         format_active_skill(runtime_dict.get("active_skill_prompt")),
+        format_output_format_rules(
+            runtime_dict.get("opened_tool_packages"),
+            runtime_dict.get("skill_tool_package_overlay"),
+        ),
         REPLY_STYLE_SECTION,
     ]
     return "\n\n".join(p.strip() for p in parts if p.strip())

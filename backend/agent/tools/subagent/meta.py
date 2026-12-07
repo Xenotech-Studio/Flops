@@ -31,7 +31,7 @@ PACKAGES = [
 - 代码理解、架构分析、技术报告等在 prompt 里写清要求；只读分析类要求子 agent 只读不写。
 - 执行完成后界面已展示子 agent 输出，本 agent 简短收尾即可，不要复述长篇。""",
         # 注：本地代码引用格式说明（[[ref:...]]）与 /tools/on_executor/basic 共享，统一由
-        # agent.tools.registry.get_opened_package_prompts 按有效已开包条件注入并去重。
+        # agent.llm_system.prompts.format_output_format_rules 归入「## 输出格式约定」按有效已开包条件注入并去重。
     },
 ]
 

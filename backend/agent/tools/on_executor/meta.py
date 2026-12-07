@@ -86,7 +86,7 @@ PACKAGES = [
   - **例外**：创建环境的命令本身（`conda create` / `conda env create -f`）不传这些参数。
 - **后台模式（long-running 进程必读）**：dev server、可视化进程、watcher、tail -f 这类**不会自然结束**的命令，必须用 `local_exec_command(command=..., background=true, description="一句话标识")`，**不要**直接同步跑——会卡住对话直到 timeout。后台调用立即返回 `{task_id, pid, log_path}`，进程脱离对话独立跑；**命令里不要再写 `nohup ... &`/`setsid`/末尾 `&` 自我后台化**——那样被跟踪的外层 shell 会 0 秒退出、真进程脱管（任务面板看不到、stop 停不掉、结束无通知），要自定义日志路径直接 `> /path/xx.log 2>&1` 重定向即可（不加 `&`）；进程结束时你会收到一条【后台任务完成】isMeta 消息，**已自动附 log 尾部 ~2KB 片段**，多数情况下不必再 Read。中途想看完整输出用 `local_read_file` 读 `log_path`（支持 offset/limit 做 tail）；想停掉用 `local_task_stop(task_id=...)`（杀整个进程组，**别**自己写 `kill <pid>`，杀不掉孙进程）；想看本机当前都有什么后台任务用 `local_task_list`——返回里的 description 是你 spawn 时传的标识，看着选 task_id 即可。**显式等结果**（"要等这个跑完再决策"）用 `local_task_wait(task_id, timeout_seconds≤180)`：完成就返回 final_status / exit_code / log_tail，未完成就给 still_running 让你决定继续等还是放弃；它**会卡住一个 LLM 回合**，不要并行开多个 wait（每个占执行端一个工作线程槽）。**反例**：`npm test`、`python script.py`、`git pull`、`ls` 这种短时一次性命令**禁开**后台——你拿不到 stdout 又得多读一次 log，纯属浪费。""",
         # 注：本地代码引用格式说明（[[ref:...]]）与 /tools/subagent 共享，统一由
-        # agent.tools.registry.get_opened_package_prompts 按有效已开包条件注入并去重。
+        # agent.llm_system.prompts.format_output_format_rules 归入「## 输出格式约定」按有效已开包条件注入并去重。
     },
     {
         "path": "/tools/on_executor/cocoder",
