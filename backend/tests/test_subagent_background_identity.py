@@ -147,3 +147,34 @@ def test_newest_terminal_survives_reordered_events_and_replay(control):
     assert latest["status"] == "failed"
     assert store.get_subagent_task_assoc(r, user, "old")["status"] == "done"
     assert [event["turn_id"] for event in store.drain_pending_task_events(r, user, parent)] == ["two", "one"]
+
+
+@pytest.mark.asyncio
+async def test_disconnected_reap_normalizes_status_and_clears_legacy_id(monkeypatch):
+    from unittest.mock import AsyncMock
+    import server
+
+    r = redis.Redis()
+    monkeypatch.setattr(server, "redis_client_user", r)
+    user = f"test-{uuid4().hex}"
+    parent, device = "test-parent", "test-device"
+
+    emit = AsyncMock()
+    monkeypatch.setattr(server, "_inbox_sse_notify_task_status", emit)
+
+    # Non-subagent command reaped after disconnect normalizes "disconnected" -> "exited".
+    store.add_running_bg_task(r, user, parent, "cmd-1")
+    store.add_running_bg_task_device_index(r, user, device, parent, "cmd-1")
+    await server._reap_dead_bg_tasks_for_device(user, device, [(parent, "cmd-1")], reason="disconnect_grace_expired")
+    assert [(call.args[2], call.args[3]) for call in emit.await_args_list] == [("cmd-1", "exited")]
+
+    # Subagent task reaped after disconnect clears both legacy raw task_id and logical subagent:<hash>.
+    emit.reset_mock()
+    identity = store.remember_subagent_background(r, user, "raw-sub-1", device, parent, "codex", "sess-reap")
+    store.add_running_bg_task(r, user, parent, "raw-sub-1")
+    store.add_running_bg_task_device_index(r, user, device, parent, "raw-sub-1")
+    await server._reap_dead_bg_tasks_for_device(user, device, [(parent, "raw-sub-1")], reason="pill_live_query_diff")
+    assert [(call.args[2], call.args[3]) for call in emit.await_args_list] == [
+        ("raw-sub-1", "exited"),
+        (identity, "exited"),
+    ]

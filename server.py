@@ -4686,7 +4686,16 @@ async def _external_wait_deliver_locked(
             status, desc = "running", label
         else:
             remove_running_bg_task(redis_client_user, uid, cid, wait_id)
-            status, desc = str(payload.get("state") or "exited"), label
+            raw_state = str(payload.get("state") or "exited").strip().lower()
+            # Older Desktop inbox reducers only accept exited/killed/success/done/failed/cancelled/error;
+            # map external_wait terminal states to universally recognized removal statuses while preserving
+            # the exact wait state in payload["state"] for history/outbox receipts.
+            status = {
+                "succeeded": "success",
+                "failed": "failed",
+                "cancelled": "cancelled",
+            }.get(raw_state, "exited")
+            desc = label
             if wake and protected:
                 desc = (desc + " · " if desc else "") + "已结束，解锁对话后处理"
         try:
@@ -6138,7 +6147,8 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
         if data.get("background", data.get("subagent_track", data.get("track")) in ("notify", "none")):
             await _inbox_sse_notify_executor_task(user_id, spawner, task_id,
                 "exited" if saved["finished"] else "running", device_id,
-                data.get("description") or "", data.get("exit_code"))
+                data.get("description") or "", data.get("exit_code"),
+                clear_legacy_id=True)
         if finished and saved["should_notify"] and _executor_event_can_wake(user_id, device_id, task_id):
             # Even a duplicate must retry the wake: the earlier delivery could
             # have committed then crashed before this call/ACK. Inbox is deduped.
@@ -13050,6 +13060,9 @@ async def _inbox_sse_notify_executor_task(
                 status = "failed" if latest["status"] == "failed" else "exited"
                 exit_code = latest.get("exit_code")
         task_id = identity
+    elif status == "disconnected":
+        # Non-subagent reap events also normalize to "exited" for pinned Desktop reducers.
+        status = "exited"
     await _inbox_sse_notify_task_status(
         user_id, conversation_id, task_id, status, device_id, description, exit_code,
     )
@@ -13157,6 +13170,7 @@ async def _reap_dead_bg_tasks_for_device(
                 device_id=device_id,
                 description="",
                 exit_code=None,
+                clear_legacy_id=True,
             )
         except Exception as _e:
             logger.warning(f"reap notify task_status(disconnected) failed task={task_id}: {_e}")
