@@ -23,6 +23,12 @@ export default defineConfig({
   base: flopsWebBase(),
   build: {
     assetsDir: 'fw-assets',
+    rollupOptions: {
+      input: {
+        index: path.resolve(__dirname, 'index.html'),
+        legacyPlyPreview: path.resolve(__dirname, 'ply-preview.html'),
+      },
+    },
   },
   define: {
     __WEB_VERSION__: WEB_VERSION,
