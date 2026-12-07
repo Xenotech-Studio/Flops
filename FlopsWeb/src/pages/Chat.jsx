@@ -117,13 +117,28 @@ import ConversationList from '../components/ConversationList';
 import FlowtaskProjectDetailPage from '../components/FlowtaskProjectDetailPage.jsx';
 import ChatMessagesThread from '../components/ChatMessagesThread.jsx';
 import { askCardSignature } from '../components/VirtualMessageList.jsx';
-import LocalFilePreviewModal from '../flops-chat-ui/ToolBlock/LocalFilePreviewModal.jsx';
 import { getAccessToken } from '../userSystem/app/utils.js';
 // Cocoder 代码工作区（Web W2）：组件/工具都来自 cocoder-ui-core submodule（传输走 session HTTP）。
 import CocoderPane from '../cocoder-ui-core/components/CocoderPane.jsx';
 import CocoderFileTree from '../cocoder-ui-core/components/CocoderFileTree.jsx';
 import CocoderAddRootModal from '../cocoder-ui-core/components/CocoderAddRootModal.jsx';
-import { rootIdFor, parseRootId, rootFromId, pathBasename } from '../cocoder-ui-core/lib/cocoderFs.js';
+import {
+  rootIdFor,
+  parseRootId,
+  rootFromId,
+  pathBasename,
+  isPathWithinRoot,
+  cocoderStatFile,
+} from '../cocoder-ui-core/lib/cocoderFs.js';
+import {
+  formatCocoderOpenErrorMessage,
+  isUnknownStatToolError,
+  mergePickModalDevices,
+  normalizeRefLineRange,
+  resolvePickedTargetPath,
+  showDocReasonFromError,
+  suggestRootDirForRef,
+} from '../cocoder-ui-core/lib/cocoderRefWorkspacePick.js';
 import { isGitTabKey, parseGitTabKey, gitTabKeyFor } from '../cocoder-ui-core/lib/cocoderGitTab.js';
 import {
   isLensTabKey,
@@ -1657,6 +1672,44 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  const [cocoderWorkspacePick, setCocoderWorkspacePick] = useState(null);
+  const cocoderRefPickNonceRef = useRef(0);
+  const [cocoderOpenAfterRoot, setCocoderOpenAfterRoot] = useState(null);
+  const cocoderOpenAfterRootTokenRef = useRef(0);
+  const cocoderOpenAfterRootTimerRef = useRef(null);
+  const [cocoderRevealTarget, setCocoderRevealTarget] = useState(null);
+  const cocoderRevealNonceRef = useRef(0);
+  const [cocoderRefToast, setCocoderRefToast] = useState(null);
+  const cocoderRefToastTimerRef = useRef(null);
+  const showCocoderRefToast = useCallback((msg) => {
+    const text = String(msg || '').trim();
+    if (!text) return;
+    setCocoderRefToast(text);
+    if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
+    cocoderRefToastTimerRef.current = setTimeout(() => setCocoderRefToast(null), 3200);
+  }, []);
+  useEffect(() => {
+    cocoderRefPickNonceRef.current += 1;
+    setCocoderWorkspacePick(null);
+    setCocoderOpenAfterRoot(null);
+    setCocoderRefToast(null);
+    if (cocoderOpenAfterRootTimerRef.current) {
+      clearTimeout(cocoderOpenAfterRootTimerRef.current);
+      cocoderOpenAfterRootTimerRef.current = null;
+    }
+    if (cocoderRefToastTimerRef.current) {
+      clearTimeout(cocoderRefToastTimerRef.current);
+      cocoderRefToastTimerRef.current = null;
+    }
+  }, [conversationId]);
+  useEffect(
+    () => () => {
+      cocoderRefPickNonceRef.current += 1;
+      if (cocoderOpenAfterRootTimerRef.current) clearTimeout(cocoderOpenAfterRootTimerRef.current);
+      if (cocoderRefToastTimerRef.current) clearTimeout(cocoderRefToastTimerRef.current);
+    },
+    [],
+  );
   const [cocoderDeviceWorkspaceRoots, setCocoderDeviceWorkspaceRoots] = useState({});
   // 保护模式（Safe Mode，W3）：默认关。开启后 CocoderFileView 停自动保存（手动 Cmd+S 仍可存），
   // 防误覆盖执行端文件。随工作区持久化到 cocoder 桶（对齐 Desktop）。
@@ -2645,7 +2698,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     devices: cocoderDevices,
     devicesLoaded: cocoderDevicesLoaded,
     refresh: refreshCocoderDevices,
-  } = useCocoderDeviceList({ session: cocoderSession, active: chatLayoutMode === 'cocoder' });
+  } = useCocoderDeviceList({
+    session: cocoderSession,
+    active: chatLayoutMode === 'cocoder' || cocoderAddOpen || !!cocoderWorkspacePick,
+  });
 
   // 派生（喂 CocoderPane props）：根 / 打开文件 / 激活文件 / 设备标签 / 离线集合（同 Desktop 口径）。
   const cocoderRoots = useMemo(
@@ -8770,57 +8826,150 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     refetchConversationCanonical,
   ]);
 
-  // ── Cocoder 代码引用 pill（Web W1）──────────────────────────────────────────
-  // Web 暂无 Cocoder 工作区面板，点 agent 回复里的 [[ref:/abs/path:40-52:dev]] pill 降级为
-  // 「拉取该文件对应行片段 → 只读预览 modal」。openRef 经 CocoderRefContext 下发给 flops-chat-ui
-  // 的 CodeRefPill/CodeClipCard；CocoderWorkspaceContext 恒 false（无 pane 可跳），让工具卡
-  // （ReadFileCard 等）用自带内容走只读预览而非跳转。W2 挂 cocoder-ui-core 后可换成 cocoderReadFile。
-  const [cocoderRefPreview, setCocoderRefPreview] = useState(null); // { open, filename, text, startLine, rangeLabel } | null
-  const cocoderRefPreviewNonceRef = useRef(0);
-  const openCocoderRefPreview = useCallback(async ({ deviceId, path, lineStart, lineEnd } = {}) => {
+  // ── Cocoder 代码引用点击（对齐 Desktop + CoBrowser showDocument 工作区承接）────
+  // 1) 目标已落在某个已打开工作区根内（同执行端）→ 直接切到 cocoder、打开原文件并高亮行号；
+  // 2) 目标不在任何已打开工作区内 → 先经目标执行端预检可访问性，再弹出与 CoBrowser showDocument
+  //    相同的 CocoderAddRootModal 选择工作区根；添加后继续打开原文件和行号，取消不改变现状。
+  const cocoderPickModalDevices = useMemo(
+    () =>
+      cocoderWorkspacePick
+        ? mergePickModalDevices(
+            cocoderDevices,
+            cocoderWorkspacePick.deviceId,
+            cocoderDeviceLabels[cocoderWorkspacePick.deviceId],
+          )
+        : cocoderDevices,
+    [cocoderDevices, cocoderWorkspacePick, cocoderDeviceLabels],
+  );
+  const isCocoderPathInWorkspace = useCallback((deviceId, path) => {
     const dev = String(deviceId || '').trim();
     const p = String(path || '').trim();
-    if (!dev || !p) return;
-    const ls = Number.isFinite(lineStart) && lineStart > 0 ? Math.floor(lineStart) : 1;
-    const le = Number.isFinite(lineEnd) && lineEnd >= ls ? Math.floor(lineEnd) : ls;
-    const filename = p.split(/[/\\]/).pop() || p;
-    const rangeLabel = le > ls ? `${ls}-${le}` : `${ls}`;
-    const myNonce = ++cocoderRefPreviewNonceRef.current;
-    setCocoderRefPreview({ open: true, filename, text: '加载中…', startLine: ls, rangeLabel });
-    let snippet = '';
-    try {
-      const res = await fetch('/api/cocoder/read_file', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getAccessToken()}` },
-        body: JSON.stringify({ device_id: dev, path: p }),
-      });
-      const data = await res.json().catch(() => null);
-      const content = data && typeof data.content === 'string'
-        ? data.content
-        : data && typeof data.text === 'string'
-          ? data.text
-          : null;
-      if (!res.ok || (data && data.ok === false) || content == null) {
-        snippet = `无法读取该文件：${(data && data.error) || `HTTP ${res.status}`}`;
-      } else {
-        const lines = String(content).split('\n');
-        snippet = lines.slice(ls - 1, le).join('\n') || '（该行范围超出文件内容）';
-      }
-    } catch (e) {
-      snippet = `读取失败：${e && e.message ? e.message : '网络错误'}`;
-    }
-    // 期间用户又点了别的 pill / 关了窗：nonce 变了就不覆盖，避免旧结果串台。
-    setCocoderRefPreview((cur) =>
-      cur && cur.open && myNonce === cocoderRefPreviewNonceRef.current ? { ...cur, text: snippet } : cur,
-    );
+    if (!dev || !p) return false;
+    return cocoderRootsRef.current.some((r) => r.deviceId === dev && isPathWithinRoot(p, r.path));
   }, []);
-  // Web 无 Cocoder pane：任何路径都「不在可跳转工作区内」，工具卡据此走只读预览。
-  const cocoderPathInWorkspace = useCallback(() => false, []);
+  const openCocoderFileAtLineNow = useCallback(
+    ({ deviceId, path, lineStart, lineEnd, preview = false }) => {
+      const { lineStart: ls, lineEnd: le } = normalizeRefLineRange(lineStart, lineEnd);
+      switchLeftPaneMode('cocoder');
+      openCocoderFile({ deviceId, path }, { preview: !!preview });
+      cocoderRevealNonceRef.current += 1;
+      setCocoderRevealTarget({
+        nonce: cocoderRevealNonceRef.current,
+        fileKey: rootIdFor(deviceId, path),
+        lineStart: ls,
+        lineEnd: le,
+      });
+    },
+    [switchLeftPaneMode, openCocoderFile],
+  );
+  const openCocoderTarget = useCallback(
+    async ({ deviceId, path, selection, preview = false }) => {
+      if (!isCocoderPathInWorkspace(deviceId, path)) return { success: false, reason: 'outside-roots' };
+      try {
+        await cocoderStatFile({ session: cocoderSession, deviceId, path });
+      } catch (e) {
+        if (!isUnknownStatToolError(e)) {
+          return { success: false, reason: showDocReasonFromError(e) };
+        }
+      }
+      openCocoderFileAtLineNow({
+        deviceId,
+        path,
+        lineStart: selection && selection.lineStart ? selection.lineStart : undefined,
+        lineEnd: selection && selection.lineEnd ? selection.lineEnd : undefined,
+        preview: !!preview,
+      });
+      return { success: true, kind: 'file' };
+    },
+    [cocoderSession, isCocoderPathInWorkspace, openCocoderFileAtLineNow],
+  );
+  const openCocoderRef = useCallback(
+    ({ deviceId, path, lineStart, lineEnd, preview = false } = {}) => {
+      const dev = String(deviceId || '').trim();
+      const p = String(path || '').trim();
+      if (!dev || !p || !authenticated) return;
+      if (isCocoderPathInWorkspace(dev, p)) {
+        openCocoderFileAtLineNow({ deviceId: dev, path: p, lineStart, lineEnd, preview });
+        return;
+      }
+      const { lineStart: ls, lineEnd: le } = normalizeRefLineRange(lineStart, lineEnd);
+      const reqNonce = ++cocoderRefPickNonceRef.current;
+      void (async () => {
+        let realPath = '';
+        try {
+          const stat = await cocoderStatFile({ session: cocoderSession, deviceId: dev, path: p });
+          if (stat && stat.path) realPath = stat.path;
+        } catch (e) {
+          if (cocoderRefPickNonceRef.current !== reqNonce) return;
+          if (!isUnknownStatToolError(e)) {
+            showCocoderRefToast(formatCocoderOpenErrorMessage(p, showDocReasonFromError(e)));
+            return;
+          }
+        }
+        if (cocoderRefPickNonceRef.current !== reqNonce) return;
+        const matchedOpenPath = isCocoderPathInWorkspace(dev, p)
+          ? p
+          : realPath && isCocoderPathInWorkspace(dev, realPath)
+            ? realPath
+            : '';
+        if (matchedOpenPath) {
+          openCocoderFileAtLineNow({ deviceId: dev, path: matchedOpenPath, lineStart: ls, lineEnd: le, preview });
+          return;
+        }
+        refreshCocoderDevices();
+        setCocoderWorkspacePick({
+          source: 'coderef',
+          deviceId: dev,
+          dir: suggestRootDirForRef(realPath || p, 'file'),
+          target: {
+            path: p,
+            realPath,
+            kind: 'file',
+            selection: { lineStart: ls, lineEnd: le },
+            preview: !!preview,
+          },
+        });
+      })();
+    },
+    [
+      authenticated,
+      isCocoderPathInWorkspace,
+      openCocoderFileAtLineNow,
+      cocoderSession,
+      showCocoderRefToast,
+      refreshCocoderDevices,
+    ],
+  );
+  useEffect(() => {
+    const t = cocoderOpenAfterRoot;
+    if (!t) return;
+    if (!cocoderRoots.some((r) => r.id === t.rootId)) return;
+    if (cocoderOpenAfterRootTimerRef.current) {
+      clearTimeout(cocoderOpenAfterRootTimerRef.current);
+      cocoderOpenAfterRootTimerRef.current = null;
+    }
+    setCocoderOpenAfterRoot(null);
+    void openCocoderTarget({
+      deviceId: t.deviceId,
+      path: t.path,
+      selection: t.selection,
+      preview: !!t.preview,
+    }).then(
+      (result) => {
+        if (!result || !result.success) {
+          showCocoderRefToast(formatCocoderOpenErrorMessage(t.path, (result && result.reason) || 'open-failed'));
+        }
+      },
+      () => {
+        showCocoderRefToast(formatCocoderOpenErrorMessage(t.path, 'open-failed'));
+      },
+    );
+  }, [cocoderRoots, cocoderOpenAfterRoot, openCocoderTarget, showCocoderRefToast]);
 
   return (
     <ConversationReferencesProvider key={conversationId || "new"} api={conversationRefsApi}>
-    <CocoderRefContext.Provider value={openCocoderRefPreview}>
-    <CocoderWorkspaceContext.Provider value={cocoderPathInWorkspace}>
+    <CocoderRefContext.Provider value={openCocoderRef}>
+    <CocoderWorkspaceContext.Provider value={isCocoderPathInWorkspace}>
     <div className="chat-container">
       <div
         className={`conversation-list-shell${
@@ -9151,6 +9300,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   expandedKeys={cocoderExpandedKeys}
                   onExpandedChange={handleCocoderExpandedChange}
                   onOpenFile={openCocoderFile}
+                  onOpenFileAtLine={openCocoderRef}
                   onRemoveRoot={removeCocoderRoot}
                   safeMode={cocoderSafeMode}
                   onToggleSafeMode={toggleCocoderSafeMode}
@@ -9312,6 +9462,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   previewFileKey={cocoderPreviewFileKey}
                   onPromoteFile={promoteCocoderPreview}
                   onOpenFile={openCocoderFile}
+                  onOpenFileAtLine={openCocoderRef}
+                  revealTarget={cocoderRevealTarget}
                   onSelectFile={selectCocoderFile}
                   onCloseFile={closeCocoderFile}
                   onCloseFiles={closeCocoderFiles}
@@ -9362,6 +9514,56 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 ) : null}
               </div>
             ) : null}
+            {cocoderWorkspacePick ? (
+              <CocoderAddRootModal
+                key={`${cocoderWorkspacePick.source}:${cocoderWorkspacePick.deviceId}:${cocoderWorkspacePick.dir}:${cocoderWorkspacePick.target?.path || ''}`}
+                session={cocoderSession}
+                devices={cocoderPickModalDevices}
+                preferredDeviceIds={[cocoderWorkspacePick.deviceId]}
+                initialPath={cocoderWorkspacePick.dir}
+                title="该路径不在已打开的工作区内 —— 选择要添加为工作区根的目录"
+                confirmLabel="添加并打开"
+                ariaLabel="选择要添加为工作区根的目录"
+                onAdd={(dev, absPath, workspaceRoot) => {
+                  const pick = cocoderWorkspacePick;
+                  const t = pick.target;
+                  addCocoderRoot(dev, absPath, workspaceRoot);
+                  const resolved = resolvePickedTargetPath({
+                    pickDeviceId: pick.deviceId,
+                    pickedDeviceId: dev,
+                    pickedRootPath: absPath,
+                    target: t,
+                  });
+                  if (!resolved.ok) {
+                    setCocoderWorkspacePick(null);
+                    showCocoderRefToast(
+                      formatCocoderOpenErrorMessage(t && t.path, resolved.reason, { rootPath: absPath }),
+                    );
+                    return;
+                  }
+                  setCocoderWorkspacePick(null);
+                  const openToken = ++cocoderOpenAfterRootTokenRef.current;
+                  setCocoderOpenAfterRoot({
+                    token: openToken,
+                    source: pick.source,
+                    rootId: rootIdFor(dev, absPath),
+                    deviceId: dev,
+                    path: resolved.path,
+                    kind: (t && t.kind) || 'file',
+                    selection: (t && t.selection) || null,
+                    preview: Boolean(t && t.preview),
+                  });
+                  if (cocoderOpenAfterRootTimerRef.current) clearTimeout(cocoderOpenAfterRootTimerRef.current);
+                  cocoderOpenAfterRootTimerRef.current = setTimeout(() => {
+                    cocoderOpenAfterRootTimerRef.current = null;
+                    if (cocoderOpenAfterRootTokenRef.current !== openToken) return;
+                    setCocoderOpenAfterRoot((cur) => (cur && cur.token === openToken ? null : cur));
+                    showCocoderRefToast(formatCocoderOpenErrorMessage(resolved.path, 'open-failed'));
+                  }, 10000);
+                }}
+                onClose={() => setCocoderWorkspacePick(null)}
+              />
+            ) : null}
             <div
               className={`chat-body-main${
                 showCowriterChatColumnResizeHandle ? ' chat-body-main--cowriter-chat-handle' : ''
@@ -9373,6 +9575,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   : undefined
               }
             >
+              {cocoderRefToast ? (
+                <div className="chat-drop-folder-toast" role="status">
+                  {cocoderRefToast}
+                </div>
+              ) : null}
               <div className="chat-body-main__stack">
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
@@ -10017,16 +10224,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         </div>
       ) : null}
     </div>
-    <LocalFilePreviewModal
-      open={!!(cocoderRefPreview && cocoderRefPreview.open)}
-      onClose={() => setCocoderRefPreview(null)}
-      filename={cocoderRefPreview?.filename || ''}
-      kind="text"
-      text={cocoderRefPreview?.text || ''}
-      imageUrl=""
-      startLine={cocoderRefPreview?.startLine || 1}
-      rangeLabel={cocoderRefPreview?.rangeLabel || ''}
-    />
     </CocoderWorkspaceContext.Provider>
     </CocoderRefContext.Provider>
     </ConversationReferencesProvider>
