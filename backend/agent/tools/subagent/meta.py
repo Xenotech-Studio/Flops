@@ -30,6 +30,8 @@ PACKAGES = [
 - **子 agent 反过来问你（result 带 `pending_question`）时**：说明子 agent 需要用户在若干选项里拍板。**用 `ask_user_question` 把 `pending_question.questions` 原样呈现给用户**（渲染成选项按钮）。`ask_user_question` 会阻塞并把用户的选择作为 answers 直接返回给你（同一轮内），随后用 `subagent_continue(prompt=用户的选择)` 把答案喂回该会话续接——**不要自己替用户猜答案、也不要忽略这个问题继续**。
 - 代码理解、架构分析、技术报告等在 prompt 里写清要求；只读分析类要求子 agent 只读不写。
 - 执行完成后界面已展示子 agent 输出，本 agent 简短收尾即可，不要复述长篇。""",
+        # 注：本地代码引用格式说明（[[ref:...]]）与 /tools/on_executor/basic 共享，统一由
+        # agent.tools.registry.get_opened_package_prompts 按有效已开包条件注入并去重。
     },
 ]
 
