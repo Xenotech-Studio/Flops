@@ -226,6 +226,7 @@
     let activeBackend = [];
     let instanceStartedAt;
     let pollTimer;
+    let backendClock;
     let pollGeneration = 0;
     let submitting = false;
     let selectedModeManually = false;
@@ -304,7 +305,9 @@
       if (pollTimer !== undefined) clearTimeout(pollTimer);
       pollTimer = undefined;
       seenBackend.clear();
+      finishing.clear();
       activeBackend = [];
+      stopBackendClock();
       backendTasks.hidden = true;
       backendTasks.replaceChildren();
       backendCards.clear();
@@ -333,13 +336,17 @@
         }
         instanceStartedAt = Number.isSafeInteger(instance?.startedAtMs) ? instance.startedAtMs : undefined;
         activeBackend = rows.filter(row => row.state === 'active');
-        for (const row of activeBackend) seenBackend.add(row.wait_id);
+        for (const row of rows) {
+          if (row.state === 'active') seenBackend.add(row.wait_id);
+          if (row.state !== 'active' || row.finish_requested) finishing.delete(row.wait_id);
+        }
         renderBackend(rows);
         const ids = new Set(rows.map(row => row.wait_id));
         for (const id of seenBackend) if (!ids.has(id)) seenBackend.delete(id);
       } catch {
         if (generation !== pollGeneration || mode !== 'backend') return;
         activeBackend = [];
+        stopBackendClock();
         backendTasks.hidden = true;
         backendTasks.replaceChildren();
         backendCards.clear();
@@ -355,8 +362,47 @@
     }
 
     function backendCanFinish(row) {
+      const registered = Date.parse(row.registered_at);
+      const lease = Date.parse(row.lease_expires_at);
       return row.state === 'active' && row.finish_requested === false && !finishing.has(row.wait_id)
-        && instanceStartedAt !== undefined && instanceStartedAt <= Date.parse(row.registered_at);
+        && instanceStartedAt !== undefined && instanceStartedAt <= registered
+        && (!Number.isFinite(lease) || lease > Date.now());
+    }
+
+    function backendRemaining(row) {
+      return Math.ceil((Date.parse(row.registered_at) + backendSeconds * 1000 - Date.now()) / 1000);
+    }
+
+    function stopBackendClock() {
+      if (backendClock !== undefined) clearTimeout(backendClock);
+      backendClock = undefined;
+    }
+
+    function updateBackendClock() {
+      if (mode !== 'backend' || !activeBackend.length) {
+        stopBackendClock();
+        return;
+      }
+      for (const row of activeBackend) {
+        const card = backendCards.get(row.wait_id);
+        if (card) {
+          card.detail.textContent = new Date(row.registered_at).toLocaleTimeString() + ' · ' + backendStatus(row);
+          card.finish.disabled = !backendCanFinish(row);
+        } else if (activeBackend.length === 1) {
+          waitResult.textContent = '后端模式 · ' + backendStatus(row);
+          waitFinish.disabled = !backendCanFinish(row);
+        }
+      }
+      if (activeBackend.some(row => backendCanFinish(row) && backendRemaining(row) > 0)) {
+        if (backendClock === undefined) {
+          backendClock = setTimeout(() => {
+            backendClock = undefined;
+            updateBackendClock();
+          }, 1000);
+        }
+      } else {
+        stopBackendClock();
+      }
     }
 
     function backendStatus(row) {
@@ -366,11 +412,14 @@
           expired: '等待已过期', timed_out: '等待已超时',
         })[row.state] || '暂时无法确认任务状态。';
       }
-      if (instanceStartedAt === undefined || instanceStartedAt > Date.parse(row.registered_at)) {
+      const registered = Date.parse(row.registered_at);
+      const lease = Date.parse(row.lease_expires_at);
+      if (!Number.isFinite(registered) || instanceStartedAt === undefined || instanceStartedAt > registered
+          || (Number.isFinite(lease) && lease <= Date.now())) {
         return '暂时无法确认任务是否仍在运行。';
       }
       if (row.finish_requested || finishing.has(row.wait_id)) return '正在结束…';
-      const seconds = Math.ceil((Date.parse(row.registered_at) + backendSeconds * 1000 - Date.now()) / 1000);
+      const seconds = backendRemaining(row);
       return seconds > 0 ? '进行中 · 约剩 ' + seconds + ' 秒' : '等待完成回执…';
     }
 
@@ -386,6 +435,7 @@
         if (row) waitResult.textContent = '后端模式 · ' + backendStatus(row);
         else if (seenBackend.size) waitResult.textContent = '后端模式 · 当前对话没有进行中的任务。';
         waitFinish.disabled = !row || !backendCanFinish(row);
+        updateBackendClock();
         return;
       }
       waitResult.textContent = '后端模式 · ' + visible.length + ' 项任务进行中';
@@ -410,23 +460,26 @@
           elements = { card, detail, finish };
           backendCards.set(row.wait_id, elements);
         }
-        elements.detail.textContent = new Date(row.registered_at).toLocaleTimeString() + ' · ' + backendStatus(row);
-        elements.finish.disabled = !backendCanFinish(row);
       }
+      updateBackendClock();
     }
 
     async function finishBackend(row, button) {
       if (!row || !backendCanFinish(row)) return;
       finishing.add(row.wait_id);
       button.disabled = true;
+      updateBackendClock();
+      let accepted = false;
       try {
         const response = await window.flops.siteWaitControl(row.wait_id);
-        if (!response?.success) reportWait('暂时无法请求提前结束，请稍后再试。');
+        accepted = response?.success === true;
       } catch {
-        reportWait('暂时无法请求提前结束，请稍后再试。');
+        // A scoped read will reconcile an ambiguous response before controls are enabled.
       } finally {
-        finishing.delete(row.wait_id);
-        void refreshBackend();
+        await refreshBackend();
+        if (!accepted && finishing.delete(row.wait_id) && activeBackend.some(task => task.wait_id === row.wait_id)) {
+          reportWait('暂时无法请求提前结束，请稍后再试。');
+        }
       }
     }
 

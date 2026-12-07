@@ -758,9 +758,9 @@ test('the recovery UI uses only the presenting bridge and keeps task IDs out of 
     return routeRequest.fulfill({ contentType: 'text/html', body: html });
   });
   await page.addInitScript(() => {
-    const registered_at = new Date(Date.now() - 5000).toISOString();
-    const tasks = ['a', 'b'].map(suffix => ({
-      wait_id: 'xw_' + suffix.repeat(32), state: 'active', registered_at, finish_requested: false,
+    const tasks = ['a', 'b'].map((suffix, index) => ({
+      wait_id: 'xw_' + suffix.repeat(32), state: 'active',
+      registered_at: new Date(Date.now() - 5000 - index * 5000).toISOString(), finish_requested: false,
     }));
     window.waitCommands = [];
     window.flops = {
@@ -777,6 +777,11 @@ test('the recovery UI uses only the presenting bridge and keeps task IDs out of 
   await page.goto(address + route);
   const panel = page.locator('#wait-test');
   await panel.getByText('2 项任务进行中', { exact: false }).waitFor();
+  const remaining = await page.locator('#wait-backend-tasks span').allTextContents();
+  assert.equal(remaining.length, 2);
+  const [firstSeconds, secondSeconds] = remaining.map(text => Number(text.match(/约剩 (\d+) 秒/)[1]));
+  assert.ok(Math.abs(firstSeconds - secondSeconds - 5) <= 1);
+  assert.equal(await page.locator('#wait-start').isDisabled(), true);
   assert.equal(await panel.locator('select').count(), 0);
   assert.doesNotMatch(await panel.textContent(), /xw_|会话ID|继续查找|刷新列表/);
   const first = page.locator('#wait-backend-tasks button').first();
@@ -790,4 +795,65 @@ test('the recovery UI uses only the presenting bridge and keeps task IDs out of 
     'xw_' + 'a'.repeat(32), 'xw_' + 'b'.repeat(32),
   ]);
   assert.ok(methods.every(method => method === 'GET'));
+});
+
+test('backend countdown ticks between reads, resumes from registration and waits for a terminal receipt', {
+  skip: !playwrightModule, timeout: 30000,
+}, async t => {
+  const { chromium } = await import(playwrightModule);
+  const browser = await chromium.launch({ headless: true,
+    executablePath: process.env.FLOPS_BROWSER_TEST_CHROMIUM || chromium.executablePath() });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const address = 'http://127.0.0.1:41819';
+  const start = Date.parse('2026-12-05T12:00:00Z');
+  const task = { wait_id: 'xw_' + 'c'.repeat(32), state: 'active',
+    registered_at: new Date(start).toISOString(), finish_requested: false };
+  let state = 'active';
+  let instanceAt = start - 1000;
+  let reads = 0;
+  await context.route(address + '/**', req => req.request().url().endsWith('/backend-wait-instance')
+    ? req.fulfill({ json: { startedAtMs: instanceAt } })
+    : req.fulfill({ contentType: 'text/html', body: html }));
+  await context.exposeFunction('readTimerTask', () => {
+    reads++;
+    return { success: true, waits: [{ ...task, state }] };
+  });
+  await context.addInitScript(() => {
+    window.flops = { siteWaitControl: () => window.readTimerTask() };
+    localStorage.setItem('flops-browser-test-mode', 'backend');
+  });
+  const page = await context.newPage();
+  await page.clock.install({ time: start - 1000 });
+  await page.clock.pauseAt(start);
+  await page.goto(address + route);
+  const result = page.locator('#wait-result');
+  await result.getByText(/约剩 100 秒/).waitFor();
+  assert.equal(await page.locator('#wait-start').isDisabled(), true);
+  const readsBeforeTick = reads;
+  await page.clock.runFor(1000);
+  await result.getByText(/约剩 99 秒/).waitFor();
+  assert.equal(reads, readsBeforeTick, 'a display tick does not poll or renew');
+  await page.reload();
+  await result.getByText(/约剩 99 秒/).waitFor();
+
+  await page.clock.setSystemTime(start + 98000);
+  await page.clock.runFor(1000);
+  await result.getByText(/约剩 1 秒/).waitFor();
+  await page.clock.runFor(1000);
+  await result.getByText(/等待完成回执/).waitFor();
+  assert.doesNotMatch(await result.textContent(), /已完成/);
+  state = 'succeeded';
+  await page.clock.runFor(2000);
+  await result.getByText(/已完成/).waitFor();
+  assert.equal(await page.locator('#wait-finish').isDisabled(), true);
+  assert.equal(await page.locator('#wait-start').isEnabled(), true);
+
+  state = 'active';
+  instanceAt = start + 1000;
+  await page.reload();
+  await result.getByText(/暂时无法确认任务是否仍在运行/).waitFor();
+  assert.equal(await page.locator('#wait-finish').isDisabled(), true);
+  assert.equal(await page.locator('#wait-start').isDisabled(), true);
+  assert.doesNotMatch(await result.textContent(), /约剩|已完成/);
 });
