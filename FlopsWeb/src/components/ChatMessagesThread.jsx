@@ -183,6 +183,7 @@ function ChatMessagesThreadInner({
         <div key={`${keyPrefix}-taskevent-${blockIdx}`} className="task-event-inline">
           <TaskEventCard
             conversationId={conversationId}
+            userId={block.user_id || conversation?.user_id}
             conversationLocked={Boolean(conversation?.locked_reason || conversation?.lockedReason)}
             taskEvent={block.task_event}
             content={block.content}

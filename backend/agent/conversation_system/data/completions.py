@@ -132,10 +132,25 @@ def protected_receipt_failures(user_id: str, conversation_id: str, event_ids: li
     if not event_ids:
         return {}
     conn = get_conn()
-    if not _has_completion_table(conn):
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_wait_outbox'"
+    ).fetchone() is None:
         return {}
+    if not _has_completion_table(conn):
+        rows = conn.execute("""
+            SELECT o.event_id, CASE
+              WHEN w.notification_agent_id IS NOT NULL THEN 'authorization_failed'
+              ELSE 'notification_revoked' END
+            FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
+            WHERE o.user_id=? AND o.conversation_id=? AND o.event_id IN (SELECT value FROM json_each(?))
+              AND (w.notification_revoked=1 OR w.state='revoked')
+              AND (w.notification_agent_id IS NOT NULL OR w.notification_allowed=2)
+        """, (user_id, conversation_id, json.dumps(event_ids)))
+        return {str(row[0]): str(row[1]) for row in rows}
     rows = conn.execute("""
-        SELECT o.event_id, CASE WHEN w.notification_revoked=1 OR w.state='revoked' THEN 'authorization_failed'
+        SELECT o.event_id, CASE
+          WHEN w.notification_agent_id IS NOT NULL AND (w.notification_revoked=1 OR w.state='revoked') THEN 'authorization_failed'
+          WHEN w.notification_agent_id IS NULL AND (w.notification_revoked=1 OR w.state='revoked') THEN 'notification_revoked'
           WHEN json_extract(c.payload,'$.status')='cancelled' THEN 'stopped'
           ELSE 'execution_failed' END
         FROM external_wait_outbox o JOIN external_wait w ON w.id=o.wait_id
@@ -143,9 +158,13 @@ def protected_receipt_failures(user_id: str, conversation_id: str, event_ids: li
         LEFT JOIN conversation_run_completions c ON c.user_id=o.user_id
           AND c.conversation_id=o.conversation_id AND c.run_id=p.standard_run_id
         WHERE o.user_id=? AND o.conversation_id=? AND o.event_id IN (SELECT value FROM json_each(?))
-          AND w.notification_agent_id IS NOT NULL
-          AND (w.notification_revoked=1 OR w.state='revoked'
-               OR json_extract(c.payload,'$.status') IN ('failed','interrupted','cancelled'))
+          AND (
+            (w.notification_agent_id IS NOT NULL
+             AND (w.notification_revoked=1 OR w.state='revoked'
+                  OR json_extract(c.payload,'$.status') IN ('failed','interrupted','cancelled')))
+            OR (w.notification_agent_id IS NULL AND w.notification_allowed=2
+                AND (w.notification_revoked=1 OR w.state='revoked'))
+          )
     """, (user_id, conversation_id, json.dumps(event_ids)))
     return {str(row[0]): str(row[1]) for row in rows}
 

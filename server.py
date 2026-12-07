@@ -4655,7 +4655,9 @@ async def _external_wait_deliver_locked(
             return False
         if wake and await asyncio.to_thread(pending_task_event_queued, redis_client_user, uid, cid, event_id):
             return False  # card is visible but no run has consumed it yet
-        if payload.get("notification_agent_ciphertext"):
+        if payload.get("notification_agent_ciphertext") or (
+            payload.get("notification_agent_id") and payload.get("notification_sealed")
+        ):
             await _inbox_sse_notify_conversation_history_changed(uid, cid)
         await asyncio.to_thread(xdata.outbox_mark_final, event_id, "delivered", time.time())
         return True
@@ -20101,6 +20103,28 @@ async def _chat_stream(
 
         async def plan_agent_run_crypto() -> Optional[AgentRunCrypto]:
 
+            def _open_agent_wait_notification(ev: Dict[str, Any]) -> Optional[Dict[str, str]]:
+                assert bound_agent_authorization is not None and _kagent_bytes is not None
+                blob = ev.get("notification_agent_ciphertext")
+                if isinstance(blob, str) and blob:
+                    receipt_binding = {
+                        "conversationId": conversation_id, "agentId": str(ev.get("notification_agent_id") or ""),
+                        "origin": str(ev.get("origin") or ""), "phase": str(ev.get("phase") or ""),
+                        "id": str(ev.get("notification_binding_id") or ""),
+                    }
+                    return _protected_wait.open_receipt(
+                        blob, receipt_key_for_agent(_kagent_bytes, receipt_binding), receipt_binding,
+                        binding_revision=bound_agent_authorization.binding_revision,
+                    )
+                if isinstance(ev.get("notification_sealed"), dict) and isinstance(ev.get("notification_key_ciphertext"), str):
+                    return _protected_wait.open_sealed_backend_receipt(
+                        ev, _kagent_bytes,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        binding_revision=bound_agent_authorization.binding_revision,
+                    )
+                return None
+
             if bound_agent_authorization is not None and _kagent_bytes is not None:
                 protected_history = await asyncio.to_thread(session.has_protected_history)
                 anchor_message = (
@@ -20109,18 +20133,14 @@ async def _chat_stream(
                     else None
                 )
                 event: Dict[str, Any] = anchor_message.get("task_event") or {} if anchor_message is not None else {}
-                blob = event.get("notification_agent_ciphertext")
-                if isinstance(blob, str):
+                has_anchor_protected = (
+                    (isinstance(event.get("notification_agent_ciphertext"), str) and bool(event.get("notification_agent_ciphertext")))
+                    or (bool(event.get("notification_agent_id")) and isinstance(event.get("notification_sealed"), dict)
+                        and isinstance(event.get("notification_key_ciphertext"), str))
+                )
+                if has_anchor_protected:
                     event_id = str(event.get("notification_id") or "")
-                    receipt_binding = {
-                        "conversationId": conversation_id, "agentId": str(event.get("notification_agent_id") or ""),
-                        "origin": str(event.get("origin") or ""), "phase": str(event.get("phase") or ""),
-                        "id": str(event.get("notification_binding_id") or ""),
-                    }
-                    notification = _protected_wait.open_receipt(
-                        blob, receipt_key_for_agent(_kagent_bytes, receipt_binding), receipt_binding,
-                        binding_revision=bound_agent_authorization.binding_revision,
-                    )
+                    notification = _open_agent_wait_notification(event)
                     if notification is None:
                         raise HTTPException(403, "Receipt key unavailable")
                     scope = AgentRunCrypto(
@@ -20132,21 +20152,17 @@ async def _chat_stream(
                 from agent.conversation_system.task_events import peek_pending_task_events
                 pending_events = await asyncio.to_thread(peek_pending_task_events, user_id, conversation_id)
                 for pev in reversed(pending_events):
-                    pblob = pev.get("notification_agent_ciphertext")
-                    if (pev.get("kind") != "external_wait" or not isinstance(pblob, str) or not pblob
+                    has_pending_protected = (
+                        (isinstance(pev.get("notification_agent_ciphertext"), str) and bool(pev.get("notification_agent_ciphertext")))
+                        or (isinstance(pev.get("notification_sealed"), dict)
+                            and isinstance(pev.get("notification_key_ciphertext"), str))
+                    )
+                    if (pev.get("kind") != "external_wait" or not has_pending_protected
                             or pev.get("notification_conversation_id") != conversation_id
                             or pev.get("notification_agent_id") != bound_agent_authorization.binding_revision[0]):
                         continue
                     peid = str(pev.get("notification_id") or "")
-                    pbinding = {
-                        "conversationId": conversation_id, "agentId": str(pev.get("notification_agent_id") or ""),
-                        "origin": str(pev.get("origin") or ""), "phase": str(pev.get("phase") or ""),
-                        "id": str(pev.get("notification_binding_id") or ""),
-                    }
-                    pnotif = _protected_wait.open_receipt(
-                        pblob, receipt_key_for_agent(_kagent_bytes, pbinding), pbinding,
-                        binding_revision=bound_agent_authorization.binding_revision,
-                    )
+                    pnotif = _open_agent_wait_notification(pev)
                     if pnotif is None:
                         continue
                     pscope = AgentRunCrypto(

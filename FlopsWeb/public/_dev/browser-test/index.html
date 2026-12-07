@@ -691,10 +691,14 @@
       let status;
       let receipt;
       try {
+        const handoffBody = { claimCode: wait.claimCode };
+        if (typeof wait.notificationSealPubkey === 'string' && /^[A-Za-z0-9_-]{43}$/.test(wait.notificationSealPubkey)) {
+          handoffBody.sealPubkey = wait.notificationSealPubkey;
+        }
         const response = await fetch('/_dev/browser-test/backend-wait', {
           method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ claimCode: wait.claimCode }),
+          body: JSON.stringify(handoffBody),
           signal: AbortSignal.timeout(15000),
         });
         status = response.status;

@@ -57,9 +57,9 @@ Flops 用户鉴权端点。CoBrowser 可信桥在用户逐次确认后调用 aut
 
 只有明确为明文的对话及绑定 Agent 才保留明文自定义文案。服务端在后端兑换、完成、outbox 投递和聊天投影时重新检查保护状态。Redis 队列只存事件与可用标记。登记暂存副本在认领、取消或过期时清除，outbox 进入终态交付后清除文案。受保护或保护状态未知时投递最小回执。
 
-加密对话支持可信 Desktop 传入已有会话字段格式的 AES-GCM 密文。授权用 `notification_encrypted: true` 与 `notification_consent: true` 标识，`notification_ciphertext` 可选。后端认领仅搬运已批准的登记密文。完成密文只接受原网页的可信前端桥上报。后端等候凭据不能上报密文，也不提供加密密钥。缺钥时仍保留已有密文，通过既有运行期门禁延迟消费；新文案无法在本机加密时仅发送最小回执。模型投影按会话、来源、阶段及原请求或等待标识核对密文，聊天与投递存储不含解出的文案。
+加密对话支持可信 Desktop 传入已有会话字段格式的 AES-GCM 密文。授权用 `notification_encrypted: true` 与 `notification_consent: true` 标识，`notification_ciphertext` 可选。后端认领仅搬运已批准的登记密文。前端完成密文由原网页的可信前端桥上报；后端模式在授权时由 Core 生成逐任务 X25519 密钥对并用 `K_conv` 包裹私钥上传 `notification_completion_pubkey` / `notification_completion_key_ciphertext`，认领接口向站点后端返回 `notification_seal`，站点后端以 RFC 9180 HPKE Base Mode（`DHKEM(X25519, HKDF-SHA256)` + `HKDF-SHA256` + `AES-256-GCM`，AAD 绑定任务/phase/origin/completion_id/outcome/result_ref）加密动态完成文案后经 `notification_sealed` 上报。站点不持有会话私钥，服务端不持明文；关页或离线完成后，重开客户端或持钥运行可解封。缺钥时仍保留已有密文，通过既有运行期门禁延迟消费；新文案无法在本机加密时仅发送最小回执。模型投影按用户、会话、来源、阶段及任务标识核对密文，聊天与投递存储不含解出的文案。
 
-未加密对话绑定加密 Agent 时，可信 Desktop 使用 `notification_agent_id` 和可选的 `notification_agent_ciphertext` 传送加密回执。登记须有 `notification_consent: true`。完成密文只接受可信前端桥上报，并核对登记时批准的 Agent 与当前绑定。站点后端凭据可认领已经批准的登记回执。Desktop Core 从当前 Agent 的密钥派生回执专用密钥。密文绑定会话、Agent、来源、阶段和原请求或等待标识。回执卡只从 Core 取得标题、副标题和站点链接。
+未加密对话绑定加密 Agent 时，可信 Desktop 使用 `notification_agent_id` 和可选的 `notification_agent_ciphertext` 传送加密回执。登记须有 `notification_consent: true`。前端完成密文由可信前端桥上报；后端模式同样由 Core 生成逐任务 X25519 密钥对并用当前绑定代次派生的 `K_agent` 密钥包裹私钥，认领时下发 `notification_seal`，完成时接受站点后端的 `notification_sealed`，并复核登记时批准的 Agent、绑定代次与密钥代次。撤权、换绑、密钥轮换或认领失效时立即清除包裹密钥并拒绝解封。回执卡只从 Core 取得标题、副标题和站点链接。
 
 回执先用原会话的稳定任务事件 ID 写入时间线。Desktop Core 提交当前密钥后，登记和完成分别在相同的聊天调度门内领取一个标准后台 run。持久化领取记录防止客户端重试再次执行。缺钥、忙碌或等待用户确认时保留回执，等待可用的调度时机。
 

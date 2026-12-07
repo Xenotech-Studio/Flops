@@ -45,6 +45,8 @@ _MAX_BODY_BYTES = 16 * 1024
 _NOTIFICATION_FIELDS = frozenset((
     "notification", "notification_encrypted", "notification_ciphertext",
     "notification_agent_id", "notification_agent_ciphertext",
+    "notification_completion_pubkey", "notification_completion_key_ciphertext",
+    "notification_sealed",
 ))
 
 
@@ -251,7 +253,8 @@ async def frontend_complete(wait_id: str, request: Request,
         body = await _json_body(request, required=True)
         k_conv_wire, k_agent_wire = _pop_wire_keys(body)
         view, events = await asyncio.to_thread(service.complete, wait_id, None, body,
-                                               now=data.now_ts(), user_id=user_id, probe=_notification_probe)
+                                               now=data.now_ts(), user_id=user_id, probe=_notification_probe,
+                                               binding_probe=_notification_binding_probe)
     except WaitError as exc:
         return _error(exc, external=False)
     _schedule(events, k_conv_wire=k_conv_wire, k_agent_wire=k_agent_wire)
@@ -271,7 +274,8 @@ async def external_register(request: Request) -> JSONResponse:
             raise WaitError(400, "invalid_params", field="client_finish")
         result, events = await asyncio.to_thread(service.register, body.get("claim_code"),
                                                  body.get("registration_secret"), now=data.now_ts(),
-                                                 client_finish=client_finish, probe=_notification_probe)
+                                                 client_finish=client_finish, probe=_notification_probe,
+                                                 binding_probe=_notification_binding_probe)
     except WaitError as exc:
         return _error(exc, external=True)
     _schedule(events)
@@ -297,7 +301,8 @@ async def external_complete(wait_id: str, request: Request) -> JSONResponse:
         body = await _json_body(request, required=True)
         if _WIRE_FIELDS.intersection(body):
             raise WaitError(400, "invalid_params", field="notification_ciphertext")
-        view, events = await asyncio.to_thread(service.complete, wait_id, token_hash, body, now=data.now_ts(), probe=_notification_probe)
+        view, events = await asyncio.to_thread(service.complete, wait_id, token_hash, body, now=data.now_ts(),
+                                               probe=_notification_probe, binding_probe=_notification_binding_probe)
     except WaitError as exc:
         return _error(exc, external=True)
     _schedule(events)

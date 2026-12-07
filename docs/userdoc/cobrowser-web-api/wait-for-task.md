@@ -184,16 +184,16 @@ document.getElementById('wait').onclick = async () => {
 
 在测试对话中打开 `/_dev/browser-test/#wait-test`，找到「等待任务自动测试器」，保留默认的 100 秒或填写更短的时长，点击「开始测试」。登记成功后页面自动续租并显示倒计时，可点击「提前结束」立即请求发送完成回执。登记和完成分别演示不同的气泡和 Agent 文案。
 
-### 加密对话
+### 加密对话与加密 Agent
 
-支持本机加密的 CoBrowser 暴露 `window.flops.waitEncryptedNotificationVersion === 1`，网站传参保持相同。可信 Desktop 以原对话的现有密钥封装登记文案和原网页在线时的前端完成文案。密钥留在 Flops 的既有信任边界内。云端存放密文，使用该对话既有的运行期授权时才把摘要交给 Agent。没有运行密钥时回执排队，后续授权运行会消费。UI 只有拿到该对话的密钥才显示自定义文案。
+支持本机加密的 CoBrowser 暴露 `window.flops.waitEncryptedNotificationVersion === 1`，支持后端完成文案公钥密封的 CoBrowser 同时暴露 `window.flops.waitBackendSealedNotificationVersion === 1`。网站在 `waitForTask` 的传参保持相同；后端模式在受保护会话或绑定加密 Agent 授权成功时，回执还会返回可选的 `notificationSealPubkey`（32 字节 X25519 公钥的 base64url），便于站点端到端核对防降级。
 
 | 模式 | 登记 | 完成 |
 | --- | --- | --- |
-| 前端 | Desktop 能取得原对话密钥时加密 | 原网页仍有效且 Desktop 能取得密钥时加密 |
-| 后端 | Desktop 在确认时加密，关页后兑换仍保留这份密文 | 关页或离线时仍可报告状态和结果标识，自定义文案使用最小回执 |
+| 前端 | Desktop 能取得原对话/Agent 密钥时加密 | 原网页仍有效且 Desktop 能取得密钥时加密 |
+| 后端 | Desktop 在确认时加密，关页后兑换仍保留这份密文 | 站点后端从 `register` 取得 `notification_seal`（可与 `notificationSealPubkey` 核对），按 RFC 9180 HPKE Base Mode（`HPKE-X25519-HKDF-SHA256-AES256GCM`）加密动态完成文案后以 `notification_sealed` 提交；关页或 Desktop 离线后仍可送达，客户端重开解锁后解封显示并交给 Agent |
 
-本机缺钥时无法加密新文案，保留最小回执。后端网站没有用于加密新完成文案的对话密钥或任务公钥。等待凭据仍只用于该任务的状态和结果报告。
+站点仅持有本次等待的一次性公钥，不持有会话或 Agent 私钥；服务端不持有明文或解封私钥。HPKE 的 AAD 与内层 JSON 共同绑定 `wait_id`、`phase="terminal"`、`origin`、`completion_id`、`outcome` 与 `result_ref`，防篡改与跨任务重放。旧客户端、旧 SDK、无授权场景或换绑/撤权/密钥轮换时自动回退最小回执，不泄露明文。
 
 本地隔离验收使用 `python backend/tests/external_wait_e2e_harness.py --electron --encrypted-notifications`，真实 Electron 与隔离服务端使用合成的本机密钥提供器。普通回执回归使用 `--electron`。
 

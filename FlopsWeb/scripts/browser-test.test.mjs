@@ -632,6 +632,41 @@ test('backend demo hands the one-time claim to the fixed same-origin path only a
   assert.equal(f.get('wait-modes').disabled, false);
 });
 
+test('backend demo forwards optional notificationSealPubkey to backend-wait for end-to-end pinning', async () => {
+  const claimCode = 'fxc_' + 's'.repeat(43);
+  const sealPubkey = 'K'.repeat(43);
+  const requests = [];
+  let finishWindow;
+  const f = fixture({
+    flops: {
+      waitNotificationVersion: 1,
+      waitForTask: async () => ({
+        success: true,
+        endpoint: 'https://fixture.invalid/api/external-waits',
+        claimCode,
+        notificationSealPubkey: sealPubkey,
+      }),
+    },
+    clock: {
+      AbortSignal,
+      setTimeout: resolve => { finishWindow = resolve; },
+      fetch: async (path, options) => {
+        requests.push({ path, options });
+        return { status: 202 };
+      },
+    },
+  });
+  const backend = f.get('wait-backend');
+  backend.checked = true;
+  backend.fire('change');
+  const run = f.click('wait-start').handled;
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(JSON.parse(requests[0].options.body), { claimCode, sealPubkey });
+  finishWindow();
+  await run;
+});
+
 test('one wait UI switches modes and locks the browser controls during each run', {
   skip: !playwrightModule, timeout: 30000,
 }, async t => {

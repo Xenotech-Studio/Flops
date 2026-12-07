@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlsplit
 
-from . import data
+from . import data, hpke
 from .data import WaitError
 
 
@@ -141,11 +141,13 @@ def normalize_origin(value: Any) -> str:
     return f"{u.scheme}://{host}{port}"
 
 
-def _notification_ciphertext(body: Dict[str, Any], field: str = "notification_ciphertext") -> Optional[str]:
+def _notification_ciphertext(
+    body: Dict[str, Any], field: str = "notification_ciphertext", *, max_len: int = 14_000,
+) -> Optional[str]:
     if field not in body:
         return None
     value = body[field]
-    if isinstance(value, str) and len(value) <= 14_000:
+    if isinstance(value, str) and len(value) <= max_len:
         try:
             decoded = base64.b64decode(value, validate=True)
             if len(decoded) > 28 and base64.b64encode(decoded).decode("ascii") == value:
@@ -153,6 +155,23 @@ def _notification_ciphertext(body: Dict[str, Any], field: str = "notification_ci
         except (ValueError, binascii.Error):
             pass
     raise WaitError(400, "invalid_params", field=field)
+
+
+def _completion_seal_key(body: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    has_pub = "notification_completion_pubkey" in body
+    has_ct = "notification_completion_key_ciphertext" in body
+    if not has_pub and not has_ct:
+        return None, None
+    if not (has_pub and has_ct):
+        raise WaitError(400, "invalid_params", field="notification_completion_pubkey")
+    try:
+        pubkey = hpke.validate_pubkey(body["notification_completion_pubkey"])
+    except hpke.HpkeError:
+        raise WaitError(400, "invalid_params", field="notification_completion_pubkey") from None
+    key_ct = _notification_ciphertext(
+        body, "notification_completion_key_ciphertext", max_len=hpke.MAX_KEY_CIPHERTEXT_B64_LEN,
+    )
+    return pubkey, key_ct
 
 
 def _agent_notification(body: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
@@ -257,11 +276,15 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
     sealed = body.get("notification_encrypted") is True
     ciphertext = _notification_ciphertext(body)
     agent_id, agent_ciphertext = _agent_notification(body)
+    completion_pubkey, completion_key_ciphertext = _completion_seal_key(body)
     if agent_id is not None and body.get("notification_consent") is not True:
         raise WaitError(400, "invalid_params", field="notification_consent")
     if sealed or ciphertext is not None:
         if not sealed or "notification" in body or body.get("notification_consent") is not True:
             raise WaitError(400, "invalid_params", field="notification_consent")
+    if completion_pubkey is not None:
+        if mode != "backend" or body.get("notification_consent") is not True or not (sealed or agent_id is not None):
+            raise WaitError(400, "invalid_params", field="notification_completion_pubkey")
     if "notification" in body:
         if body.get("notification_consent") is not True:
             raise WaitError(400, "invalid_params", field="notification_consent")
@@ -280,6 +303,7 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
             now=now, notification=notification, probe=probe,
             notification_encrypted=sealed, notification_ciphertext=agent_ciphertext or ciphertext,
             notification_agent_id=agent_id, notification_binding_revision=notification_binding_revision,
+            completion_pubkey=completion_pubkey, completion_key_ciphertext=completion_key_ciphertext,
         )
     except WaitError as exc:
         exc.extra["_events"] = settled
@@ -303,7 +327,8 @@ def authorize(user_id: str, body: Dict[str, Any], *, encrypted: bool, now: float
 
 
 def register(claim_code: Any, registration_secret: Any, *, now: float,
-             client_finish: bool = False, probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
+             client_finish: bool = False, probe: Optional[data.NotificationProbe] = None,
+             binding_probe: Optional[data.NotificationBindingProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
     lim = limits()
     if not isinstance(claim_code, str) or not _CLAIM.match(claim_code):
         raise WaitError(404, "not_found")
@@ -318,7 +343,8 @@ def register(claim_code: Any, registration_secret: Any, *, now: float,
     try:
         view, events, idempotent = data.register(
             claim_hash=claim_hash, proof_hash=_proof_hash(registration_secret),
-            token_hash=data.digest(token), now=now, client_finish=client_finish, probe=probe)
+            token_hash=data.digest(token), now=now, client_finish=client_finish,
+            probe=probe, binding_probe=binding_probe)
     except WaitError as exc:
         exc.extra["_events"] = settled
         raise
@@ -378,7 +404,8 @@ def _result_fields(body: Dict[str, Any]) -> Tuple[str, str]:
 
 def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, now: float,
               user_id: Optional[str] = None,
-              probe: Optional[data.NotificationProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
+              probe: Optional[data.NotificationProbe] = None,
+              binding_probe: Optional[data.NotificationBindingProbe] = None) -> Tuple[Dict[str, Any], List[str]]:
     completion_id = body.get("completion_id")
     if not isinstance(completion_id, str) or not _COMPLETION_ID.fullmatch(completion_id):
         raise WaitError(400, "invalid_params", field="completion_id")
@@ -395,10 +422,24 @@ def complete(wait_id: str, token_hash: Optional[str], body: Dict[str, Any], *, n
         ciphertext = _notification_ciphertext(body)
         if ciphertext is not None and "notification" in body:
             raise WaitError(400, "invalid_params", field="notification")
+        notification_sealed: Optional[Dict[str, Any]] = None
+        if "notification_sealed" in body:
+            if user_id is not None:
+                raise WaitError(400, "invalid_params", field="notification_sealed")
+            if any(field in body for field in ("notification", "notification_ciphertext",
+                                               "notification_encrypted", "notification_agent_id",
+                                               "notification_agent_ciphertext")):
+                raise WaitError(400, "invalid_params", field="notification_sealed")
+            try:
+                notification_sealed = hpke.validate_sealed_payload(body["notification_sealed"])
+            except hpke.HpkeError:
+                raise WaitError(400, "invalid_params", field="notification_sealed") from None
         view, events, idempotent = data.complete(
             wait_id=wait_id, token_hash=token_hash, completion_id=completion_id, outcome=str(outcome),
             result_ref=ref, result_body=marker, now=now, user_id=user_id, probe=probe,
+            binding_probe=binding_probe,
             notification_ciphertext=agent_ciphertext or ciphertext, notification_agent_id=agent_id,
+            notification_sealed=notification_sealed,
             parse_notification=(lambda origin: notification_fields(body["notification"], origin))
             if "notification" in body else None)
     except WaitError as exc:

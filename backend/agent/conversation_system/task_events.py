@@ -408,7 +408,7 @@ def _external_wait_agent_text(event: Dict[str, Any]) -> str:
 
 def project_agent_wait_notification(message: Dict[str, Any]) -> Dict[str, Any]:
     from .agent_run_crypto import active_agent_run_crypto, authorized_receipt, receipt_key_for_agent
-    from .protected_wait import open_receipt
+    from .protected_wait import open_receipt, open_sealed_backend_receipt
 
     scope = active_agent_run_crypto.get()
     content = message.get("content")
@@ -425,13 +425,17 @@ def project_agent_wait_notification(message: Dict[str, Any]) -> Dict[str, Any]:
         return message
     event = cast(Dict[str, Any], raw_event)
     blob = event.get("notification_agent_ciphertext")
+    sealed_backend = event.get("notification_sealed")
+    key_ct = event.get("notification_key_ciphertext")
+    has_agent_blob = isinstance(blob, str) and bool(blob)
+    has_sealed_backend = isinstance(sealed_backend, dict) and isinstance(key_ct, str) and bool(key_ct)
     eid = str(event.get("notification_id") or "")
     aid = str(event.get("notification_agent_id") or "")
     cid = str(event.get("notification_conversation_id") or "")
     origin = str(event.get("origin") or "")
     phase = str(event.get("phase") or "")
     binding_id = str(event.get("notification_binding_id") or "")
-    if (event.get("kind") != "external_wait" or not isinstance(blob, str) or not blob
+    if (event.get("kind") != "external_wait" or not (has_agent_blob or has_sealed_backend)
             or not eid or message.get("_msg_id") != "task-event-" + eid
             or cid != scope.authorization.conversation_id
             or aid != scope.authorization.binding_revision[0]
@@ -443,15 +447,24 @@ def project_agent_wait_notification(message: Dict[str, Any]) -> Dict[str, Any]:
         if eid == scope.receipt_event_id:
             raise PermissionError("Website wait receipt authorization expired before projection")
         return message
-    receipt_binding = {
-        "conversationId": cid, "agentId": aid, "origin": origin, "phase": phase, "id": binding_id,
-    }
-    notification = open_receipt(
-        blob,
-        receipt_key_for_agent(scope.agent_key, receipt_binding),
-        receipt_binding,
-        binding_revision=scope.authorization.binding_revision,
-    )
+    if has_agent_blob:
+        receipt_binding = {
+            "conversationId": cid, "agentId": aid, "origin": origin, "phase": phase, "id": binding_id,
+        }
+        notification = open_receipt(
+            cast(str, blob),
+            receipt_key_for_agent(scope.agent_key, receipt_binding),
+            receipt_binding,
+            binding_revision=scope.authorization.binding_revision,
+        )
+    else:
+        notification = open_sealed_backend_receipt(
+            event,
+            scope.agent_key,
+            user_id=scope.authorization.account_id,
+            conversation_id=cid,
+            binding_revision=scope.authorization.binding_revision,
+        )
     if not notification:
         return message
     return {**message, "content": content + _external_wait_agent_text({"notification": notification})}
@@ -465,17 +478,40 @@ def project_encrypted_wait_notification(message: Dict[str, Any], key: Optional[b
         return message
     event = cast(Dict[str, Any], raw_event)
     blob = event.get("notification_ciphertext")
+    sealed_backend = event.get("notification_sealed")
+    key_ct = event.get("notification_key_ciphertext")
+    has_blob = isinstance(blob, str) and bool(blob)
+    has_sealed_backend = (
+        not event.get("notification_agent_id")
+        and isinstance(sealed_backend, dict)
+        and isinstance(key_ct, str) and bool(key_ct)
+    )
     cid = message.get("conversation_id")
     if (message.get("role") != "user" or message.get("isMeta") is not True
-            or event.get("kind") != "external_wait" or not isinstance(blob, str)
-            or not cid or event.get("notification_conversation_id") != cid
+            or event.get("kind") != "external_wait" or not (has_blob or has_sealed_backend)
+            or not isinstance(cid, str) or not cid or event.get("notification_conversation_id") != cid
             or EXTERNAL_WAIT_SITE_DATA_PREFIX in content):
         return message
+    if has_sealed_backend:
+        from .protected_wait import open_sealed_backend_receipt
+        from subsystems.external_wait_system import data as xdata
+
+        uid = message.get("user_id")
+        wid = event.get("wait_id")
+        if (not isinstance(uid, str) or not uid or not isinstance(wid, str) or not wid
+                or xdata.receipt_revoked(uid, cid, wid)):
+            return message
+        notification = open_sealed_backend_receipt(
+            event, key, user_id=uid, conversation_id=cid, binding_revision=None,
+        )
+        if not notification:
+            return message
+        return {**message, "content": content + _external_wait_agent_text({"notification": notification})}
     from base64 import b64decode
     from flops_agent.crypto.aes import AesGcmError, aes_gcm_decrypt
     from subsystems.external_wait_system import WaitError, notification_fields
     try:
-        parsed = json.loads(aes_gcm_decrypt(b64decode(blob, validate=True), key).decode("utf-8"))
+        parsed = json.loads(aes_gcm_decrypt(b64decode(cast(str, blob), validate=True), key).decode("utf-8"))
         if not isinstance(parsed, dict):
             return message
         envelope = cast(Dict[str, Any], parsed)
@@ -698,8 +734,8 @@ def _delivery_messages(
                 minimal = {k: v for k, v in projection.items() if k != "_queue_receipt"}
                 message = {**message, "task_event": minimal,
                            "content": _format_external_wait_as_meta_user_content(minimal)}
-        if projection.get("notification_ciphertext"):
-            message = {**message, "conversation_id": conversation_id}
+        if projection.get("notification_ciphertext") or projection.get("notification_sealed"):
+            message = {**message, "user_id": user_id, "conversation_id": conversation_id}
         output.append(message)
     return output
 

@@ -1257,9 +1257,16 @@ class FlopsRunner(Runner):
             item_d = cast(Dict[str, Any], item)
             te = item_d.get("task_event") if isinstance(item_d.get("task_event"), dict) else item_d
             te_d = cast(Dict[str, Any], te)
+            has_agent_protected = (
+                (isinstance(te_d.get("notification_agent_ciphertext"), str)
+                 and bool(te_d.get("notification_agent_ciphertext")))
+                or (bool(te_d.get("notification_agent_id"))
+                    and isinstance(te_d.get("notification_sealed"), dict)
+                    and isinstance(te_d.get("notification_key_ciphertext"), str)
+                    and bool(te_d.get("notification_key_ciphertext")))
+            )
             if (te_d.get("kind") == "external_wait"
-                    and isinstance(te_d.get("notification_agent_ciphertext"), str)
-                    and te_d.get("notification_agent_ciphertext")
+                    and has_agent_protected
                     and te_d.get("notification_id")):
                 protected_eids.append(str(te_d["notification_id"]))
         if not protected_eids:

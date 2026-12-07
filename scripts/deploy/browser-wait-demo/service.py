@@ -1,15 +1,24 @@
 """In-memory website wait demo. Only the public external-waits API is used."""
 
 import argparse
+import base64
+import binascii
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import http.client
 import json
 import re
 import secrets
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 
 START_PATH = "/_dev/browser-test/backend-wait"
@@ -20,6 +29,123 @@ CAPACITY = 4
 CLAIM = re.compile(r"fxc_[A-Za-z0-9_-]{40,64}")
 TOKEN = re.compile(r"fxw_[A-Za-z0-9_-]{40,64}")
 WAIT_ID = re.compile(r"xw_[a-f0-9]{32}")
+SEAL_PUBKEY = re.compile(r"[A-Za-z0-9_-]{43}")
+
+HPKE_VERSION = 1
+HPKE_ALG = "HPKE-X25519-HKDF-SHA256-AES256GCM"
+HPKE_INFO = b"flops:external-wait:completion-notification:v1"
+_SUITE_ID_KEM = b"KEM" + struct.pack(">H", 0x0020)
+_SUITE_ID_HPKE = b"HPKE" + struct.pack(">HHH", 0x0020, 0x0001, 0x0002)
+
+
+def _b64url_encode(raw):
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64url_decode_32(value):
+    if not isinstance(value, str) or not SEAL_PUBKEY.fullmatch(value):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode((value + "=").encode("ascii"))
+    except (ValueError, binascii.Error):
+        return None
+    if len(raw) != 32 or not any(raw) or _b64url_encode(raw) != value:
+        return None
+    return raw
+
+
+def _canonical_json_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _hkdf_extract(salt, ikm):
+    return hmac.digest(salt if salt else (b"\x00" * 32), ikm, "sha256")
+
+
+def _hkdf_expand(prk, info, length):
+    out = bytearray()
+    t = b""
+    counter = 1
+    while len(out) < length:
+        t = hmac.digest(prk, t + info + bytes((counter,)), "sha256")
+        out.extend(t)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _labeled_extract(suite_id, salt, label, ikm):
+    return _hkdf_extract(salt, b"HPKE-v1" + suite_id + label + ikm)
+
+
+def _labeled_expand(suite_id, prk, label, info, length):
+    return _hkdf_expand(prk, struct.pack(">H", length) + b"HPKE-v1" + suite_id + label + info, length)
+
+
+def seal_completion_notification(*, pubkey_b64url, wait_id, origin, completion_id, outcome, result_ref, notification):
+    pk_r = _b64url_decode_32(pubkey_b64url)
+    if pk_r is None:
+        raise ValueError("invalid recipient pubkey")
+    sk_e = X25519PrivateKey.generate()
+    enc = sk_e.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    dh = sk_e.exchange(X25519PublicKey.from_public_bytes(pk_r))
+    if len(dh) != 32 or not any(dh):
+        raise ValueError("low-order x25519 point")
+    eae_prk = _labeled_extract(_SUITE_ID_KEM, b"", b"eae_prk", dh)
+    shared_secret = _labeled_expand(_SUITE_ID_KEM, eae_prk, b"shared_secret", enc + pk_r, 32)
+    psk_id_hash = _labeled_extract(_SUITE_ID_HPKE, b"", b"psk_id_hash", b"")
+    info_hash = _labeled_extract(_SUITE_ID_HPKE, b"", b"info_hash", HPKE_INFO)
+    ks_context = b"\x00" + psk_id_hash + info_hash
+    secret = _labeled_extract(_SUITE_ID_HPKE, shared_secret, b"secret", b"")
+    key = _labeled_expand(_SUITE_ID_HPKE, secret, b"key", ks_context, 32)
+    nonce = _labeled_expand(_SUITE_ID_HPKE, secret, b"base_nonce", ks_context, 12)
+    aad = _canonical_json_bytes({
+        "v": HPKE_VERSION,
+        "alg": HPKE_ALG,
+        "wait_id": wait_id,
+        "phase": "terminal",
+        "origin": origin,
+        "completion_id": completion_id,
+        "outcome": outcome,
+        "result_ref": result_ref,
+    })
+    plaintext = _canonical_json_bytes({
+        "v": HPKE_VERSION,
+        "wait_id": wait_id,
+        "phase": "terminal",
+        "origin": origin,
+        "completion_id": completion_id,
+        "outcome": outcome,
+        "result_ref": result_ref,
+        "notification": notification,
+    })
+    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
+    return {
+        "v": HPKE_VERSION,
+        "alg": HPKE_ALG,
+        "enc": _b64url_encode(enc),
+        "ciphertext": _b64url_encode(ct),
+    }
+
+
+def _validated_seal(raw, *, wait_id, origin, expected_pubkey=None):
+    """Validate register's notification_seal; fail closed on any downgrade or pubkey mismatch."""
+    if raw is None:
+        if expected_pubkey is not None:
+            return None, True  # browser expected encryption, server omitted seal -> never fall back to plaintext
+        return None, False
+    if not isinstance(raw, dict):
+        return None, True
+    pubkey = raw.get("pubkey")
+    if (raw.get("v") != HPKE_VERSION or type(raw.get("v")) is not int
+            or raw.get("alg") != HPKE_ALG
+            or raw.get("wait_id") != wait_id
+            or raw.get("phase") != "terminal"
+            or raw.get("origin") != origin
+            or _b64url_decode_32(pubkey) is None):
+        return None, True
+    if expected_pubkey is not None and not hmac.compare_digest(pubkey, expected_pubkey):
+        return None, True
+    return pubkey, False
 
 
 class WaitSite:
@@ -68,7 +194,7 @@ class WaitSite:
                 time.sleep(0.25)
         return 503, {}
 
-    def start(self, claim):
+    def start(self, claim, expected_seal_pubkey=None):
         fingerprint = hashlib.sha256(claim.encode("ascii")).digest()
         # The HTTP server serializes start requests. Only workers remove entries.
         with self.lock:
@@ -101,14 +227,25 @@ class WaitSite:
                     or result.get("state") != "active"):
                 return 503, None
 
+            seal_pubkey, seal_blocked = _validated_seal(
+                result.get("notification_seal"),
+                wait_id=wait_id,
+                origin=self.origin,
+                expected_pubkey=expected_seal_pubkey,
+            )
             interval = max(lease / 2, minimum + 0.25)
             client_finish = result.get("finish_requested") is not None
-            deadline = time.monotonic() + DURATION
+            started_mono = time.monotonic()
+            deadline = started_mono + DURATION
             deadline_at_ms = time.time_ns() // 1_000_000 + round(DURATION * 1000)
             with self.lock:
                 self.active[fingerprint] = deadline_at_ms
-            threading.Thread(target=self.run, args=(fingerprint, wait_id, token, interval, client_finish, deadline),
-                             daemon=True).start()
+            threading.Thread(
+                target=self.run,
+                args=(fingerprint, wait_id, token, interval, client_finish, started_mono, deadline,
+                      seal_pubkey, seal_blocked),
+                daemon=True,
+            ).start()
             launched = True
             return 202, deadline_at_ms
         finally:
@@ -119,11 +256,60 @@ class WaitSite:
         with self.lock:
             del self.active[fingerprint]
 
-    def run(self, fingerprint, wait_id, token, interval, client_finish, deadline):
+    def _build_completion_payload(self, *, wait_id, early_finish, elapsed_seconds, seal_pubkey, seal_blocked):
+        finished_utc = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+        run_tag = wait_id[-6:]
+        elapsed_display = max(1, round(elapsed_seconds))
+        if early_finish:
+            completion_id = f"browser-wait-demo-early-{run_tag}"
+            result_ref = f"demo-early-{run_tag}"
+            notification = {
+                "title": "演示报表已提前生成",
+                "subtitle": f"后台于 {finished_utc} 按提前结束完成（用时 {elapsed_display} 秒）",
+                "agentText": (
+                    f"站点后台任务 {run_tag} 于 {finished_utc} 按提前结束指令完成，"
+                    f"实际运行 {elapsed_display} 秒，共生成 3 行演示数据（不含真实订单）。"
+                ),
+                "url": f"{self.origin}/_dev/browser-test/target.html?visit=backend&mode=early&ref={result_ref}",
+            }
+        else:
+            completion_id = f"browser-wait-demo-natural-{run_tag}"
+            result_ref = f"demo-natural-{run_tag}"
+            notification = {
+                "title": "演示报表已自然完成",
+                "subtitle": f"后台于 {finished_utc} 跑满 {elapsed_display} 秒自动完成",
+                "agentText": (
+                    f"站点后台任务 {run_tag} 于 {finished_utc} 自然倒计时完成，"
+                    f"实际运行 {elapsed_display} 秒，共生成 3 行演示数据（不含真实订单）。"
+                ),
+                "url": f"{self.origin}/_dev/browser-test/target.html?visit=backend&mode=natural&ref={result_ref}",
+            }
+        payload = {
+            "completion_id": completion_id,
+            "outcome": "succeeded",
+            "result": {"ref": result_ref},
+        }
+        if seal_pubkey is not None and not seal_blocked:
+            payload["notification_sealed"] = seal_completion_notification(
+                pubkey_b64url=seal_pubkey,
+                wait_id=wait_id,
+                origin=self.origin,
+                completion_id=completion_id,
+                outcome="succeeded",
+                result_ref=result_ref,
+                notification=notification,
+            )
+        elif not seal_blocked:
+            payload["notification"] = notification
+        return payload
+
+    def run(self, fingerprint, wait_id, token, interval, client_finish, started_mono, deadline,
+            seal_pubkey=None, seal_blocked=False):
         try:
             print("demo registered", flush=True)
             next_heartbeat = time.monotonic() + interval
             next_check = time.monotonic() + 2 if client_finish else deadline
+            early_finish = False
             while time.monotonic() < deadline:
                 time.sleep(max(0, min(deadline, next_heartbeat, next_check) - time.monotonic()))
                 now = time.monotonic()
@@ -135,6 +321,7 @@ class WaitSite:
                         print("demo lease ended", flush=True)
                         return
                     if status == 200 and view.get("finish_requested") is True:
+                        early_finish = True
                         break
                     next_check = time.monotonic() + 2
                 if time.monotonic() < next_heartbeat:
@@ -151,11 +338,14 @@ class WaitSite:
                     return
                 next_heartbeat = time.monotonic() + delay
 
-            status, _ = self.request(f"/{wait_id}/complete", {
-                "completion_id": "browser-wait-demo",
-                "outcome": "succeeded",
-                "result": {"ref": "browser-wait-demo"},
-            }, token)
+            completion_payload = self._build_completion_payload(
+                wait_id=wait_id,
+                early_finish=early_finish,
+                elapsed_seconds=max(0.0, time.monotonic() - started_mono),
+                seal_pubkey=seal_pubkey,
+                seal_blocked=seal_blocked,
+            )
+            status, _ = self.request(f"/{wait_id}/complete", completion_payload, token)
             if status == 200:
                 print("demo completion accepted", flush=True)
             else:
@@ -209,12 +399,15 @@ class StartHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
         except (ValueError, OSError, RecursionError):
             return self.reply(400)
-        if not isinstance(body, dict) or set(body) != {"claimCode"}:
+        if not isinstance(body, dict) or not set(body) in ({"claimCode"}, {"claimCode", "sealPubkey"}):
             return self.reply(400)
         claim = body["claimCode"]
         if not isinstance(claim, str) or not CLAIM.fullmatch(claim):
             return self.reply(400)
-        status, deadline_at_ms = site.start(claim)
+        seal_pubkey = body.get("sealPubkey")
+        if seal_pubkey is not None and _b64url_decode_32(seal_pubkey) is None:
+            return self.reply(400)
+        status, deadline_at_ms = site.start(claim, expected_seal_pubkey=seal_pubkey)
         if status != 202:
             return self.reply(status)
         return self.reply(202, {"deadlineAtMs": deadline_at_ms, "serverNowMs": time.time_ns() // 1_000_000,

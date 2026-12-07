@@ -69,11 +69,11 @@ Desktop。100 秒后重新进入原对话，核对登记回执和成功回执。
 验证站点停止续租。支持恢复的 CoBrowser 会自动显示当前对话仍在运行的任务。点击
 「提前结束」时，Flops 记录请求，站点后台按正常完成流程回报。后端模式仍固定 100 秒。
 
-登记文案通过 CoBrowser 的回执扩展授权。加密对话中的文案显示取决于既有密钥状态；
-完成使用 Flops 的默认回执和固定结果标识。测试站点不接触对话密钥。
+登记文案通过 CoBrowser 的回执扩展授权，完成时站点后台按自然完成或提前结束动态生成标题、摘要、Agent 文案与同源链接。
+明文对话走公开 `notification` 字段；加密对话或绑定加密 Agent 时，站点后台从 `register` 取得一次性 `notification_seal` 公钥（并用交接时页面传来的 `sealPubkey` 核对防降级），通过 RFC 9180 HPKE Base Mode 密封后经 `notification_sealed` 上报，测试站点不接触任何会话或 Agent 私钥。
 
 服务独立部署在 [browser-wait-demo](../../scripts/deploy/browser-wait-demo/)。任务交接入口是
-`POST /_dev/browser-test/backend-wait`，接受 JSON 中的单次认领码。浏览器请求必须同源，
+`POST /_dev/browser-test/backend-wait`，接受 JSON 中的单次认领码（及可选的 `sealPubkey`）。浏览器请求必须同源，
 不发送登录 Cookie。来源和 Fetch Metadata 约束网页跨站请求，任务权限由 Flops 验证认领码。
 公开兑换契约不提供按目标站点校验签发来源的选项，认领码是持有者凭据。服务仅访问部署时固定的
 Flops HTTPS 来源，禁止跳转，无任意 URL、会话选择、用户令牌、数据库或内部 Flops API。

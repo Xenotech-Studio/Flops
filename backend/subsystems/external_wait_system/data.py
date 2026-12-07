@@ -24,6 +24,8 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 
 from infra.sqlite import get_conn
 
+from . import hpke
+
 TERMINAL_STATES: Tuple[str, ...] = ("succeeded", "failed", "cancelled", "revoked", "expired", "timed_out")
 SITE_OUTCOMES: Tuple[str, ...] = ("succeeded", "failed", "cancelled")
 # Only business outcomes reported by the site may wake the agent at termination.
@@ -32,6 +34,7 @@ PLAIN_NOTIFICATION = 1
 SEALED_NOTIFICATION = 2
 AGENT_SEALED_NOTIFICATION = 3
 NotificationProbe = Callable[[str, str], Optional[bool | str]]
+NotificationBindingProbe = Callable[[str, str], Optional[Tuple[str, str, str]]]
 
 _SCHEMA: Tuple[str, ...] = (
     """
@@ -106,7 +109,8 @@ _ADDED_COLUMNS: Dict[str, Dict[str, str]] = {
     "external_wait": {"registration_proof_hash": "TEXT", "notification_allowed": "INTEGER DEFAULT 0",
                       "registration_notification": "TEXT", "notification_agent_id": "TEXT",
                       "client_finish": "INTEGER NOT NULL DEFAULT 0",
-                      "notification_revoked": "INTEGER NOT NULL DEFAULT 0", "notification_binding_revision": "TEXT"},
+                      "notification_revoked": "INTEGER NOT NULL DEFAULT 0", "notification_binding_revision": "TEXT",
+                      "completion_pubkey": "TEXT", "completion_key_ciphertext": "TEXT"},
     "external_wait_outbox": {"last_wake_at": "REAL"},
     "external_wait_protected_result": {"standard_run_id": "TEXT"},
 }
@@ -253,7 +257,9 @@ def _insert_event(conn: sqlite3.Connection, row: sqlite3.Row, payload: Dict[str,
         (eid, row["id"], row["user_id"], row["conversation_id"], int(wake),
          json.dumps(payload, ensure_ascii=False), now),
     )
-    if payload.get("notification_agent_ciphertext"):
+    if payload.get("notification_agent_ciphertext") or (
+        payload.get("notification_agent_id") and payload.get("notification_sealed")
+    ):
         queue_protected_receipt(conn, eid)
     return eid
 
@@ -264,7 +270,8 @@ def _terminate(conn: sqlite3.Connection, row: sqlite3.Row, state: str, now: floa
     changed = conn.execute(
         """UPDATE external_wait SET state=?, ended_at=?,
              title=CASE WHEN encrypted=1 THEN '' ELSE title END,
-             progress_json=CASE WHEN encrypted=1 THEN NULL ELSE progress_json END
+             progress_json=CASE WHEN encrypted=1 THEN NULL ELSE progress_json END,
+             completion_pubkey=NULL, completion_key_ciphertext=NULL
            WHERE id=? AND state='active'""",
         (state, now, row["id"]),
     ).rowcount
@@ -286,8 +293,12 @@ def _settle_due(conn: sqlite3.Connection, row: sqlite3.Row, now: float) -> Tuple
         elif row["lease_expires_at"] is not None and now >= float(row["lease_expires_at"]):
             events.append(_terminate(conn, row, "expired", now))
     elif row["state"] == "authorized" and row["claim_expires_at"] is not None and now >= float(row["claim_expires_at"]):
-        conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL, registration_notification=NULL WHERE id=? AND state='authorized'",
-                     (now, row["id"]))
+        conn.execute(
+            """UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL,
+                 registration_notification=NULL, completion_pubkey=NULL, completion_key_ciphertext=NULL
+               WHERE id=? AND state='authorized'""",
+            (now, row["id"]),
+        )
     if events or row["state"] in ("active", "authorized"):
         fresh = _row(conn, row["id"])
         assert fresh is not None
@@ -329,6 +340,8 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
               notification_encrypted: bool = False, notification_ciphertext: Optional[str] = None,
               notification_agent_id: Optional[str] = None,
               notification_binding_revision: Optional[Tuple[str, str, str]] = None,
+              completion_pubkey: Optional[str] = None,
+              completion_key_ciphertext: Optional[str] = None,
               probe: Optional[NotificationProbe] = None) -> Tuple[Dict[str, Any], bool, List[str]]:
     """Activate frontend waits atomically; issue an unclaimed code for backend waits."""
     fingerprint_parts: List[Any] = [conversation_id, mode, lease_seconds, max_duration_seconds]
@@ -338,6 +351,8 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
         fingerprint_parts.extend(["sealed", notification_ciphertext])
     if notification_agent_id is not None:
         fingerprint_parts.extend(["agent-sealed", notification_agent_id, notification_ciphertext])
+    if completion_pubkey is not None or completion_key_ciphertext is not None:
+        fingerprint_parts.extend(["completion-seal", completion_pubkey, completion_key_ciphertext])
     fingerprint = digest(json.dumps(fingerprint_parts, ensure_ascii=False, sort_keys=True))
     with _write() as conn:
         old = conn.execute("SELECT * FROM external_wait WHERE user_id=? AND origin=? AND request_id=?",
@@ -383,16 +398,24 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
             registration_notice = json.dumps(notification, ensure_ascii=False) if notification else None
         wait_id = "xw_" + uuid.uuid4().hex
         agent_bound = notification_kind == AGENT_SEALED_NOTIFICATION
+        keep_completion_seal = (
+            mode == "backend"
+            and notification_kind in (SEALED_NOTIFICATION, AGENT_SEALED_NOTIFICATION)
+            and bool(completion_pubkey) and bool(completion_key_ciphertext)
+        )
         conn.execute(
             """INSERT INTO external_wait(id,user_id,conversation_id,mode,origin,request_id,request_fingerprint,
                  title,description,encrypted,state,claim_hash,claim_expires_at,lease_seconds,max_duration_seconds,
-                 created_at,notification_allowed,registration_notification,notification_agent_id,notification_binding_revision)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?,?,?,?,?)""",
+                 created_at,notification_allowed,registration_notification,notification_agent_id,
+                 notification_binding_revision,completion_pubkey,completion_key_ciphertext)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'authorized',?,?,?,?,?,?,?,?,?,?,?)""",
             (wait_id, user_id, conversation_id, mode, origin, request_id, fingerprint, "", "",
              int(encrypted or agent_bound), claim_hash, claim_expires_at, lease_seconds, max_duration_seconds,
              now, notification_kind, registration_notice, notification_agent_id if agent_bound else None,
              json.dumps(notification_binding_revision) if (agent_bound and notification_binding_revision
-                 and notification_binding_revision[0] == notification_agent_id) else None),
+                 and notification_binding_revision[0] == notification_agent_id) else None,
+             completion_pubkey if keep_completion_seal else None,
+             completion_key_ciphertext if keep_completion_seal else None),
         )
         row = _row(conn, wait_id)
         assert row is not None
@@ -404,6 +427,33 @@ def authorize(*, user_id: str, conversation_id: str, mode: str, origin: str, req
 
 # ── external, single-wait credential ─────────────────────────────────────────
 
+def _binding_matches(row: sqlite3.Row, binding_probe: Optional[NotificationBindingProbe]) -> bool:
+    stored = row["notification_binding_revision"]
+    if not stored:
+        return True
+    if binding_probe is None:
+        return False
+    current = binding_probe(row["user_id"], row["conversation_id"])
+    return current is not None and list(current) == json.loads(stored)
+
+
+def _notification_seal_view(row: sqlite3.Row) -> Optional[Dict[str, Any]]:
+    if (row["mode"] != "backend"
+            or row["notification_allowed"] not in (SEALED_NOTIFICATION, AGENT_SEALED_NOTIFICATION)
+            or row["notification_revoked"]
+            or not row["completion_pubkey"]
+            or not row["completion_key_ciphertext"]):
+        return None
+    return {
+        "v": hpke.HPKE_VERSION,
+        "alg": hpke.HPKE_ALG,
+        "pubkey": str(row["completion_pubkey"]),
+        "wait_id": str(row["id"]),
+        "phase": "terminal",
+        "origin": str(row["origin"]),
+    }
+
+
 def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
               token_hash: Optional[str] = None, proof_hash: Optional[str] = None,
               allow_notification: bool = True) -> Tuple[sqlite3.Row, str]:
@@ -412,8 +462,12 @@ def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
     conn.execute(
         """UPDATE external_wait SET state='active', token_hash=?, registration_proof_hash=?, registered_at=?,
              last_heartbeat_at=?, lease_expires_at=?, max_deadline=?, registration_notification=NULL,
-             notification_allowed=CASE WHEN ? THEN notification_allowed ELSE 0 END WHERE id=?""",
-        (token_hash, proof_hash, now, now, min(now + lease, deadline), deadline, int(allow_notification), row["id"]),
+             notification_allowed=CASE WHEN ? THEN notification_allowed ELSE 0 END,
+             completion_pubkey=CASE WHEN ? THEN completion_pubkey ELSE NULL END,
+             completion_key_ciphertext=CASE WHEN ? THEN completion_key_ciphertext ELSE NULL END
+           WHERE id=?""",
+        (token_hash, proof_hash, now, now, min(now + lease, deadline), deadline,
+         int(allow_notification), int(allow_notification), int(allow_notification), row["id"]),
     )
     fresh = _row(conn, row["id"])
     assert fresh is not None
@@ -431,7 +485,8 @@ def _activate(conn: sqlite3.Connection, row: sqlite3.Row, now: float, *,
 
 
 def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
-             client_finish: bool = False, probe: Optional[NotificationProbe] = None
+             client_finish: bool = False, probe: Optional[NotificationProbe] = None,
+             binding_probe: Optional[NotificationBindingProbe] = None
              ) -> Tuple[Dict[str, Any], List[str], bool]:
     """Exchange a claim code + the backend's registration secret for the wait token.
 
@@ -453,14 +508,19 @@ def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
             allow = ((row["notification_allowed"] == PLAIN_NOTIFICATION and protection is False)
                      or (row["notification_allowed"] == SEALED_NOTIFICATION and protection is True)
                      or (row["notification_allowed"] == AGENT_SEALED_NOTIFICATION
-                         and protection == row["notification_agent_id"]))
+                         and protection == row["notification_agent_id"]
+                         and _binding_matches(row, binding_probe)))
             fresh, event = _activate(conn, row, now, token_hash=token_hash, proof_hash=proof_hash,
                                      allow_notification=allow)
             if client_finish:
                 conn.execute("UPDATE external_wait SET client_finish=1 WHERE id=?", (fresh["id"],))
                 fresh = _row(conn, str(fresh["id"]))
                 assert fresh is not None
-            return public_view(fresh), [*events, event], False
+            view = public_view(fresh)
+            seal = _notification_seal_view(fresh) if allow else None
+            if seal is not None:
+                view["notification_seal"] = seal
+            return view, [*events, event], False
         if state == "void":
             raise WaitError(410, "claim_expired")
         same_registration = bool(row["registration_proof_hash"]) and hmac.compare_digest(
@@ -469,7 +529,19 @@ def register(*, claim_hash: str, proof_hash: str, token_hash: str, now: float,
                 and now < float(row["claim_expires_at"]):
             if bool(row["client_finish"]) != client_finish:
                 raise WaitError(409, "registration_conflict", _events=events)
-            return public_view(row), events, True
+            view = public_view(row)
+            seal = _notification_seal_view(row)
+            if seal is not None and probe is not None:
+                protection = probe(row["user_id"], row["conversation_id"])
+                still_ok = (
+                    (row["notification_allowed"] == SEALED_NOTIFICATION and protection is True)
+                    or (row["notification_allowed"] == AGENT_SEALED_NOTIFICATION
+                        and protection == row["notification_agent_id"]
+                        and _binding_matches(row, binding_probe))
+                )
+                if still_ok:
+                    view["notification_seal"] = seal
+            return view, events, True
         # Already claimed by a registration this caller cannot prove, claim expired, or terminal.
         raise WaitError(410, "claim_used", state=state if state in TERMINAL_STATES else "active")
 
@@ -511,8 +583,10 @@ def heartbeat(*, wait_id: str, token_hash: Optional[str], min_interval_seconds: 
 def complete(*, wait_id: str, token_hash: Optional[str], completion_id: str, outcome: str,
              result_ref: str, result_body: str, now: float, user_id: Optional[str] = None,
              probe: Optional[NotificationProbe] = None,
+             binding_probe: Optional[NotificationBindingProbe] = None,
              parse_notification: Optional[Callable[[str], Dict[str, str]]] = None,
-             notification_ciphertext: Optional[str] = None, notification_agent_id: Optional[str] = None
+             notification_ciphertext: Optional[str] = None, notification_agent_id: Optional[str] = None,
+             notification_sealed: Optional[Dict[str, Any]] = None
              ) -> Tuple[Dict[str, Any], List[str], bool]:
     """Deduplicate by completion id and retained business fields."""
     with _write() as conn:
@@ -524,11 +598,19 @@ def complete(*, wait_id: str, token_hash: Optional[str], completion_id: str, out
             or (row["notification_allowed"] == AGENT_SEALED_NOTIFICATION
                 and notification_agent_id == row["notification_agent_id"])
         ) else None
+        backend_sealed = (
+            notification_sealed
+            if user_id is None and notification_sealed is not None and row["mode"] == "backend"
+            and row["notification_allowed"] in (SEALED_NOTIFICATION, AGENT_SEALED_NOTIFICATION)
+            else None
+        )
         parts: List[Any] = [outcome, result_ref]
         if notification is not None:
             parts.append(notification)
         if sealed is not None:
             parts.extend(["sealed", sealed])
+        if backend_sealed is not None:
+            parts.extend(["sealed_hpke", backend_sealed["enc"], backend_sealed["ciphertext"]])
         fingerprint = digest(json.dumps(parts, sort_keys=True))
         if row["state"] in TERMINAL_STATES:
             if row["completion_id"] == completion_id and row["completion_fingerprint"] == fingerprint:
@@ -539,12 +621,34 @@ def complete(*, wait_id: str, token_hash: Optional[str], completion_id: str, out
         conn.execute("UPDATE external_wait SET completion_id=?, completion_fingerprint=?, result_body=? WHERE id=?",
                      (completion_id, fingerprint, result_body, wait_id))
         payload: Dict[str, Any] = {"outcome": outcome, "result_ref": result_ref, "result_body": result_body}
-        protection = probe(row["user_id"], row["conversation_id"]) if probe and (notification or sealed) else None
+        needs_probe = bool(notification or sealed or backend_sealed)
+        protection = probe(row["user_id"], row["conversation_id"]) if probe and needs_probe else None
         if notification and protection is False:
             payload["notification"] = notification
-        scope_matches = protection is True if notification_agent_id is None else protection == notification_agent_id
+        scope_matches = protection is True if notification_agent_id is None else (
+            protection == notification_agent_id and _binding_matches(row, binding_probe)
+        )
         if sealed and scope_matches:
             _set_sealed_notification(payload, row, sealed, wait_id)
+        if (backend_sealed is not None and not row["notification_revoked"]
+                and row["completion_pubkey"] and row["completion_key_ciphertext"]):
+            backend_scope_matches = (
+                (row["notification_allowed"] == SEALED_NOTIFICATION and protection is True)
+                or (row["notification_allowed"] == AGENT_SEALED_NOTIFICATION
+                    and protection == row["notification_agent_id"]
+                    and _binding_matches(row, binding_probe))
+            )
+            if backend_scope_matches:
+                payload["notification_sealed"] = {
+                    **backend_sealed,
+                    "pubkey": str(row["completion_pubkey"]),
+                }
+                payload["notification_key_ciphertext"] = str(row["completion_key_ciphertext"])
+                payload["notification_conversation_id"] = str(row["conversation_id"])
+                payload["notification_binding_id"] = str(row["request_id"])
+                payload["completion_id"] = completion_id
+                if row["notification_agent_id"]:
+                    payload["notification_agent_id"] = str(row["notification_agent_id"])
         events.append(_terminate(conn, row, outcome, now, payload))
         fresh = _row(conn, wait_id)
         assert fresh is not None
@@ -614,11 +718,18 @@ def revoke(*, user_id: str, wait_id: str, now: float) -> Tuple[Dict[str, Any], L
             raise WaitError(404, "not_found")
         row, events = _settle_due(conn, row, now)
         if row["state"] == "authorized":
-            conn.execute("UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL, registration_notification=NULL WHERE id=? AND state='authorized'",
-                         (now, wait_id))
+            conn.execute(
+                """UPDATE external_wait SET state='void', ended_at=?, claim_hash=NULL,
+                     registration_notification=NULL, completion_pubkey=NULL, completion_key_ciphertext=NULL
+                   WHERE id=? AND state='authorized'""",
+                (now, wait_id),
+            )
         elif row["state"] == "active":
             events.append(_terminate(conn, row, "revoked", now))
-        conn.execute("UPDATE external_wait SET notification_revoked=1 WHERE id=?", (wait_id,))
+        conn.execute(
+            "UPDATE external_wait SET notification_revoked=1, completion_pubkey=NULL, completion_key_ciphertext=NULL WHERE id=?",
+            (wait_id,),
+        )
         fresh = _row(conn, wait_id)
         assert fresh is not None
         return owner_view(fresh), events
@@ -781,17 +892,30 @@ def protected_receipt_scope(user_id: str, conversation_id: str, wait_id: str, ph
               AND w.notification_revoked=0 AND w.state NOT IN ('authorized','void','revoked')""",
         (event_id_for(wait_id, phase), wait_id, user_id, conversation_id, AGENT_SEALED_NOTIFICATION),
     ).fetchone()
-    if row is None or (phase == "terminal" and (row["mode"] != "frontend" or row["state"] not in SITE_OUTCOMES)):
+    if row is None or (phase == "terminal" and row["state"] not in SITE_OUTCOMES):
         return None
     if row["state"] == "active" and min(row["lease_expires_at"], row["max_deadline"]) <= now_ts():
         return None
     return {
         "origin": row["origin"], "agent_id": row["notification_agent_id"],
-        "binding_id": row["request_id"] if phase == "registered" else wait_id,
+        "binding_id": row["request_id"] if (phase == "registered" or row["mode"] == "backend") else wait_id,
+        "request_id": row["request_id"], "mode": row["mode"],
         "result": row["protected_result"], "retry_at": row["protected_retry_at"],
         "delivered": row["delivery_state"] == "delivered", "standard_run_id": row["standard_run_id"],
         "binding_revision": json.loads(row["notification_binding_revision"]) if row["notification_binding_revision"] else None,
     }
+
+
+def receipt_revoked(user_id: str, conversation_id: str, wait_id: str) -> bool:
+    """Return True if a wait receipt is missing, revoked, void, or owned by another scope."""
+    _ensure_schema()
+    row = get_conn().execute(
+        "SELECT state, notification_revoked FROM external_wait WHERE id=? AND user_id=? AND conversation_id=?",
+        (wait_id, user_id, conversation_id),
+    ).fetchone()
+    if row is None:
+        return True
+    return bool(row["notification_revoked"]) or row["state"] in ("authorized", "void", "revoked")
 
 
 def queue_protected_receipt(conn: sqlite3.Connection, event_id: str) -> None:

@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { ChevronDown, Cloud, ExternalLink, Maximize2 } from 'lucide-react';
 import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
 import { aesGcmDecrypt, base64ToBytes, getCachedKConv } from '../flops-chat-ui/crypto/index.js';
@@ -82,6 +82,143 @@ function TaskEventField({ label, value, mono }) {
   );
 }
 
+const _HPKE_ALG = 'HPKE-X25519-HKDF-SHA256-AES256GCM';
+const _HPKE_INFO = new TextEncoder().encode('flops:external-wait:completion-notification:v1');
+const _HPKE_PREFIX = new TextEncoder().encode('HPKE-v1');
+const _SUITE_KEM = new Uint8Array([0x4b, 0x45, 0x4d, 0x00, 0x20]);
+const _SUITE_HPKE = new Uint8Array([0x48, 0x50, 0x4b, 0x45, 0x00, 0x20, 0x00, 0x01, 0x00, 0x02]);
+const _X25519_PKCS8_PREFIX = new Uint8Array([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+  0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20,
+]);
+
+function _concatBytes(...parts) {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+function _b64urlToBytes(value, minLen, maxLen) {
+  if (typeof value !== 'string' || !value || value.includes('=')) return null;
+  const std = value.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = '='.repeat((4 - (std.length % 4)) % 4);
+  try {
+    const raw = base64ToBytes(std + pad);
+    if (raw.length < minLen || raw.length > maxLen) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function _canonicalJsonBytes(obj) {
+  const sortVal = v => Array.isArray(v) ? v.map(sortVal)
+    : (v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sortVal(v[k])])) : v);
+  return new TextEncoder().encode(JSON.stringify(sortVal(obj)));
+}
+
+async function _hmacSha256(keyBytes, dataBytes) {
+  const subtle = globalThis.crypto?.subtle;
+  const k = await subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await subtle.sign('HMAC', k, dataBytes));
+}
+
+async function _labeledExtract(suiteId, salt, label, ikm) {
+  const effectiveSalt = salt.length ? salt : new Uint8Array(32);
+  return _hmacSha256(effectiveSalt, _concatBytes(_HPKE_PREFIX, suiteId, new TextEncoder().encode(label), ikm));
+}
+
+async function _labeledExpand(suiteId, prk, label, info, len) {
+  const lenBytes = new Uint8Array([(len >> 8) & 0xff, len & 0xff]);
+  const labeledInfo = _concatBytes(lenBytes, _HPKE_PREFIX, suiteId, new TextEncoder().encode(label), info);
+  let out = new Uint8Array(0);
+  let t = new Uint8Array(0);
+  for (let c = 1; out.length < len; c += 1) {
+    t = await _hmacSha256(prk, _concatBytes(t, labeledInfo, new Uint8Array([c])));
+    out = _concatBytes(out, t);
+  }
+  return out.subarray(0, len);
+}
+
+async function openSealedWaitNotification(ev, conversationId, userId, kConv) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || !kConv || !conversationId || !userId) return null;
+  const sealed = ev?.notification_sealed;
+  const keyCt = ev?.notification_key_ciphertext;
+  const origin = ev?.origin;
+  const waitId = ev?.wait_id;
+  const requestId = ev?.notification_binding_id;
+  const completionId = ev?.completion_id;
+  const outcome = ev?.outcome || ev?.state;
+  const resultRef = typeof ev?.result_ref === 'string' ? ev.result_ref : '';
+  if (!sealed || typeof sealed !== 'object' || typeof keyCt !== 'string' || keyCt.length > 4096 ||
+      ev.phase !== 'terminal' || ev.notification_conversation_id !== conversationId ||
+      ev.notification_agent_id || sealed.v !== 1 || sealed.alg !== _HPKE_ALG ||
+      typeof origin !== 'string' || !origin || typeof waitId !== 'string' || !waitId ||
+      typeof requestId !== 'string' || !requestId || typeof completionId !== 'string' || !completionId ||
+      typeof outcome !== 'string' || !outcome) {
+    return null;
+  }
+  const pubRaw = _b64urlToBytes(sealed.pubkey, 32, 32);
+  const encRaw = _b64urlToBytes(sealed.enc, 32, 32);
+  const ctRaw = _b64urlToBytes(sealed.ciphertext, 17, 12000);
+  if (!pubRaw || !encRaw || !ctRaw || !pubRaw.some(Boolean) || !encRaw.some(Boolean)) return null;
+  try {
+    const rawKeyCt = base64ToBytes(keyCt);
+    if (rawKeyCt.length <= 28) return null;
+    const scope = _canonicalJsonBytes([userId, conversationId, origin, requestId]);
+    const wrapKey = await _hmacSha256(
+      kConv, _concatBytes(new TextEncoder().encode('flops:external-wait:completion-key:v1\0'), scope),
+    );
+    const wrapAad = _canonicalJsonBytes([
+      'flops:external-wait:completion-key:v1', userId, conversationId, origin, requestId, sealed.pubkey,
+    ]);
+    const aesWrapKey = await subtle.importKey('raw', wrapKey, { name: 'AES-GCM' }, false, ['decrypt']);
+    const envPlain = new Uint8Array(await subtle.decrypt(
+      { name: 'AES-GCM', iv: rawKeyCt.subarray(0, 12), additionalData: wrapAad },
+      aesWrapKey, rawKeyCt.subarray(12),
+    ));
+    const env = JSON.parse(new TextDecoder().decode(envPlain));
+    if (!env || env.v !== 1 || env.purpose !== 'external-wait-completion-key/v1' || env.alg !== _HPKE_ALG ||
+        env.userId !== userId || env.conversationId !== conversationId || env.origin !== origin ||
+        env.requestId !== requestId || env.pubkey !== sealed.pubkey) return null;
+    const skRaw = _b64urlToBytes(env.sk, 32, 32);
+    if (!skRaw) return null;
+    const skKey = await subtle.importKey('pkcs8', _concatBytes(_X25519_PKCS8_PREFIX, skRaw), { name: 'X25519' }, false, ['deriveBits']);
+    const encKey = await subtle.importKey('raw', encRaw, { name: 'X25519' }, false, []);
+    const dh = new Uint8Array(await subtle.deriveBits({ name: 'X25519', public: encKey }, skKey, 256));
+    if (dh.length !== 32 || !dh.some(Boolean)) return null;
+    const eaePrk = await _labeledExtract(_SUITE_KEM, new Uint8Array(0), 'eae_prk', dh);
+    const sharedSecret = await _labeledExpand(_SUITE_KEM, eaePrk, 'shared_secret', _concatBytes(encRaw, pubRaw), 32);
+    const pskIdHash = await _labeledExtract(_SUITE_HPKE, new Uint8Array(0), 'psk_id_hash', new Uint8Array(0));
+    const infoHash = await _labeledExtract(_SUITE_HPKE, new Uint8Array(0), 'info_hash', _HPKE_INFO);
+    const ksContext = _concatBytes(new Uint8Array([0]), pskIdHash, infoHash);
+    const secret = await _labeledExtract(_SUITE_HPKE, sharedSecret, 'secret', new Uint8Array(0));
+    const hpkeKey = await _labeledExpand(_SUITE_HPKE, secret, 'key', ksContext, 32);
+    const hpkeNonce = await _labeledExpand(_SUITE_HPKE, secret, 'base_nonce', ksContext, 12);
+    const hpkeAad = _canonicalJsonBytes({
+      v: 1, alg: _HPKE_ALG, wait_id: waitId, phase: 'terminal',
+      origin, completion_id: completionId, outcome, result_ref: resultRef,
+    });
+    const aesHpkeKey = await subtle.importKey('raw', hpkeKey, { name: 'AES-GCM' }, false, ['decrypt']);
+    const bodyPlain = new Uint8Array(await subtle.decrypt(
+      { name: 'AES-GCM', iv: hpkeNonce, additionalData: hpkeAad }, aesHpkeKey, ctRaw,
+    ));
+    const body = JSON.parse(new TextDecoder().decode(bodyPlain));
+    if (!body || body.v !== 1 || body.wait_id !== waitId || body.phase !== 'terminal' ||
+        body.origin !== origin || body.completion_id !== completionId || body.outcome !== outcome ||
+        body.result_ref !== resultRef || !body.notification || typeof body.notification !== 'object') return null;
+    const { title, subtitle, url } = body.notification;
+    const clean = (val, limit) => typeof val === 'string'
+      ? [...val.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()].slice(0, limit).join('') : '';
+    return { title: clean(title, 120), subtitle: clean(subtitle, 240), url };
+  } catch {
+    return null;
+  }
+}
+
 function openWaitNotification(ciphertext, conversationId, origin, phase, id, key) {
   if (!key || typeof ciphertext !== 'string' || ciphertext.length > 14_000) return null;
   try {
@@ -123,6 +260,7 @@ function externalWaitLink(raw, origin) {
 export default function TaskEventCard({
   taskEvent,
   conversationId,
+  userId,
   conversationLocked = false,
   content,
   onReprocess,
@@ -133,6 +271,7 @@ export default function TaskEventCard({
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [webSealedState, setWebSealedState] = useState(null);
   const ev = taskEvent || {};
   const status = String(ev.status || 'exited').trim();
   const exitCode = ev.exit_code;
@@ -154,15 +293,40 @@ export default function TaskEventCard({
     execution_failed: 'Agent 执行失败',
     stopped: 'Agent 已停止',
   }[coreProjection?.run_status || ev.protected_run_status];
+  const hasSealedBackend = Boolean(
+    isExternalWait && ev.notification_sealed && typeof ev.notification_sealed === 'object' &&
+    typeof ev.notification_key_ciphertext === 'string' && ev.notification_key_ciphertext
+  );
   const sealed = isExternalWait && !conversationLocked && conversationId &&
     ev.notification_conversation_id === conversationId && ev.notification_ciphertext;
   const coreNotification = (coreProjection?.state === 'opened' && !conversationLocked &&
+    ev.protected_run_status !== 'notification_revoked' &&
     (!conversationId || !ev.notification_conversation_id || ev.notification_conversation_id === conversationId) &&
     coreProjection.notification && typeof coreProjection.notification === 'object')
     ? coreProjection.notification : null;
-  const decrypted = coreNotification || (sealed ? openWaitNotification(sealed, conversationId, ev.origin, ev.phase,
+  const canWebOpenSealed = Boolean(
+    hasSealedBackend && !coreNotification && !conversationLocked && conversationId && userId &&
+    !ev.notification_agent_id && ev.protected_run_status !== 'notification_revoked' &&
+    ev.notification_conversation_id === conversationId
+  );
+  const webSealedCacheKey = canWebOpenSealed
+    ? `${conversationId}:${userId}:${ev.wait_id || ''}:${ev.notification_sealed?.enc || ''}`
+    : '';
+  useEffect(() => {
+    let active = true;
+    if (!canWebOpenSealed || !taskEvent) return undefined;
+    const key = getCachedKConv(conversationId);
+    if (!key) return undefined;
+    void openSealedWaitNotification(taskEvent, conversationId, userId, key).then(opened => {
+      if (active) setWebSealedState({ key: webSealedCacheKey, notification: opened });
+    });
+    return () => { active = false; };
+  }, [canWebOpenSealed, webSealedCacheKey, taskEvent, conversationId, userId]);
+  const webSealedNotification = canWebOpenSealed && webSealedState?.key === webSealedCacheKey
+    ? webSealedState.notification : null;
+  const decrypted = coreNotification || webSealedNotification || (sealed ? openWaitNotification(sealed, conversationId, ev.origin, ev.phase,
     ev.notification_binding_id, getCachedKConv(conversationId)) : null);
-  const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext) ? decrypted :
+  const notification = (ev.notification_ciphertext || ev.notification_agent_ciphertext || hasSealedBackend) ? decrypted :
     isExternalWait && ev.notification && typeof ev.notification === 'object' ? ev.notification : null;
   const notificationTitle = typeof notification?.title === 'string' ? notification.title : '';
   const notificationSubtitle = typeof notification?.subtitle === 'string' ? notification.subtitle : '';

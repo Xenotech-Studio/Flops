@@ -68,6 +68,20 @@ for (const client of ['FlopsDesktop', 'FlopsWeb']) {
     assert.match(render('fixture-original', false), /加密回执标题/);
     assert.doesNotMatch(render('fixture-original', true), /加密回执标题/);
     assert.doesNotMatch(render('fixture-other', false), /加密回执标题/);
+    // Also verify backend HPKE sealed receipt opens via core_projection and fails closed on revocation
+    const sealedCore = {
+      kind: 'external_wait', phase: 'terminal', origin, state: 'succeeded',
+      notification_sealed: { v: 1, alg: 'HPKE-X25519-HKDF-SHA256-AES256GCM', pubkey: 'A'.repeat(43), enc: 'B'.repeat(43), ciphertext: 'C'.repeat(40) },
+      notification_key_ciphertext: 'AAAA',
+      notification_conversation_id: 'fixture-original',
+      core_projection: { v: 1, state: 'opened', notification: { title: '后端密封完成', subtitle: '动态摘要' }, run_status: null },
+    };
+    const renderSealed = (ev, conversationLocked = false) => renderToStaticMarkup(
+      React.createElement(Card, { taskEvent: ev, variant: 'trigger', conversationId: 'fixture-original', conversationLocked }),
+    );
+    assert.match(renderSealed(sealedCore, false), /后端密封完成/);
+    assert.doesNotMatch(renderSealed(sealedCore, true), /后端密封完成/);
+    assert.doesNotMatch(renderSealed({ ...sealedCore, protected_run_status: 'notification_revoked' }, false), /后端密封完成/);
   }
   console.log(`PASS ${client} receipt cards render site copy as text with fixed provenance`);
 }

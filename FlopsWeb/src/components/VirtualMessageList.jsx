@@ -365,6 +365,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     return (
       <TaskEventCard
         conversationId={conversationId}
+        userId={msg.user_id || conversation?.user_id}
         conversationLocked={Boolean(conversation?.locked_reason || conversation?.lockedReason)}
         taskEvent={msg.task_event}
         content={msg.content}
