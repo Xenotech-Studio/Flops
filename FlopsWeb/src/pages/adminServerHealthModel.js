@@ -12,6 +12,12 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+/** Clamp a finite percentage into [0, 100] for meter widths; null when unavailable. */
+export function meterPercent(value) {
+  if (!isFiniteNumber(value)) return null;
+  return Math.min(100, Math.max(0, value));
+}
+
 export function formatPercent(value) {
   if (!isFiniteNumber(value)) return '—';
   return `${value.toFixed(1)}%`;
@@ -43,7 +49,7 @@ function buildMemoryCell(memory) {
   } else if (avail) {
     sub = `可用 ${avail}`;
   }
-  return { label: '内存', value, sub };
+  return { key: 'memory', label: '内存', value, sub, pct: meterPercent(memory?.used_pct) };
 }
 
 function buildCpuCell(cpu) {
@@ -51,18 +57,18 @@ function buildCpuCell(cpu) {
   const sub = isFiniteNumber(cpu?.iowait_pct)
     ? `iowait ${formatPercent(cpu.iowait_pct)}`
     : '—';
-  return { label: 'CPU', value, sub };
+  return { key: 'cpu', label: 'CPU', value, sub, pct: meterPercent(cpu?.used_pct) };
 }
 
 function buildSwapCell(swap) {
   if (swap && isFiniteNumber(swap.total_mib) && swap.total_mib === 0) {
-    return { label: 'Swap', value: '未启用', sub: '0 MiB' };
+    return { key: 'swap', label: 'Swap', value: '未启用', sub: '0 MiB', pct: null };
   }
   const value = formatPercent(swap?.used_pct);
   const used = formatMibCapacity(swap?.used_mib);
   const total = formatMibCapacity(swap?.total_mib);
   const sub = used && total ? `${used} / ${total}` : '—';
-  return { label: 'Swap', value, sub };
+  return { key: 'swap', label: 'Swap', value, sub, pct: meterPercent(swap?.used_pct) };
 }
 
 function buildRootDiskCell(rootDisk) {
@@ -78,7 +84,7 @@ function buildRootDiskCell(rootDisk) {
   } else if (avail) {
     sub = `可用 ${avail}`;
   }
-  return { label: '根盘', value, sub };
+  return { key: 'rootDisk', label: '根盘', value, sub, pct: meterPercent(rootDisk?.used_pct) };
 }
 
 /**

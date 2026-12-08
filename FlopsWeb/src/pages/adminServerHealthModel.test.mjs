@@ -58,6 +58,34 @@ test('deriveServerHealthView renders latest healthy sample with all four metrics
   assert.equal(view.cells[3].sub, '173.1 GiB / 251.9 GiB（可用 68.4 GiB）');
 });
 
+test('deriveServerHealthView exposes stable keys and clamped meter percentages for the metric cards', () => {
+  const view = deriveServerHealthView({
+    ...FRESH_HEALTHY_PAYLOAD,
+    cpu: { used_pct: 104.2, iowait_pct: 0.1 },
+  });
+  assert.deepEqual(
+    view.cells.map((c) => [c.key, c.pct]),
+    [
+      ['memory', 49.54],
+      ['cpu', 100],
+      ['swap', 0.08],
+      ['rootDisk', 71.66],
+    ],
+  );
+  // The text value is never clamped: the meter is a visual aid only.
+  assert.equal(view.cells[1].value, '104.2%');
+
+  const missing = deriveServerHealthView(null);
+  assert.deepEqual(missing.cells.map((c) => c.pct), [null, null, null, null]);
+
+  const swapOff = deriveServerHealthView({
+    ...FRESH_HEALTHY_PAYLOAD,
+    swap: { used_pct: 0, used_mib: 0, total_mib: 0 },
+  });
+  assert.equal(swapOff.cells[2].value, '未启用');
+  assert.equal(swapOff.cells[2].pct, null);
+});
+
 test('deriveServerHealthView renders degraded fresh sample', () => {
   const view = deriveServerHealthView({
     ...FRESH_HEALTHY_PAYLOAD,

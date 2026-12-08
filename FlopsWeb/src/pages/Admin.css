@@ -569,6 +569,37 @@
   overflow: hidden;
 }
 
+/* 文档式 tab（服务器管理 / FlopsHub / LLM 分析，见 ADMIN_DOCUMENT_SCROLL_TABS）：
+   .admin-content 占满主区域宽度并作为唯一纵向滚动祖先 → 滚动条贴视口最右；
+   面板在其中限宽居中。表格类 tab 不加此修饰符，继续"表格区内滚动 + 底栏分页"。
+   面板内的宽表（.llm-analytics-table-wrap / .admin-fh-skills-table）与弹窗仍各自滚动。 */
+.admin-content--document {
+  --admin-doc-max-width: 72rem;
+  display: block;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior-y: contain;
+  padding: 1.5rem clamp(1rem, 3vw, 2.5rem) 2.5rem;
+}
+
+.admin-content--document > .admin-content-body {
+  display: block;
+  overflow: visible;
+}
+
+.admin-content--document > .admin-content-body > *,
+.admin-content--document > .admin-fh-panel {
+  display: block;
+  flex: none;
+  overflow: visible;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--admin-doc-max-width);
+  margin-inline: auto;
+  padding: 0;
+}
+
 /* Paper + TableContainer：列表在上方滚动区，底栏固定分页 */
 .admin-table-panel {
   display: flex;
@@ -2830,6 +2861,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 .admin-fh-panel {
   padding: 24px 28px;
   max-width: 980px;
+  min-width: 0;
 }
 
 .admin-fh-title {
@@ -2842,7 +2874,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 .admin-fh-lead {
   font-size: 13.5px;
   color: var(--color-text-muted, #71717a);
-  margin: 0 0 24px;
+  margin: 0 0 20px;
   line-height: 1.6;
 }
 
@@ -2851,7 +2883,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   border: 1px solid var(--color-border, #e5e7eb);
   border-radius: 12px;
   padding: 20px 22px;
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 
 .admin-fh-section-head {
@@ -2893,7 +2925,8 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 
 .admin-fh-form-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  /* 按卡片实际宽度自动 3→2→1 列；输入框固有宽度不再把第三列撑出卡片（中等宽度下曾溢出被裁切）。 */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
   gap: 10px;
 }
 
@@ -2901,6 +2934,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--color-text, #3f3f46);
@@ -2909,6 +2943,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 .admin-fh-required { color: var(--color-danger); }
 
 .admin-fh-input {
+  min-width: 0;
   border: 1px solid var(--color-border, #d4d4d8);
   border-radius: 6px;
   padding: 7px 10px;
@@ -3194,10 +3229,12 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 
 /* ═══════════════════ Server Management Panel ═══════════════════ */
 
+/* 滚动由外层 .admin-content--document 负责；面板自身不再是滚动容器（否则滚动条卡在限宽列右侧）。
+   container-type 让指标网格按面板实际宽度（而非视口）切换列数，侧栏展开的中等宽度下也不挤。 */
 .admin-sm-panel {
   padding: 24px 28px;
-  max-width: 980px;
-  overflow-y: auto;
+  min-width: 0;
+  container-type: inline-size;
 }
 
 .admin-sm-title {
@@ -3208,6 +3245,7 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 }
 
 .admin-sm-lead {
+  max-width: 60rem;
   font-size: 13.5px;
   color: var(--color-text-muted, #71717a);
   margin: 0 0 20px;
@@ -3235,8 +3273,12 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   background: var(--color-bg-elevated, #fff);
   border: 1px solid var(--color-border, #e5e7eb);
   border-radius: 12px;
-  padding: 18px 22px;
-  margin-bottom: 18px;
+  padding: 20px 22px;
+  margin-bottom: 16px;
+}
+
+.admin-sm-section:last-child {
+  margin-bottom: 0;
 }
 
 /* 手动热加载 section：黑白主题——跟其它 section 共用 .admin-sm-section 的边框 / 背景，
@@ -3249,15 +3291,22 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 14px;
+  min-height: 28px;
+  margin-bottom: 16px;
 }
 
+/* 标题与状态徽标紧挨（一眼读到"服务器健康状态 · 正常"），刷新 / 版本标签推到最右。 */
 .admin-sm-section-title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--color-text-strong, #18181b);
   margin: 0;
-  flex: 1;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.admin-sm-section-head > :is(.admin-sm-refresh-btn, .admin-sm-tag) {
+  margin-left: auto;
 }
 
 .admin-sm-refresh-btn {
@@ -3286,10 +3335,10 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 .admin-sm-status-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px 22px;
+  gap: 16px 22px;
 }
 
-@media (min-width: 760px) {
+@container (min-width: 46rem) {
   .admin-sm-status-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
@@ -3301,16 +3350,15 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 }
 
 .admin-sm-status-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--color-text-muted, #71717a);
-  text-transform: uppercase;
-  letter-spacing: 0.4px;
 }
 
 .admin-sm-status-value {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-strong, #18181b);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3328,8 +3376,70 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
   -webkit-box-orient: vertical;
 }
 
-.admin-sm-status-grid--stale .admin-sm-status-value {
-  opacity: 0.65;
+/* 健康指标卡：标签 → 大号百分比 → 占用条 → 容量明细，四张卡同一节奏便于横向扫读。 */
+.admin-sm-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@container (min-width: 46rem) {
+  .admin-sm-metric-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+.admin-sm-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border, #e5e7eb);
+  border-radius: 10px;
+  background: var(--color-bg-muted, #f4f4f5);
+}
+
+.admin-sm-metric-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-muted, #71717a);
+}
+
+.admin-sm-metric-value {
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.15;
+  color: var(--color-text-strong, #18181b);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.admin-sm-meter {
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--color-text-muted, #71717a) 22%, transparent);
+}
+
+.admin-sm-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-text-strong, #18181b);
+  transition: width 0.3s ease;
+}
+
+.admin-sm-metric-sub {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-muted, #71717a);
+  font-variant-numeric: tabular-nums;
+  /* 容量明细在"（可用 …）"处换行，不把"可用"拆成两行。 */
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+.admin-sm-metric-grid--stale :is(.admin-sm-metric-value, .admin-sm-meter) {
+  opacity: 0.5;
 }
 
 .admin-sm-health-badge {
@@ -3373,12 +3483,31 @@ html[data-theme="dark"] .admin-vision-cap-icon-wrap--struck::after {
 .admin-sm-health-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 16px;
-  margin-top: 12px;
-  padding-top: 10px;
+  gap: 6px 24px;
+  margin: 16px 0 0;
+  padding-top: 12px;
   border-top: 1px solid var(--color-border, #f0f0f2);
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--color-text-muted, #71717a);
+}
+
+.admin-sm-health-meta > div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.admin-sm-health-meta dt {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.admin-sm-health-meta dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--color-text-body, #262626);
+  font-variant-numeric: tabular-nums;
 }
 
 .admin-sm-changelog-list {

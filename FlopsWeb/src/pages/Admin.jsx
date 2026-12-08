@@ -39,6 +39,11 @@ const VISION_TEST_HELP = '通过统一 Flops LLM 客户端测试。能力按市�
 const DEFAULT_COLUMN_WIDTH = 150;
 // 这几个 tab 走"骨架行 + 慢加载提示"路径，不再被全局 loading 整页替换成"加载中..."（白屏）
 const ADMIN_SKELETON_TABS = ['users', 'conversations', 'messages', 'contextCompress'];
+/**
+ * 文档式面板：内容是纵向堆叠的卡片而不是"表格 + 固定分页"。这些 tab 由 .admin-content 整体纵向滚动
+ * （滚动条贴主区域最右侧），面板本身限宽居中；表格类 tab 仍在各自容器内滚动。
+ */
+const ADMIN_DOCUMENT_SCROLL_TABS = ['server', 'flopsHub', 'llmAnalytics'];
 const ADMIN_SLOW_LOAD_HINT_MS = 3000;
 
 /** Linux/macOS 终端一行安装（tar.gz/tgz variant）：与 GET /api/cli/install?version=&variant= 配套。 */
@@ -4258,7 +4263,7 @@ function Admin() {
       </div>
       )}
 
-      <div className="admin-content">
+      <div className={`admin-content${ADMIN_DOCUMENT_SCROLL_TABS.includes(activeTab) ? ' admin-content--document' : ''}`}>
         {/* users/conversations/messages/contextCompress 走骨架行路径，不被全局 loading 替换为整页"加载中..." */}
         {loading && !ADMIN_SKELETON_TABS.includes(activeTab) ? (
           <div className="loading">加载中...</div>
@@ -7127,20 +7132,40 @@ function ServerManagementPanel({ getAuthHeaders, timeZone }) {
         {healthView.notice && (
           <div className="admin-sm-health-notice">{healthView.notice}</div>
         )}
-        <div className={`admin-sm-status-grid${healthView.isStale ? ' admin-sm-status-grid--stale' : ''}`}>
+        <div className={`admin-sm-metric-grid${healthView.isStale ? ' admin-sm-metric-grid--stale' : ''}`}>
           {healthView.cells.map((cell) => (
-            <div key={cell.label} className="admin-sm-status-cell">
-              <div className="admin-sm-status-label">{cell.label}</div>
-              <div className="admin-sm-status-value">{cell.value}</div>
-              <div className="admin-sm-status-sub">{cell.sub}</div>
+            <div key={cell.key} className="admin-sm-metric">
+              <div className="admin-sm-metric-label">{cell.label}</div>
+              <div className="admin-sm-metric-value">{cell.value}</div>
+              <div
+                className="admin-sm-meter"
+                role="meter"
+                aria-label={`${cell.label}占用`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={cell.pct ?? undefined}
+                aria-valuetext={cell.value}
+              >
+                <span style={{ width: `${cell.pct ?? 0}%` }} />
+              </div>
+              <div className="admin-sm-metric-sub">{cell.sub}</div>
             </div>
           ))}
         </div>
-        <div className="admin-sm-health-meta">
-          <span>采样时间：{healthView.sampledAtDisplay}</span>
-          <span>新鲜度：{healthView.freshnessLabel}</span>
-          <span>每 10 秒自动刷新（仅页面可见时）</span>
-        </div>
+        <dl className="admin-sm-health-meta">
+          <div>
+            <dt>采样时间</dt>
+            <dd>{healthView.sampledAtDisplay}</dd>
+          </div>
+          <div>
+            <dt>新鲜度</dt>
+            <dd>{healthView.freshnessLabel}</dd>
+          </div>
+          <div>
+            <dt>刷新</dt>
+            <dd>每 10 秒自动刷新（仅页面可见时）</dd>
+          </div>
+        </dl>
       </section>
 
       <section className="admin-sm-section">
