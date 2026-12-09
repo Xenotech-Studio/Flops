@@ -11,38 +11,40 @@
 ## 文件说明
 
 - `host_health_monitor.py`：主机健康采样与受限轮转 JSONL 日志写入脚本。
-- `test_host_health_monitor.py`：隔离单元测试（使用临时目录和模拟 `/proc`，不制造内存压力、不触碰生产路径）。
+- `test_host_health_monitor.py`：监控核心隔离单元测试（使用临时目录和模拟 `/proc`，不制造内存压力、不触碰生产路径）。
 - `host-health-monitor.service`：现役主机 systemd unit 原样示例（**部署到其他主机前必须按目标机调整**）。
+- `manage.sh`：统一人工管理入口（`install` / `update` / `uninstall`，支持 `--dry-run` 与 `update --force`；固定路径与常量、跨用户互斥锁、先测后装、原子替换、可验证回滚）。
+- `test_manage.py`：`manage.sh` 的可重复隔离端到端测试（使用临时目录副本与命令替身，绝不调用真实 `sudo` 或重启线上服务）。
 
 ## 手动安装与维护
 
-1. 安装监控脚本（默认路径 `/opt/host-health-monitor/`）：
+推荐使用唯一管理入口 `manage.sh`（以普通用户执行；`sudo` 仅用于特权安装/卸载/重启；不接入自动部署）：
 
-   ```bash
-   sudo install -d -m 0755 /opt/host-health-monitor
-   sudo install -m 0755 backend/server_monitor/host_health_monitor.py /opt/host-health-monitor/host_health_monitor.py
-   ```
+```bash
+# 1. 首次安装（从指定提交安装脚本与 unit，默认 HEAD；绝不覆盖已有/部分安装或 drop-in）
+bash backend/server_monitor/manage.sh install --dry-run [git-ref]
+bash backend/server_monitor/manage.sh install [git-ref]
 
-2. 安装并按目标机编辑 systemd unit：
+# 2. 更新脚本（仅原子替换 host_health_monitor.py 并重启服务；不修改 unit/参数/日志）
+bash backend/server_monitor/manage.sh update --dry-run [git-ref]
+bash backend/server_monitor/manage.sh update [git-ref]
 
-   ```bash
-   sudo install -m 0644 backend/server_monitor/host-health-monitor.service /etc/systemd/system/host-health-monitor.service
-   sudoedit /etc/systemd/system/host-health-monitor.service
-   ```
+# 字节一致时显式强制重新安装、重启并验证
+bash backend/server_monitor/manage.sh update --dry-run --force [git-ref]
+bash backend/server_monitor/manage.sh update --force [git-ref]
 
-   > **特别说明**：示例 unit 中的 `User=ubuntu` 与 `Group=adm` 对应现役主机配置。部署到其他机器时，请务必按目标机实际存在的非特权运行用户与日志读取用户组调整 `User` / `Group`；若更改脚本位置或日志目录，同步调整 `ExecStart`、`LogsDirectory` 与 `ReadWritePaths`。
+# 3. 卸载（停止禁用 unit 并仅删除精确受管文件，不递归、保留日志与非受管文件）
+bash backend/server_monitor/manage.sh uninstall --dry-run
+bash backend/server_monitor/manage.sh uninstall
+```
 
-3. 加载配置并启动服务：
+- **统一跨用户互斥锁**：`install` / `update` / `uninstall` 共用对 `/opt` 目录以只读 FD 加的 `flock` 互斥锁（该目录在安装前后稳定存在、跨用户同一把锁、不写 `/tmp` 共享锁文件）；`--dry-run` 不提权、不加锁、不写生产路径。
+- **固定常量与范围边界**：仓库根目录（按脚本自身位置定位）、解释器（`/usr/bin/python3`）、安装/日志路径、唯一服务名（`host-health-monitor.service`）与校验超时均在脚本内固定为 `readonly`，不接受环境变量覆盖。
+- **`install` 保障**：先在 `umask 077` 私有临时目录以普通用户运行提交内的单测 -> 校验 unit 配置（含 `ExecStart`、`ProtectHome=yes`、日志路径）及目标机 `User`/`Group` 账号与日志读取权限 -> 拒绝覆盖任何已有或部分安装、wants 软链或 drop-in -> 原子安装脚本（`root:root 0755`）与 unit（`root:root 0644`），`daemon-reload` 并 `enable --now`，校验 `active/running`、`enabled`、稳定新 PID 与新采样；任一步失败则回滚本次新建的 unit/脚本/空目录，保留日志并返回非零。
+- **`update` 保障**：先在私有临时目录跑单测 -> 若目标字节一致且未传 `--force`，服务健康则跳过安装与重启，服务不健康则明确报错退出非零 -> 字节变化或传 `--force` 时，原子替换 `/opt/host-health-monitor/host_health_monitor.py` 并只重启 `host-health-monitor.service`，校验 `active/running`、同一稳定新 PID 与 `metrics.jsonl` 新采样；失败则原子恢复旧脚本并尝试重启恢复监控，且仍返回非零。`update` 不修改 unit、不改参数、保留 `ProtectHome=yes` 与日志。
+- **`uninstall` 保障**：校验现役 unit 归属（遇第三方 unit、软链或任何 drop-in 覆盖立即拒绝）-> `disable --now` -> 仅删除精确受管文件 `/etc/systemd/system/host-health-monitor.service` 与 `/opt/host-health-monitor/host_health_monitor.py`（绝不递归删除，`/opt/host-health-monitor` 仅在为空时 `rmdir`，保留非受管文件与 `/var/log/host-health-monitor` 日志）-> 校验终态（文件已移除、`LoadState=not-found`、`ActiveState=inactive`、`MainPID=0`、日志目录保留）。
 
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now host-health-monitor.service
-   ```
-
-4. 日常更新与停用：
-
-   - 更新脚本或 unit 后执行 `sudo systemctl daemon-reload && sudo systemctl restart host-health-monitor.service`。
-   - 停用与卸载：`sudo systemctl disable --now host-health-monitor.service`，再按需删除 unit 文件与 `/opt/host-health-monitor/`。
+> **目标机账号与参数调整说明**：示例 unit 中的 `User=ubuntu` 与 `Group=adm` 对应现役主机配置。部署到其他机器时，请先确认目标机存在对应的非特权运行用户与日志读取用户组（或在目标机手动编辑 `/etc/systemd/system/host-health-monitor.service` 后执行 `sudo systemctl daemon-reload && sudo systemctl restart host-health-monitor.service`）；若更改脚本位置或日志目录，同步调整 `ExecStart`、`LogsDirectory` 与 `ReadWritePaths`。
 
 ## 验证
 
@@ -95,12 +97,14 @@
 ## 测试命令
 
 ```bash
+# 运行全部单测（含监控核心单测 + manage.sh 隔离管理测试）
 python3 -m unittest discover -s backend/server_monitor -p 'test_*.py' -v
 ```
 
-也可直接运行单测文件或通过 `pytest` 执行：
+也可单独运行或通过 `pytest` 执行：
 
 ```bash
 python3 backend/server_monitor/test_host_health_monitor.py
-python3 -m pytest backend/server_monitor/test_host_health_monitor.py -v
+python3 backend/server_monitor/test_manage.py
+python3 -m pytest backend/server_monitor -v
 ```
