@@ -1,0 +1,44 @@
+[Unit]
+Description=Independent Low-Overhead Host Health Monitor
+After=local-fs.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=adm
+ExecStart=/usr/bin/python3 /opt/host-health-monitor/host_health_monitor.py \
+  --log-dir /var/log/host-health-monitor \
+  --interval 10 \
+  --mem-threshold 85 \
+  --snapshot-cooldown 60 \
+  --top-n 20 \
+  --metrics-max-bytes 5242880 \
+  --metrics-backups 7 \
+  --snapshots-max-bytes 2097152 \
+  --snapshots-backups 4
+Restart=on-failure
+RestartSec=5
+UMask=0027
+LogsDirectory=host-health-monitor
+LogsDirectoryMode=0750
+
+# Low-overhead & strict isolation hardening
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=64M
+CPUQuota=5%
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/host-health-monitor
+CapabilityBoundingSet=
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
