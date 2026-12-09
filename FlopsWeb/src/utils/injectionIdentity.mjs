@@ -70,7 +70,9 @@ export function upsertInjection(blocks, value) {
 export function injectionBlocks(messages) {
   const out = [];
   for (let i = 0; i < messages.length; i++) {
-    const blocks = messages[i]?.blocks;
+    const message = messages[i];
+    if (message?.role === 'user' && message.arrival === 'injection') out.push(message);
+    const blocks = message?.blocks;
     if (!Array.isArray(blocks)) continue;
     for (let j = 0; j < blocks.length; j++) {
       const b = blocks[j];
@@ -222,6 +224,9 @@ export function withoutPersistedInjections(blocks, messages) {
     if (!msg || typeof msg !== 'object') continue;
     if (hasTaskEvent && msg.role === 'task_event') {
       addTaskEventKeys(persistedTaskKeys, msg);
+    }
+    if (hasUserInjection && msg.role === 'user' && msg.arrival === 'injection') {
+      addInjectionKeys(persistedKeys, msg);
     }
     const msgBlocks = msg.blocks;
     if (!Array.isArray(msgBlocks)) continue;

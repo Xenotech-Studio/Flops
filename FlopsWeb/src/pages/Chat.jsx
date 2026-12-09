@@ -8451,7 +8451,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
       // 乐观钉在当前流式消息末尾（持久化版到达 messages 后由 effect 移除，避免重复）
       // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
-      if (injText) setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText }]);
+      if (injText || found?.metadata?.flops_refs?.length) {
+        setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText, metadata: found?.metadata }]);
+      }
       try {
         await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}/inject`, {
           method: 'POST',

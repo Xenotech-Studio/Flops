@@ -281,7 +281,7 @@ export function coalesceAssistantTurn(messages) {
       // 穿插进当前 turn 的后台任务事件：作为 inline block 嵌在工作流里
       blocks.push(taskEventToBlock(msg));
       i++;
-    } else if (msg.role === 'user' && msg.arrival === 'injection') {
+    } else if (rawUserMessageIsInjection(msg)) {
       // P2 用户「立刻穿插」：作为 inline block 嵌在当前 assistant 工作块里
       if (!injectionKeyIndex) injectionKeyIndex = new Map();
       appendOrUpsertInjectionInPlace(blocks, injectionKeyIndex, msg);
@@ -729,7 +729,7 @@ function buildPreMergeBlocksWithRawStarts(group) {
       blocks.push(taskEventToBlock(msg));
       starts.push(rawIdx);
       i++;
-    } else if (msg.role === 'user' && msg.arrival === 'injection') {
+    } else if (rawUserMessageIsInjection(msg)) {
       if (!injectionKeyIndex) injectionKeyIndex = new Map();
       appendOrUpsertInjectionInPlace(blocks, injectionKeyIndex, msg);
       starts.push(rawIdx);

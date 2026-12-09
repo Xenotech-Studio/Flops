@@ -1,3 +1,4 @@
+import { UserInjectionContent } from "../flops-chat-ui/UserMessageContent.jsx";
 import ProviderActivity from './ProviderActivity.jsx';
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { memo, useMemo } from 'react';
@@ -201,7 +202,9 @@ function ChatMessagesThreadInner({
       return (
         <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
           <span className="user-injection-tag">穿插</span>
-          <span className="user-injection-text">{_uiText}</span>
+          <div className="user-injection-text">
+            <UserInjectionContent content={block.content} metadata={block.metadata} fallback={_uiText} />
+          </div>
         </div>
       );
     }

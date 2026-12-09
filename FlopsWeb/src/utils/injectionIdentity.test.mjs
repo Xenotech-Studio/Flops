@@ -303,3 +303,11 @@ test('task_event history/SSE deduplication merges by stable identity without hid
   assert.equal(upserted.length, 1);
   assert.equal(upserted[0].task_event.core_projection.notification.title, '完成');
 });
+
+test('a pre-output injection already rendered as a user bubble suppresses its replay block', () => {
+  const metadata = { client_msg_id: 'ref-only', flops_refs: [{ kind: 'browser_tab_full' }] };
+  const saved = { role: 'user', arrival: 'injection', _msg_id: 'msg-ref', content: '', metadata };
+  const live = { type: 'user_injection', _msg_id: 'msg-ref', content: '', metadata };
+  assert.deepEqual(withoutPersistedInjections([live], [saved]), []);
+  assert.deepEqual(withoutPersistedInjections([live], [{ ...saved, arrival: 'trigger' }]), [live]);
+});

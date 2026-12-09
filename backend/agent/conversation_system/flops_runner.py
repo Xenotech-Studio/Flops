@@ -4419,6 +4419,9 @@ class FlopsRunner(Runner):
         self._step_arrivals = []
         await self.persist()
         for message in arrivals:
+            # Durable delivery also appends model context (resource and attachment hints).
+            if message.get('isMeta'):
+                continue
             fields = cast(Dict[str, Any], message.get('metadata') or {})
             await self.emit(_ev.ProductEvent('user_injection', {
                 'type': 'user_injection', 'content': message.get('content'),
