@@ -388,13 +388,13 @@ install_atomic() {
   local dst_dir base tmp_dst
   dst_dir="$(dirname -- "$dst")"
   base="$(basename -- "$dst")"
-  tmp_dst="$(sudo mktemp "${dst_dir}/.${base}.tmp.XXXXXX")" || return 1
-  if ! sudo install -o root -g root -m "$mode" -- "$src" "$tmp_dst"; then
-    sudo rm -f -- "$tmp_dst" || true
+  tmp_dst="$(sudo -n mktemp "${dst_dir}/.${base}.tmp.XXXXXX")" || return 1
+  if ! sudo -n install -o root -g root -m "$mode" -- "$src" "$tmp_dst"; then
+    sudo -n rm -f -- "$tmp_dst" || true
     return 1
   fi
-  if ! sudo mv -f -- "$tmp_dst" "$dst"; then
-    sudo rm -f -- "$tmp_dst" || true
+  if ! sudo -n mv -f -- "$tmp_dst" "$dst"; then
+    sudo -n rm -f -- "$tmp_dst" || true
     return 1
   fi
 }
@@ -469,9 +469,8 @@ verify_after_restart() {
   return 0
 }
 
-require_sudo_ready() {
+require_sudo_cmd() {
   command -v sudo >/dev/null 2>&1 || die "required command not found: sudo"
-  sudo -v || die "sudo authentication failed; production untouched"
 }
 
 cmd_install() {
@@ -532,7 +531,7 @@ cmd_install() {
 
   local pre_snap
   pre_snap="$(snapshot_metrics)" || die "failed to snapshot ${METRICS_FILE}"
-  require_sudo_ready
+  require_sudo_cmd
 
   local created_dir=0 created_script=0 created_unit=0 did_reload=0 did_enable=0
   rollback_install_and_fail() {
@@ -540,28 +539,28 @@ cmd_install() {
     err "${reason}"
     err "Rolling back newly created install artifacts (preserving logs in ${LOG_DIR})..."
     if [[ "$did_enable" -eq 1 ]]; then
-      sudo systemctl disable --now "$UNIT_NAME" || true
-      sudo systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
+      sudo -n systemctl disable --now "$UNIT_NAME" || true
+      sudo -n systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
     fi
     if [[ "$created_unit" -eq 1 ]]; then
-      sudo rm -f -- "$UNIT_PATH" || true
+      sudo -n rm -f -- "$UNIT_PATH" || true
     fi
     if [[ "$did_reload" -eq 1 || "$created_unit" -eq 1 ]]; then
-      sudo systemctl daemon-reload || true
+      sudo -n systemctl daemon-reload || true
     fi
     if [[ "$created_script" -eq 1 ]]; then
-      sudo rm -f -- "$TARGET_SCRIPT" || true
+      sudo -n rm -f -- "$TARGET_SCRIPT" || true
     fi
     if [[ "$created_dir" -eq 1 ]]; then
-      sudo rmdir -- "$TARGET_DIR" || true
+      sudo -n rmdir -- "$TARGET_DIR" || true
     fi
     err "Install rollback finished (exiting non-zero)."
     exit 1
   }
 
   log "Creating ${TARGET_DIR} (root:root 0755)..."
-  sudo install -d -o root -g root -m 0755 -- "$TARGET_DIR" \
-    || rollback_install_and_fail "failed to create ${TARGET_DIR}"
+  sudo -n install -d -o root -g root -m 0755 -- "$TARGET_DIR" \
+    || die "failed to create ${TARGET_DIR} (if sudo requires a password, run 'sudo -v' in this interactive terminal first); production untouched"
   created_dir=1
 
   log "Installing ${SHORT_COMMIT} monitor script atomically to ${TARGET_SCRIPT} (root:root 0755)..."
@@ -575,11 +574,11 @@ cmd_install() {
   created_unit=1
 
   log "Reloading systemd and enabling/starting ${UNIT_NAME}..."
-  sudo systemctl daemon-reload \
+  sudo -n systemctl daemon-reload \
     || rollback_install_and_fail "systemctl daemon-reload failed"
   did_reload=1
 
-  sudo systemctl enable --now "$UNIT_NAME" \
+  sudo -n systemctl enable --now "$UNIT_NAME" \
     || rollback_install_and_fail "systemctl enable --now ${UNIT_NAME} failed"
   did_enable=1
 
@@ -636,11 +635,11 @@ cmd_update() {
   local old_pid="$SVC_PID" old_start="$SVC_START_MONO" pre_snap
   pre_snap="$(snapshot_metrics)" || die "failed to snapshot ${METRICS_FILE}"
 
-  require_sudo_ready
+  require_sudo_cmd
 
   log "Installing ${SHORT_COMMIT} atomically to ${TARGET_SCRIPT} (root:root 0755)..."
   install_atomic "$STAGED_SCRIPT" "$TARGET_SCRIPT" 0755 \
-    || die "atomic install failed; target left unchanged"
+    || die "atomic install failed (if sudo requires a password, run 'sudo -v' in this interactive terminal first); target left unchanged"
 
   rollback_update_and_fail() {
     local reason="$1"
@@ -656,7 +655,7 @@ cmd_update() {
       rb_start="$SVC_START_MONO"
     fi
     rb_snap="$(snapshot_metrics || printf '0|0|0|0|0|')"
-    if sudo systemctl restart "$UNIT_NAME" && verify_after_restart "$rb_pid" "$rb_start" "$rb_snap" 0; then
+    if sudo -n systemctl restart "$UNIT_NAME" && verify_after_restart "$rb_pid" "$rb_start" "$rb_snap" 0; then
       err "Rollback succeeded: previous script restored and ${UNIT_NAME} recovered (exiting non-zero)."
     else
       err "CRITICAL: previous script restored, but ${UNIT_NAME} failed recovery verification; check systemctl status / journalctl!"
@@ -665,7 +664,7 @@ cmd_update() {
   }
 
   log "Restarting ${UNIT_NAME}..."
-  if ! sudo systemctl restart "$UNIT_NAME"; then
+  if ! sudo -n systemctl restart "$UNIT_NAME"; then
     rollback_update_and_fail "systemctl restart ${UNIT_NAME} failed"
   fi
 
@@ -720,28 +719,28 @@ cmd_uninstall() {
   local had_log_dir=0
   [[ -d "$LOG_DIR" ]] && had_log_dir=1
 
-  require_sudo_ready
+  require_sudo_cmd
 
   log "Stopping and disabling ${UNIT_NAME}..."
-  sudo systemctl disable --now "$UNIT_NAME" \
-    || die "failed to stop/disable ${UNIT_NAME}"
+  sudo -n systemctl disable --now "$UNIT_NAME" \
+    || die "failed to stop/disable ${UNIT_NAME} (if sudo requires a password, run 'sudo -v' in this interactive terminal first)"
 
   log "Removing managed unit ${UNIT_PATH}..."
-  sudo rm -f -- "$UNIT_PATH" || die "failed to remove ${UNIT_PATH}"
+  sudo -n rm -f -- "$UNIT_PATH" || die "failed to remove ${UNIT_PATH}"
 
   log "Reloading systemd..."
-  sudo systemctl daemon-reload || die "systemctl daemon-reload failed"
-  sudo systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
+  sudo -n systemctl daemon-reload || die "systemctl daemon-reload failed"
+  sudo -n systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
 
   if [[ -f "$TARGET_SCRIPT" && ! -L "$TARGET_SCRIPT" ]]; then
     log "Removing managed script ${TARGET_SCRIPT}..."
-    sudo rm -f -- "$TARGET_SCRIPT" || die "failed to remove ${TARGET_SCRIPT}"
+    sudo -n rm -f -- "$TARGET_SCRIPT" || die "failed to remove ${TARGET_SCRIPT}"
   fi
 
   if [[ -d "$TARGET_DIR" && ! -L "$TARGET_DIR" ]]; then
     if [[ -z "$(ls -A "$TARGET_DIR")" ]]; then
       log "Removing empty install directory ${TARGET_DIR}..."
-      sudo rmdir -- "$TARGET_DIR" || die "failed to remove empty directory ${TARGET_DIR}"
+      sudo -n rmdir -- "$TARGET_DIR" || die "failed to remove empty directory ${TARGET_DIR}"
     else
       log "Preserving non-empty ${TARGET_DIR} (contains non-managed files)."
     fi

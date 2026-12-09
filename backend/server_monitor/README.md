@@ -18,7 +18,7 @@
 
 ## 手动安装与维护
 
-推荐使用唯一管理入口 `manage.sh`（以普通用户执行；`sudo` 仅用于特权安装/卸载/重启；不接入自动部署）：
+推荐使用唯一管理入口 `manage.sh`（以普通用户执行；实际特权命令统一通过非交互 `sudo -n` 执行，不调用泛 `sudo -v` 预认证；不接入自动部署）：
 
 ```bash
 # 1. 首次安装（从指定提交安装脚本与 unit，默认 HEAD；绝不覆盖已有/部分安装或 drop-in）
@@ -38,6 +38,7 @@ bash backend/server_monitor/manage.sh uninstall --dry-run
 bash backend/server_monitor/manage.sh uninstall
 ```
 
+- **非交互提权（`sudo -n`）**：脚本不做泛 `sudo -v` 预认证，所有实际特权命令统一使用 `sudo -n` 执行，适配按具体命令放行的最小权限 `NOPASSWD` 策略并在缺少授权时快速失败而不阻塞密码提示；在需要输入 sudo 密码的主机上，可先在**同一个交互终端**手动执行 `sudo -v` 缓存凭据后再运行 `manage.sh`。
 - **统一跨用户互斥锁**：`install` / `update` / `uninstall` 共用对 `/opt` 目录以只读 FD 加的 `flock` 互斥锁（该目录在安装前后稳定存在、跨用户同一把锁、不写 `/tmp` 共享锁文件）；`--dry-run` 不提权、不加锁、不写生产路径。
 - **固定常量与范围边界**：仓库根目录（按脚本自身位置定位）、解释器（`/usr/bin/python3`）、安装/日志路径、唯一服务名（`host-health-monitor.service`）与校验超时均在脚本内固定为 `readonly`，不接受环境变量覆盖。
 - **`install` 保障**：先在 `umask 077` 私有临时目录以普通用户运行提交内的单测 -> 校验 unit 配置（含 `ExecStart`、`ProtectHome=yes`、日志路径）及目标机 `User`/`Group` 账号与日志读取权限 -> 拒绝覆盖任何已有或部分安装、wants 软链或 drop-in -> 原子安装脚本（`root:root 0755`）与 unit（`root:root 0644`），`daemon-reload` 并 `enable --now`，校验 `active/running`、`enabled`、稳定新 PID 与新采样；任一步失败则回滚本次新建的 unit/脚本/空目录，保留日志并返回非零。

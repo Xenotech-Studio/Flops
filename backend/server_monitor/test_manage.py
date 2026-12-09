@@ -18,6 +18,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -250,6 +251,7 @@ class _IsolatedEnv:
         self,
         *,
         forbid_sudo: bool = False,
+        fail_sudo_n: bool = False,
         scenario: str = "healthy",
         state_overrides: dict[str, Any] | None = None,
     ) -> None:
@@ -307,11 +309,18 @@ class _IsolatedEnv:
                 args = sys.argv[1:]
                 with open({str(self.sudo_log)!r}, "a", encoding="utf-8") as f:
                     f.write(" ".join(args) + "\\n")
-                if args == ["-v"]:
-                    sys.exit(0)
-                if not args:
-                    sys.exit(2)
-                cmd, rest = args[0], args[1:]
+                # Reject generic pre-auth (-v / -n -v), matching narrow per-command sudoers.
+                if "-v" in args:
+                    sys.stderr.write("sudo: a password is required\\n")
+                    sys.exit(1)
+                # Require non-interactive -n on every privileged command.
+                if len(args) < 2 or args[0] != "-n":
+                    sys.stderr.write(f"TEST ERROR: sudo must be called with -n <cmd>, got: {{args}}\\n")
+                    sys.exit(97)
+                if {fail_sudo_n!r}:
+                    sys.stderr.write("sudo: a password is required\\n")
+                    sys.exit(1)
+                cmd, rest = args[1], args[2:]
                 if cmd == "install":
                     filtered = []
                     i = 0
@@ -530,7 +539,10 @@ class TestManageSh(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(env.target_script.read_bytes(), env.v2_bytes)
             calls = env.sudo_calls()
-            self.assertEqual([c for c in calls if "systemctl" in c], ["systemctl restart host-health-monitor.service"])
+            self.assertEqual(
+                [c for c in calls if "systemctl" in c],
+                ["-n systemctl restart host-health-monitor.service"],
+            )
             self.assertTrue(all("/etc/passwd" not in c for c in calls))
 
     def test_04_install_dry_run_and_fresh_install_with_preserved_logs(self) -> None:
@@ -662,8 +674,11 @@ class TestManageSh(unittest.TestCase):
             self.assertIn("completed successfully", res.stdout)
             self.assertEqual(env.target_script.read_bytes(), env.v1_bytes)
             calls = env.sudo_calls()
-            self.assertTrue(any("install -o root -g root -m 0755" in c for c in calls), calls)
-            self.assertEqual([c for c in calls if "systemctl" in c], ["systemctl restart host-health-monitor.service"])
+            self.assertTrue(any("-n install -o root -g root -m 0755" in c for c in calls), calls)
+            self.assertEqual(
+                [c for c in calls if "systemctl" in c],
+                ["-n systemctl restart host-health-monitor.service"],
+            )
             self.assertTrue(all("daemon-reload" not in c for c in calls))
             # Unit file untouched
             self.assertEqual(env.unit_path.read_bytes(), env.unit_bytes)
@@ -804,6 +819,83 @@ class TestManageSh(unittest.TestCase):
                 os.close(lock_fd)
             self.assertEqual(env.sudo_calls(), [])
             self.assertEqual(env.target_script.read_bytes(), env.v1_bytes)
+
+    def test_14_no_generic_sudo_v_preauth_regression(self) -> None:
+        """Prevent reintroducing sudo -v / sudo -n -v or interactive sudo calls."""
+        # 1. Static check of every executable sudo invocation in manage.sh
+        #    (skipping heredocs, comments, and log/err/die prose).
+        src_lines = MANAGE_SH.read_text(encoding="utf-8").splitlines()
+        sudo_cmd_lines: list[str] = []
+        heredoc_end: str | None = None
+        for lineno, line in enumerate(src_lines, start=1):
+            stripped = line.strip()
+            if heredoc_end is not None:
+                if stripped == heredoc_end:
+                    heredoc_end = None
+                continue
+            hd_match = re.search(r"<<-?\s*'([A-Za-z0-9_]+)'", stripped)
+            if hd_match:
+                heredoc_end = hd_match.group(1)
+                continue
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Strip prose arguments of log/err/die while preserving command substitutions like $(sudo ...).
+            code_only = re.sub(r'\b(?:log|err|die)\s+"[^"]*"', "", stripped)
+            if re.search(r"\bsudo\b", code_only) and "command -v sudo" not in code_only:
+                sudo_cmd_lines.append(f"L{lineno}: {stripped}")
+                self.assertIsNone(
+                    re.search(r"\bsudo\s+(-n\s+)?-v\b", code_only),
+                    f"generic sudo -v pre-auth forbidden at L{lineno}: {stripped}",
+                )
+                self.assertIsNotNone(
+                    re.search(r"\bsudo\s+-n\s+", code_only),
+                    f"privileged sudo call must use -n at L{lineno}: {stripped}",
+                )
+        self.assertGreaterEqual(len(sudo_cmd_lines), 15)
+
+        # 2. Behavioral check across full install -> update --force -> uninstall lifecycle
+        #    using the strict shim that rejects -v and any non-'-n' sudo invocation.
+        with _IsolatedEnv(preinstalled=False) as env:
+            env.write_shims(forbid_sudo=False)
+            r_inst = env.run_manage("install", env.commit_v1)
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+
+            r_upd = env.run_manage("update", "--force", env.commit_v1)
+            self.assertEqual(r_upd.returncode, 0, r_upd.stdout + r_upd.stderr)
+
+            r_uninst = env.run_manage("uninstall")
+            self.assertEqual(r_uninst.returncode, 0, r_uninst.stdout + r_uninst.stderr)
+
+            calls = env.sudo_calls()
+            self.assertGreater(len(calls), 0)
+            for call in calls:
+                self.assertTrue(call.startswith("-n "), f"sudo call missing -n: {call}")
+                self.assertNotIn("-v", call.split(), f"generic pre-auth call forbidden: {call}")
+
+    def test_15_sudo_n_failure_fails_fast_without_corrupting_target(self) -> None:
+        """When sudo -n fails (password required / denied), fail fast and leave state intact."""
+        with _IsolatedEnv(preinstalled=True) as env:
+            env.write_shims(forbid_sudo=False, fail_sudo_n=True)
+
+            r_upd = env.run_manage("update", "--force", env.commit_v1)
+            self.assertNotEqual(r_upd.returncode, 0)
+            self.assertIn("sudo -v", r_upd.stderr)
+            self.assertEqual(env.target_script.read_bytes(), env.v1_bytes)
+            self.assertEqual(env.unit_path.read_bytes(), env.unit_bytes)
+
+            r_uninst = env.run_manage("uninstall")
+            self.assertNotEqual(r_uninst.returncode, 0)
+            self.assertIn("sudo -v", r_uninst.stderr)
+            self.assertEqual(env.target_script.read_bytes(), env.v1_bytes)
+            self.assertEqual(env.unit_path.read_bytes(), env.unit_bytes)
+
+        with _IsolatedEnv(preinstalled=False) as env:
+            env.write_shims(forbid_sudo=False, fail_sudo_n=True)
+            r_inst = env.run_manage("install", env.commit_v1)
+            self.assertNotEqual(r_inst.returncode, 0)
+            self.assertIn("sudo -v", r_inst.stderr)
+            self.assertFalse(env.target_dir.exists())
+            self.assertFalse(env.unit_path.exists())
 
 
 if __name__ == "__main__":
