@@ -18,7 +18,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from subsystems.releasing_system import cli, data
+from subsystems.releasing_system import cli
 
 
 @pytest.fixture
@@ -214,34 +214,9 @@ def test_install_failure_is_observable(installer, case):
 
 
 @pytest.mark.asyncio
-async def test_relay_package_stream_uses_approved_cos_and_enforces_release_state(monkeypatch):
-    host = f"{data.DEFAULT_BUCKET}.cos.{data.DEFAULT_REGION}.myqcloud.com"
-    path = "/flops-cli/1.2.3/fixture.zip"
-    body = b"an isolated fixture"
-    calls = []
-
-    class StorageResponse(io.BytesIO):
-        status = 200
-
-        def getheader(self, name):
-            assert name == "Content-Length"
-            return str(len(body))
-
-    class StorageConnection:
-        def __init__(self, target, *, timeout):
-            assert target == host
-            assert timeout == 30
-
-        def request(self, method, target):
-            calls.append((method, target))
-
-        def getresponse(self):
-            return StorageResponse(body)
-
-        def close(self):
-            pass
-
-    record = {"filename": "fixture.zip", "cos_url": f"https://{host}{path}"}
+async def test_pinned_archive_preserves_cos_redirect_and_release_state():
+    url = "https://fixture.cos.example/flops-cli/1.2.3/fixture.zip"
+    record = {"filename": "fixture.zip", "cos_url": url}
 
     class RedisFixture:
         def get(self, key):
@@ -251,26 +226,20 @@ async def test_relay_package_stream_uses_approved_cos_and_enforces_release_state
     app = FastAPI()
     app.state.redis_user = RedisFixture()
     cli.register_cli_release_routes(app, lambda: "fixture", lambda: None)
-    monkeypatch.setattr(data.http.client, "HTTPSConnection", StorageConnection)
 
     async def relay_app(scope, receive, send):
         await app({**scope, "server": None}, receive, send)
 
     route = "/api/cli/download/1.2.3/windows-x64/fixture.zip"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=cli._PRIMARY) as client:
-        response = await client.get(route)
-        assert response.status_code == 302
-        assert response.headers["Location"] == record["cos_url"]
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=relay_app), base_url=cli._RELAY) as client:
-        assert (await client.get(route)).content == body
-        ranged = await client.get(route, headers={"Range": "bytes=0-2"})
-        assert ranged.status_code == 302
-        assert ranged.headers["Location"] == record["cos_url"]
-        record["closed"] = True
-        assert (await client.get(route)).status_code == 410
-        record.update(closed=False, cos_url="https://unexpected.invalid/fixture.zip")
-        assert (await client.get(route)).status_code == 502
-    assert calls == [("GET", path)]
+    for host, entry in ((cli._PRIMARY, app), (cli._RELAY, relay_app)):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=entry), base_url=host) as client:
+            for headers in ({}, {"Range": "bytes=0-2"}):
+                response = await client.get(route, headers=headers)
+                assert response.status_code == 302
+                assert response.headers["Location"] == url
+            record["closed"] = True
+            assert (await client.get(route)).status_code == 410
+            record["closed"] = False
 
 
 def test_powershell_bootstrap_and_archive_transfer(installer):

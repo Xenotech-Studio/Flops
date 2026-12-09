@@ -20,13 +20,11 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import PlainTextResponse, RedirectResponse
 
-from subsystems.releasing_system.data import CLI_COS_FOLDER, open_cli_archive
 from subsystems.releasing_system.desktop import require_admin
 
 if TYPE_CHECKING:
@@ -36,6 +34,7 @@ _PRIMARY = "https://flops.xenotech.studio"
 _RELAY = "https://flops-relay.xenotech.studio"
 _TEMPLATES = Path(__file__).resolve().parent / "templates"
 
+CLI_COS_FOLDER = "flops-cli"
 # 与 FlopsDesktop/scripts/build-headless.js 中 packageDirName = flops-headless-{platform}-{arch} 对齐
 CLI_VARIANTS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "windows-x64"})
 CLI_RELEASES_SET = "cli_releases"
@@ -904,8 +903,8 @@ def register_cli_release_routes(
 
     @app.get("/api/cli/download/{version}/{variant}/{filename}")
     async def cli_download_pinned_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
-        request: Request, version: str, variant: str, filename: str, redis_client: "SyncRedisLike" = redis_dep
-    ) -> Response:
+        version: str, variant: str, filename: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> RedirectResponse:
         """按「版本 + 平台 + 文件名」精确定位并 302 到 COS。
 
         CLI 各版本文件名复用（如 flops-headless-win32-x64.zip），只按文件名解析会串版本
@@ -930,22 +929,6 @@ def register_cli_release_routes(
         url = data.get("cos_url")
         if not url:
             raise HTTPException(status_code=404, detail="Not found")
-        # The existing COS redirect also serves resumable/range downloads.
-        # The installer relay fetch uses an ordinary complete GET.
-        if (
-            "range" not in request.headers
-            and request.scope.get("server") is None
-            and request.url.hostname == urlsplit(_RELAY).hostname
-        ):
-            try:
-                size, chunks, close = await asyncio.to_thread(open_cli_archive, url, version, filename)
-            except OSError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-            return StreamingResponse(
-                chunks, media_type="application/octet-stream",
-                headers={"Content-Length": str(size), "X-Accel-Buffering": "no"},
-                background=BackgroundTask(close),
-            )
         return RedirectResponse(url=url, status_code=302)
 
     @app.get("/api/cli/download/{filename}")
