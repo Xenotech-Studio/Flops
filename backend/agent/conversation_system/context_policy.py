@@ -746,6 +746,64 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
                           prefix_verified=_is_local_prefix_verified(messages, state))
 
 
+def project_regenerate(
+    conversation: dict[str, Any], *, user_id: str, conversation_id: str,
+    anchor: tuple[int, str], fixed_overhead_tokens: int, format_metadata: Any,
+) -> tuple[stable.StableProjection, int]:
+    """Project the canonical prefix and retained turn without changing durable summary state."""
+    from .agent_run_crypto import is_protected_run_text
+    from .compress import context_policy_config
+
+    history = cast(Sequence[dict[str, Any]], conversation["messages"])
+    index, message_id = anchor
+    if (not 0 <= index < len(history) or history[index].get(IDENTITY_FIELD) != message_id
+            or history[index].get("role") != "user"):
+        raise stable.ProjectionFailure("regenerate_anchor_missing")
+    state = conversation[stable.STATE_KEY]
+    start = int(state["tail_start"])
+    if start > index:
+        config, _ = context_policy_config()
+        # Load only current canonical history, never the superseded branch. The
+        # framework verifies the checkpoint digest and tool-aligned cut on rebase.
+        messages, _ = _projection_input(conversation, state)
+        messages = list(messages)
+        candidates = sorted(cast(list[dict[str, Any]], state.get("summary_checkpoints", [])),
+                            key=lambda cp: int(cp["covers_exclusive_end"]), reverse=True)
+        record = None
+        scoped = None
+        for checkpoint in candidates:
+            end = int(checkpoint["covers_exclusive_end"])
+            if not 0 < end <= index:
+                continue
+            candidate = persistence.load_record(user_id, conversation_id, checkpoint["summary_id"])
+            if (candidate is None or candidate.covers_exclusive_end != end
+                    or is_protected_run_text(candidate.summary_text)):
+                continue
+            try:
+                scoped = stable.rebase_state(config, state, messages, candidate)
+            except stable.ProjectionFailure:
+                continue
+            record = candidate
+            break
+        if scoped is None:
+            scoped = stable.rebase_state(config, state, messages, None)
+        conversation = dict(conversation)
+        attach(conversation, scoped, record)
+        start = int(scoped["tail_start"])
+        if isinstance(history, MessageList):
+            history.expand_window_to(start)
+
+    projected = project(conversation, fixed_overhead_tokens=fixed_overhead_tokens,
+                        format_metadata=format_metadata)
+    # Stable projection preserves the order of user rows and may add system rows.
+    user_index = sum(history[i].get("role") == "user" for i in range(start, index))
+    expected_users = sum(history[i].get("role") == "user" for i in range(start, len(history)))
+    users = [row for row in projected.messages if row.get("role") == "user"]
+    if len(users) != expected_users or not users[user_index].get("content"):
+        raise stable.ProjectionFailure("regenerate_anchor_missing")
+    return projected, user_index
+
+
 _CONTEXT_OVERFLOW_CODES = frozenset({
     "context_length_exceeded",
     "context_window_exceeded",

@@ -35,6 +35,7 @@ class FlopsSession(Session):
     suspended_field = "pending_user_interaction"
     #: 技能激活临时叠加的包（invoke_skill 写、技能退出清）→ 框架"叠加包"字段。
     overlay_packages_field = "skill_tool_package_overlay"
+    rewind_anchor_id: str | None = None
 
     @override
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -329,6 +330,7 @@ class FlopsSession(Session):
                     else:
                         dropped_tc = True
         dropped = super()._truncate(idx, message_id, consent)
+        self.rewind_anchor_id = message_id
         if dropped > 0:
             self._rewind_dropped_tool_calls = bool(self._rewind_dropped_tool_calls or dropped_tc)
         elif self._rewind_dropped_tool_calls is None:
@@ -678,11 +680,14 @@ class FlopsSession(Session):
         if not self._is_task_event(self.messages[index]):
             raise MessageNotFound("指定消息不是当前对话中的后台任务提醒。")
         if index + 1 == len(self.messages):
+            self.rewind_anchor_id = anchor
             return 0
         next_id = self.message_id(self.messages[index + 1])
         if not next_id:
             raise MessageNotFound("提醒后的消息缺少消息 ID，无法安全回退，请刷新后重试。")
-        return self.truncate_before(next_id, consent=consent)
+        dropped = self.truncate_before(next_id, consent=consent)
+        self.rewind_anchor_id = anchor
+        return dropped
 
     def rewind_to_latest_turn(self, *, consent: bool = False) -> int:
         """Anchorless regenerate targets the latest independent user or non-injected task event."""

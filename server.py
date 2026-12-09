@@ -20344,6 +20344,10 @@ async def _chat_stream(
                 raise HTTPException(status_code=409, detail=await asyncio.to_thread(
                     _regenerate_confirm_detail, _req, session, _tc,
                 ))
+            rewind_anchor_id = session.rewind_anchor_id
+            if not rewind_anchor_id:
+                raise HTTPException(409, "Regeneration anchor unavailable")
+            _run_start_exclusive_end = await asyncio.to_thread(session.index_of, rewind_anchor_id)
             if session.messages:
                 anchor = session.messages[-1]
                 task_event = anchor.get("task_event")
@@ -20368,7 +20372,6 @@ async def _chat_stream(
             # Re-answer keeps its selected user/task anchor as the first item of
             # the new run.  This derives from the completed entity rewind, never
             # from a timestamp or a search for the last user message.
-            _run_start_exclusive_end = max(0, len(session.messages) - 1)
             _run_boundary_trigger = "regenerate"
         elif _req.continue_agent:
             await asyncio.to_thread(lambda: prepare_continue(_req, **_cenv))             # 尾部形态校验（400）+ meta patch
@@ -20454,6 +20457,8 @@ async def _chat_stream(
                     trigger_kind=_run_boundary_trigger,
                 )
             except Exception as _boundary_exc:
+                if _run_boundary_trigger == "regenerate":
+                    raise HTTPException(409, "Regeneration boundary could not be recorded") from _boundary_exc
                 logger.warning(
                     "[%s] durable run boundary unavailable (%s); extreme compaction will refuse",
                     request_id, type(_boundary_exc).__name__,

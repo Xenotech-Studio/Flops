@@ -244,6 +244,19 @@ def maybe_convert_continue_to_regenerate(
         )
 
 
+def regenerate_anchor_index(session: Any, index: int) -> int:
+    """Locate the retained contribution, skipping its trailing companion rows."""
+    while index >= 0:
+        message = session.messages[index]
+        if (session.is_user_turn(message)
+                or (message.get("role") == "user" and message.get("kind") == "task_event")):
+            return index
+        if not session.is_companion(message):
+            break
+        index -= 1
+    raise ValueError("regenerate_anchor_missing")
+
+
 def apply_regenerate_edit(
     req: Any, *, session: Any, meta: Dict[str, Any], log: Any, log_prefix: Callable[[], str]
 ) -> Optional[int]:

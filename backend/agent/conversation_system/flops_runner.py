@@ -1086,6 +1086,7 @@ class FlopsRunner(Runner):
         request_id = self.request_id
         request_start_time = self.request_start_time
         conversation = self.session.meta
+        await self._prepare_regenerate_anchor()
         # Directly admitted background runs load messages separately from meta.
         # Projection must validate the whole canonical history, including its receipt.
         conversation["messages"] = self.chat_messages
@@ -2440,12 +2441,55 @@ class FlopsRunner(Runner):
         )
         return drained
 
+    async def _prepare_regenerate_anchor(self) -> None:
+        if hasattr(self, "_regenerate_anchor"):
+            return
+        body = cast(Optional[Dict[str, Any]], getattr(self, "request_body", None))
+        if getattr(self, "regenerate", False) or (body and body.get("internal_resume_run_id")):
+            self._regenerate_anchor = await asyncio.to_thread(self._load_regenerate_anchor)
+        else:
+            self._regenerate_anchor = None
+
+    def _load_regenerate_anchor(self) -> tuple[int, str] | None:
+        from .data import message as message_data, run_boundary
+        from .session_ops import regenerate_anchor_index
+
+        row = run_boundary.get(self.chat_run_id, user_id=self.user_id, conversation_id=self.conversation_id)
+        if row is None or row["trigger_kind"] != "regenerate":
+            if self.regenerate:
+                raise PreflightError("无法验证本轮重答锚点。")
+            return None
+        history = self.session.messages
+        start = int(row["start_exclusive_end"])
+        if not 0 <= start < len(history) or (
+            start > 0 and history[start - 1].get("_msg_id") != row["prefix_last_msg_id"]
+        ):
+            raise PreflightError("本轮重答锚点已失效。")
+        # Older run rows may point at a companion rather than its user turn.
+        try:
+            index = regenerate_anchor_index(self.session, start)
+        except ValueError as exc:
+            raise PreflightError("本轮重答锚点已失效。") from exc
+        anchor = history[index]
+        message_id = str(anchor.get("_msg_id") or "")
+        head = message_data.load_head_state(self.conversation_id, owner_id=self.user_id)
+        epoch = row["recorded_prefix_epoch"]
+        slot = message_data.canonical_message_slot(self.conversation_id, message_id, owner_id=self.user_id)
+        if not message_id or slot is None or head is None or (
+            epoch is not None and not message_data.is_prefix_intact_since(
+                self.conversation_id, from_prefix_epoch=int(epoch), to_prefix_epoch=head.prefix_epoch,
+                last_storage_index=slot,
+            )
+        ):
+            raise PreflightError("本轮重答锚点已失效。")
+        return index, message_id
+
     @request_capture.capture_compaction_schedule
     async def _await_compaction_pre_loop(
         self, conversation: Dict[str, Any], main_model_for_compress: str, *, extra_tokens: int = 0,
     ) -> None:
         """在安全预算处等待压缩；也用于工具步之后和最终 wire 重计后的恢复。"""
-        if not conversation:
+        if not conversation or getattr(self, "_regenerate_anchor", None) is not None:
             return
         try:
             drained = await await_context_compaction_if_past_hard_limit(
@@ -2486,7 +2530,7 @@ class FlopsRunner(Runner):
     @request_capture.capture_compaction_schedule
     async def _schedule_compaction_pre_loop(self, conversation: Dict[str, Any], main_model_for_compress: str) -> None:
         """进循环前：空闲时调度一次异步压缩。"""
-        if not conversation:
+        if not conversation or getattr(self, "_regenerate_anchor", None) is not None:
             return
         try:
             sched = await schedule_async_compaction_if_idle(
@@ -2509,6 +2553,7 @@ class FlopsRunner(Runner):
 
     async def _prepare_context_for_request(self) -> None:
         """每次模型请求前使用本步消息、system 和工具集合检查压缩预算。"""
+        await self._prepare_regenerate_anchor()
         if not self.main_model_for_compress:
             return
         self.main_model_for_compress = self.model_for_user or self.main_model_for_compress
@@ -3264,22 +3309,38 @@ class FlopsRunner(Runner):
         # event loop never touches SQLite on windowed sessions.
         if getattr(self.session, "_cached_has_tool_activity", True) is None:
             await asyncio.to_thread(self.session.has_any_tool_activity)
-        projection = await asyncio.to_thread(
-            prepare_context_projection,
-            {**self.session.meta, "messages": history},
-            format_metadata=format_message_metadata,
-            primary_system_l1_chars=self.primary_cc,
-            tools_schema_l1_chars=self.tools_cc,
-            primary_system_l1_tokens=getattr(self, "primary_tok", None),
-            tools_schema_l1_tokens=getattr(self, "tools_tok", None),
-            model_id=self.main_model_for_compress,
-            backfill=getattr(self, "_context_backfill", True),
-        )
+        anchor = getattr(self, "_regenerate_anchor", None)
+        self._regenerate_wire_user_index = None
+        if anchor is not None:
+            from . import context_policy
+            try:
+                projection, self._regenerate_wire_user_index = await asyncio.to_thread(
+                    context_policy.project_regenerate, {**self.session.meta, "messages": history},
+                    user_id=self.user_id, conversation_id=self.conversation_id, anchor=anchor,
+                    fixed_overhead_tokens=(self.primary_tok or 0) + (self.tools_tok or 0),
+                    format_metadata=format_message_metadata,
+                )
+            except context_policy.stable.ProjectionFailure as exc:
+                raise PreflightError("无法在保留重答锚点的情况下构建上下文。") from exc
+        else:
+            projection = await asyncio.to_thread(
+                prepare_context_projection,
+                {**self.session.meta, "messages": history},
+                format_metadata=format_message_metadata,
+                primary_system_l1_chars=self.primary_cc,
+                tools_schema_l1_chars=self.tools_cc,
+                primary_system_l1_tokens=getattr(self, "primary_tok", None),
+                tools_schema_l1_tokens=getattr(self, "tools_tok", None),
+                model_id=self.main_model_for_compress,
+                backfill=getattr(self, "_context_backfill", True),
+            )
         self._context_projection_tokens = projection.total_tokens
         self._context_policy_trace = getattr(projection, "policy_trace", None)
         projected = with_user_attachment_context(projection.messages, wire_only=True)
         if self.inject_zwsp_user_for_llm:
             projected = list(projected) + [{"role": "user", "content": "\u200b"}]
+        if anchor is not None:
+            self._regenerate_wire_user_count = sum(m.get("role") == "user" for m in projected)
         projected = responses_metadata.add_projection_markers(projected, history[projection.tail_start:], self.model_for_user)
         if ":codex/" in (self.model_for_user or ""):
             from agent.llm_system.model_identity import owner_of
@@ -3499,6 +3560,15 @@ class FlopsRunner(Runner):
         # token 计量之前；后续 wire budget 只裁内容，不添加消息或改变角色。
         call_messages = convert_nonfirst_system_to_user_for_local_models(call_messages, model_for_user)
 
+        anchor_user_index = getattr(self, "_regenerate_wire_user_index", None)
+        if anchor_user_index is not None:
+            from agent.llm_system.responses_backend import split_instructions_and_input
+
+            users = [message for message in call_messages if message.get("role") == "user"]
+            if (len(users) != self._regenerate_wire_user_count or anchor_user_index >= len(users)
+                    or not split_instructions_and_input([users[anchor_user_index]])[1]):
+                raise PreflightError("重答锚点未进入模型请求。")
+
         # 静默救回 prefill 步不带 tools（DeepSeek prefix 与 function call 互斥；
         # 救回步的唯一目的是把正文说出来，也确实不需要工具）。
         _tools_for_request: List[Any] = [] if _rescue_drop_tools else available_tools
@@ -3546,7 +3616,7 @@ class FlopsRunner(Runner):
                     return await self._build_completion_kw(
                         backfill=False, compaction_retry=compaction_retry, context_prepared=True,
                     )
-                if compaction_retry and self.main_model_for_compress:
+                if compaction_retry and self.main_model_for_compress and anchor_user_index is None:
                     extra = max(0, _wire_total - _canonical_projection_estimate)
                     await self._await_compaction_pre_loop(
                         self.session.meta, self.main_model_for_compress, extra_tokens=extra,
@@ -3589,7 +3659,8 @@ class FlopsRunner(Runner):
             # 兜底，若连读取这个标记都因构造方式特殊（如测试用 __new__ 绕过 __init__）而
             # AttributeError，就会在兜底里再抛一次异常，反而击穿这道防线——默认值 False
             # 与 __init__ 里的初始值一致，正常 runner 行为不变。
-            if getattr(self, "_context_hard_drain_failed", False) or _budget_checked_overflow:
+            if (getattr(self, "_context_hard_drain_failed", False) or _budget_checked_overflow
+                    or anchor_user_index is not None):
                 raise PreflightError(
                     "上下文压缩未能完成且无法验证最终请求预算，已阻止发送以避免模型超窗。"
                 ) from _telemetry_exc
@@ -4415,6 +4486,8 @@ class FlopsRunner(Runner):
         """One-shot recovery for a provider-confirmed underestimated context."""
         from . import context_policy
 
+        if getattr(self, "_regenerate_anchor", None) is not None:
+            return None
         if not context_policy.is_explicit_context_overflow(exc):
             return None
         if self._context_overflow_recovery_attempted:
