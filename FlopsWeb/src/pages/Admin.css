@@ -453,9 +453,9 @@
   box-sizing: border-box;
   min-height: var(--admin-nav-row-height);
   padding: 0 var(--admin-nav-inline);
+  padding-left: calc(var(--admin-nav-inline) + 3px);
   line-height: 1.35;
   border-bottom: none;
-  border-left: 3px solid transparent;
   border-radius: var(--radius-sm);
 }
 
@@ -472,7 +472,6 @@
 
 .admin-tabs--sidebar .tab-button.active {
   border-bottom-color: transparent;
-  border-left-color: #007bff;
   background-color: var(--color-bg-muted);
 }
 
@@ -527,7 +526,7 @@
 }
 
 .admin-tabs--sidebar .admin-nav-group-items .tab-button {
-  padding-left: var(--admin-nav-child-inset);
+  padding-left: calc(var(--admin-nav-child-inset) + 3px);
   color: var(--color-text-muted, #656b75);
 }
 
@@ -3709,7 +3708,6 @@ html[data-theme="dark"] .admin-sidebar .tab-button:hover {
 
 html[data-theme="dark"] .admin-sidebar .tab-button.active {
   color: var(--color-accent);
-  border-left-color: var(--color-accent);
   background-color: color-mix(in srgb, var(--color-accent) 16%, var(--color-bg));
 }
 
