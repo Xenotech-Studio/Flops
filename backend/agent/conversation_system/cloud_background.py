@@ -162,6 +162,11 @@ def waiting_projection(r: Any, user: str, *, is_busy: Callable[[str, dict[str, A
         state = work_state(child, meta) if work_state else {'status': 'waiting_notification'}
         if not state:
             continue
+        # The notification wait can span queued inputs and multiple runs.
+        # Expose only the current live run's own start for elapsed-time displays.
+        run_started_at = meta.get('active_chat_v2_run_started_at')
+        if state.get('status') == 'running' and meta.get('active_chat_v2_run_id') and isinstance(run_started_at, str) and run_started_at:
+            state = {**state, 'runStartedAt': run_started_at}
         # Read-only compatibility for an in-flight native delegation created before
         # this field existed. Explicit empty waits (none/completed/cancelled) stay empty.
         if 'notification_waits' not in rec and rec.get('track') == 'notify' and meta.get('subagent_track') == 'notify':
