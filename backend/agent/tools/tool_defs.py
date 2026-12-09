@@ -799,11 +799,11 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "local_browser_click",
-            "description": "点击当前页面上某个可交互元素。ref 来自最近一次 local_browser_read 返回的元素编号。优先走进程内 CDP 派发可信鼠标事件（兼容多数站点），失败降级到 JS click。点击后默认等一小会儿加载。若 ref 已失效（页面变过）会报错，此时先重新 read。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
+            "description": "点击当前页面上某个可交互元素。ref 来自最近一次 local_browser_read 返回的元素编号。只在实际命中目标或其后代后走进程内 CDP 派发可信鼠标事件；无法验证或无法建立可信输入通道会明确失败，不用 JS click 伪造成功。成功仅表示交互已派发，不表示业务效果已确认，随后应 read 验证。若 ref 已失效（页面变过）会报错，此时先重新 read。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "ref": {"type": "integer", "description": "要点击的元素 ref 编号（来自 local_browser_read）。"},
+                    "ref": {"type": ["string", "integer"], "description": "要点击的最新元素 ref（如 g3:17；兼容旧整数调用）。"},
                     "on_dialog": {
                         "type": "string",
                         "enum": ["ask", "accept", "dismiss"],
@@ -899,7 +899,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "ref": {"type": "integer", "description": "要悬停的元素 ref 编号（来自 local_browser_read）。"},
+                    "ref": {"type": ["string", "integer"], "description": "要悬停的最新元素 ref（如 g3:17；兼容旧整数调用）。"},
                     "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
@@ -916,7 +916,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["type", "clear"], "description": "默认 type 输入非空文本；clear 仅用于明确要求清空，不能 submit。"},
-                    "ref": {"type": "integer", "description": "目标输入元素 ref（来自 local_browser_read）；不传则用当前焦点。"},
+                    "ref": {"type": ["string", "integer"], "description": "最新目标输入元素 ref（如 g3:17；兼容旧整数调用）；不传则用当前焦点。"},
                     "text": {"type": "string", "description": "type 操作必填的非空文本；clear 操作省略或为空字符串。"},
                     "submit": {"type": "boolean", "description": "可选。true 时输入后按回车提交。"},
                     "clear": {"type": "boolean", "description": "默认 true 替换原值，false 保留原有追加/插入行为。此参数不授权空文本清空；明确清空用 action=clear。"},
