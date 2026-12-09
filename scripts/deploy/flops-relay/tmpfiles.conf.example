@@ -1,0 +1,2 @@
+# Same owner as the Flops worker and Nginx workers on FlopsServer.
+d /run/flops-relay 0700 ubuntu ubuntu -
