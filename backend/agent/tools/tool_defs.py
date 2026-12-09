@@ -798,6 +798,32 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "local_browser_console",
+            "description": (
+                "只读查询内建浏览器普通网页的 Console 日志。数据从该窗口当前本机 session 创建时开始采集，"
+                "只保存在 Desktop 内存中的有界环形缓冲区；窗口休眠、关闭或应用重启后即丢失，不采集无痕窗口。"
+                "只能读取本对话拥有或明确共享给本对话的窗口，不切换用户标签。返回 capture_id、capture_started_at、"
+                "序号、document_seq、dropped_entries 与 truncated，供判断采集起点和缺口。"
+                "此工具不会执行 JavaScript、向页面注入代码或开启远程调试；它也不能查询网络目标。"
+                "level 为 debug/info/log/warn/error；明显的未捕获异常以 type=exception 标注，其余为 type=console。"
+                "日志可能含页面敏感信息，仅在确有诊断需要时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_id": {"type": "string", "description": "可选。目标普通窗口；不填则读本对话的当前活动标签。只能访问本对话拥有或共享进本对话的窗口。"},
+                    "levels": {"type": "array", "items": {"type": "string", "enum": ["debug", "info", "log", "warn", "error"]}, "description": "可选。只返回这些级别。"},
+                    "since_seq": {"type": "integer", "minimum": 0, "description": "可选。只返回 seq 大于此值的日志，用于增量读取。"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "可选。最多返回条数，默认 50、上限 100；另有 64 KiB 输出上限。"},
+                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                },
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_browser_click",
             "description": "点击当前页面上某个可交互元素。ref 来自最近一次 local_browser_read 返回的元素编号。只在实际命中目标或其后代后走进程内 CDP 派发可信鼠标事件；无法验证或无法建立可信输入通道会明确失败，不用 JS click 伪造成功。成功仅表示交互已派发，不表示业务效果已确认，随后应 read 验证。若 ref 已失效（页面变过）会报错，此时先重新 read。**若返回 `active_window_changed:true`**：这一步打开/切到了新标签页（常见于 target=_blank / window.open）——该读新标签而不是盯着旧窗口：用**不带 window_id** 的 local_browser_read 读活动页，或按返回的 `active_window_id` 读；`new_window_ids` 列出本次新开的窗口。",
             "parameters": {
@@ -1176,6 +1202,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     # 内建浏览器（browser use）——桌面执行端专属
     "local_browser_navigate": ["executor.browser"],
     "local_browser_read": ["executor.browser"],
+    "local_browser_console": ["executor.browser", "executor.browser.console.v1"],
     "local_browser_click": ["executor.browser"],
     "local_browser_hover": ["executor.browser"],
     "local_browser_query": ["executor.browser"],
@@ -1254,6 +1281,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     "/tools/on_executor/cobrowser": [
         "local_browser_navigate",
         "local_browser_read",
+        "local_browser_console",
         "local_browser_click",
         "local_browser_hover",
         "local_browser_query",
