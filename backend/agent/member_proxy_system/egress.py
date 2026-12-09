@@ -12,6 +12,7 @@ import re
 import secrets
 import socket
 import ssl
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ _DNS_HOST = "dns.google"
 _DNS_ADDRESS = ipaddress.IPv4Address("8.8.8.8")
 _DNS_TIMEOUT = 3.0
 _DNS_BODY_LIMIT = 16384
+_LOCAL_ROUTE_TIMEOUT = 2.0
 
 
 ATTEMPT_ID = re.compile(r"[0-9a-f]{32}")
@@ -56,6 +58,28 @@ def allowed_ipv4(ip: ipaddress.IPv4Address, deny: tuple[ipaddress.IPv4Network, .
 def denied_networks() -> tuple[ipaddress.IPv4Network, ...]:
     return tuple(ipaddress.IPv4Network(raw.strip()) for raw in
                  os.getenv("FLOPS_MEMBER_PROXY_DENY_CIDRS", "").split(",") if raw.strip())
+
+
+def _local_routes() -> tuple[ipaddress.IPv4Network, ...]:
+    # This reads the current namespace's routing table through netlink. No
+    # target address is passed to the command and no test connection is made.
+    result = subprocess.run(
+        ["ip", "-j", "-4", "route", "show", "table", "local", "type", "local"],
+        check=True, timeout=_LOCAL_ROUTE_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    decoded: object = json.loads(result.stdout)
+    if not isinstance(decoded, list):
+        raise ValueError("unexpected local route table")
+    routes: list[ipaddress.IPv4Network] = []
+    for item in cast(list[object], decoded):
+        if not isinstance(item, dict):
+            raise ValueError("unexpected local route")
+        route = cast(dict[str, object], item)
+        destination = route.get("dst")
+        if route.get("type") != "local" or not isinstance(destination, str):
+            raise ValueError("unexpected local route")
+        routes.append(ipaddress.IPv4Network("0.0.0.0/0" if destination == "default" else destination))
+    return tuple(routes)
 
 
 class _DeadlineReader(io.RawIOBase):
@@ -161,12 +185,17 @@ class Egress:
     unix_path: str | None = None
     unix_attempt_ids: bool = False
     authenticated_codex_dns: bool = False
+    check_local_routes: bool = False
 
     @classmethod
     def from_environment(cls) -> Egress:
         try:
             url = urlsplit(os.environ["FLOPS_MEMBER_PROXY_UPSTREAM_URL"])
             deny = denied_networks()
+            local_routes_setting = os.getenv("FLOPS_MEMBER_PROXY_CHECK_LOCAL_ROUTES", "0")
+            if local_routes_setting not in ("0", "1"):
+                raise ValueError
+            check_local_routes = local_routes_setting == "1"
             if url.scheme == "unix":
                 path = Path(url.path)
                 if (url.netloc or not path.is_absolute() or ".." in path.parts or path == Path("/")
@@ -174,7 +203,8 @@ class Egress:
                     raise ValueError
                 return cls("", 0, deny, str(path),
                            os.getenv("FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID") == "1",
-                           os.getenv("FLOPS_MEMBER_PROXY_AUTHENTICATED_CODEX_DNS") == "1")
+                           os.getenv("FLOPS_MEMBER_PROXY_AUTHENTICATED_CODEX_DNS") == "1",
+                           check_local_routes=check_local_routes)
             host, port = url.hostname, url.port
             if (url.scheme != "http" or not host or not port or port == 7890
                     or host != str(ipaddress.IPv4Address(host))
@@ -184,7 +214,7 @@ class Egress:
                 raise ValueError
         except (KeyError, ValueError):
             raise ProxyError("service_unavailable") from None
-        return cls(host, port, deny)
+        return cls(host, port, deny, check_local_routes=check_local_routes)
 
     async def resolve(self, host: str) -> str:
         name = host.removesuffix(".")
@@ -195,6 +225,7 @@ class Egress:
         if self.authenticated_codex_dns and name.lower() in _CODEX_TARGETS:
             if self.unix_path is None or not allowed_ipv4(_DNS_ADDRESS, self.deny):
                 raise ProxyError("service_unavailable")
+            await self._reject_local_routes({_DNS_ADDRESS})
             try:
                 addresses = await asyncio.wait_for(
                     asyncio.to_thread(_authenticated_addresses, self.unix_path, name.lower()), _DNS_TIMEOUT,
@@ -205,7 +236,18 @@ class Egress:
             addresses = await self._system_addresses(name)
         if not addresses or any(not allowed_ipv4(ip, self.deny) for ip in addresses):
             raise ProxyError("target_denied")
+        await self._reject_local_routes(addresses)
         return str(min(addresses))
+
+    async def _reject_local_routes(self, addresses: set[ipaddress.IPv4Address]) -> None:
+        if not self.check_local_routes:
+            return
+        try:
+            local = await asyncio.to_thread(_local_routes)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ProxyError("service_unavailable") from None
+        if any(address in route for address in addresses for route in local):
+            raise ProxyError("target_denied")
 
     @staticmethod
     async def _system_addresses(name: str) -> set[ipaddress.IPv4Address]:
