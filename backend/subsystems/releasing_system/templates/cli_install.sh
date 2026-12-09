@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -e
-API_BASE="%%API_BASE%%"
+%%FETCH%%
 CHANNEL="stable"
 for arg in "$@"; do
   case "$arg" in
@@ -8,7 +8,7 @@ for arg in "$@"; do
     --stable) CHANNEL="stable" ;;
     -h|--help)
       echo "Flops CLI installer"
-      echo "Usage: curl -fsSL '$API_BASE/api/cli/install' | bash [-s -- --beta]"
+      echo "Usage: bash flops-install.sh [--beta|--stable]"
       echo "  --beta     install latest beta (uploaded but not yet published)"
       echo "  --stable   install latest published (default)"
       exit 0
@@ -31,32 +31,29 @@ case "${ARCH}" in
   *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;;
 esac
 VARIANT="${OS_TYPE}-${ARCH_TAG}"
+META_PATH="/api/cli/meta/$VARIANT"
 if [ "$CHANNEL" = "beta" ]; then
-  META_URL="$API_BASE/api/cli/meta-beta/$VARIANT"
-  PKG_URL="$API_BASE/api/cli/latest-beta/$VARIANT"
-else
-  META_URL="$API_BASE/api/cli/meta/$VARIANT"
-  PKG_URL="$API_BASE/api/cli/latest/$VARIANT"
+  META_PATH="/api/cli/meta-beta/$VARIANT"
 fi
-META_JSON=$(curl -fsSL "$META_URL") || {
-  if [ "$CHANNEL" = "beta" ]; then
-    echo "当前 ${VARIANT} 没有可装的 beta 版本（尚未上传，或最新 beta 已被发布为 stable）。" >&2
-    echo "去掉 --beta 可装 stable。" >&2
-  else
-    echo "当前 ${VARIANT} 没有已发布的 stable 版本。" >&2
-  fi
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+fetch_install "$META_PATH" "$TMP" 30 || {
+  echo "Flops: could not fetch $CHANNEL release metadata for $VARIANT" >&2
   exit 1
 }
+META_JSON=$(cat "$TMP")
 ARCH_EXT=$(echo "$META_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('archive_ext',''))")
-if [ "$ARCH_EXT" != "tar.gz" ]; then
+if [ "$ARCH_EXT" != "tar.gz" ] && [ "$ARCH_EXT" != "tgz" ]; then
   echo "当前 ${CHANNEL} 包格式为 ${ARCH_EXT:-unknown}，请从网页下载压缩包手动解压。" >&2
   echo "元数据: $META_JSON" >&2
   exit 1
 fi
 VERSION=$(echo "$META_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('version',''))")
-TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT
-curl -fSL "$PKG_URL" -o "$TMP"
+PKG_PATH=$(python3 -c 'import json, sys, urllib.parse as u
+release = json.load(sys.stdin)
+print("/api/cli/download/" + "/".join(u.quote(value, safe="") for value in
+      (release["version"], sys.argv[1], release["filename"])))' "$VARIANT" < "$TMP")
+fetch_install "$PKG_PATH" "$TMP" 900
 DEST_PARENT="$HOME/.local/share/flops-cli/versions"
 mkdir -p "$DEST_PARENT"
 # BEGIN ARCHIVE INSTALL

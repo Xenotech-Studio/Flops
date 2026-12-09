@@ -5,8 +5,7 @@ Flops 命令行（Headless 压缩包）分发：COS + Redis，流程对齐桌面
   - 无参数：bash 脚本，按 uname 检测 linux/darwin，仅支持 .tar.gz/.tgz；脚本接 `--beta` 装 beta。
   - `?variant=windows-x64`（无 version）：PowerShell 脚本，运行时查 /api/cli/meta/windows-x64 装最新 stable zip。
     加 `&channel=beta` 改查 /api/cli/meta-beta/windows-x64 装最新 beta（与 bash --beta 同语义）。
-    用法：`powershell -c "irm <url> | Out-String | iex"`（Out-String 防止 irm 在被包装/嵌套调用时
-    返回逐行字符串数组，导致 iex 逐元素执行把 try/catch 等多行结构拆散），装到 %LOCALAPPDATA%\\flops-cli\\、
+    从 /api/cli/info 获取 PowerShell 安装命令，装到 %LOCALAPPDATA%\\flops-cli\\、
     写 flops.bat shim、加用户 PATH。
 - 固定版本安装：GET /api/cli/install?version=…&variant=…，**published 与未发布皆可**（版本号+variant 即记录锚点；未发布版即 beta / 过期 beta 候选）。
   variant=windows-x64 时返回 PowerShell；其余 variant 返回 bash。
@@ -18,20 +17,25 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
-from urllib.parse import quote
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, cast
+from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 
+from subsystems.releasing_system.data import CLI_COS_FOLDER, open_cli_archive
 from subsystems.releasing_system.desktop import require_admin
 
 if TYPE_CHECKING:
     from infra.redis_types import SyncRedisLike
 
-CLI_COS_FOLDER = "flops-cli"
+_PRIMARY = "https://flops.xenotech.studio"
+_RELAY = "https://flops-relay.xenotech.studio"
+_TEMPLATES = Path(__file__).resolve().parent / "templates"
+
 # 与 FlopsDesktop/scripts/build-headless.js 中 packageDirName = flops-headless-{platform}-{arch} 对齐
 CLI_VARIANTS = frozenset({"linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "windows-x64"})
 CLI_RELEASES_SET = "cli_releases"
@@ -86,7 +90,7 @@ def _public_api_base(request: Request) -> str:
     configured = (os.environ.get("FLOPS_PUBLIC_BASE_URL") or "").strip().rstrip("/")
     if configured:
         return configured
-    return "https://flops.xenotech.studio"
+    return _PRIMARY
 
 
 def _mget_values(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
@@ -291,10 +295,92 @@ def list_cli_releases(redis_client: "Optional[SyncRedisLike]") -> List[Dict[str,
     return out
 
 
+def _install_bases(base: str) -> tuple[str, str]:
+    if base in (_PRIMARY, _RELAY):
+        return _PRIMARY, _RELAY
+    return base, ""
+
+
+def _bash_fetch(base: str) -> str:
+    primary, relay = _install_bases(base)
+    return (
+        f"API_BASE='{_shell_single_quote(primary)}'\n"
+        f"RELAY_BASE='{_shell_single_quote(relay)}'\n"
+        + (_TEMPLATES / "cli_fetch.sh").read_text(encoding="utf-8")
+    )
+
+
+_PS_TRANSPORT_FAILURE = (
+    "function Test-FlopsTransportFailure($ErrorCause) { "
+    "$retry = $false; while ($ErrorCause) { "
+    "if ($ErrorCause -is [Security.Authentication.AuthenticationException]) { return $false }; "
+    "if ($ErrorCause -is [Net.WebException]) { "
+    "if ($ErrorCause.Response) { $ErrorCause.Response.Dispose(); return $false }; "
+    "$status = $ErrorCause.Status.ToString(); "
+    "if ($status -in @('TrustFailure','SecureChannelFailure','ProtocolError')) { return $false }; "
+    "if ($status -in @('NameResolutionFailure','ProxyNameResolutionFailure','ConnectFailure','Timeout',"
+    "'ReceiveFailure','SendFailure','ConnectionClosed')) { $retry = $true }; "
+    "}; if ($ErrorCause -is [Net.Sockets.SocketException] -and $ErrorCause.SocketErrorCode.ToString() -in "
+    "@('HostNotFound','NoData','TryAgain','NetworkDown','NetworkUnreachable','HostUnreachable',"
+    "'ConnectionRefused','ConnectionReset','ConnectionAborted','TimedOut')) { $retry = $true }; "
+    "if ($ErrorCause -is [TimeoutException]) { $retry = $true }; "
+    "$ErrorCause = $ErrorCause.InnerException }; return $retry }"
+)
+
+
+def _ps_fetch(base: str) -> str:
+    primary, relay = _install_bases(base)
+    return (
+        f"$ApiBase = '{_ps_single_quote(primary)}'\n"
+        f"$RelayBase = '{_ps_single_quote(relay)}'\n"
+        + _PS_TRANSPORT_FAILURE + "\n"
+        + (_TEMPLATES / "cli_fetch.ps1").read_text(encoding="utf-8")
+    )
+
+
 def _install_bash_script(api_base: str) -> str:
-    template_path = Path(__file__).resolve().parent / "templates" / "cli_install.sh"
-    tpl = template_path.read_text(encoding="utf-8")
-    return tpl.replace("%%API_BASE%%", api_base)
+    tpl = (_TEMPLATES / "cli_install.sh").read_text(encoding="utf-8")
+    return tpl.replace("%%FETCH%%", _bash_fetch(api_base))
+
+
+def _bash_bootstrap(base: str, path: str, beta: bool = False) -> str:
+    primary, relay = _install_bases(base)
+    flags = "-q -fLsS --proto =https --proto-redir =https --connect-timeout 5 --max-time 30"
+    fetch = f'curl {flags} -o "$f"'
+    program = (
+        r'f=$(mktemp) && trap "rm -f -- \"\$f\"" EXIT && { '
+        + fetch + ' "$1" || { case $? in 5|6|7|18|28|52|55|56) '
+        + '[ -n "$2" ] && echo "Flops: trying relay" >&2 && ' + fetch + ' "$2"'
+        + ' ;; *) false ;; esac; }; } && test -s "$f" && shift 2 && bash "$f" "$@"'
+    )
+    primary_url = _shell_single_quote(primary + path)
+    relay_url = _shell_single_quote(relay + path) if relay else ""
+    args = " --beta" if beta else ""
+    return f"bash -c '{program}' -- '{primary_url}' '{relay_url}'{args}"
+
+
+def _ps_bootstrap(base: str, path: str) -> str:
+    primary, relay = _install_bases(base)
+    urls = ", ".join(f"'{_ps_single_quote(origin + path)}'" for origin in (primary, relay) if origin)
+    return (
+        "& { $ErrorActionPreference = 'Stop'; " + _PS_TRANSPORT_FAILURE + "; $urls = @(" + urls + "); "
+        "for ($i = 0; $i -lt $urls.Count; $i++) { try { "
+        "$u = [Uri]$urls[$i]; if ($u.Scheme -ne 'https') { throw 'Flops requires HTTPS' }; "
+        "$q = [Net.WebRequest]::CreateHttp($u); $q.AllowAutoRedirect = $false; "
+        "$q.Timeout = 15000; $q.ReadWriteTimeout = 15000; $r = $q.GetResponse(); "
+        "try { if ([int]$r.StatusCode -ne 200) { throw 'Unexpected installer status' }; "
+        "$m = [IO.MemoryStream]::new(); try { try { $r.GetResponseStream().CopyTo($m) } catch { "
+        "throw [Net.WebException]::new('Installer download interrupted', $_.Exception, "
+        "[Net.WebExceptionStatus]::ReceiveFailure, $null) }; "
+        "if ($r.ContentLength -ge 0 -and $m.Length -ne $r.ContentLength) "
+        "{ throw [Net.WebException]::new('Incomplete installer', [Net.WebExceptionStatus]::ReceiveFailure) }; "
+        "$s = [Text.Encoding]::UTF8.GetString($m.ToArray()) } finally { $m.Dispose() } "
+        "} finally { $r.Dispose() }; break "
+        "} catch { if ($i + 1 -ge $urls.Count -or -not (Test-FlopsTransportFailure $_.Exception)) { throw }; "
+        "Write-Warning 'Flops: trying relay' } }; "
+        "if (-not $s.Trim()) { throw 'Empty Flops installer' }; "
+        "& ([ScriptBlock]::Create($s)) }"
+    )
 
 
 def _install_bash_archive_common() -> str:
@@ -330,27 +416,24 @@ def _install_bash_script_pinned(
     )
     sq_ver = _shell_single_quote(version)
     sq_vrt = _shell_single_quote(variant)
-    sq_url = _shell_single_quote(dl_url)
+    sq_path = _shell_single_quote(dl_url.removeprefix(api_base.rstrip("/")))
     if ext not in ("tar.gz", "tgz"):
-        ext_disp = ext or "unknown"
-        safe_url = dl_url.replace("\\", "\\\\").replace('"', '\\"')
+        message = f"Flops CLI {version} ({variant}): archive is {ext or 'unknown'} — download manually:"
         return (
             "#!/usr/bin/env bash\n"
-            f'echo "Flops CLI {version} ({variant}): archive is {ext_disp} — download manually:" >&2\n'
-            f'echo "{safe_url}" >&2\n'
+            f"printf '%s\\n' '{_shell_single_quote(message)}' '{_shell_single_quote(dl_url)}' >&2\n"
             "exit 1\n"
         )
-    sq_base = _shell_single_quote(api_base.rstrip("/"))
     return f"""#!/usr/bin/env bash
 set -e
-API_BASE='{sq_base}'
+{_bash_fetch(api_base)}
 VERSION='{sq_ver}'
 VARIANT='{sq_vrt}'
-DOWNLOAD_URL='{sq_url}'
+DOWNLOAD_PATH='{sq_path}'
 echo "Flops CLI installer (pinned $VERSION / $VARIANT)"
 TMP=$(mktemp)
 trap 'rm -f "$TMP"' EXIT
-curl -fSL "$DOWNLOAD_URL" -o "$TMP"
+fetch_install "$DOWNLOAD_PATH" "$TMP" 900
 DEST_PARENT="$HOME/.local/share/flops-cli/versions"
 mkdir -p "$DEST_PARENT"
 {_install_bash_archive_common()}
@@ -369,29 +452,18 @@ def _ps_single_quote(s: str) -> str:
     return str(s or "").replace("'", "''")
 
 
-# 共用安装段:download zip → 解压到 %LOCALAPPDATA%\flops-cli\versions\<ver>\ →
-# 写 bin\flops.bat shim 指向解压后的 flops-cli.exe → 把 bin 加入用户 PATH。
-# 用 throw（而非 exit）以免在 `irm | iex` 长会话里把用户的 PS 整个杀掉。
-# flops.bat 用系统 ANSI 写入,兼容 cmd.exe 在中文 Windows 上读路径。
+# Download and unpack into a fresh version directory before updating the shim.
 _PS_INSTALL_COMMON = r"""
-$InstallRoot = Join-Path $env:LOCALAPPDATA 'flops-cli'
-$VersionDir = Join-Path $InstallRoot ('versions\' + $Version)
-$BinDir = Join-Path $InstallRoot 'bin'
-# 旧版进程可能还活着锁住文件，先尝试删，失败就改名让位
-if (Test-Path $VersionDir) {
-  try {
-    Remove-Item -Recurse -Force $VersionDir -ErrorAction Stop
-  } catch {
-    $BackupDir = $VersionDir + '.old.' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    Rename-Item $VersionDir $BackupDir -ErrorAction Stop
-    Write-Host "旧版目录被进程占用，已移到: $BackupDir"
-  }
+if ($Version -notmatch '^[a-zA-Z0-9._-]+$' -or $Version -in @('.', '..')) {
+  throw 'Invalid release version'
 }
-New-Item -ItemType Directory -Force -Path $VersionDir | Out-Null
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$InstallRoot = Join-Path $env:LOCALAPPDATA 'flops-cli'
+$VersionDir = Join-Path (Join-Path $InstallRoot 'versions') ($Version + '.' + [Guid]::NewGuid().ToString('N'))
+$BinDir = Join-Path $InstallRoot 'bin'
 $Tmp = [System.IO.Path]::Combine($env:TEMP, [System.IO.Path]::GetRandomFileName() + '.zip')
 try {
-  Invoke-WebRequest -Uri $DownloadUrl -OutFile $Tmp -UseBasicParsing
+  Get-FlopsFile $DownloadPath $Tmp 900
+  New-Item -ItemType Directory -Force -Path $VersionDir | Out-Null
   Expand-Archive -LiteralPath $Tmp -DestinationPath $VersionDir -Force
 } finally {
   if (Test-Path $Tmp) { Remove-Item -Force $Tmp -ErrorAction SilentlyContinue }
@@ -400,6 +472,7 @@ $Bundle = Get-ChildItem -Directory $VersionDir | Select-Object -First 1
 if (-not $Bundle) { throw "Extraction produced no top-level directory in $VersionDir" }
 $CliExe = Join-Path $Bundle.FullName 'bin\flops-cli\flops-cli.exe'
 if (-not (Test-Path $CliExe)) { throw "flops-cli.exe not found at $CliExe" }
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $FlopsBat = Join-Path $BinDir 'flops.bat'
 $BatContent = '@"' + $CliExe + '" %*'
 [System.IO.File]::WriteAllText($FlopsBat, $BatContent, [System.Text.Encoding]::Default)
@@ -454,32 +527,26 @@ def _install_powershell_latest(api_base: str, variant: str, channel: str = "stab
     """variant 最新版本的 PS 安装脚本。channel=stable 查 /api/cli/meta/{variant}；
     channel=beta 查 /api/cli/meta-beta/{variant}（无 beta 时脚本端 throw,与 bash --beta 同语义）。"""
     base = api_base.rstrip("/")
-    sq_base = _ps_single_quote(base)
     sq_vrt = _ps_single_quote(variant)
     is_beta = channel.lower() == "beta"
     meta_endpoint = "meta-beta" if is_beta else "meta"
     label = "latest beta" if is_beta else "latest stable"
-    miss_msg = (
-        "$Variant 当前没有可用的 beta 版本（尚未上传,或最新 beta 已发布为 stable;去掉 channel=beta 装 stable）。"
-        if is_beta
-        else "$Variant 没有已发布的 stable 版本。"
-    )
     head = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$ApiBase = '{sq_base}'\n"
-        f"$Variant = '{sq_vrt}'\n"
-        f"Write-Host \"Flops CLI installer (Windows / $Variant, {label})\"\n"
-        "try {\n"
-        f"  $Meta = Invoke-RestMethod -Uri \"$ApiBase/api/cli/{meta_endpoint}/$Variant\" -UseBasicParsing\n"
-        "} catch {\n"
-        f"  throw \"{miss_msg}\"\n"
-        "}\n"
+        + _ps_fetch(base)
+        + f"$Variant = '{sq_vrt}'\n"
+        + f'Write-Host "Flops CLI installer (Windows / $Variant, {label})"\n'
+        + "$MetaFile = [IO.Path]::GetTempFileName()\n"
+        + "try {\n"
+        + f'  Get-FlopsFile "/api/cli/{meta_endpoint}/$Variant" $MetaFile 30\n'
+        + "  $Meta = Get-Content -LiteralPath $MetaFile -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+        + "} finally { Remove-Item -LiteralPath $MetaFile -Force }\n"
         "$Version = [string]$Meta.version\n"
         "$ArchiveExt = [string]$Meta.archive_ext\n"
         "$Filename = [string]$Meta.filename\n"
         "if ($ArchiveExt -ne 'zip') { throw \"$Variant 最新包 archive_ext=$ArchiveExt（仅支持 zip）。\" }\n"
         # 走「版本 + 平台 + 文件名」精确路由：CLI 各版本文件名复用，只按文件名解析会串版本。
-        "$DownloadUrl = \"$ApiBase/api/cli/download/\" + [Uri]::EscapeDataString($Version) + \"/\" + [Uri]::EscapeDataString($Variant) + \"/\" + [Uri]::EscapeDataString($Filename)\n"
+        "$DownloadPath = \"/api/cli/download/\" + [Uri]::EscapeDataString($Version) + \"/\" + [Uri]::EscapeDataString($Variant) + \"/\" + [Uri]::EscapeDataString($Filename)\n"
     )
     return head + _PS_INSTALL_COMMON
 
@@ -503,18 +570,17 @@ def _install_powershell_pinned(
             "$ErrorActionPreference = 'Stop'\n"
             f"throw '{sq_msg}'\n"
         )
-    sq_base = _ps_single_quote(base)
     sq_ver = _ps_single_quote(version)
     sq_vrt = _ps_single_quote(variant)
     sq_fn = _ps_single_quote(fn)
     dl_url = f"{base}/api/cli/download/{quote(version, safe='')}/{quote(variant, safe='')}/{quote(fn, safe='')}"
-    sq_url = _ps_single_quote(dl_url)
+    sq_url = _ps_single_quote(dl_url.removeprefix(base))
     head = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$ApiBase = '{sq_base}'\n"
-        f"$Version = '{sq_ver}'\n"
+        + _ps_fetch(base)
+        + f"$Version = '{sq_ver}'\n"
         f"$Variant = '{sq_vrt}'\n"
-        f"$DownloadUrl = '{sq_url}'\n"
+        f"$DownloadPath = '{sq_url}'\n"
         f"$Filename = '{sq_fn}'\n"
         "Write-Host \"Flops CLI installer (Windows / $Variant, pinned $Version)\"\n"
     )
@@ -670,17 +736,11 @@ def register_cli_release_routes(
                     "artifact_changelog": _parse_artifact_changelog(data),
                 }
             )
-        install_one_liner = f"curl -fsSL '{base}/api/cli/install' | bash"
-        install_one_liner_beta = f"curl -fsSL '{base}/api/cli/install' | bash -s -- --beta"
-        # Windows PS 一行安装。URL 内 & 必须靠 PS 内层 '...' 单引号保住。
-        # Out-String 把 irm 的输出（有时是逐行字符串数组）合并成单个字符串，
-        # 否则 iex 会逐元素执行，遇到 try/catch 等多行结构会报 MissingEndCurlyBrace。
-        install_pwsh_one_liner = (
-            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64' | Out-String | iex\""
-        )
-        install_pwsh_one_liner_beta = (
-            f"powershell -c \"irm '{base}/api/cli/install?variant=windows-x64&channel=beta' | Out-String | iex\""
-        )
+        path = "/api/cli/install"
+        install_one_liner = _bash_bootstrap(base, path)
+        install_one_liner_beta = _bash_bootstrap(base, path, beta=True)
+        install_pwsh_one_liner = _ps_bootstrap(base, path + "?variant=windows-x64")
+        install_pwsh_one_liner_beta = _ps_bootstrap(base, path + "?variant=windows-x64&channel=beta")
         # 探测是否存在任意 variant 的 beta，决定是否对外暴露 bash Beta 一行命令；
         # PS Beta 单独按 windows-x64 是否有 beta 精确探测,避免 Windows 用户点了按钮才发现 throw。
         has_any_beta = any(
@@ -696,7 +756,7 @@ def register_cli_release_routes(
             "install_pwsh_one_liner_beta": install_pwsh_one_liner_beta if has_windows_beta else "",
             "has_beta": has_any_beta,
             "published": published_rows,
-            "note": "linux/darwin 走 bash + .tar.gz/.tgz；windows-x64 走 PowerShell + .zip（`irm ?variant=windows-x64 | Out-String | iex`）。",
+            "note": "linux/darwin 走 bash + .tar.gz/.tgz；windows-x64 走 PowerShell + .zip。",
         }
 
     @app.get("/api/cli/info")
@@ -844,8 +904,8 @@ def register_cli_release_routes(
 
     @app.get("/api/cli/download/{version}/{variant}/{filename}")
     async def cli_download_pinned_redirect(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
-        version: str, variant: str, filename: str, redis_client: "SyncRedisLike" = redis_dep
-    ) -> RedirectResponse:
+        request: Request, version: str, variant: str, filename: str, redis_client: "SyncRedisLike" = redis_dep
+    ) -> Response:
         """按「版本 + 平台 + 文件名」精确定位并 302 到 COS。
 
         CLI 各版本文件名复用（如 flops-headless-win32-x64.zip），只按文件名解析会串版本
@@ -870,6 +930,22 @@ def register_cli_release_routes(
         url = data.get("cos_url")
         if not url:
             raise HTTPException(status_code=404, detail="Not found")
+        # The existing COS redirect also serves resumable/range downloads.
+        # The installer relay fetch uses an ordinary complete GET.
+        if (
+            "range" not in request.headers
+            and request.scope.get("server") is None
+            and request.url.hostname == urlsplit(_RELAY).hostname
+        ):
+            try:
+                size, chunks, close = await asyncio.to_thread(open_cli_archive, url, version, filename)
+            except OSError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            return StreamingResponse(
+                chunks, media_type="application/octet-stream",
+                headers={"Content-Length": str(size), "X-Accel-Buffering": "no"},
+                background=BackgroundTask(close),
+            )
         return RedirectResponse(url=url, status_code=302)
 
     @app.get("/api/cli/download/{filename}")
