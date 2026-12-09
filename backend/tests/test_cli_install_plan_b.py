@@ -33,7 +33,8 @@ def installer(tmp_path, monkeypatch, request):
     tls.load_cert_chain(cert, key)
     hits = []
     state = {"http_error": {False: None, True: None}, "cut": {False: None, True: None},
-             "redirect_package": False, "installed_from": []}
+             "redirect_package": False, "installed_from": [],
+             "windows_ranges": [], "windows_cut_range": False, "windows_changed_tag": False}
     home = tmp_path / "home"
     home.mkdir()
     system, machine, variant = getattr(request, "param", ("Linux", "x86_64", "linux-x64"))
@@ -87,6 +88,19 @@ Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:HOME 'installe
                 body = b'{"version":"1.2.3"}'
             elif self.path == windows_package:
                 body = zip_bytes.getvalue()
+                if requested_range := self.headers.get("Range"):
+                    first, requested_last = map(int, requested_range.removeprefix("bytes=").split("-"))
+                    last = min(requested_last, len(body) - 1)
+                    state["windows_ranges"].append((first, self.headers.get("If-Match")))
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
+                    self.send_header("Content-Length", str(last - first + 1))
+                    tag = '"changed"' if first and state["windows_changed_tag"] else '"fixture"'
+                    self.send_header("ETag", tag)
+                    self.end_headers()
+                    cut = state["windows_cut_range"] and first == 0
+                    self.wfile.write(body[first:first + 40] if cut else body[first:last + 1])
+                    return
             elif self.path.startswith(script_path):
                 body = cli._install_bash_script(primary).encode()
                 if self.path.endswith("?pinned"):
@@ -246,13 +260,32 @@ def test_powershell_bootstrap_and_archive_transfer(installer):
     powershell = os.environ.get("FLOPS_TEST_PWSH")
     if not powershell:
         pytest.skip("Set FLOPS_TEST_PWSH to an isolated PowerShell executable")
-    _, hits, home, run = installer
+    state, hits, home, run = installer
     result = run(primary_up=False, powershell=powershell)
     assert result.returncode == 0, result.stderr
     assert hits == [(True, "/api/cli/install?variant=windows-x64"),
                     (True, "/api/cli/meta-beta/windows-x64"),
                     (True, "/api/cli/download/1.2.3/windows-x64/fixture.zip")]
     assert (home / "installed/fixture.txt").read_text() == "fixture"
+    assert state["windows_ranges"] == [(0, None)]
+
+
+@pytest.mark.parametrize("changed_tag", [False, True])
+def test_powershell_relay_resumes_truncated_archive(installer, changed_tag):
+    powershell = os.environ.get("FLOPS_TEST_PWSH")
+    if not powershell:
+        pytest.skip("Set FLOPS_TEST_PWSH to an isolated PowerShell executable")
+    state, _, home, run = installer
+    state["windows_cut_range"] = True
+    state["windows_changed_tag"] = changed_tag
+    result = run(primary_up=False, powershell=powershell)
+    assert state["windows_ranges"] == [(0, None), (40, '"fixture"')], result.stderr
+    if changed_tag:
+        assert result.returncode != 0
+        assert not (home / "installed").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (home / "installed/fixture.txt").read_text() == "fixture"
 
 
 @pytest.mark.parametrize("failure", ["business", "certificate"])
