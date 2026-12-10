@@ -82,6 +82,7 @@ from agent.tools.executor_link import (
     link as _executor_link,
     mark_ephemeral as _executor_link_mark_ephemeral,
 )
+from agent.tools import performance_sessions as _performance
 from flops_agent.executor import protocol as _executor_protocol
 from urllib.parse import urlparse
 
@@ -15313,6 +15314,104 @@ async def _send_run_tool_and_wait_stream(
 
 
 # -------------------- Local Executor: devices 列表（在线 = WebSocket 已连接） --------------------
+async def _performance_access(user_id: str, device_id: str) -> str:
+    record = await asyncio.to_thread(_xshare.load_record, redis_client_user, user_id, device_id)
+    if record is None:
+        return "unavailable"
+    caps = record.get("capabilities")
+    if not isinstance(caps, list) or _performance.CAPABILITY not in caps:
+        return "unsupported"
+    return "online" if _executor_online_state(record).get("online") else "offline"
+
+
+async def _performance_fetch(user_id: str, device_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    return await _send_run_tool_and_wait_stream(
+        user_id=user_id,
+        device_id=device_id,
+        task_id=f"performance_window_{uuid.uuid4().hex}",
+        tool_name=_performance.TOOL,
+        arguments=arguments,
+        stream_sink=None,
+        timeout_seconds=2.5,
+        ephemeral=True,
+    )
+
+
+_performance_sessions = _performance.PerformanceSessions(_performance_access, _performance_fetch)
+
+
+@app.on_event("shutdown")  # pyright: ignore[reportDeprecated] — existing app lifecycle
+async def _close_performance_sessions() -> None:  # pyright: ignore[reportUnusedFunction]
+    await _performance_sessions.shutdown()
+
+
+@app.post("/api/cocoder/performance/sessions")
+async def create_performance_session(
+    body: _performance.CreatePerformanceSession,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    state = await _performance_access(user_id, body.device_id)
+    if state == "unavailable":
+        raise HTTPException(status_code=404, detail="Device is not available")
+    if state == "unsupported":
+        raise HTTPException(status_code=409, detail="Executor Core does not support performance monitoring")
+    try:
+        return _performance_sessions.create(user_id, body).snapshot()
+    except OverflowError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+
+async def _require_performance_session(user_id: str, session_id: str) -> _performance.PerformanceSession:
+    session = _performance_sessions.get(user_id, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Performance session is not available")
+    if await _performance_access(user_id, session.device_id) == "unavailable":
+        if _performance_sessions.get(user_id, session_id) is session:
+            _performance_sessions.close(session)
+        raise HTTPException(status_code=404, detail="Performance session is not available")
+    if _performance_sessions.get(user_id, session_id) is not session:
+        raise HTTPException(status_code=404, detail="Performance session is not available")
+    return session
+
+
+@app.get("/api/cocoder/performance/sessions/{session_id}")
+async def read_performance_session(
+    session_id: str,
+    view_id: str,
+    after: int = 0,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    session = await _require_performance_session(user_id, session_id)
+    if view_id not in session.views:
+        raise HTTPException(status_code=404, detail="Performance view has expired")
+    session.views[view_id] = time.monotonic() + _performance.VIEW_LEASE
+    return session.snapshot(max(0, after))
+
+
+@app.patch("/api/cocoder/performance/sessions/{session_id}")
+async def set_performance_session_interval(
+    session_id: str,
+    body: _performance.SetPerformanceInterval,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    session = await _require_performance_session(user_id, session_id)
+    session.interval_s = body.interval_s
+    session.wake.set()
+    return {"interval_s": session.interval_s}
+
+
+@app.delete("/api/cocoder/performance/sessions/{session_id}/views/{view_id}")
+async def release_performance_session_view(
+    session_id: str,
+    view_id: str,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, bool]:
+    session = _performance_sessions.get(user_id, session_id)
+    if session is not None:
+        _performance_sessions.release(session, view_id)
+    return {"ok": True}
+
+
 @app.get("/api/local_executor/devices")
 async def list_local_executors(user_id: str = Depends(get_current_user_id)):
     """查看当前用户在线/最近注册的本地执行器。

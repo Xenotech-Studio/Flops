@@ -1,0 +1,259 @@
+"""Short-lived server-owned polling sessions for Cocoder performance monitoring."""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+import time
+from typing import Any, Awaitable, Callable
+from uuid import uuid4
+
+from pydantic import BaseModel, Field, ValidationError
+
+CAPABILITY = "executor.performance.window.v1"
+TOOL = "local_performance_read_window"
+VIEW_LEASE = 90
+HISTORY_SECONDS = 600
+MAX_POINTS = 200
+MAX_SESSIONS_PER_USER = 16
+MAX_VIEWS = 16
+
+
+class CreatePerformanceSession(BaseModel):
+    device_id: str = Field(min_length=1, max_length=512)
+    view_id: str = Field(min_length=1, max_length=80)
+    interval_s: int = Field(default=5, strict=True, ge=3, le=30)
+
+
+class SetPerformanceInterval(BaseModel):
+    interval_s: int = Field(strict=True, ge=3, le=30)
+
+
+class GpuMetric(BaseModel):
+    id: str = Field(max_length=128)
+    name: str = Field(max_length=256)
+    util_percent: float | None = Field(default=None, ge=0, le=100)
+    used_bytes: int | None = Field(default=None, ge=0)
+    total_bytes: int | None = Field(default=None, ge=0)
+
+
+class Sample(BaseModel):
+    seq: int = Field(ge=1)
+    sampled_utc_ms: int
+    cpu_percent: float | None = Field(default=None, ge=0, le=100)
+    memory_total_bytes: int | None = Field(default=None, ge=0)
+    memory_available_bytes: int | None = Field(default=None, ge=0)
+    gpu_sampled_utc_ms: int | None = None
+    gpus: list[GpuMetric] = Field(default_factory=list[GpuMetric], max_length=32)
+
+
+class Window(BaseModel):
+    boot_id: str = Field(min_length=1, max_length=80)
+    executor_recv_utc_ms: int
+    executor_send_utc_ms: int
+    samples: list[Sample] = Field(max_length=10)
+
+
+def utc_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+@dataclass
+class PerformanceSession:
+    id: str
+    user_id: str
+    device_id: str
+    interval_s: int
+    views: dict[str, float] = field(default_factory=dict[str, float])
+    history: deque[tuple[float, int, dict[str, Any]]] = field(
+        default_factory=lambda: deque(maxlen=MAX_POINTS)
+    )
+    task: asyncio.Task[None] | None = None
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    state: str = "sampling"
+    boot_id: str | None = None
+    seq: int = 0
+    cursor: int = 0
+    last_sent_ms: int | None = None
+    clock: dict[str, float] | None = None
+    interrupted: bool = False
+    restart_pending: bool = False
+
+    def prune(self, now: float) -> None:
+        for view, deadline in list(self.views.items()):
+            if deadline <= now:
+                del self.views[view]
+        while self.history and now - self.history[0][0] >= HISTORY_SECONDS:
+            self.history.popleft()
+
+    def snapshot(self, after: int = 0) -> dict[str, Any]:
+        return {
+            "session_id": self.id,
+            "device_id": self.device_id,
+            "interval_s": self.interval_s,
+            "state": self.state,
+            "clock": self.clock,
+            "samples": [sample for _, cursor, sample in self.history if cursor > after],
+            "next_cursor": self.cursor,
+            "oldest_cursor": self.history[0][1] if self.history else self.cursor + 1,
+            "history_truncated": bool(after and self.history and after < self.history[0][1] - 1),
+        }
+
+    def ingest(self, window: Window, sent_ms: int, received_ms: int, elapsed_ms: float) -> None:
+        device_elapsed = window.executor_send_utc_ms - window.executor_recv_utc_ms
+        if 0 <= device_elapsed <= elapsed_ms + 2 and abs(received_ms - sent_ms - elapsed_ms) < 100:
+            self.clock = {
+                "device_offset_ms": (
+                    window.executor_recv_utc_ms - sent_ms + window.executor_send_utc_ms - received_ms
+                ) / 2,
+                "uncertainty_ms": max(0, elapsed_ms - device_elapsed) / 2 + 2,
+            }
+        else:
+            self.clock = None
+        rebooted = self.boot_id is not None and self.boot_id != window.boot_id
+        if rebooted:
+            self.seq = 0
+            self.restart_pending = True
+        self.boot_id = window.boot_id
+        for sample in sorted(window.samples, key=lambda item: item.seq):
+            if sample.seq <= self.seq:
+                continue
+            gap = None
+            if self.restart_pending:
+                gap = "executor_restarted"
+            elif self.seq and sample.seq > self.seq + 1:
+                gap = "missing_samples"
+            elif self.interrupted:
+                gap = "disconnected"
+            self.seq = sample.seq
+            self.cursor += 1
+            self.history.append((time.monotonic(), self.cursor, {
+                **sample.model_dump(),
+                "cursor": self.cursor,
+                "boot_id": window.boot_id,
+                "gap_before": gap,
+                "clock": self.clock,
+            }))
+            self.restart_pending = False
+            self.interrupted = False
+        self.state = "live" if window.samples or (self.history and time.monotonic() - self.history[-1][0] < 6) else "waiting"
+
+
+Access = Callable[[str, str], Awaitable[str]]
+Fetch = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+class PerformanceSessions:
+    def __init__(self, access: Access, fetch: Fetch) -> None:
+        self._access = access
+        self._fetch = fetch
+        self._sessions: dict[str, PerformanceSession] = {}
+        self._devices: dict[tuple[str, str], str] = {}
+
+    def create(self, user_id: str, request: CreatePerformanceSession) -> PerformanceSession:
+        key = (user_id, request.device_id)
+        session = self._sessions.get(self._devices.get(key, ""))
+        now = time.monotonic()
+        if session:
+            session.prune(now)
+            if not session.views:
+                self.close(session)
+                session = None
+        if session is None:
+            if sum(uid == user_id for uid, _ in self._devices) >= MAX_SESSIONS_PER_USER:
+                raise OverflowError("too many performance sessions")
+            session = PerformanceSession(uuid4().hex, user_id, request.device_id, request.interval_s)
+            self._sessions[session.id] = session
+            self._devices[key] = session.id
+            session.task = asyncio.create_task(self._run(session))
+        if request.view_id not in session.views and len(session.views) >= MAX_VIEWS:
+            raise OverflowError("too many performance views")
+        session.views[request.view_id] = now + VIEW_LEASE
+        return session
+
+    def get(self, user_id: str, session_id: str) -> PerformanceSession | None:
+        session = self._sessions.get(session_id)
+        if session is None or session.user_id != user_id:
+            return None
+        session.prune(time.monotonic())
+        if not session.views:
+            self.close(session)
+            return None
+        return session
+
+    def release(self, session: PerformanceSession, view_id: str) -> None:
+        session.views.pop(view_id, None)
+        if session.views:
+            session.wake.set()
+        else:
+            self.close(session)
+
+    def close(self, session: PerformanceSession) -> None:
+        self._sessions.pop(session.id, None)
+        self._devices.pop((session.user_id, session.device_id), None)
+        if session.task and session.task is not asyncio.current_task():
+            session.task.cancel()
+
+    async def shutdown(self) -> None:
+        tasks: list[asyncio.Task[None]] = []
+        for session in list(self._sessions.values()):
+            if session.task:
+                tasks.append(session.task)
+            self.close(session)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run(self, session: PerformanceSession) -> None:
+        last_poll: float | None = None
+        try:
+            while True:
+                now = time.monotonic()
+                session.prune(now)
+                if not session.views:
+                    return
+                due = now if last_poll is None else last_poll + session.interval_s
+                delay = min(due, min(session.views.values())) - now
+                if delay > 0:
+                    session.wake.clear()
+                    try:
+                        await asyncio.wait_for(session.wake.wait(), delay)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                last_poll = now
+                state = await self._access(session.user_id, session.device_id)
+                if state == "unavailable":
+                    return
+                if state != "online":
+                    session.state = state
+                    session.interrupted |= bool(session.seq)
+                    continue
+                sent = utc_ms()
+                since = session.last_sent_ms if session.last_sent_ms is not None else sent - 30000
+                arguments: dict[str, Any] = {
+                    "from_utc_ms": max(sent - 30000, min(since - 3000, sent - 1)),
+                    "to_utc_ms": sent,
+                }
+                if session.clock:
+                    arguments["device_offset_ms"] = round(session.clock["device_offset_ms"])
+                if session.boot_id:
+                    arguments["after"] = {"boot_id": session.boot_id, "seq": session.seq}
+                started = time.monotonic()
+                try:
+                    raw = await self._fetch(session.user_id, session.device_id, arguments)
+                    received = utc_ms()
+                    elapsed = (time.monotonic() - started) * 1000
+                    if raw.get("ok") is False or raw.get("success") is False:
+                        session.state = "waiting"
+                        continue
+                    window = Window.model_validate(raw)
+                except (ValidationError, TimeoutError):
+                    session.state = "waiting"
+                    continue
+                if await self._access(session.user_id, session.device_id) == "unavailable":
+                    return
+                session.last_sent_ms = sent
+                session.ingest(window, sent, received, elapsed)
+        finally:
+            if self._sessions.get(session.id) is session:
+                self.close(session)

@@ -1,5 +1,5 @@
 import { extractInjectionAttachments } from "../flops-chat-ui/userMessageMedia.js";
-import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
+import { normalizeCocoderLayout, performanceTabDevice, performanceTabKey } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeProviderActivity, decryptProviderDisplay } from '../utils/providerActivity.js';
 import { resetSteeredAttempt } from '../utils/steerAttempt';
 import {
@@ -2741,7 +2741,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   cocoderRootsRef.current = cocoderRoots;
   const cocoderActiveFile = useMemo(
     () =>
-      cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) && !isLensTabKey(cocoderActiveFileKey)
+      cocoderActiveFileKey && !isGitTabKey(cocoderActiveFileKey) && !isLensTabKey(cocoderActiveFileKey) && !performanceTabDevice(cocoderActiveFileKey)
         ? parseRootId(cocoderActiveFileKey)
         : null,
     [cocoderActiveFileKey],
@@ -2751,6 +2751,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       cocoderOpenFileKeys
         .filter((k) => String(k).includes(':'))
         .map((k) => {
+          const performanceDevice = performanceTabDevice(k);
+          if (performanceDevice) return { key: k, kind: "performance", deviceId: performanceDevice, path: "", name: "性能监控" };
           if (isGitTabKey(k)) {
             const g = parseGitTabKey(k) || { deviceId: '', path: '' };
             return { key: k, kind: 'git', deviceId: g.deviceId, path: g.path, name: pathBasename(g.path) || g.path || 'Git' };
@@ -2965,6 +2967,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // key 换成已确认态。已开的 tab（待确认或已确认，两种态都要认）直接复用切换、不重新弹窗/
   // 不建重复 tab——这是「关闭 tab 再重开」与「同一 tab 内再次右键同目录」的分野：前者 key
   // 已经随关闭被清出列表，故下面两个 includes 都会落空，走「新开」分支重新弹窗。
+  const openCocoderPerformance = useCallback((deviceId) => {
+    if (!deviceId) return;
+    const key = performanceTabKey(deviceId);
+    const previous = cocoderOpenFileKeysRef.current;
+    const open = previous.includes(key) ? previous : [...previous, key];
+    setCocoderOpenFileKeys(open);
+    setCocoderActiveFileKey(key);
+    persistCocoderLayout(cocoderOpenProjectIdsRef.current, cocoderActiveProjectIdRef.current, open, key);
+  }, [persistCocoderLayout]);
+
   const openCocoderDiskLens = useCallback(
     (deviceId, path) => {
       const dev = String(deviceId || '').trim();
@@ -3031,7 +3043,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const activeKey = String(cocoderActiveFileKeyRef.current || '').trim();
         if (activeKey)
           dev =
-            (isGitTabKey(activeKey)
+            performanceTabDevice(activeKey) || (isGitTabKey(activeKey)
               ? parseGitTabKey(activeKey)?.deviceId
               : isLensTabKey(activeKey)
                 ? parseLensTabKey(activeKey)?.deviceId
@@ -3235,6 +3247,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (remaining.length === 0) { closeCocoderMode(); return; }
       const { deviceId: rmDev, path: rmPath } = parseRootId(id);
       const underRemoved = (fileKey) => {
+        if (performanceTabDevice(fileKey)) return false;
         const parsed = isGitTabKey(fileKey)
           ? parseGitTabKey(fileKey)
           : isLensTabKey(fileKey)
@@ -9492,6 +9505,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onToggleSafeMode={toggleCocoderSafeMode}
                   onOpenTerminal={openCocoderTerminal}
                   onOpenGitGraph={openCocoderGitGraph}
+                  onOpenPerformance={openCocoderPerformance}
                   onOpenDiskLens={openCocoderDiskLens}
                   headerSlot={
                     <SidebarModeSwitcher
@@ -9672,6 +9686,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onOpenGitGraph={openCocoderGitGraph}
                   gitView={cocoderActiveGitTab}
                   onCloseGitView={closeCocoderGitGraph}
+                  onOpenPerformance={openCocoderPerformance}
                   onOpenDiskLens={openCocoderDiskLens}
                   lensView={cocoderActiveLensTab}
                   onCloseDiskLens={closeCocoderDiskLens}

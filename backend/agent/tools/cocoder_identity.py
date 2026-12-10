@@ -14,7 +14,7 @@ _PREFIX = "~cc1~"
 
 def encode_identity(device_id: str, value: str) -> str:
     device_id = device_id.strip()
-    safe = bool(re.fullmatch(r"[A-Za-z0-9_.@-]+", device_id)) and not device_id.endswith("@shared") and device_id not in ("git", "lens", "lensp", "term", "pref")
+    safe = bool(re.fullmatch(r"[A-Za-z0-9_.@-]+", device_id)) and not device_id.endswith("@shared") and device_id not in ("git", "lens", "lensp", "term", "pref", "performance")
     encoded = device_id if safe else _PREFIX + quote(device_id, safe="~()*!.'-")
     return f"{encoded}:{value}"
 
@@ -41,7 +41,7 @@ def decode_identity(value: str) -> tuple[str, str]:
 def normalize_key(value: str) -> str:
     if ":" not in value or value.startswith("pref:"):
         return value
-    prefix = next((p for p in ("git:", "lens:", "lensp:", "term:") if value.startswith(p)), "")
+    prefix = next((p for p in ("git:", "lens:", "lensp:", "term:", "performance:") if value.startswith(p)), "")
     device, path = decode_identity(value[len(prefix):])
     return prefix + encode_identity(device, path) if device else value
 

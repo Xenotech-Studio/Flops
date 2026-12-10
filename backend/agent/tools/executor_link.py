@@ -22,7 +22,7 @@ from flops_agent import ExecutorLink
 from infra import redis_clients
 
 _TTL_SECONDS = 3600
-_EPHEMERAL_TASK_PREFIXES = ("web_bg_tasks_", "web_bg_task_detail_")
+_EPHEMERAL_TASK_PREFIXES = ("web_bg_tasks_", "web_bg_task_detail_", "performance_window_")
 _MAX_EPHEMERAL_TRACK = 4096
 
 _ephemeral_lock = threading.Lock()
