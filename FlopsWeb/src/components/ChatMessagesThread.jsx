@@ -1,3 +1,5 @@
+import UserMessageImages from "../flops-chat-ui/UserMessageImages.jsx";
+import { extractInjectionImages } from "../flops-chat-ui/userMessageMedia.js";
 import { UserInjectionContent } from "../flops-chat-ui/UserMessageContent.jsx";
 import ProviderActivity from './ProviderActivity.jsx';
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
@@ -198,13 +200,15 @@ function ChatMessagesThreadInner({
     if (block.type === 'user_injection') {
       // P2 用户「立刻穿插」：工作块内的内联用户消息条（区别于独立 user 气泡）
       const _uiText = injectionText(block);
-      if (!_uiText) return null;
+      const images = extractInjectionImages(block.content, block.metadata);
+      if (!_uiText && !images.length) return null;
       return (
-        <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
+        <div key={`${keyPrefix}-userinj-${blockIdx}`} className={images.length ? "user-injection-inline user-injection-inline--images" : "user-injection-inline"}>
           <span className="user-injection-tag">穿插</span>
           <div className="user-injection-text">
-            <UserInjectionContent content={block.content} metadata={block.metadata} fallback={_uiText} />
+            <UserInjectionContent content={block.content} metadata={block.metadata} fallback={_uiText} showImages={false} />
           </div>
+          {images.length > 0 && <UserMessageImages images={images} compact />}
         </div>
       );
     }
