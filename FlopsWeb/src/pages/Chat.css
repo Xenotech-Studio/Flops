@@ -4765,24 +4765,10 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
   margin: 2px 0;
   display: flex;
   gap: 8px;
-  align-items: flex-start;
   font-size: 13px;
-  /* Match the collapsed tool card’s 18.5px content box and 5px block padding. */
-  line-height: 18.5px;
-  padding: 5px 12px;
   border-radius: 8px;
   border: 1px solid color-mix(in srgb, var(--color-border, #d4d4d4) 70%, transparent);
   background: color-mix(in srgb, var(--color-text, #171717) 5%, var(--color-bg, #ffffff));
-}
-.user-injection-tag {
-  flex-shrink: 0;
-  font-size: 11px;
-  line-height: 16.5px;
-  font-weight: 600;
-  color: #fff;
-  background: color-mix(in srgb, var(--color-text, #171717) 70%, transparent);
-  border-radius: 4px;
-  padding: 1px 6px;
 }
 .user-injection-text {
   flex: 1 1 auto;
