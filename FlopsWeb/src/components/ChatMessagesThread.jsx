@@ -203,17 +203,14 @@ function ChatMessagesThreadInner({
       const _uiText = injectionText(block);
       const images = extractInjectionImages(block.content, block.metadata);
       if (!_uiText && !images.length) return null;
-      const compact = Boolean(images.length || block.metadata?.flops_refs?.length);
       const body = <UserInjectionContent content={block.content} metadata={block.metadata} fallback={_uiText} showImages={false} />;
       return (
-        <div key={`${keyPrefix}-userinj-${blockIdx}`} className={`user-injection-inline${compact ? " user-injection-inline--compact" : ""}${images.length ? " user-injection-inline--images" : ""}`}>
+        <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
           <span className="user-injection-tag" role="img" aria-label="穿插" title="穿插">
             <ListPlus size={14} aria-hidden="true" />
           </span>
-          <div className="user-injection-text">
-            {compact ? <div className="user-injection-compact-content">{body}</div> : body}
-          </div>
           {images.length > 0 && <UserMessageImages images={images} compact />}
+          <div className="user-injection-text">{body}</div>
         </div>
       );
     }
