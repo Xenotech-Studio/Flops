@@ -26,6 +26,8 @@ table inet flops_member_egress {
         # Run after destination NAT. Reject even rewrites between two approved IPs.
         type filter hook output priority 10; policy drop;
         ct status dnat counter name denied_rewrite drop
+        fib daddr type local counter name denied_network drop
+        oifname "lo" counter name denied_network drop
         ip daddr @denied_ipv4 counter name denied_network drop
         ip daddr . ct original ip daddr @approved_pairs tcp dport 443 ct original proto-dst 443 ct direction original counter name approved_connect accept
         counter name denied_other drop

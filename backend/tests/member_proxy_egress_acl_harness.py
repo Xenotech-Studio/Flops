@@ -16,9 +16,10 @@ from member_proxy_wss_lab import REPO, TARGET, certificates
 OTHER_PUBLIC = "93.184.216.35"
 UNAPPROVED = "93.184.216.36"
 METADATA = "169.254.169.254"
+LAN = "192.168.42.5"
 POLICY = REPO / "backend/agent/member_proxy_system/deploy/member-proxy-egress.nft"
 TABLE = "flops_member_egress"
-ADDRESSES = (TARGET, OTHER_PUBLIC, UNAPPROVED, METADATA)
+ADDRESSES = (TARGET, OTHER_PUBLIC, UNAPPROVED, METADATA, LAN)
 
 
 def nft(*args: str, rules: str | None = None) -> str:
@@ -117,6 +118,7 @@ table inet fixture_observe {
         await asyncio.start_server(target, OTHER_PUBLIC, 443, ssl=ctx),
         await asyncio.start_server(target, UNAPPROVED, 443, ssl=ctx),
         await asyncio.start_server(target, METADATA, 443, ssl=ctx),
+        await asyncio.start_server(target, LAN, 443, ssl=ctx),
         await asyncio.start_server(target, TARGET, 8443, ssl=ctx),
     ):
         await loop.sock_sendall(control, b"R")
@@ -174,8 +176,20 @@ add rule ip fixture_rewrite output ip daddr {TARGET} tcp dport 443 dnat to {dest
         syns_after_allowed = target_syns(peer_pid)
         assert syns_after_allowed > syns
         await blocked(METADATA, 443, "denied_network")
+        await blocked(LAN, 443, "denied_network")
         await blocked(UNAPPROVED, 443, "denied_other")
         await blocked(TARGET, 8443, "denied_other")
+        await blocked("::1", 443, "denied_network")
+        ip("link", "set", "lo", "up")
+        ip("address", "add", f"{TARGET}/32", "dev", "lo")
+        try:
+            async with await asyncio.start_server(
+                lambda reader, writer: writer.close(), TARGET, 443,
+            ):
+                await blocked(TARGET, 443, "denied_network")
+        finally:
+            ip("address", "del", f"{TARGET}/32", "dev", "lo")
+        assert target_syns(peer_pid) == syns_after_allowed
         for destination in (OTHER_PUBLIC, METADATA):
             set_rewrite(destination)
             await blocked(TARGET, 443, "denied_rewrite")
