@@ -937,6 +937,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * （下面 recoverChildKeyFromParent 会自动去捞一次，捞不到才真弹这个态）。
    */
   const [encryptedConvLockedReason, setEncryptedConvLockedReason] = useState(null);
+  const composerScope = authenticated && user?.id
+    ? JSON.stringify([user.id, conversationId || ''])
+    : null;
+  const [composerMetaScope, setComposerMetaScope] = useState(null);
+  const [composerHistoryScope, setComposerHistoryScope] = useState(null);
+  const [conversationLoadFailure, setConversationLoadFailure] = useState(null);
+  const [conversationRetry, retryConversationLoad] = useState(0);
+  const historyAccessible = Boolean(composerScope &&
+    (!conversationId || composerHistoryScope === composerScope ||
+      deferConversationGetUntilStreamDoneRef.current === conversationId));
+  const composerCanAct = historyAccessible && !conversationFetchLoading && !encryptedConvLockedReason;
+  const composerCanEdit = Boolean(composerScope && !encryptedConvLockedReason &&
+    (historyAccessible || composerMetaScope === composerScope));
+  const composerAccessRef = useRef(null);
+  composerAccessRef.current = { scope: composerScope, canAct: composerCanAct };
+
   /**
    * 档 B 对话访问 / 批量标题解密授权：授权按钮已内嵌进触发它的工具卡（见 handleAuthorizationDecision +
    * ToolCardFrame awaiting_authorization），不再用独立卡 / 单独 pending 状态。
@@ -1273,6 +1289,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }, [getAuthHeaders]),
   });
 
+  useLayoutEffect(() => {
+    clearPendingAttachments();
+  }, [composerScope, clearPendingAttachments]);
+
   /**
    * 整个 chat-main 接受拖拽文件落下（不止 + 号）。dragenter/leave 会冒泡到嵌套子树，
    * 用 depth 计数避免子元素切换时 overlay 闪烁。只对真正包含 Files 的拖拽做响应，
@@ -1324,11 +1344,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       e.preventDefault();
       fileDragDepthRef.current = 0;
       setIsFileDragging(false);
-      if (conversationFetchLoading) return;
+      if (!composerAccessRef.current.canAct) return;
       const dropped = e.dataTransfer?.files;
       if (dropped && dropped.length > 0) handleAttachmentFiles(dropped);
     },
-    [routeFlowtaskProjectId, conversationFetchLoading, handleAttachmentFiles],
+    [routeFlowtaskProjectId, handleAttachmentFiles],
   );
   /*
    * 粘贴图片 / 文件作为附件：Slate 自己的 onPaste 跑在 target 上（先），我们挂在
@@ -1338,17 +1358,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const onChatPagePaste = useCallback(
     (e) => {
       if (routeFlowtaskProjectId) return;
-      if (conversationFetchLoading) return;
       const cd = e.clipboardData;
       if (!cd) return;
       const files = cd.files;
       if (!files || files.length === 0) return;
+      if (!composerAccessRef.current.canAct) {
+        e.preventDefault();
+        return;
+      }
       const hasText = (cd.getData?.('text/plain') || '').length > 0;
       const hasHtml = (cd.getData?.('text/html') || '').length > 0;
       if (!hasText && !hasHtml) e.preventDefault();
       handleAttachmentFiles(files);
     },
-    [routeFlowtaskProjectId, conversationFetchLoading, handleAttachmentFiles],
+    [routeFlowtaskProjectId, handleAttachmentFiles],
   );
   /* 离开窗口 / 拖拽中断时也清掉 overlay，避免 dragleave 计数残留导致遮罩卡住 */
   useEffect(() => {
@@ -3981,6 +4004,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, []);
 
   const onComposerMicClick = useCallback(async () => {
+    if (!composerAccessRef.current.canAct) return;
     if (dictationState === 'finalizing') return;
     if (dictationState === 'recording' || dictationState === 'starting') {
       stopDictationSession(true);
@@ -4698,8 +4722,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     const ac = new AbortController();
     const rid = conversationId;
+    const scopeIsCurrent = () =>
+      !ac.signal.aborted && composerAccessRef.current.scope === composerScope;
 
     const loadConversation = async () => {
+      setConversationLoadFailure(null);
       if (!rid) {
         loadedConversationIdRef.current = null;
         setConversationFetchLoading(false);
@@ -4709,17 +4736,33 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         return;
       }
       // 同一会话已经加载过：effect 因别的 dep 抖动 re-fire 时不重抓、不清空（如打开设置遮罩切 tab 等场景）
-      if (loadedConversationIdRef.current === rid) {
+      if (loadedConversationIdRef.current === rid && composerHistoryScope === composerScope) {
         setConversationFetchLoading(false);
         return;
       }
       // 首条消息创建会话后的路由切换：保留本地乐观状态，不阻塞在 GET（见 deferConversationGetUntilStreamDoneRef 注释）
       if (deferConversationGetUntilStreamDoneRef.current === rid) {
         loadedConversationIdRef.current = rid;
+        setComposerHistoryScope(composerScope);
         setConversationFetchLoading(false);
         return;
       }
+      setComposerHistoryScope(null);
+      setComposerMetaScope(null);
       setConversationFetchLoading(true);
+      // A scoped, authenticated metadata response can arrive before the message window.
+      void fetch(buildConversationMetaUrl(rid), {
+        headers: getAuthHeaders(),
+        signal: ac.signal,
+      }).then(response => response.ok ? response.json() : null).then(meta => {
+        if (!scopeIsCurrent() || meta?.id !== rid || meta.locked_reason) return;
+        if (meta.encrypted && !getCachedKConv(rid)) {
+          const userKey = getKUserBytesLocal();
+          if (!userKey || !meta.k_conv_blob) return;
+          setCachedKConv(rid, deriveKConvFromBlob(meta.k_conv_blob, userKey));
+        }
+        setComposerMetaScope(composerScope);
+      }).catch(() => {});
       setConversation(null);
       setMessages([]);
       setMessageWindowMeta(null);
@@ -4728,12 +4771,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
-        if (!response.ok) throw new Error('对话不存在');
+        if (!response.ok) throw new Error(`获取对话失败 (${response.status})`);
         const data = await response.json();
-        if (conversationIdRef.current !== rid) return;
+        if (!scopeIsCurrent()) return;
+        if (data?.id !== rid) throw new Error('对话标识不匹配');
         // 加密对话：把 messages 在本地解开（K_conv 缓存命中或从 k_conv_blob 现派）
         decryptIncomingMessagesIfNeeded(data);
         setConversation(withCachedProjection(data));
+        setComposerHistoryScope(composerScope);
         loadedConversationIdRef.current = rid;
         applyMessageWindowFromApiPayload(setMessageWindowMeta, data);
         let localMsgs = rawMessagesToLocal(data.messages || []);
@@ -4771,16 +4816,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         // 会话绑定项目的单项回填：仅在 cowriter_layout 未恢复出 coplanner 打开列表时兜底（capture 自身有空判定）。
         captureConversationBoundProject(data);
       } catch (error) {
-        if (error?.name === 'AbortError') return;
+        if (!scopeIsCurrent()) return;
+        ac.abort();
+        setComposerMetaScope(null);
+        setComposerHistoryScope(null);
         console.error('加载对话失败:', error);
-        if (conversationIdRef.current === rid) {
-          setConversationFetchLoading(false);
-        }
-        navigate('/');
+        setConversationFetchLoading(false);
+        setConversationLoadFailure(composerScope);
       } finally {
-        if (conversationIdRef.current === rid) {
-          setConversationFetchLoading(false);
-        }
+        if (scopeIsCurrent()) setConversationFetchLoading(false);
       }
     };
 
@@ -4788,7 +4832,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return () => {
       ac.abort();
     };
-  }, [conversationId, user, navigate, getAuthHeaders, applyCowriterLayoutFromServerPayload]);
+  }, [conversationId, composerScope, conversationRetry, user, navigate, getAuthHeaders, getKUserBytesLocal, applyCowriterLayoutFromServerPayload]);
 
   /** 切换走别的会话或回首页时，勿让「跳过 GET」标记泄漏到后续进入 /c/:id */
   useEffect(() => {
@@ -6374,6 +6418,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
 
   const sendMessage = async (opts) => {
+    if (!composerAccessRef.current.canAct || composerAccessRef.current.scope !== composerScope) return;
     const isContinueAgent = Boolean(opts && opts.continueAgent);
     /*
      * 编辑器是真相源：composerRef.current.getText() 已包含 /slug 前缀（来自 skill-pill）和 @mention（来自 ref-pill）。
@@ -7336,6 +7381,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (widgetEchoSeenNoncesRef.current.size > 64) widgetEchoSeenNoncesRef.current.clear();
       const text = String(d.text || '').trim().slice(0, WIDGET_ECHO_MAX_TEXT);
       if (!text) return;
+      if (!composerAccessRef.current.canAct) { ack(nonce, 'dropped'); return; }
       const outbound = formatWidgetEcho(d.title, text);
       if (streamingRef.current || loadingRef.current) {
         // 忙态：入待发队列。软上限挡住「图卡狂点把队列灌满」，超出直接丢并回执给卡片提示。
@@ -7450,6 +7496,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * disabled 校验复用 sendMessage 内部的判定，这里只挡住「明显不该发」的状态以防误触。
    */
   const handleComposerSend = useCallback(() => {
+    if (!composerAccessRef.current.canAct) return;
     if (composerRef.current?.hasPendingRefs?.()) return;
     // P2：agent 在跑时（loading 或 streaming 都算运行中）按 Enter —— 有字则入待发队列
     // （默认攒队），空则不动（停止走按钮）。仅在已有对话上排队。
@@ -7516,6 +7563,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /** A complete request owns its global anchor and edits, independently of the message window. */
   const handleRegenerate = async (request, { confirmNonLatestRegenerate = false, optimisticState = null } = {}) => {
+    if (!composerAccessRef.current.canAct || composerAccessRef.current.scope !== composerScope) return;
     const cid = request.convId;
     if (!cid || cid !== conversationIdRef.current) return;
     const { message: editedMessage, flops_refs: editedFlopsRefs } = request.payload;
@@ -8264,6 +8312,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // A client may wake the server consumer, but never claim or remove queued input.
   const claimSendQueueHead = useCallback(
     async (cid) => {
+      if (!composerAccessRef.current.canAct || cid !== conversationIdRef.current) return null;
       const id = String(cid || conversationIdRef.current || '');
       if (!id || !authenticated) return null;
       try {
@@ -8287,14 +8336,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [authenticated, getAuthHeaders, getTransportPubkey],
   );
   useEffect(() => {
-    if (!streaming && sendQueue.length > 0) void claimSendQueueHead(conversationId);
-  }, [streaming, sendQueue.length, conversationId, claimSendQueueHead]);
+    if (composerCanAct && !streaming && sendQueue.length > 0) void claimSendQueueHead(conversationId);
+  }, [composerCanAct, streaming, sendQueue.length, conversationId, claimSendQueueHead]);
   /** 入队一条（agent 跑时发送走这里）。乐观显示 + 失败回滚。
    *  message 与普通发送同构：有图时是 text + image_url 的多模态数组，续发/穿插原样喂给模型。
    *  opts.overrideText：程序化入队一条纯文本（show_visual 图卡忙态回注），不读/不清 composer、
    *  不带附件与引用。注意本函数也被直接当 onClick 用（收到的是 MouseEvent，无该字段）→ 行为不变。 */
   const queueSubmitPendingRef = useRef(false);
   const enqueueMessage = useCallback(async (opts) => {
+    if (!composerAccessRef.current.canAct) return;
     const id = conversationIdRef.current;
     if (queueSubmitPendingRef.current) return;
     if (!id) return;
@@ -8382,6 +8432,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
   const retryPendingInput = useCallback(async (item) => {
+    if (!composerAccessRef.current.canAct) return;
     const cid = conversationIdRef.current;
     const outbox = inputOutboxFor(cid, Boolean(conversationRef.current?.encrypted));
     const scope = `${API_BASE}:${cid}`;
@@ -8443,6 +8494,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /** 把某条待发改为「立刻穿插」：移出队列 → 注入当前活跃 run。 */
   const injectQueueItem = useCallback(
     async (itemId) => {
+      if (!composerAccessRef.current.canAct) return;
       const id = conversationIdRef.current;
       if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
       // 同步从 ref 取内容（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到内容）
@@ -8476,7 +8528,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // 续发的条目）时，待 streaming 落定后认领队首、用 sendMessage override 起一条新 run 发出；其余条目
   // 由新 run 的回合边界 _try_continue_with_send_queue 依序续发。取消/挂起/报错路径不置位（队列保持）。
   useEffect(() => {
-    if (streaming) return;
+    if (!composerCanAct || streaming) return;
     if (!pendingAutoFireQueueRef.current) return;
     pendingAutoFireQueueRef.current = false;
     const cid = conversationIdRef.current;
@@ -8508,7 +8560,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return () => {
       alive = false;
     };
-  }, [streaming, claimSendQueueHead]);
+  }, [composerCanAct, streaming, claimSendQueueHead]);
   // 持久化的穿插用户消息（user_injection block）到达 messages 后，移除对应的乐观钉，避免重复
   useEffect(() => {
     setLiveInjections((prev) => {
@@ -9731,6 +9783,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       {loadingOlderMessages ? '加载更早消息…' : '上滚加载更早消息'}
                     </div>
                   ) : null}
+                  {conversationLoadFailure && conversationLoadFailure === composerScope ? (
+                    <div className="chat-load-older-hint" role="alert">
+                      加载对话失败
+                      <button type="button" className="send-queue-btn"
+                        onClick={() => retryConversationLoad(attempt => attempt + 1)}>重试</button>
+                    </div>
+                  ) : null}
                   <ChatMessagesThread
                     messagesEndRef={messagesEndRef}
                     virtualMessageListRef={virtualMessageListRef}
@@ -9919,7 +9978,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       )}
 
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
+                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
                   发送未确认，重试</button>)}
                       {inputPresentation.queue.length > 0 ? (
                         <div className="send-queue" aria-label="待发消息队列">
@@ -9930,13 +9989,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             >
                               <span className="send-queue-text"><UserMessageContent content={it.text || '（空）'} metadata={it.metadata} /></span>
                               <div className="send-queue-actions">
-                                {it.local_pending ? <button type="button" onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
+                                {it.local_pending ? <button type="button" disabled={!composerCanAct} onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
                                 {it.state === 'processing' ? <span role="status">正在接收</span> : null}
-                                {it.waiting_key ? <button type="button" onClick={() => claimSendQueueHead(conversationId)}>供钥并继续</button> : null}
+                                {it.waiting_key ? <button type="button" disabled={!composerCanAct} onClick={() => claimSendQueueHead(conversationId)}>供钥并继续</button> : null}
                                 {streaming ? (
                                   <button
                                     type="button"
                                     className="send-queue-btn"
+                                    disabled={!composerCanAct}
                                     onClick={() => injectQueueItem(it.id)}
                                     title="立刻穿插：注入当前回复，agent 马上看到"
                                   >
@@ -9960,12 +10020,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
                       <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
                         <input
+                          key={composerScope}
                           ref={attachmentInputRef}
                           type="file"
                           accept="*/*"
                           multiple
                           className="hidden-file-input"
-                          onChange={handleAttachmentSelected}
+                          onChange={(event) => {
+                            if (composerAccessRef.current.canAct) handleAttachmentSelected(event);
+                            else event.target.value = '';
+                          }}
                         />
                         <div className="composer-attach-wrap" ref={composerAttachMenuRef}>
                           <button
@@ -9976,7 +10040,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             aria-expanded={composerAttachMenuOpen}
                             aria-haspopup="menu"
                             aria-controls={composerAttachMenuOpen ? 'composer-attach-menu' : undefined}
-                            disabled={conversationFetchLoading}
+                            disabled={!composerCanAct}
                           >
                             <svg viewBox="0 0 24 24" fill="none" className="attach-icon" aria-hidden="true">
                               <path d="M12 5V19" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
@@ -10040,10 +10104,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                           ) : null}
                         </div>
                         {/* 富文本 composer：skill-pill / ref-pill 都内联在编辑器里 */}
-                        <div className="composer-input-wrap">
+                        <div className="composer-input-wrap" style={!composerCanEdit && conversationId ? { visibility: 'hidden' } : undefined}>
                           <MiniSlateComposer
+                            key={composerScope}
                             ref={composerRef}
-                            disabled={conversationFetchLoading}
+                            disabled={!composerCanEdit}
                             placeholder={
                               composerSnapshot.skillSlug
                                 ? '追加内容（可选）…'
@@ -10052,7 +10117,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             onChange={handleComposerSnapshotChange}
                             onKeyDown={handleComposerKeyDown}
                             onSend={handleComposerSend}
-                            onPasteText={onComposerPasteText}
+                            onPasteText={composerCanAct ? onComposerPasteText : undefined}
                           />
                         </div>
                         {dictationError ? (
@@ -10080,7 +10145,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 : sendMessage
                           }
                           disabled={
-                            composerSnapshot.pendingRefCount > 0 || (dictationActive
+                            !composerCanAct || composerSnapshot.pendingRefCount > 0 || (dictationActive
                               ? dictationState === 'finalizing'
                               : composerMicMode
                                 ? conversationFetchLoading
