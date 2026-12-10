@@ -13495,7 +13495,6 @@ async def _unregister_executor_ws(
         return True
 
 
-@app.websocket("/api/ws/executor")
 def _receive_executor_protocol_message(
     data: Dict[str, Any], user_id: str, device_id: str,
 ) -> Optional[Dict[str, Any]]:
@@ -13508,6 +13507,7 @@ def _receive_executor_protocol_message(
     return _executor_link.receive(data)
 
 
+@app.websocket("/api/ws/executor")
 async def ws_executor(websocket: WebSocket):
     """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
     conn_id = uuid.uuid4().hex
