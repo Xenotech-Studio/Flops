@@ -1784,6 +1784,7 @@ async def _execute_via_executor_inner(
                 timeout_seconds=_resume_timeout,
                 conversation_id=conversation_id,
                 resume=True,
+                run_id=(ctx.run_id if ctx is not None else None),
             )
         # 记录里没有 task_id（边界：reload 命中「消息已落库、执行器还没登记 task_id」的窗口）：
         # 退化到正常派发 —— 重新生成 task_id 发 run_tool。旧 run_tool 若其实已发出，执行端
@@ -1963,6 +1964,7 @@ async def _execute_via_executor_inner(
             stream_sink=stream_sink,
             timeout_seconds=_tool_wait_timeout_seconds(inner_tool, inner_arguments),
             conversation_id=conversation_id,
+            run_id=(ctx.run_id if ctx is not None else None),
             **extra,
         )
 
@@ -12059,6 +12061,22 @@ def _list_workspace_skills_payload(
 # -------------------- Local Executor: WebSocket 长连接（取代 HTTP 轮询） --------------------
 # (user_id, device_id) -> WebSocket
 _executor_ws_connections: Dict[Tuple[str, str], WebSocket] = {}
+
+
+async def _send_browser_visual_control(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
+    async with _executor_ws_lock:
+        ws = _executor_ws_connections.get((user_id, device_id))
+    if ws is None:
+        return False
+    try:
+        await ws.send_json(payload)
+        return True
+    except Exception:
+        return False
+
+
+from agent.tools.browser_visual_lifecycle import bind_sender as _bind_browser_visual_sender
+_bind_browser_visual_sender(_send_browser_visual_control)
 # 派发 / 等结果 / 去重 / 暂存 / ack 都在框架 ExecutorLink（agent.tools.executor_link.link）：
 # ws_executor 把每条回传交 link.receive，_send_run_tool_and_wait_stream 经 link.dispatch 派发。
 # request_id -> asyncio.Future（等待 set_device_name_ack）
@@ -13442,6 +13460,8 @@ async def _register_executor_ws(
         closer = asyncio.create_task(_close_executor_ws(previous, previous_id or conn_id, "takeover_close", device_id=device_id))
         _executor_ws_closers.add(closer)
         closer.add_done_callback(_executor_ws_closers.discard)
+    from agent.tools.browser_visual_lifecycle import flush_device
+    await flush_device(user_id, device_id)
 
 
 async def _unregister_executor_ws(
@@ -15191,6 +15211,7 @@ async def _send_run_tool_and_wait_stream(
     resume: bool = False,
     k_conv_escrow: Optional[bytes] = None,
     ephemeral: bool = False,
+    run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """经 WebSocket 派发 run_tool 并等 stream_chunk + result（框架 ExecutorLink.dispatch 的 WS 接线）。
 
@@ -15225,6 +15246,11 @@ async def _send_run_tool_and_wait_stream(
         extra["owner_dispatched"] = not ref.shared and user_id == ref.owner
     if conversation_id:
         extra["conversation_id"] = str(conversation_id).strip()
+    if run_id:
+        extra["run_id"] = str(run_id).strip()
+    if tool_name.startswith("local_browser_") and run_id and conversation_id and not resume:
+        from agent.tools.browser_visual_lifecycle import note_target
+        note_target(user_id, str(run_id).strip(), str(conversation_id).strip(), ref.device_id)
     if ref.shared:
         # 执行端只认得自己的原始 device_id；组合 id 不外泄给执行端。
         if isinstance(arguments, dict) and str(arguments.get("device_id") or "").strip() == ref.public_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 调用方传入的参数是外部数据，运行时防御

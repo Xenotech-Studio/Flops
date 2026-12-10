@@ -963,6 +963,8 @@ class FlopsRunner(Runner):
         上下文撤销、TTS 收尾（放在框架 run.finish 之前，确保即便 finish 抛也已通知合成器）、
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
+        from agent.tools.browser_visual_lifecycle import clear_run
+        await clear_run(self.user_id, self.chat_run_id or "", f"run_{status.name.lower()}")
         await self._stop_prefill_progress()
         await self._stop_compaction_activity()
         if self._attempt_active:
@@ -4365,6 +4367,9 @@ class FlopsRunner(Runner):
     async def on_tool_executing(self, call: Any, index: int) -> None:
         """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
         tool_name = call.function.name
+        if not str(tool_name).startswith("local_browser_"):
+            from agent.tools.browser_visual_lifecycle import clear_run
+            await clear_run(self.user_id, self.chat_run_id or "", "other_tool")
         tool_args_text = self.tool_args_text
         if tool_args_text is None:
             _ta = getattr(call.function, "arguments", "")
