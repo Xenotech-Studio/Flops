@@ -13444,6 +13444,8 @@ async def _register_executor_ws(
             "updated_at": now,
             "registered_at": (str(prev_registered_at).strip() if prev_registered_at else "") or now,
         }
+        # 认证成功必须先于设备上线，避免其他协程抢先下发业务帧。
+        await websocket.send_json({"type": "auth_ok", "device_id": device_id})
         if redis_client_user:
             redis_client_user.sadd(f"local_executors:{user_id}", device_id)
             redis_client_user.set(executor_key, json.dumps(executor_data))
@@ -13460,8 +13462,6 @@ async def _register_executor_ws(
         closer = asyncio.create_task(_close_executor_ws(previous, previous_id or conn_id, "takeover_close", device_id=device_id))
         _executor_ws_closers.add(closer)
         closer.add_done_callback(_executor_ws_closers.discard)
-    from agent.tools.browser_visual_lifecycle import flush_device
-    await flush_device(user_id, device_id)
 
 
 async def _unregister_executor_ws(
@@ -13548,8 +13548,9 @@ async def ws_executor(websocket: WebSocket):
         await _register_executor_ws((user_id, device_id), websocket, conn_id, started, msg, eff_core_ver)
         key = (user_id, device_id)
         authed_device_id = device_id
-        await websocket.send_json({"type": "auth_ok", "device_id": device_id})
         _log_executor_ws("auth_ok", conn_id, started, device_id=authed_device_id)
+        from agent.tools.browser_visual_lifecycle import flush_device
+        await flush_device(user_id, device_id)
 
         while _executor_ws_connections.get(key) is websocket:
             raw = await websocket.receive_text()

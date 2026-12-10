@@ -6,13 +6,16 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from queue import Queue
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
 import redis
 from fastapi import HTTPException
+from starlette.websockets import WebSocketDisconnect
 
 import server
+from agent.tools import browser_visual_lifecycle
 from agent.tools.executor_link import (
     RedisDispatchLedger,
     is_ephemeral,
@@ -207,3 +210,70 @@ def test_log_executor_ws_records_device_id(monkeypatch: pytest.MonkeyPatch):
     e2 = json.loads(q.get_nowait())
     assert e1["event"] == "auth_ok" and e1["device_id"] == "dev_abc"
     assert e2["event"] == "disconnect" and e2["device_id"] == "dev_abc" and e2["close_code"] == 1006
+
+
+@pytest.mark.asyncio
+async def test_executor_auth_ok_precedes_pending_visual_clear(
+    isolated_redis: Any, monkeypatch: pytest.MonkeyPatch,
+):
+    """A reconnect must authenticate before any queued application frame is flushed."""
+    user_id = "test_user_executor_auth_order"
+    device_id = "dev_test_executor_auth_order"
+    pending_key = f"browser_visual_clear_pending:{user_id}:{device_id}"
+    isolated_redis.sadd(
+        pending_key,
+        json.dumps(
+            {
+                "clear_id": "clear-auth-order",
+                "run_id": "run-auth-order",
+                "conversation_id": "conv-auth-order",
+                "reason": "run_done",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+    monkeypatch.setattr(server, "get_user_id_from_token", lambda _token, _redis: user_id)
+    browser_visual_lifecycle.bind_sender(server._send_browser_visual_control)
+
+    class FakeWebSocket:
+        def __init__(self) -> None:
+            self.app = SimpleNamespace(state=SimpleNamespace(redis_user=isolated_redis))
+            self.sent: List[Dict[str, Any]] = []
+            self._received_auth = False
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            if not self._received_auth:
+                self._received_auth = True
+                return json.dumps(
+                    {
+                        "type": "auth",
+                        "access_token": "test-token",
+                        "device_id": device_id,
+                        "device_name": "Test Mac",
+                        "core_version": "999.0.0",
+                        "capabilities": [],
+                    }
+                )
+            raise WebSocketDisconnect(code=1000)
+
+        async def send_json(self, payload: Dict[str, Any]) -> None:
+            self.sent.append(dict(payload))
+
+        async def close(self, code: int = 1000) -> None:
+            return None
+
+    websocket = FakeWebSocket()
+    await server.ws_executor(websocket)  # type: ignore[arg-type]
+
+    assert [frame["type"] for frame in websocket.sent[:2]] == [
+        "auth_ok",
+        "browser_visual_clear",
+    ]
+    assert websocket.sent[0]["device_id"] == device_id
+    assert websocket.sent[1]["clear_id"] == "clear-auth-order"
+    # Delivery alone is not acknowledgement: the queued clear stays durable until Core ACKs it.
+    assert isolated_redis.scard(pending_key) == 1
