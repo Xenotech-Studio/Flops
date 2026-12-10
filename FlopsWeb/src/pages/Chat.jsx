@@ -1,4 +1,4 @@
-import { extractInjectionImages } from "../flops-chat-ui/userMessageMedia.js";
+import { extractInjectionAttachments } from "../flops-chat-ui/userMessageMedia.js";
 import { normalizeCocoderLayout } from "../cocoder-ui-core/lib/cocoderIdentity.js";
 import { mergeProviderActivity, decryptProviderDisplay } from '../utils/providerActivity.js';
 import { resetSteeredAttempt } from '../utils/steerAttempt';
@@ -8504,7 +8504,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       setSendQueue((q) => q.filter((it) => it.id !== itemId));
       // 乐观钉在当前流式消息末尾（持久化版到达 messages 后由 effect 移除，避免重复）
       // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
-      if (injText || found?.metadata?.flops_refs?.length || extractInjectionImages(injContent, found?.metadata).length) {
+      if (injText || found?.metadata?.flops_refs?.length || extractInjectionAttachments(injContent, found?.metadata).length) {
         setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText, metadata: found?.metadata }]);
       }
       try {

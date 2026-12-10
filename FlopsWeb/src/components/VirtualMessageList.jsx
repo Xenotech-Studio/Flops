@@ -1,4 +1,4 @@
-import { extractInjectionImages } from "../flops-chat-ui/userMessageMedia.js";
+import { extractInjectionAttachments } from "../flops-chat-ui/userMessageMedia.js";
 import { injectionBlocks, reconcileInjections } from "../utils/injectionIdentity.mjs";
 import { resolveRegenerateAnchor } from '../utils/regenerateRequest.mjs';
 import { Fragment, useMemo, forwardRef, useImperativeHandle } from 'react';
@@ -331,7 +331,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   function renderUserAtIdx(idx) {
     const msg = messages[idx];
     if (!msg || msg.role !== 'user') return null;
-    if (msg.arrival === 'injection' && extractInjectionImages(msg.content, msg.metadata).length) {
+    if (msg.arrival === 'injection' && extractInjectionAttachments(msg.content, msg.metadata).length) {
       return renderBlock({ ...msg, type: 'user_injection' }, idx, 'standalone-injection');
     }
     const resolvedAnchor = resolveRegenerateAnchor(messages, idx);

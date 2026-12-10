@@ -47,7 +47,7 @@ export function injectionText(value) {
     ? content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('') : '';
   if (text.trim()) return text;
   if (Array.isArray(content) && content.some(p => p?.type === 'image_url' || p?.type === 'image')) return '图片消息';
-  if (value?.metadata?.flops_attachments?.length) return '附件消息';
+  if (value?.metadata?.flops_attachments?.length || Array.isArray(content) && content.some(p => p?.type === 'flops_attachment')) return '附件消息';
   if (value?.metadata?.flops_refs?.length) return '引用消息';
   if (value?.content_ciphertext || value?.decrypt_error || value?.metadata?.decrypt_error) return '消息暂时无法解密，请解锁会话后重试';
   return '';
