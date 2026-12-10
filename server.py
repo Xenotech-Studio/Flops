@@ -13496,6 +13496,18 @@ async def _unregister_executor_ws(
 
 
 @app.websocket("/api/ws/executor")
+def _receive_executor_protocol_message(
+    data: Dict[str, Any], user_id: str, device_id: str,
+) -> Optional[Dict[str, Any]]:
+    if data.get("type") == "browser_visual_clear_ack":
+        clear_id = str(data.get("clear_id") or "").strip()
+        if clear_id and data.get("ok") is True:
+            from agent.tools.browser_visual_lifecycle import acknowledge
+            acknowledge(user_id, device_id, clear_id)
+        return None
+    return _executor_link.receive(data)
+
+
 async def ws_executor(websocket: WebSocket):
     """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
     conn_id = uuid.uuid4().hex
@@ -13859,7 +13871,7 @@ async def ws_executor(websocket: WebSocket):
                 continue
             # 投递协议的回传（stream_chunk / stream_meta / result / failed）交框架投递中枢：
             # 推给等待者、按 task_id 去重、无人等待时暂存；终态一律回 ack 让执行端删 outbox。
-            _ack = _executor_link.receive(data)
+            _ack = _receive_executor_protocol_message(data, user_id, device_id)
             if _ack is not None:
                 try:
                     await websocket.send_json(_ack)

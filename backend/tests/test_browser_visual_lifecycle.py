@@ -48,10 +48,15 @@ def test_multidevice_terminal_clear_and_reconnect(monkeypatch):
     lifecycle.note_target("u", "run-1", "conv", "mac-b")
     asyncio.run(lifecycle.clear_run("u", "run-1", "run_done"))
     assert [item[1] for item in delivered] == ["mac-a"]
+    assert redis.smembers("browser_visual_clear_pending:u:mac-a")
     assert redis.smembers("browser_visual_clear_pending:u:mac-b")
+    assert lifecycle.acknowledge("u", "mac-a", delivered[0][2]["clear_id"])
+    assert not redis.smembers("browser_visual_clear_pending:u:mac-a")
 
     online.add("mac-b")
     asyncio.run(lifecycle.flush_device("u", "mac-b"))
     assert delivered[-1][1] == "mac-b"
     assert delivered[-1][2]["run_id"] == "run-1"
+    assert redis.smembers("browser_visual_clear_pending:u:mac-b")
+    assert lifecycle.acknowledge("u", "mac-b", delivered[-1][2]["clear_id"])
     assert not redis.smembers("browser_visual_clear_pending:u:mac-b")
