@@ -4762,7 +4762,6 @@ html[data-theme="dark"] .task-event-viewbtn:hover {
 }
 /* P2 用户「立刻穿插」：工作块内内联用户消息条 */
 .user-injection-inline {
-  --user-injection-min-height: 31px;
   margin: 2px 0;
   display: flex;
   gap: 8px;
