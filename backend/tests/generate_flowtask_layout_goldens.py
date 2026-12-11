@@ -59,7 +59,10 @@ async def main(refresh_sources=False):
     async with async_playwright() as pw:
         browser=await pw.chromium.launch(channel='chrome',headless=True)
         try:
-            page=await browser.new_page(viewport={'width':1440,'height':900},locale='zh-CN',timezone_id='Asia/Shanghai')
+            locale = 'zh-CN'
+            page=await browser.new_page(viewport={'width':1440,'height':900},locale=locale,timezone_id='Asia/Shanghai')
+            # Browser locale alone leaves the document language unset for CJK line breaking.
+            await page.set_content(f'<html lang="{locale}"></html>')
             await page.add_style_tag(content=(bundle/'placement.css').read_text())
             await page.add_script_tag(content=(bundle/'placement.js').read_text())
             if refresh_sources:
