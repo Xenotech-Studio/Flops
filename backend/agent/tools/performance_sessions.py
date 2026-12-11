@@ -76,7 +76,8 @@ class PerformanceSession:
     cursor: int = 0
     last_sent_ms: int | None = None
     clock: dict[str, float] | None = None
-    interrupted: bool = False
+    grant_version: str | None = None
+    establish_shared_cursor: bool = False
     restart_pending: bool = False
 
     def prune(self, now: float) -> None:
@@ -115,6 +116,13 @@ class PerformanceSession:
             self.seq = 0
             self.restart_pending = True
         self.boot_id = window.boot_id
+        if self.establish_shared_cursor:
+            # Start a shared session at the device's current sequence. A new grant
+            # must not expose samples retained from before that grant.
+            self.seq = max((sample.seq for sample in window.samples), default=0)
+            self.establish_shared_cursor = False
+            self.state = "sampling"
+            return
         for sample in sorted(window.samples, key=lambda item: item.seq):
             if sample.seq <= self.seq:
                 continue
@@ -123,8 +131,6 @@ class PerformanceSession:
                 gap = "executor_restarted"
             elif self.seq and sample.seq > self.seq + 1:
                 gap = "missing_samples"
-            elif self.interrupted:
-                gap = "disconnected"
             self.seq = sample.seq
             self.cursor += 1
             self.history.append((time.monotonic(), self.cursor, {
@@ -135,11 +141,16 @@ class PerformanceSession:
                 "clock": self.clock,
             }))
             self.restart_pending = False
-            self.interrupted = False
         self.state = "live" if window.samples or (self.history and time.monotonic() - self.history[-1][0] < 6) else "waiting"
 
 
-Access = Callable[[str, str], Awaitable[str]]
+@dataclass(frozen=True)
+class DeviceAccess:
+    state: str
+    grant_version: str | None = None
+
+
+Access = Callable[[str, str], Awaitable[DeviceAccess]]
 Fetch = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
@@ -150,19 +161,21 @@ class PerformanceSessions:
         self._sessions: dict[str, PerformanceSession] = {}
         self._devices: dict[tuple[str, str], str] = {}
 
-    def create(self, user_id: str, request: CreatePerformanceSession) -> PerformanceSession:
+    def create(self, user_id: str, request: CreatePerformanceSession, grant_version: str | None = None) -> PerformanceSession:
         key = (user_id, request.device_id)
         session = self._sessions.get(self._devices.get(key, ""))
         now = time.monotonic()
         if session:
             session.prune(now)
-            if not session.views:
+            if not session.views or session.grant_version != grant_version:
                 self.close(session)
                 session = None
         if session is None:
             if sum(uid == user_id for uid, _ in self._devices) >= MAX_SESSIONS_PER_USER:
                 raise OverflowError("too many performance sessions")
             session = PerformanceSession(uuid4().hex, user_id, request.device_id, request.interval_s)
+            session.grant_version = grant_version
+            session.establish_shared_cursor = grant_version is not None
             self._sessions[session.id] = session
             self._devices[key] = session.id
             session.task = asyncio.create_task(self._run(session))
@@ -188,7 +201,16 @@ class PerformanceSessions:
         else:
             self.close(session)
 
+    def revoke(self, user_id: str, device_id: str) -> None:
+        session = self._sessions.get(self._devices.get((user_id, device_id), ""))
+        if session:
+            self.close(session)
+
     def close(self, session: PerformanceSession) -> None:
+        if self._sessions.get(session.id) is not session:
+            return
+        session.views.clear()
+        session.history.clear()
         self._sessions.pop(session.id, None)
         self._devices.pop((session.user_id, session.device_id), None)
         if session.task and session.task is not asyncio.current_task():
@@ -221,12 +243,11 @@ class PerformanceSessions:
                         pass
                     continue
                 last_poll = now
-                state = await self._access(session.user_id, session.device_id)
-                if state == "unavailable":
+                access = await self._access(session.user_id, session.device_id)
+                if access.state == "unavailable" or access.grant_version != session.grant_version:
                     return
-                if state != "online":
-                    session.state = state
-                    session.interrupted |= bool(session.seq)
+                if access.state != "online":
+                    session.state = access.state
                     continue
                 sent = utc_ms()
                 since = session.last_sent_ms if session.last_sent_ms is not None else sent - 30000
@@ -247,10 +268,11 @@ class PerformanceSessions:
                         session.state = "waiting"
                         continue
                     window = Window.model_validate(raw)
-                except (ValidationError, TimeoutError):
+                except (ValidationError, asyncio.TimeoutError, RuntimeError, OSError):
                     session.state = "waiting"
                     continue
-                if await self._access(session.user_id, session.device_id) == "unavailable":
+                access = await self._access(session.user_id, session.device_id)
+                if access.state == "unavailable" or access.grant_version != session.grant_version:
                     return
                 session.last_sent_ms = sent
                 session.ingest(window, sent, received, elapsed)

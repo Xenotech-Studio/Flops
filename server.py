@@ -15314,27 +15314,40 @@ async def _send_run_tool_and_wait_stream(
 
 
 # -------------------- Local Executor: devices 列表（在线 = WebSocket 已连接） --------------------
-async def _performance_access(user_id: str, device_id: str) -> str:
-    record = await asyncio.to_thread(_xshare.load_record, redis_client_user, user_id, device_id)
-    if record is None:
-        return "unavailable"
-    caps = record.get("capabilities")
-    if not isinstance(caps, list) or _performance.CAPABILITY not in caps:
-        return "unsupported"
-    return "online" if _executor_online_state(record).get("online") else "offline"
+async def _performance_access(user_id: str, device_id: str) -> _performance.DeviceAccess:
+    def lookup() -> _performance.DeviceAccess:
+        shared = _xshare.parse_shared_id(device_id)
+        grant = _xshare.grant_version(redis_client_user, *shared, user_id) if shared else None
+        if shared and grant is None:
+            return _performance.DeviceAccess("unavailable")
+        owner, raw_id = shared or (user_id, device_id)
+        record = load_owned_device(redis_client_user, owner, raw_id)
+        if record is None:
+            return _performance.DeviceAccess("unavailable")
+        caps = record.get("capabilities")
+        if not isinstance(caps, list) or _performance.CAPABILITY not in caps:
+            return _performance.DeviceAccess("unsupported", grant)
+        return _performance.DeviceAccess(
+            "online" if _executor_online_state(record).get("online") else "offline", grant
+        )
+
+    return await asyncio.to_thread(lookup)
 
 
 async def _performance_fetch(user_id: str, device_id: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-    return await _send_run_tool_and_wait_stream(
-        user_id=user_id,
-        device_id=device_id,
-        task_id=f"performance_window_{uuid.uuid4().hex}",
-        tool_name=_performance.TOOL,
-        arguments=arguments,
-        stream_sink=None,
-        timeout_seconds=2.5,
-        ephemeral=True,
-    )
+    try:
+        return await _send_run_tool_and_wait_stream(
+            user_id=user_id,
+            device_id=device_id,
+            task_id=f"performance_window_{uuid.uuid4().hex}",
+            tool_name=_performance.TOOL,
+            arguments=arguments,
+            stream_sink=None,
+            timeout_seconds=2.5,
+            ephemeral=True,
+        )
+    except WebSocketDisconnect as exc:
+        raise ConnectionError("Executor WebSocket disconnected") from exc
 
 
 _performance_sessions = _performance.PerformanceSessions(_performance_access, _performance_fetch)
@@ -15350,13 +15363,13 @@ async def create_performance_session(
     body: _performance.CreatePerformanceSession,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
-    state = await _performance_access(user_id, body.device_id)
-    if state == "unavailable":
+    access = await _performance_access(user_id, body.device_id)
+    if access.state == "unavailable":
         raise HTTPException(status_code=404, detail="Device is not available")
-    if state == "unsupported":
-        raise HTTPException(status_code=409, detail="Executor Core does not support performance monitoring")
+    if access.state == "unsupported":
+        raise HTTPException(status_code=409, detail="Update Executor Core to use performance monitoring")
     try:
-        return _performance_sessions.create(user_id, body).snapshot()
+        return _performance_sessions.create(user_id, body, access.grant_version).snapshot()
     except OverflowError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
@@ -15365,7 +15378,8 @@ async def _require_performance_session(user_id: str, session_id: str) -> _perfor
     session = _performance_sessions.get(user_id, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Performance session is not available")
-    if await _performance_access(user_id, session.device_id) == "unavailable":
+    access = await _performance_access(user_id, session.device_id)
+    if access.state == "unavailable" or access.grant_version != session.grant_version:
         if _performance_sessions.get(user_id, session_id) is session:
             _performance_sessions.close(session)
         raise HTTPException(status_code=404, detail="Performance session is not available")
@@ -15528,6 +15542,7 @@ async def _executor_share_revoke_cleanup(owner_user_id: str, device_id: str, gra
     拖住密钥清理；每个客户端的关闭也各自限时、并发进行。
     """
     pub = _xshare.compose_shared_id(owner_user_id, device_id)
+    _performance_sessions.revoke(grantee, pub)
     await asyncio.to_thread(_xshare.forget_actor_conversations, redis_client_user, owner_user_id, device_id, grantee)
     async with _executor_ws_lock:
         owner_ws = _executor_ws_connections.get((owner_user_id, device_id))

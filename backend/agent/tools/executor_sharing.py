@@ -141,6 +141,13 @@ def is_granted(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str)
         return False
 
 
+def grant_version(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str) -> str | None:
+    """The persisted grant record changes on re-grant and is stable on repeat grant."""
+    if r is None or owner_user_id == grantee_user_id:
+        return None
+    return _s(r.hget(share_key(owner_user_id, device_id), grantee_user_id)) or None
+
+
 def grant(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str) -> Dict[str, Any]:
     """登记授权（幂等：已存在则保留原 granted_at）。调用方负责先校验 owner 拥有设备。"""
     if owner_user_id == grantee_user_id:

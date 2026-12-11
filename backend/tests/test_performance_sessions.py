@@ -2,6 +2,7 @@ import asyncio
 
 from agent.tools.performance_sessions import (
     CreatePerformanceSession,
+    DeviceAccess,
     PerformanceSession,
     PerformanceSessions,
     Window,
@@ -37,7 +38,7 @@ def test_background_session_reuses_views_and_cancels_pending_rpc():
         cancelled = asyncio.Event()
 
         async def access(*_):
-            return "online"
+            return DeviceAccess("online")
 
         async def fetch(_user, _device, arguments):
             assert arguments["to_utc_ms"] - arguments["from_utc_ms"] == 30000
@@ -68,7 +69,7 @@ def test_revocation_during_fetch_drops_response():
         revoked = False
 
         async def access(*_):
-            return "unavailable" if revoked else "online"
+            return DeviceAccess("unavailable" if revoked else "online")
 
         async def fetch(*_):
             nonlocal revoked
@@ -95,10 +96,9 @@ def test_routes_use_ephemeral_dispatch_and_invalidate_revoked_shared_view(monkey
         revoked = False
         requested = asyncio.Event()
 
-        def load_record(_redis, user, device):
+        async def access(user, device):
             assert (user, device) == (grantee_id, device_id)
-            if not revoked:
-                return {"capabilities": ["executor.performance.window.v1"]}
+            return DeviceAccess("unavailable" if revoked else "online")
 
         async def dispatch(**kwargs):
             assert kwargs["user_id"] == grantee_id
@@ -109,8 +109,8 @@ def test_routes_use_ephemeral_dispatch_and_invalidate_revoked_shared_view(monkey
             requested.set()
             return window("boot", 1).model_dump()
 
-        monkeypatch.setattr(server._xshare, "load_record", load_record)
-        monkeypatch.setattr(server, "_executor_online_state", lambda _: {"online": True})
+        monkeypatch.setattr(server, "_performance_access", access)
+        monkeypatch.setattr(server._performance_sessions, "_access", access)
         monkeypatch.setattr(server, "_send_run_tool_and_wait_stream", dispatch)
         monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: grantee_id)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://testserver") as client:
@@ -127,3 +127,145 @@ def test_routes_use_ephemeral_dispatch_and_invalidate_revoked_shared_view(monkey
             assert server._performance_sessions.get(grantee_id, session_id) is None
 
     asyncio.run(exercise())
+
+
+def test_transient_send_error_retains_session_and_sequence():
+    async def exercise():
+        replies = asyncio.Queue()
+        for reply in [window("boot", 1), RuntimeError("simulated WS send failure"), window("boot", 2), window("boot", 4)]:
+            replies.put_nowait(reply)
+        polled = asyncio.Event()
+        received = []
+        permits = asyncio.Semaphore(1)
+
+        async def access(*_):
+            return DeviceAccess("online")
+
+        async def fetch(_user, _device, args):
+            await permits.acquire()
+            reply = await replies.get()
+            received.append(args.get("after", {}).get("seq"))
+            polled.set()
+            if isinstance(reply, Exception):
+                raise reply
+            return reply.model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        session = sessions.create("account", CreatePerformanceSession(device_id="device", view_id="view"))
+        try:
+            for index in range(4):
+                await asyncio.wait_for(polled.wait(), 1)
+                polled.clear()
+                # Advance the next scheduled pull without sleeping in the test.
+                session.interval_s = 0
+                session.wake.set()
+                if index < 3:
+                    permits.release()
+                assert sessions.get("account", session.id) is session
+            assert received == [None, 1, 1, 2]
+            assert [s["gap_before"] for s in session.snapshot()["samples"]] == [None, None, "missing_samples"]
+        finally:
+            await sessions.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_new_grant_cannot_reuse_previous_session_or_retained_device_samples():
+    async def exercise():
+        async def access(*_):
+            return DeviceAccess("online", "new-grant")
+
+        async def fetch(*_):
+            return window("boot", 4, 5).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        request = CreatePerformanceSession(device_id="device@shared:owner", view_id="view")
+        old = sessions.create("grantee", request, "old-grant")
+        old.establish_shared_cursor = False
+        old.ingest(window("boot", 3), 1000, 1120, 120)
+        replacement = sessions.create("grantee", request, "new-grant")
+        assert replacement.id != old.id
+        assert not old.history
+        await asyncio.sleep(0)
+        assert replacement.seq == 5
+        assert not replacement.history
+        replacement.ingest(window("boot", 6), 1000, 1120, 120)
+        assert [s["seq"] for s in replacement.snapshot()["samples"]] == [6]
+        sessions.revoke("grantee", request.device_id)
+        assert not replacement.history
+        assert sessions.get("grantee", replacement.id) is None
+        await sessions.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_authenticated_executor_websocket_reads_real_linux_samples(monkeypatch, pytestconfig):
+    from pathlib import Path
+    from uuid import uuid4
+
+    import pytest
+    import redis
+    from starlette.testclient import TestClient
+    import server
+
+    desktop = Path(__file__).resolve().parents[2] / "FlopsDesktop"
+    if not (desktop / "python_core/executor/performance.py").is_file():
+        pytest.skip("FlopsDesktop submodule is not checked out")
+    pytest.importorskip("psutil")
+    monkeypatch.syspath_prepend(str(desktop))
+    from python_core.executor.performance import PerformanceSampler
+    from infra import redis_clients
+
+    user_id, fake_device, token = [f"performance-test-{uuid4().hex}" for _ in range(3)]
+    backing = redis.Redis(unix_socket_path=pytestconfig._flops_test_redis_socket, db=29)
+    monkeypatch.setattr(server, "redis_client_user", backing)
+    monkeypatch.setattr(redis_clients, "redis_client_user", backing)
+    monkeypatch.setattr(server.app.state, "redis_user", backing, raising=False)
+    backing.setex(f"access_token_lookup:{token}", 120, user_id)
+    backing.setex(f"access_token:{user_id}:{token}", 120, "synthetic")
+    route = "/api/cocoder/performance/sessions"
+    headers = {"Authorization": f"Bearer {token}"}
+    sampler = PerformanceSampler()
+    sampler.start()
+    try:
+        # The server verifies an isolated Redis token for both real ASGI routes.
+        # Keep the lifespan off so the fixture never initializes product services.
+        async def app(scope, receive, send):
+            if scope["type"] == "lifespan":
+                await receive()
+                await send({"type": "lifespan.startup.complete"})
+                await receive()
+                await send({"type": "lifespan.shutdown.complete"})
+            else:
+                await server.app(scope, receive, send)
+
+        with TestClient(app) as client, client.websocket_connect("/api/ws/executor") as executor:
+            executor.send_json({
+                "type": "auth", "access_token": token, "device_id": fake_device,
+                "core_version": "9.9.9", "capabilities": ["executor.performance.window.v1"],
+            })
+            assert executor.receive_json()["type"] == "auth_ok"
+            request = {"device_id": fake_device, "view_id": "view", "interval_s": 3}
+            assert client.post(route, json=request).status_code == 401
+            session = client.post(route, json=request, headers=headers)
+            assert session.status_code == 200, session.text
+            current = f'{route}/{session.json()["session_id"]}'
+            message = executor.receive_json()
+            assert message["type"] == "run_tool"
+            assert message["tool_name"] == "local_performance_read_window"
+            assert message["delivery"] == "ephemeral"
+            result = sampler.read_window(message["arguments"])
+            assert result["samples"][0]["memory_total_bytes"] > 0
+            executor.send_json({"type": "result", "task_id": message["task_id"], "result": result})
+            for _ in range(20):
+                response = client.get(current, params={"view_id": "view"}, headers=headers)
+                if response.json().get("samples"):
+                    break
+                import time
+                time.sleep(0.05)
+            assert response.json()["samples"][0]["memory_total_bytes"] > 0
+            assert client.delete(f"{current}/views/view", headers=headers).status_code == 200
+            assert client.get(current, params={"view_id": "view"}, headers=headers).status_code == 404
+    finally:
+        sampler.stop()
+        backing.close()

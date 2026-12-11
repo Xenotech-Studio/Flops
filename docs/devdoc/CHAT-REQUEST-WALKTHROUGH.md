@@ -39,7 +39,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
 
 ## 第二站：HTTP 入口
 
-[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L19994) → `chat_stream`。
+[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L20009) → `chat_stream`。
 用户常规发消息走这个入口；重启后续跑、后台任务触发、挂起后续起也直接调它并传 `http_request=None`。
 普通对话绑定加密 Agent 时，未采纳的推荐选项经 `GET /api/conversations/{conversation_id}/protected-replies/snapshot` 在 Core 解密，用户采纳（点击或 Tab 选中/编辑）后作为普通用户文本复用本 `chat_v2` 入口发送（旧端点 `POST /api/conversations/{conversation_id}/protected-replies` 仅作历史与旧客户端兼容保留）。
 
@@ -51,7 +51,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
-3. **起 run**：[`context=_req,`](../../server.py#L20624) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`context=_req,`](../../server.py#L20639) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
 ## 第三站：起 run 和订阅
@@ -190,7 +190,7 @@ drive
 
 ## 第十站：读回来
 
-`GET /api/conversations/{id}`（[`_proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))`](../../server.py#L17917)）：上下文环一律读快照，
+`GET /api/conversations/{id}`（[`_proj_snap = cast(Optional[Dict[str, Any]], conversation.get("context_projection_snapshot"))`](../../server.py#L17932)）：上下文环一律读快照，
 刷新只依赖模型窗口的派生字段后返回，标 `source=snapshot`。明文、加密对话同一条路；GET 没有钥匙，本来也只能这样。
 run 进行中客户端不用等 GET：每步的 `context_projection_l1` 帧直接从 SSE 拿。
 
