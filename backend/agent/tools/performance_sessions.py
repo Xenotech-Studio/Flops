@@ -37,10 +37,17 @@ class GpuMetric(BaseModel):
     total_bytes: int | None = Field(default=None, ge=0)
 
 
+class CpuInfo(BaseModel):
+    name: str | None = Field(default=None, max_length=256)
+    physical_cores: int | None = Field(default=None, ge=1)
+    logical_processors: int | None = Field(default=None, ge=1)
+
+
 class Sample(BaseModel):
     seq: int = Field(ge=1)
     sampled_utc_ms: int
     cpu_percent: float | None = Field(default=None, ge=0, le=100)
+    cpu_info: CpuInfo | None = None
     memory_total_bytes: int | None = Field(default=None, ge=0)
     memory_available_bytes: int | None = Field(default=None, ge=0)
     gpu_sampled_utc_ms: int | None = None

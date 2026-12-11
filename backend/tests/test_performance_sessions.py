@@ -32,6 +32,20 @@ def test_sequence_gaps_and_clock_estimate():
     assert session.snapshot(3)["samples"] == samples[-1:]
 
 
+def test_cpu_info_survives_window_validation_and_old_samples_remain_valid():
+    result = window("first", 1)
+    assert result.samples[0].cpu_info is None
+    payload = result.model_dump()
+    payload["samples"][0]["cpu_info"] = {"name": "Test CPU", "physical_cores": 8, "logical_processors": 16}
+    session = PerformanceSession("session", "owner", "device", 5)
+    # Validate the same payload shape received over the executor boundary.
+    validated = Window.model_validate(payload)
+    session.ingest(validated, 1000, 1120, 120)
+    assert session.snapshot()["samples"][0]["cpu_info"] == {
+        "name": "Test CPU", "physical_cores": 8, "logical_processors": 16,
+    }
+
+
 def test_background_session_reuses_views_and_cancels_pending_rpc():
     async def exercise():
         started = asyncio.Event()
