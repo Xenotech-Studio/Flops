@@ -9,6 +9,7 @@ import atexit
 import _sqlite3
 import inspect
 import os
+from multiprocessing.util import get_temp_dir
 from pathlib import Path
 import shutil
 import sqlite3
@@ -168,6 +169,9 @@ class TestSandbox:
         binary = shutil.which('redis-server')
         if not binary:
             raise RuntimeError('redis-server is required; refusing to use configured databases')
+        # Forkserver IPC lives until Python exits. Allocate its process-owned
+        # directory before redirecting temporary files into this sandbox.
+        get_temp_dir()
         # Keep the Unix socket path short even when inherited TMPDIR is long.
         self.work = tempfile.TemporaryDirectory(prefix='flops-tests-', dir='/tmp')
         self.root = Path(self.work.name).resolve()
