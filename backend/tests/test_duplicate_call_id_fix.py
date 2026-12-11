@@ -384,9 +384,9 @@ def test_normal_non_duplicate_fast_path_zero_json_loads(monkeypatch: pytest.Monk
 # ───────────────────────── 3. 存量重复 & 碰撞 & 歧义矩阵 ─────────────────────────
 
 
-def test_incident_exact_duplicate_cancel_pruned_without_mutating_canonical():
+def test_incident_duplicate_cancel_remapped_without_mutating_canonical():
     """本案精确形态（idx=179/180 真结果 + idx=181/182 重复合成取消 + idx=183 尾注）：
-    裁剪冗余 181/182，保留真结果与尾注，不改原列表，Responses payload 合法无重复。"""
+    旧行没有可靠来源标记，保留两对调用和尾注，仅在 wire 中改 ID。"""
     tid = "call_00_MInJfS8N0RPwBvGbPusH9762"
     canonical = [
         {"role": "system", "content": "sys"},
@@ -404,15 +404,16 @@ def test_incident_exact_duplicate_cancel_pruned_without_mutating_canonical():
     assert canonical == before, "canonical list must never be mutated"
 
     tool_msgs = [m for m in wire if m.get("role") == "tool"]
-    assert len(tool_msgs) == 1
+    assert len(tool_msgs) == 2
     assert tool_msgs[0]["tool_call_id"] == tid
+    assert tool_msgs[1]["content"] == canonical[5]["content"]
     assert "REAL_RESULT_PAYLOAD" in tool_msgs[0]["content"]
     assert any(m.get("role") == "assistant" and m.get("content") == CHAT_INTERRUPT_MARK for m in wire)
     _assert_unique_responses_call_ids(wire)
 
 
 def test_reverse_order_synthetic_then_real_keeps_real():
-    """前一条为同调用悬空占位/合成取消，后一条为同调用真实结果 → 丢合成、留真实。"""
+    """即使调用参数相同，历史中也可能确实发生了两次调用。"""
     tid = "call_rev_1"
     msgs = [
         {"role": "user", "content": "run"},
@@ -423,8 +424,9 @@ def test_reverse_order_synthetic_then_real_keeps_real():
     ]
     wire = balance_tool_calls_for_wire(msgs)
     tool_msgs = [m for m in wire if m.get("role") == "tool"]
-    assert len(tool_msgs) == 1
-    assert "file_a.py" in tool_msgs[0]["content"]
+    assert len(tool_msgs) == 2
+    assert tool_msgs[0]["content"] == _DANGLING_TOOL_CALL_FILLER
+    assert "file_a.py" in tool_msgs[1]["content"]
     _assert_unique_responses_call_ids(wire)
 
 
@@ -511,8 +513,8 @@ def test_partial_exec_cancel_with_stdout_is_treated_as_real_not_dropped():
     _assert_unique_responses_call_ids(wire)
 
 
-def test_stray_duplicate_tool_row_synthetic_dropped_real_preserved_without_guessing():
-    """无对应第二条 assistant 的孤立重复 tool 行：合成取消直接丢弃；真实输出转为中性 user 保留，不猜配也不重复 call_id。"""
+def test_excess_results_are_preserved_without_guessing():
+    """一槽有三份无来源标记的响应时，结果全部独立保留。"""
     msgs = [
         _asst_call("call_stray", "local_exec_command", '{"cmd":"x"}'),
         _tool_real("call_stray", {"stdout": "PRIMARY_OUT"}),
@@ -522,18 +524,19 @@ def test_stray_duplicate_tool_row_synthetic_dropped_real_preserved_without_guess
     wire = balance_tool_calls_for_wire(msgs)
     tool_msgs = [m for m in wire if m.get("role") == "tool"]
     assert len(tool_msgs) == 1
-    assert "PRIMARY_OUT" in tool_msgs[0]["content"]
-    user_notes = [m["content"] for m in wire if m.get("role") == "user"]
-    assert any("EXTRA_REAL_OUT" in c for c in user_notes)
+    assert tool_msgs[0]["content"] == _DANGLING_TOOL_CALL_FILLER
+    user_notes = "\n".join(m["content"] for m in wire if m.get("role") == "user")
+    assert "PRIMARY_OUT" in user_notes and "EXTRA_REAL_OUT" in user_notes
+    assert CHAT_INTERRUPT_MARK in user_notes
     _assert_unique_responses_call_ids(wire)
 
 
-def test_long_call_id_remap_respects_64_char_limit_and_codex_strips_native_history():
-    """超长 call_id 重映射后 <=64 字符；且 Codex 路径下被改写 assistant 的 _responses_history 被剥离，
-    不会在 codex_stream._adapt 中复活旧 call_id；且绕过 wire_prep 直接调 build_responses_payload 也有兜底。"""
+def test_long_call_id_remap_updates_native_calls_and_keeps_reasoning():
+    """Change the native function call ID while keeping native reasoning intact."""
     long_id = "call_" + "x" * 60  # 65 chars
-    stale_native = NativeHistory(
+    native = NativeHistory(
         items=[
+            {"type": "reasoning", "encrypted_content": "opaque fixture"},
             {"type": "function_call", "call_id": long_id, "name": "local_exec_command", "arguments": '{"cmd":"b"}'}
         ]
     )
@@ -541,13 +544,15 @@ def test_long_call_id_remap_respects_64_char_limit_and_codex_strips_native_histo
         {"role": "user", "content": "u"},
         _asst_call(long_id, "local_exec_command", '{"cmd":"a"}'),
         _tool_real(long_id, {"stdout": "A"}),
-        _asst_call(long_id, "local_exec_command", '{"cmd":"b"}', extra={"_responses_history": stale_native}),
+        _asst_call(long_id, "local_exec_command", '{"cmd":"b"}', extra={"_responses_history": native}),
         _tool_real(long_id, {"stdout": "B"}),
     ]
     wire = balance_tool_calls_for_wire(msgs)
-    # _responses_history stripped on remapped second assistant; remapped ID <= 64 chars
     assts = [m for m in wire if m.get("role") == "assistant"]
-    assert "_responses_history" not in assts[1]
+    updated_native = assts[1]["_responses_history"]
+    assert updated_native.items[0] == native.items[0]
+    assert updated_native.items[1]["call_id"] == assts[1]["tool_calls"][0]["id"]
+    assert native.items[1]["call_id"] == long_id
     assert len(assts[1]["tool_calls"][0]["id"]) <= 64
     assert assts[1]["tool_calls"][0]["id"] != long_id
     _assert_unique_responses_call_ids(wire, config=CODEX_BACKEND_CONFIG, check_max_len=True)
@@ -620,8 +625,9 @@ def test_encrypted_conversation_duplicate_call_id_wire_compat_and_db_untouched()
     payload = _assert_unique_responses_call_ids(wire, config=DEEPSEEK_BACKEND_CONFIG)
 
     outputs = [it["output"] for it in payload["input"] if it.get("type") == "function_call_output"]
-    assert len(outputs) == 1
+    assert len(outputs) == 2
     assert "ENCRYPTED_REAL_OUTPUT_42" in outputs[0]
+    assert CHAT_INTERRUPT_MARK in outputs[1]
 
     # Confirm canonical SQLite rows are 100% untouched
     stored_after = msg_data.list_conv_messages(cid)
@@ -728,7 +734,7 @@ def test_d1_windowed_message_list_cancel_never_triggers_prefix_io_on_event_loop(
 
 
 def test_d2_early_stray_tool_and_cross_segment_stray_never_produce_duplicate_or_downgrade_real():
-    """D2：早到孤立 tool、跨段滞留 rest_items、Case A' 裁剪遗留、以及早到孤立 tool+悬空调用
+    """D2：早到孤立 tool、跨段滞留 rest_items、段外歧义、以及早到孤立 tool+悬空调用
     4 种形态均不得产出重复 tool_call_id，且进 Responses 后真实配对输出不得被降级，孤立真实内容不丢失。"""
     # 形态 1：早到孤立 tool 位于配对 assistant 之前
     msgs1 = [
@@ -758,7 +764,7 @@ def test_d2_early_stray_tool_and_cross_segment_stray_never_produce_duplicate_or_
     fco2 = {it["call_id"]: it["output"] for it in p2["input"] if it.get("type") == "function_call_output"}
     assert "OUT_A" in fco2["call_A"] and "REAL_B" in fco2["call_B"]
 
-    # 形态 3：Case A' 裁剪遗留（前段歧义多条段外真输出 + 后段同调用真结果裁掉前段）
+    # 形态 3：段外歧义及后段独立真结果
     msgs3 = [
         _asst_call("call_0", "local_exec_command", '{"cmd":"x"}'),
         {"role": "assistant", "content": "intervening"},
@@ -768,12 +774,13 @@ def test_d2_early_stray_tool_and_cross_segment_stray_never_produce_duplicate_or_
         _tool_real("call_0", {"stdout": "REAL_3"}),
     ]
     w3 = balance_tool_calls_for_wire(msgs3)
-    assert [m["tool_call_id"] for m in w3 if m.get("role") == "tool"] == ["call_0"]
+    assert [m["tool_call_id"] for m in w3 if m.get("role") == "tool"] == ["call_0", "call_0__dup2"]
     user_blob3 = "\n".join(str(m.get("content")) for m in w3 if m.get("role") == "user")
     assert "REAL_1" in user_blob3 and "REAL_2" in user_blob3
     p3 = _assert_unique_responses_call_ids(w3)
     fco3 = [it for it in p3["input"] if it.get("type") == "function_call_output"]
-    assert len(fco3) == 1 and "REAL_3" in fco3[0]["output"]
+    assert fco3[0]["output"] == _DANGLING_TOOL_CALL_FILLER
+    assert len(fco3) == 2 and "REAL_3" in fco3[1]["output"]
 
     # 形态 4：早到孤立 tool 后跟悬空 assistant（无第二条 tool）
     msgs4 = [
@@ -802,13 +809,14 @@ def test_d3_responses_guard_non_stealing_on_dangling_collision_and_early_stray()
     )
     fcs = [it for it in payload["input"] if it.get("type") == "function_call"]
     fcos = [it for it in payload["input"] if it.get("type") == "function_call_output"]
-    assert len(fcs) == 2 and len(fcos) == 1
+    assert len(fcs) == len(fcos) == 2
     assert len({it["call_id"] for it in fcs}) == 2
     assert fcs[0]["name"] == "local_read_file" and fcs[0]["call_id"] == "call_0"
     assert fcs[1]["name"] == "local_exec_command" and fcs[1]["call_id"] == "call_0__dup2"
     # PYTEST_OK must pair with local_exec_command (call_0__dup2), NEVER local_read_file (call_0)!
-    assert fcos[0]["call_id"] == "call_0__dup2"
-    assert "PYTEST_OK" in fcos[0]["output"]
+    assert fcos[0]["output"] == _DANGLING_TOOL_CALL_FILLER
+    assert fcos[1]["call_id"] == "call_0__dup2"
+    assert "PYTEST_OK" in fcos[1]["output"]
 
     # 2. Same-turn concurrent duplicate IDs preserve positional pairing
     msgs_same_turn = [
@@ -856,7 +864,9 @@ def test_d3_responses_guard_non_stealing_on_dangling_collision_and_early_stray()
         {"model": "deepseek-flash", "messages": msgs_rev_only},
         DEEPSEEK_BACKEND_CONFIG,
     )
-    assert [it for it in payload_rev["input"] if it.get("type") == "function_call_output"] == []
+    assert [it["output"] for it in payload_rev["input"] if it.get("type") == "function_call_output"] == [
+        _DANGLING_TOOL_CALL_FILLER,
+    ]
     rev_users = [
         p.get("text", "")
         for it in payload_rev["input"]
@@ -893,7 +903,7 @@ def test_d4_concurrent_same_assistant_duplicate_id_preserves_slot_order():
     assert tools[1]["tool_call_id"] == "call_0__dup2" and "CONTENT_B" in tools[1]["content"]
     _assert_unique_responses_call_ids(wire)
 
-    # Excess synthetic with 2 concurrent slots + 3 responses -> drop excess synth, keep A then B
+    # A surplus response without provenance makes the positional assignment ambiguous.
     msgs_excess = [
         {
             "role": "assistant",
@@ -910,8 +920,9 @@ def test_d4_concurrent_same_assistant_duplicate_id_preserves_slot_order():
     wire_ex = balance_tool_calls_for_wire(msgs_excess)
     tools_ex = [m for m in wire_ex if m.get("role") == "tool"]
     assert len(tools_ex) == 2
-    assert tools_ex[0]["tool_call_id"] == "call_0" and "CONTENT_A" in tools_ex[0]["content"]
-    assert tools_ex[1]["tool_call_id"] == "call_0__dup2" and "CONTENT_B" in tools_ex[1]["content"]
+    assert all(m["content"] == _DANGLING_TOOL_CALL_FILLER for m in tools_ex)
+    notes = "\n".join(m["content"] for m in wire_ex if m["role"] == "user")
+    assert "CONTENT_A" in notes and "CONTENT_B" in notes and CHAT_INTERRUPT_MARK in notes
     _assert_unique_responses_call_ids(wire_ex)
 
 
@@ -1033,3 +1044,273 @@ def test_d6_on_cancelled_reentry_after_prefill_or_persist_cancel():
 
     asyncio.run(_case_prefill_cancel())
     asyncio.run(_case_persist_cancel())
+
+
+def test_incomplete_batch_is_ambiguous_and_repeated_turn_keeps_reasoning():
+    assistant = _asst_call("same", "first")
+    assistant["tool_calls"].extend(_asst_call("same", "second")["tool_calls"])
+    rows = [assistant, _tool_real("same", "ambiguous output")]
+    wire = balance_tool_calls_for_wire(rows)
+    assert [m["content"] for m in wire if m["role"] == "tool"] == [_DANGLING_TOOL_CALL_FILLER] * 2
+    assert any("ambiguous output" in m["content"] for m in wire if m["role"] == "user")
+    _assert_unique_responses_call_ids(rows)
+    _assert_unique_responses_call_ids(wire)
+
+    rows = [
+        _asst_call("same"), _tool_real("same", "first execution"),
+        {"role": "user", "content": "please run it again"},
+        _asst_call("same", extra={"reasoning_content": "reasoning from the second run"}),
+        _tool_cancel("same"),
+    ]
+    before = copy.deepcopy(rows)
+    wire = balance_tool_calls_for_wire(rows)
+    assert rows == before
+    assert wire[3]["reasoning_content"] == rows[3]["reasoning_content"]
+    assert wire[3]["tool_calls"][0]["id"] == wire[4]["tool_call_id"] == "same__dup2"
+    _assert_unique_responses_call_ids(wire)
+
+
+def test_failed_cancel_save_can_retry_without_appending_again():
+    async def go():
+        r = _make_minimal_flops_runner([])
+        r._persist_after_interrupt = FlopsRunner._persist_after_interrupt.__get__(r)
+        attempts = 0
+
+        async def sync():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("injected message write failure")
+
+        r._sync_messages_and_touch = sync
+        with pytest.raises(OSError, match="injected message write failure"):
+            await r.on_cancelled()
+        assert not r._cancel_persisted
+        await r.on_cancelled()
+        assert attempts == 2 and r._cancel_persisted
+        assert r.chat_messages == [{"role": "assistant", "content": CHAT_INTERRUPT_MARK}]
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_cancel_recovers_terminal_output_through_authorization_gate(authorized):
+    from types import SimpleNamespace
+    from flops_agent.engine.runner import Interaction, ToolGate
+    from agent.conversation_system.flops_runner import PreflightError
+
+    async def go():
+        assistant = _asst_call("tool_probe", "probe")
+        runner = _make_minimal_flops_runner([assistant], in_dispatch=True, active_tool_index=0,
+                                            tool_calls_dict=assistant["tool_calls"])
+        runner.session = SimpleNamespace(append=runner.chat_messages.append)
+        runner.slot_index = 0
+        runner.acc_partial = {"stdout": "protected partial"}
+        runner.before_tool = lambda call: asyncio.sleep(0, result=ToolGate.proceed())
+        runner.emit = lambda event: asyncio.sleep(0)
+        runner.on_tool_executing = lambda call, index: asyncio.sleep(0)
+        runner._execute_streaming = lambda call, index: asyncio.sleep(
+            0, result=SimpleNamespace(value={"final_only_value": "received"}, ok=True))
+        runner.after_execute = lambda call, result, index: asyncio.sleep(0, result=Interaction.proceed(result))
+        runner.after_tool = lambda call, result: asyncio.sleep(0, result=result)
+
+        entered = asyncio.Event()
+
+        async def authorization():
+            if not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+            if not authorized:
+                raise PreflightError("injected revocation")
+
+        runner._check_bound_agent_authorization = authorization
+        call = SimpleNamespace(id="tool_probe", function=SimpleNamespace(name="probe"))
+        worker = asyncio.create_task(runner.handle_tool_call(0, call))
+        await asyncio.wait_for(entered.wait(), 2)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        await runner.on_cancelled()
+        assert [m["role"] for m in runner.chat_messages] == ["assistant", "tool", "assistant"]
+        result = json.loads(runner.chat_messages[1]["content"])
+        assert "protected partial" not in runner.chat_messages[1]["content"]
+        if authorized:
+            assert result == {"final_only_value": "received"}
+            assert runner.dispatch_committed_count == 1
+        else:
+            assert result == {"cancelled": True, "error": CHAT_INTERRUPT_MARK}
+
+    asyncio.run(go())
+
+
+def test_interrupted_sqlite_sync_finishes_before_cancel_snapshot(request, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import redis
+    from agent.conversation_system.flops_database import FlopsDatabase
+    from agent.conversation_system.flops_session import FlopsSession
+    from agent.conversation_system.message_list import MessageList
+
+    client = redis.Redis(unix_socket_path=request.config._flops_test_redis_socket)
+    db = FlopsDatabase(client)
+    uid, cid = "test-cancel-sync-owner", uuid4().hex
+    db.create_session(cid, owner_id=uid, meta={"encrypted": False})
+    db.append_messages(cid, [_asst_call("pending")], owner_id=uid)
+    rows = db.open_session_messages(cid, owner_id=uid)
+    session = FlopsSession(cid, owner_id=uid, messages=rows, meta={"encrypted": False})
+    committed = threading.Event()
+    release = threading.Event()
+    commit_sync = MessageList.commit_sync
+    tail_lengths = []
+
+    def pause_after_commit(self, *args, **kwargs):
+        if self is rows:
+            tail_lengths.append(len(self))
+            if len(tail_lengths) == 1:
+                committed.set()
+                assert release.wait(5)
+        return commit_sync(self, *args, **kwargs)
+
+    monkeypatch.setattr(MessageList, "commit_sync", pause_after_commit)
+
+    async def go():
+        r = _make_minimal_flops_runner(rows, in_dispatch=True,
+                                      tool_calls_dict=_asst_call("pending")["tool_calls"])
+        r.runtime = SimpleNamespace(database=db)
+        r.session, r.keys, r.user_id, r.conversation_id = session, {}, uid, cid
+        r._persist_after_interrupt = FlopsRunner._persist_after_interrupt.__get__(r)
+        r._publish_context_usage = lambda **kwargs: asyncio.sleep(0, result=True)
+        rows.append({"role": "user", "content": "already being committed"})
+
+        async def worker():
+            try:
+                await r._sync_messages_and_touch()
+            except asyncio.CancelledError:
+                await r.on_cancelled()
+                raise
+
+        task = asyncio.create_task(worker())
+        try:
+            assert await asyncio.to_thread(committed.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert tail_lengths == [2] and len(rows) == 2
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert tail_lengths == [2, 4]
+        assert [m["role"] for m in db.load_messages(cid, owner_id=uid)] == [
+            "assistant", "user", "tool", "assistant",
+        ]
+
+    asyncio.run(go())
+
+
+def test_cancel_endpoint_does_not_acknowledge_failed_settlement(monkeypatch):
+    from types import SimpleNamespace
+
+    import server
+    from flops_agent.engine.execution import RunStatus
+
+    async def go():
+        entered = asyncio.Event()
+        run = server._ChatV2Run("test-cancel-save-run", owner_id="test-cancel-save", session_id="test-conv")
+        run.user_id = "test-cancel-save"
+        run.conversation_id = "test-conv"
+
+        async def worker():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await run.finish(RunStatus.FAILED, emit_error=False)
+                raise
+
+        run.task = asyncio.create_task(worker())
+        await entered.wait()
+        monkeypatch.setattr(server, "runtime", SimpleNamespace(
+            runs=SimpleNamespace(find=lambda cid: run),
+            clear_session_active_run=lambda *args, **kwargs: None,
+        ))
+        result = await server._chat_v2_abort_active_run(run.user_id, run.conversation_id, set_cancel_signal=False)
+        assert result["stopped"] is False
+        assert result["error"] == "cancel_settlement_failed"
+
+    asyncio.run(go())
+
+
+def test_late_native_attachment_does_not_restore_trimmed_tool_arguments():
+    from agent.llm_system.responses_metadata import fingerprint
+
+    first = _asst_call("same")
+    original = _asst_call("same", args='{"path":"before trim"}')
+    native = NativeHistory([
+        {"type": "reasoning", "encrypted_content": "opaque fixture"},
+        {"type": "function_call", "call_id": "same", "arguments": '{"path":"before trim"}'},
+    ], fingerprint(original))
+    rows = [first, _tool_real("same", "first"), {**original, "_responses_history_key": "key"},
+            _tool_real("same", "second")]
+    wire = balance_tool_calls_for_wire(rows)
+    trimmed = dict(wire[2])
+    trimmed["tool_calls"] = copy.deepcopy(trimmed["tool_calls"])
+    trimmed["tool_calls"][0]["function"]["arguments"] = "{}"
+    missing_authorization = dict(wire[2])
+    wire_prep.attach_wire_native_history(wire[2], {"key": native})
+    wire_prep.attach_wire_native_history(trimmed, {"key": native})
+    wire_prep.attach_wire_native_history(missing_authorization, {})
+    assert wire[2]["_responses_history"].items[0] == native.items[0]
+    assert wire[2]["_responses_history"].items[1]["call_id"] == "same__dup2"
+    assert "_responses_history" not in trimmed
+    assert "_responses_history" not in missing_authorization
+
+
+def test_cancel_timeout_keeps_admission_fenced_until_worker_finishes(monkeypatch):
+    from types import SimpleNamespace
+
+    import server
+    from flops_agent.engine.execution import RunStatus
+
+    async def go():
+        entered, settling, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        cleared = []
+        run = server._ChatV2Run("test-cancel-timeout", owner_id="test-cancel-timeout", session_id="test-conv")
+        run.user_id, run.conversation_id = run.owner_id, run.session_id
+
+        async def worker():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                settling.set()
+                await finish.wait()
+                await run.finish(RunStatus.STOPPED)
+                raise
+
+        async def timed_out(tasks, *, timeout):
+            assert timeout == 60.0
+            await settling.wait()
+            return set(), set(tasks)
+
+        run.task = asyncio.create_task(worker())
+        await entered.wait()
+        monkeypatch.setattr(server.asyncio, "wait", timed_out)
+        monkeypatch.setattr(server, "runtime", SimpleNamespace(
+            runs=SimpleNamespace(find=lambda cid: run),
+            clear_session_active_run=lambda *args, **kwargs: cleared.append(True),
+        ))
+        try:
+            result = await server._chat_v2_abort_active_run(run.user_id, run.conversation_id, set_cancel_signal=False)
+            assert result["error"] == "worker_did_not_finish_in_time"
+            assert not run.done and not cleared
+        finally:
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await run.task
+
+    asyncio.run(go())

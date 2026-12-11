@@ -42,7 +42,9 @@ from contextlib import AsyncExitStack, aclosing
 
 from agent.llm_system.stream_lifetime import ClosingStream
 from agent.llm_system.cache_diagnostics import CacheProbe, CACHE_DIAGNOSTIC_KWARG
-from agent.llm_system.wire_prep import remap_duplicate_call_id
+from agent.llm_system.wire_prep import (
+    DANGLING_TOOL_CALL_FILLER, match_history_outputs, remap_duplicate_call_id,
+)
 
 import json
 import logging
@@ -466,8 +468,7 @@ def _ensure_unique_responses_call_ids(items: List[Dict[str, Any]]) -> List[Dict[
 
     正常路径（无重复）：单遍 O(K) 集合扫描直接原样返回，零拷贝、零 JSON 解析。
     慢路径（仅当有调用方绕过 balance_tool_calls_for_wire 或原生 _responses_history 泄漏重复时）：
-    对后续重复的 (function_call, function_call_output) 确定性重映射；对无对应调用的重复
-    function_call_output 转为中性 user 文本保留，绝不丢弃真实输出也不触发 400 Duplicate 'call_id'。
+    使用原始位置确定归属与配对。保留归属不明确的原始输出，缺失响应的调用使用占位。
     """
     seen_fc: set[str] = set()
     seen_fco: set[str] = set()
@@ -488,110 +489,75 @@ def _ensure_unique_responses_call_ids(items: List[Dict[str, Any]]) -> List[Dict[
                     has_dup = True
                     break
                 seen_fco.add(cid)
-    if not has_dup:
+    if not has_dup and seen_fc == seen_fco:
         return items
 
-    used_ids: set[str] = set()
-    all_fc_ids: set[str] = set()
-    for item in items:
-        itype = item.get("type")
-        if itype in ("function_call", "function_call_output"):
+    batches_by_id: Dict[str, Dict[int, List[int]]] = {}
+    outputs_by_id: Dict[str, List[int]] = {}
+    batch_starts: Dict[int, int] = {}
+    batch_start = 0
+    length = len(items)
+    for index, item in enumerate(items):
+        kind = item.get("type")
+        if kind == "function_call":
             cid = str(item.get("call_id") or "").strip()
             if cid:
-                used_ids.add(cid)
-                if itype == "function_call":
-                    all_fc_ids.add(cid)
-
-    emitted_fc: set[str] = set()
-    emitted_fco: set[str] = set()
-    # active_calls[orig_cid] = (owner_turn_id, [mapped_id, ...])
-    # 同一批连续 function_call 共享同一个 turn_id（支持同轮并发重复 ID 按位顺序配对）；
-    # 一旦经过 message / reasoning / function_call_output 等非 function_call 项开启新轮，
-    # 同 ID 的新 function_call 会接管归属并关闭先前轮次的悬空未决调用，绝不 FIFO 跨轮错配。
-    active_calls: Dict[str, Tuple[int, List[str]]] = {}
-    remap_seq_hints: Dict[str, int] = {}
-    out: List[Dict[str, Any]] = []
-    remapped = 0
-    preserved_outputs = 0
-    turn_id = 0
-    prev_was_fc = False
-
-    def _append_preserved_output(item_obj: Dict[str, Any], orig_cid: str) -> None:
-        nonlocal preserved_outputs
-        raw_out = str(item_obj.get("output") or "")
-        out.append({
-            "type": "message",
-            "role": "user",
-            "content": [{
-                "type": "input_text",
-                "text": f"[历史重复工具输出保留（无对应新调用，未猜测配对），原 call_id={orig_cid}]\n{raw_out}",
-            }],
-        })
-        preserved_outputs += 1
-
-    for item in items:
-        itype = item.get("type")
-        if itype == "function_call":
-            if not prev_was_fc:
-                turn_id += 1
-                prev_was_fc = True
-            cid = str(item.get("call_id") or "").strip()
-            if not cid:
-                out.append(item)
-                continue
-            if cid not in emitted_fc:
-                mapped_fc_id = cid
-                emitted_fc.add(mapped_fc_id)
-                out.append(item)
-            else:
-                mapped_fc_id = remap_duplicate_call_id(cid, used_ids, remap_seq_hints)
-                item_copy = dict(item)
-                item_copy["call_id"] = mapped_fc_id
-                emitted_fc.add(mapped_fc_id)
-                out.append(item_copy)
-                remapped += 1
-            prev_entry = active_calls.get(cid)
-            if prev_entry is not None and prev_entry[0] == turn_id:
-                prev_entry[1].append(mapped_fc_id)
-            else:
-                # 新轮次的同 ID 调用接管当前归属，关闭更早轮次遗留的悬空槽位
-                active_calls[cid] = (turn_id, [mapped_fc_id])
-        elif itype == "function_call_output":
-            prev_was_fc = False
-            cid = str(item.get("call_id") or "").strip()
-            if not cid:
-                out.append(item)
-                continue
-            entry = active_calls.get(cid)
-            if entry is not None and entry[1]:
-                mapped = entry[1].pop(0)
-                if not entry[1]:
-                    active_calls.pop(cid, None)
-                if mapped not in emitted_fco:
-                    emitted_fco.add(mapped)
-                    if mapped != cid:
-                        item_copy = dict(item)
-                        item_copy["call_id"] = mapped
-                        out.append(item_copy)
-                    else:
-                        out.append(item)
-                else:
-                    _append_preserved_output(item, cid)
-            elif cid in all_fc_ids or cid in emitted_fco:
-                # 早到孤立输出（位于调用前）或超出归属调用的多余重复输出：不抢占真实配对 ID，转为中性文本保留
-                _append_preserved_output(item, cid)
-            else:
-                emitted_fco.add(cid)
-                out.append(item)
+                batches_by_id.setdefault(cid, {}).setdefault(batch_start, []).append(index)
+                batch_starts[batch_start] = index
         else:
-            prev_was_fc = False
-            out.append(item)
+            batch_start = index + 1
+            if kind == "function_call_output":
+                cid = str(item.get("call_id") or "").strip()
+                if cid:
+                    outputs_by_id.setdefault(cid, []).append(index)
 
-    logger.warning(
-        "RESPONSES_DUPLICATE_CALL_ID_GUARD remapped=%d preserved_outputs=%d",
-        remapped,
-        preserved_outputs,
-    )
+    matches: Dict[int, int] = {}
+    consumed: set[int] = set()
+    for cid, batches in batches_by_id.items():
+        positions = outputs_by_id.get(cid, [])
+        boundaries = [*batches, length]
+        for start, end in zip(boundaries, boundaries[1:]):
+            calls = batches[start]
+            outputs = match_history_outputs(positions, batch_starts[start] + 1, end, end, len(calls))
+            matches.update(zip(calls, outputs))
+            consumed.update(outputs)
+
+    used_ids = set(batches_by_id) | set(outputs_by_id)
+    emitted: set[str] = set()
+    seq_hints: Dict[str, int] = {}
+    out: List[Dict[str, Any]] = []
+    pending_outputs: List[Dict[str, Any]] = []
+    for index, item in enumerate(items):
+        kind = item.get("type")
+        if kind == "function_call":
+            cid = str(item.get("call_id") or "").strip()
+            if cid:
+                mapped = remap_duplicate_call_id(cid, used_ids, seq_hints) if cid in emitted else cid
+                emitted.add(mapped)
+                if item.get("call_id") != mapped:
+                    item = {**item, "call_id": mapped}
+                pos = matches.get(index)
+                output = items[pos] if pos is not None else {
+                    "type": "function_call_output", "output": DANGLING_TOOL_CALL_FILLER,
+                }
+                pending_outputs.append(output if output.get("call_id") == mapped
+                                       else {**output, "call_id": mapped})
+        else:
+            out.extend(pending_outputs)
+            pending_outputs.clear()
+            if index in consumed:
+                continue
+            if kind == "function_call_output" and item.get("call_id"):
+                cid = str(item["call_id"])
+                raw_out = item.get("output")
+                text = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, ensure_ascii=False)
+                item = {"type": "message", "role": "user", "content": [{
+                    "type": "input_text",
+                    "text": f"[历史工具输出保留（归属不明确），原 call_id={cid}]\n{text}",
+                }]}
+        out.append(item)
+    out.extend(pending_outputs)
+    logger.warning("RESPONSES_DUPLICATE_CALL_ID_GUARD")
     return out
 
 

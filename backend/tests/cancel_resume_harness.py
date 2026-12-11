@@ -151,6 +151,18 @@ async def _amain() -> int:
         check("resume reached the model", llm.calls == 2, llm.calls)
         check("resumed run done", status(rid) == "done", status(rid))
 
+        print("cancel_intent_before_restart")
+        llm = _CountingLLM([_BLOCK, _DONE])
+        cid, rid = await interrupted_run(llm)
+        # The old worker can exit after setting the shared stop key and before
+        # the cancellation snapshot reaches a terminal run status.
+        store.request_stop(rid)
+        await server.runtime.recover(server._chatv2_self_call_resume)
+        await settle(rid, 2.0)
+        check("persisted stop intent prevents LLM replay", llm.calls == 1, llm.calls)
+        check("stop intent made terminal", status(rid) == "stopped", status(rid))
+        check("stop intent removed from recovery", rid not in store.list_active_run_ids())
+
         # ── cancel_at_gate ────────────────────────────────────────────────
         print("cancel_at_gate")
         llm = _CountingLLM([_BLOCK, _DONE])

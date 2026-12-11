@@ -96,6 +96,7 @@ from agent.llm_system.stream_coalescer import ChatV2StreamCoalescer, sse_inject_
 #（外围 registry / abort / sanitize / shutdown 清扫的属性面保持兼容）。
 # 落盘走框架 RunStore 机制（runtime.run_store = ChatV2RunStore，startup 接线）。
 from agent.conversation_system.kernel_chatv2 import KernelChatV2Run as _ChatV2Run
+from flops_agent.engine.execution import RunStatus
 from flops_agent.engine.runtime import LLMStreamRetryPolicy as _LLMStreamRetryPolicy
 from flops_agent.engine.runtime import Runtime as _KernelRuntime
 from agent.conversation_system.request_intent import Intent
@@ -12542,9 +12543,16 @@ class _ResumeWithdrawn(Exception):
 
 
 def _resume_still_wanted(run_id: str) -> bool:
-    """续跑是否仍该起跑：store 里该 run 没被打断（/cancel 会把无句柄的 run 落 stopped）。"""
-    meta = _chatv2_store.get_meta(run_id) if _chatv2_store is not None else None
-    return meta is not None and meta.status in _RESUMABLE_RUN_STATUSES
+    """Keep a stop recorded by the old worker from being lost during reload."""
+    store = _chatv2_store
+    meta = store.get_meta(run_id) if store is not None else None
+    if store is None or meta is None or meta.status not in _RESUMABLE_RUN_STATUSES:
+        return False
+    if (store.stop_requested(run_id)
+            and store.get_latest_run_id(meta.user_id, meta.conversation_id) == run_id):
+        store.mark_finished(run_id, status="stopped")
+        return False
+    return True
 
 
 def _stop_stored_run(user_id: str, conversation_id: str, run_id: str) -> bool:
@@ -12639,7 +12647,7 @@ async def _chat_v2_abort_active_run(
         out["note"] = "run_handle_missing_cleared_redis"
         return out
 
-    if run.done:
+    if run.done and not (run.stop_requested and run.status is RunStatus.FAILED):
         runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
         out["stopped"] = True
         out["note"] = "run_already_done"
@@ -12660,15 +12668,17 @@ async def _chat_v2_abort_active_run(
                 conversation_id,
                 run_id,
             )
-            await run.finish()
-            runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
-            out["stopped"] = False
+            # The worker can still be finishing a history write. Keep admission
+            # fenced until it lands a terminal status.
             out["error"] = "worker_did_not_finish_in_time"
             return out
 
     if not run.done:
         await run.finish()
     runtime.clear_session_active_run(conversation_id, owner_id=user_id, run_id=run_id)
+    if run.status is RunStatus.FAILED:
+        out["error"] = "cancel_settlement_failed"
+        return out
     out["stopped"] = True
     out["note"] = "aborted"
     return out
@@ -19025,6 +19035,9 @@ async def cancel_conversation(
             detail="Interrupt timed out; the server could not stop the run in time. Try again in a few seconds.",
         )
 
+    if abort_result.get("error") == "cancel_settlement_failed":
+        raise HTTPException(status_code=503, detail="中断收尾失败，请重新打开对话确认已保存的内容。")
+
     # 只往根 meta 写 cancelled_at（+ device）；原先 load 全量 + save_merged_conversation 全量重写
     # 所有消息（加密 ~3000 条 ≈ 3.6s），只为写个时间戳——是打断 3.5s 的真凶。改 meta-only patch。
     # active_chat_v2_run_id / unread 已由上面 _chat_v2_abort_active_run 处理，这里不重复动。
@@ -20380,8 +20393,9 @@ async def _chat_stream(
         session.meta.update(ref_grant_patch)
         if "flops_refs" in _req.body:
             _req.body["flops_refs"] = _req.refs
-        # 新一轮请求开始时清理旧取消标记
-        redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+        # 新 run 清理上轮标记。旧 run 续跑仍须复查标记，直到新 worker 登记句柄。
+        if not _req.internal_resume:
+            redis_client_user.delete(get_conversation_cancel_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
         logger.info(
             f"[{request_id}] {get_time_offset(request_start_time)} "
             f"当前对话已有 {len(session.meta.get('messages', []))} 条消息"

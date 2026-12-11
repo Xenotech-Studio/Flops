@@ -12,7 +12,7 @@ step++ / suspend / should_continue / LoopFinished）归框架，驱动本类 ``r
 ``build_tool_message`` / ``on_step_end`` / ``on_cancelled`` / ``on_loop_end`` /
 ``finalize`` …）：无 ``_h_*`` 间接层、无 ``ctx`` 事件队列、无 ``drv_*`` 驱动层 ——
 钩子直接调私有 helper（``_prepare_step`` / ``_safety_prepare`` / ``_finish_run``
-/ ``_persist_cancel_snapshot`` 等）并 ``await self.emit(事件对象)``，
+/ ``on_cancelled`` 等）并 ``await self.emit(事件对象)``，
 ``FlopsRunner.emit`` 收口 wire 序列化。
 
 ``_block_wait`` / 模块级 ``stage_*`` / ``_tool_calls_to_dict`` 是内部 helper，
@@ -31,6 +31,7 @@ from agent.conversation_system.store import send_queue_count
 from typing_extensions import override
 import asyncio
 import copy
+from contextvars import copy_context
 import functools
 import json
 import logging
@@ -156,6 +157,7 @@ from agent.llm_system.thinking_config import (
 )
 from agent.llm_system.vision_caps import get_model_vision_capabilities
 from agent.llm_system.wire_prep import (
+    attach_wire_native_history,
     balance_tool_calls_for_wire,
     build_llm_messages_with_read_pages_display_stripped,
     convert_nonfirst_system_to_user_for_local_models,
@@ -1939,9 +1941,25 @@ class FlopsRunner(Runner):
         （`sync_session`：追加/截断/等长换尾三态自动 diff，只写差异）+ 与
         `_publish_context_usage` 合并为单次 `patch_meta` 写入 `updated_at` 与快照。
         """
-        await asyncio.to_thread(
-            functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
+        sync_messages = functools.partial(
+            _kernel_sync_session, self.runtime.database, self.session, keys=self.keys,  # pyright: ignore[reportArgumentType] —— 生产 runtime 配置了 database
         )
+        sync = asyncio.get_running_loop().run_in_executor(None, copy_context().run, sync_messages)
+        try:
+            await asyncio.shield(sync)
+        except asyncio.CancelledError:
+            # The thread can still commit and update MessageList after its waiter
+            # is cancelled. Wait before cancellation appends to the same list.
+            while not sync.done():
+                try:
+                    await asyncio.shield(sync)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not sync.cancelled() and (error := sync.exception()) is not None:
+                logger.error("Message synchronization failed during cancellation", exc_info=error)
+            raise
         now_iso = datetime.now(timezone.utc).isoformat()
         persisted = await self._publish_context_usage(persist=True, extra_meta={"updated_at": now_iso})
         if not persisted:
@@ -2352,24 +2370,9 @@ class FlopsRunner(Runner):
         self.stream_acc = None
         self._active_tool_index = None
 
-    async def _persist_cancel_snapshot(self) -> None:
-        """chat_v2 worker task.cancel() 收尾：同步追加打断快照（幂等）并异步落库。"""
-        if not getattr(self, "_cancel_messages_appended", False):
-            self._append_cancel_snapshot_messages()
-            self._cancel_messages_appended = True
-        await self._persist_after_interrupt()
-        self._cancel_persisted = True
-
-    # ── 落库与收束点 drain（原 RunLifecycleHooks 的四个方法，收进 runner）────────────
-
     async def _persist_after_interrupt(self) -> None:
-        """打断 / 出错 / 工具结果后把 meta + messages 落库。调用点此刻对 chat_messages
-        的改动都限定在尾部追加（打断标记 / synthetic tool cancel 消息），走框架细粒度
-        `_sync_messages_and_touch` 即可——不再需要 merge_meta 给旧胖 save 的全量覆盖挡刀。"""
-        try:
-            await self._sync_messages_and_touch()
-        except Exception as e:
-            logger.error(f"[{self.request_id}] {_time_offset(self.request_start_time)} 中断后保存对话失败: {e}")
+        """Persist the appended interruption snapshot, propagating storage failure."""
+        await self._sync_messages_and_touch()
 
     async def _drain_task_events_at_turn_end(self) -> Optional[List[Any]]:
         """收束点：pending_task_events 非空则 drain 进历史并落库，返回事件列表供发帧与续跑判定；空返回 None。
@@ -3792,11 +3795,7 @@ class FlopsRunner(Runner):
             # enters logs, metadata.llm, run facts, or a different provider's wire.
             native_messages = [dict(m) for m in call_messages]
             for m in native_messages:
-                native = self._responses_history.get(str(m.get("_responses_history_key") or ""))
-                if native is not None and native.message_fingerprint == responses_metadata.fingerprint(m):
-                    m["_responses_history"] = native
-                m.pop("_responses_history_key", None)
-                m.pop("_responses_history_extra_tokens", None)
+                attach_wire_native_history(m, self._responses_history)
             _completion_kw["messages"] = native_messages
             from agent.llm_system.codex_stream import session_cache_key
             _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
@@ -5138,13 +5137,19 @@ class FlopsRunner(Runner):
     @override
     async def on_cancelled(self) -> None:
         """取消收尾：直接消费框架权威状态（``in_dispatch`` / ``dispatch_committed_count`` /
-        ``stream_acc``），不倒扫历史；两阶段幂等（内存追加幂等 + 落库完成幂等）应对在
-        ``await`` 挂起点遭硬取消重入。
+        ``stream_acc``），不倒扫历史。内存尾注只追加一次，存储失败向框架传播。
         """
         if getattr(self, "_cancel_persisted", False):
             return
         await self._stop_prefill_progress()
         if not getattr(self, "_cancel_messages_appended", False):
+            if self.in_dispatch:
+                try:
+                    await self.commit_pending_tool_result()
+                except PreflightError:
+                    # Authorization failed. Do not fall back to buffered tool output.
+                    self._active_tool_index = None
+                    self.acc_partial = None
             _acc = self.stream_acc
             _acc_has_output = _acc is not None and (_acc.text or _acc.reasoning or _acc.tool_calls())
             if self.in_dispatch or _acc_has_output:
