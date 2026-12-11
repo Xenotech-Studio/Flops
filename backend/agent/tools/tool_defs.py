@@ -812,14 +812,14 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "window_id": {"type": "string", "description": "可选。目标普通窗口；不填则读本对话的当前活动标签。只能访问本对话拥有或共享进本对话的窗口。"},
-                    "action": {"type": "string", "enum": ["query", "clear"], "default": "query", "description": "可选。query=查询（默认，兼容旧调用）；clear=显式清空目标窗口的整个 Console 内存缓冲。clear 不接受 levels/since_seq/limit/document_scope/document_seq。"},
-                    "levels": {"type": "array", "items": {"type": "string", "enum": ["debug", "info", "log", "warn", "error"]}, "description": "可选。只返回这些级别。"},
-                    "since_seq": {"type": "integer", "minimum": 0, "description": "可选。只返回 seq 大于此值的日志，用于增量读取。"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "可选。最多返回条数，默认 50、上限 100；另有 64 KiB 输出上限。"},
-                    "document_scope": {"type": "string", "enum": ["all", "current", "specified"], "default": "all", "description": "可选，仅 query。all=全部文档代次（默认、兼容旧调用）；current=以本次查询开始时的当前 document_seq 筛选；specified=按 document_seq 精确筛选。"},
-                    "document_seq": {"type": "integer", "minimum": 0, "description": "可选，仅 query 且 document_scope=specified 时必须提供；其它 scope 禁止提供。文档代次来自此前查询结果。"},
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                    "window_id": {"type": ["string", "null"], "description": "可选。目标普通窗口；不填或 null 则读本对话的当前活动标签。只能访问本对话拥有或共享进本对话的窗口。"},
+                    "action": {"type": "string", "enum": ["query", "clear"], "default": "query", "description": "可选。query=查询（默认，兼容旧调用）；clear=显式清空目标窗口的整个 Console 内存缓冲，并忽略严格工具网关可能补入的查询字段。"},
+                    "levels": {"type": ["array", "null"], "items": {"type": "string", "enum": ["debug", "info", "log", "warn", "error"]}, "description": "可选；null/空数组等同不筛选。只返回这些级别。"},
+                    "since_seq": {"type": ["integer", "null"], "minimum": 0, "description": "可选；null 等同不提供。只返回 seq 大于此值的日志，用于增量读取。"},
+                    "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 100, "description": "可选；null 使用默认值。最多返回条数，默认 50、上限 100；另有 64 KiB 输出上限。"},
+                    "document_scope": {"type": ["string", "null"], "enum": ["all", "current", "specified", None], "default": "all", "description": "可选，仅 query；null 等同 all。all=全部文档代次（默认、兼容旧调用）；current=以本次查询开始时的当前 document_seq 筛选；specified=按 document_seq 精确筛选。"},
+                    "document_seq": {"type": ["integer", "null"], "minimum": 0, "description": "可选，仅 query 且 document_scope=specified 时必须提供；all/current/clear 会忽略 null 或网关填充值。文档代次来自此前查询结果。"},
+                    "device_id": {"type": ["string", "null"], "description": "可选。目标执行端ID；不填或 null 用当前会话绑定设备。"}
                 },
                 "required": []
             }
