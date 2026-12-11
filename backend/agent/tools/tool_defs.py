@@ -967,17 +967,74 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "local_browser_scroll",
-            "description": "滚动当前页面。direction: up/down 按 amount 像素滚动（默认 600），top/bottom 直达顶/底，left/right 横向滚动。返回滚动后的 y 与最大可滚动高度，据此判断是否到底。",
+            "description": (
+                "滚动当前页面。direction 模式支持 up/down/left/right 按 amount 像素滚动（默认 600），"
+                "以及 top/bottom 直达顶/底，返回 y 和 maxY。"
+                "mode=coordinates 在指定视口坐标派发滚轮，须提供 x/y/delta_x/delta_y，至少一轴增量非零。"
+                "坐标模式不能混用 direction/amount，需支持指针手势的桌面执行端。"
+                "dispatch_status 表示派发状态，页面位移或缩放需另行确认。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "direction": {"type": "string", "enum": ["up", "down", "top", "bottom", "left", "right"], "description": "滚动方向。"},
-                    "amount": {"type": "integer", "description": "可选。up/down/left/right 时滚动的像素量，默认 600。"},
-                    "window_id": {"type": "string", "description": "可选。目标窗口 —— 不填则操作**你的当前标签页**（常态；即 local_browser_windows 里 agent_active=true 的那个）。要在某个特定窗口上操作时，填 local_browser_windows 返回的 window_id（形如 `dev-x:win-abc`，短写 `win-abc` 也接受）。只能指定**本对话**的窗口（含共享进本对话的）；别的对话的窗口会被拒绝。注意：在**用户屏幕上没显示的**标签上操作时他看不到过程（返回值会带 off_screen=true），完成后可用 local_browser_read 带同一个 window_id 确认结果。"},
-                    "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
+                    "direction": {"type": "string", "enum": ["up", "down", "top", "bottom", "left", "right"], "description": "文档滚动方向。"},
+                    "amount": {"type": "integer", "description": "可选。方向滚动的像素量，默认 600。"},
+                    "mode": {"type": "string", "enum": ["coordinates"], "description": "按视口坐标派发滚轮时填写。"},
+                    "x": {"type": "number", "minimum": 0, "description": "命中点横坐标，主帧视口 CSS 像素。"},
+                    "y": {"type": "number", "minimum": 0, "description": "命中点纵坐标，主帧视口 CSS 像素。"},
+                    "delta_x": {"type": "number", "description": "滚轮横向增量，CSS 像素，正值向右。"},
+                    "delta_y": {"type": "number", "description": "滚轮纵向增量，CSS 像素，正值向下。"},
+                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["Alt", "Control", "Meta", "Shift"]}},
+                    "window_id": {"type": "string", "description": "目标窗口 ID，限本对话可操作窗口。省略时用 agent 当前工作窗口。"},
+                    "device_id": {"type": "string", "description": "目标执行端 ID。调用时显式指定。"}
                 },
-                "required": ["direction"]
-            }
+                "oneOf": [
+                    {
+                        "required": ["direction"],
+                        "not": {"anyOf": [{"required": [key]} for key in ("mode", "x", "y", "delta_x", "delta_y", "modifiers")]},
+                    },
+                    {
+                        "required": ["mode", "x", "y", "delta_x", "delta_y"],
+                        "not": {"anyOf": [{"required": ["direction"]}, {"required": ["amount"]}]},
+                    },
+                ],
+            },
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_browser_drag",
+            "description": (
+                "按视口坐标完成一次鼠标拖拽。在 path 首点按下，持键依次经过后续点，在末点抬起。"
+                "坐标应取自同一窗口的最新画面。可用于画布平移、节点拖动和框选。"
+                "dispatch_status 表示派发状态，business_effect_confirmed=false 时须读回核对。"
+                "派发部分完成或结果未知时，先核对页面再决定后续操作。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "array", "minItems": 2, "maxItems": 200,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number", "minimum": 0},
+                                "y": {"type": "number", "minimum": 0},
+                            },
+                            "required": ["x", "y"],
+                            "additionalProperties": False,
+                        },
+                        "description": "2 到 200 个主帧视口 CSS 像素坐标点。",
+                    },
+                    "button": {"type": "string", "enum": ["left", "middle", "right"], "default": "left"},
+                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["Alt", "Control", "Meta", "Shift"]}},
+                    "on_dialog": {"type": "string", "enum": ["ask", "accept", "dismiss"], "default": "ask"},
+                    "window_id": {"type": "string", "description": "目标窗口 ID，限本对话可操作窗口。省略时用 agent 当前工作窗口。"},
+                    "device_id": {"type": "string", "description": "目标执行端 ID。"},
+                },
+                "required": ["path", "device_id"],
+            },
         }
     },
     {
@@ -1209,6 +1266,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_handle_dialog": ["executor.browser"],
     "local_browser_type": ["executor.browser"],
     "local_browser_scroll": ["executor.browser"],
+    "local_browser_drag": ["executor.browser", "executor.browser.pointer.v1"],
     "local_browser_screenshot": ["executor.browser"],
     "local_browser_press_key": ["executor.browser"],
     "local_browser_tabs": ["executor.browser"],
@@ -1288,6 +1346,7 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_handle_dialog",
         "local_browser_type",
         "local_browser_scroll",
+        "local_browser_drag",
         "local_browser_screenshot",
         "local_browser_press_key",
         "local_browser_tabs",

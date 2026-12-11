@@ -132,7 +132,7 @@ PACKAGES = [
     {
         "path": "/tools/on_executor/cobrowser",
         "name": "内建浏览器工具包（CoBrowser / browser use）",
-        "description": "**用户说「浏览器」「CoBrowser」「browser use」「打开/看看某个网站」时，指的就是这个包。** 操作 FlopsDesktop 内建浏览器（CoBrowser，原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、**复用其登录态**。需要登录态、要在页面上点点填填、或用户提到「浏览器」时用它；只是搜资料/读公开静态页面用 /tools/web_search。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。",
+        "description": "**用户说「浏览器」「CoBrowser」「browser use」「打开/看看某个网站」时，指的就是这个包。** 操作 FlopsDesktop 内建浏览器（CoBrowser，原生 Chromium）：导航网址、读取页面文本与可交互元素、点击、输入、滚动、拖拽、按键、截图、管理标签页。用户可自己在浏览器 tab 里打开并登录网站，agent 操作的是同一个浏览器、**复用其登录态**。需要登录态、要在页面上点点填填、或用户提到「浏览器」时用它；只是搜资料/读公开静态页面用 /tools/web_search。仅当在线执行端具备 executor.browser 能力（即桌面端）且打开本包后可用。",
         "system_prompt": """## 内建浏览器工具包（browser use，已打开）
 
 你可以操作用户 FlopsDesktop 里的内建浏览器（原生 Chromium 内核）。这就是用户自己在「浏览器」标签页里浏览、登录网站用的那个浏览器——**你和用户共用同一个浏览器实例与登录态**。
@@ -177,6 +177,7 @@ PACKAGES = [
 - **登录**：优先让用户自己在浏览器里登录（更安全）；若要你代填，分别 type 用户名、密码，再 click 登录按钮（比 submit 更稳）。不要把用户凭据写进普通回复或日志。
 - **元素找不到 / ref 失效**：click/type 报「element not found for ref」说明页面已变，重新 `local_browser_read` 再操作。
 - **等待**：navigate/click 默认会等页面加载；动态内容没出来时可 `local_browser_scroll` 触发懒加载后再 read。
+- **滚轮与拖拽**：支持指针手势的执行端可用 `local_browser_scroll(mode="coordinates", x=..., y=..., delta_x=..., delta_y=...)` 和 `local_browser_drag(path=[{x,y}, ...])`。坐标取自同一设备、同一窗口的最新截图。派发成功后核对页面，部分派发或结果不明时先读取页面，避免重复操作。
 - **多标签**：`local_browser_tabs(op="list")` 看有哪些页；op=new/select/close 管理。绝大多数操作都在当前活动标签上进行，无需先切换。
 - **越权与安全**：只操作与当前任务相关的页面；不要在与用户意图无关的站点上执行破坏性动作（下单、删除、转账等）前应向用户确认。
 - 该浏览器有独立持久化分区，用户登录过的站点重启后仍在登录态；你无需、也无法拿到明文 cookie。""",

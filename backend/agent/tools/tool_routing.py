@@ -140,13 +140,22 @@ def _subagent_agent_type(arguments: Any) -> str:
 
 
 def _subagent_required_caps(function_name: str, arguments: Any) -> List[str]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py 引用
-    """subagent_* 的能力门是动态的：按 arguments.agent_type 解析；其它工具仍走静态表。"""
+    """按工具及参数决定执行端能力门。"""
     if function_name in SUBAGENT_TOOL_NAMES:
         spec = SUBAGENT_TYPES.get(_subagent_agent_type(arguments))
         if spec and spec.get("capability"):
             return [spec["capability"]]
         return []
-    return LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
+    required = LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get(function_name) or []
+    if function_name == "local_browser_scroll" and isinstance(arguments, dict):
+        args = cast(Dict[str, Any], arguments)
+        # Match the Core's coordinate-mode selector. Older Core builds would
+        # otherwise ignore the coordinate fields and scroll the document down.
+        if args.get("mode") == "coordinates" or any(
+            key in args for key in ("x", "y", "delta_x", "delta_y", "modifiers")
+        ):
+            return [*required, "executor.browser.pointer.v1"]
+    return required
 
 
 def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 server.py 引用
