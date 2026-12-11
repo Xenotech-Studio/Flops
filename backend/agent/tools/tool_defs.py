@@ -800,10 +800,11 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_browser_console",
             "description": (
-                "只读查询内建浏览器普通网页的 Console 日志。数据从该窗口当前本机 session 创建时开始采集，"
+                "查询或显式清空内建浏览器普通网页的 Console 日志。action 缺省为 query，保持旧调用兼容；"
+                "clear 清空整个目标窗口缓冲，不接受查询筛选参数。数据从该窗口当前本机 session 创建时开始采集，"
                 "只保存在 Desktop 内存中的有界环形缓冲区；窗口休眠、关闭或应用重启后即丢失，不采集无痕窗口。"
                 "只能读取本对话拥有或明确共享给本对话的窗口，不切换用户标签。返回 capture_id、capture_started_at、"
-                "序号、document_seq、dropped_entries 与 truncated，供判断采集起点和缺口。"
+                "查询可覆盖全部、当前或指定 document_seq。序号、清空代次/边界、dropped_entries 与 truncated 用于判断采集起点和缺口；"
                 "此工具不会执行 JavaScript、向页面注入代码或开启远程调试；它也不能查询网络目标。"
                 "level 为 debug/info/log/warn/error；明显的未捕获异常以 type=exception 标注，其余为 type=console。"
                 "日志可能含页面敏感信息，仅在确有诊断需要时调用。"
@@ -812,9 +813,12 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "window_id": {"type": "string", "description": "可选。目标普通窗口；不填则读本对话的当前活动标签。只能访问本对话拥有或共享进本对话的窗口。"},
+                    "action": {"type": "string", "enum": ["query", "clear"], "default": "query", "description": "可选。query=查询（默认，兼容旧调用）；clear=显式清空目标窗口的整个 Console 内存缓冲。clear 不接受 levels/since_seq/limit/document_scope/document_seq。"},
                     "levels": {"type": "array", "items": {"type": "string", "enum": ["debug", "info", "log", "warn", "error"]}, "description": "可选。只返回这些级别。"},
                     "since_seq": {"type": "integer", "minimum": 0, "description": "可选。只返回 seq 大于此值的日志，用于增量读取。"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "可选。最多返回条数，默认 50、上限 100；另有 64 KiB 输出上限。"},
+                    "document_scope": {"type": "string", "enum": ["all", "current", "specified"], "default": "all", "description": "可选，仅 query。all=全部文档代次（默认、兼容旧调用）；current=以本次查询开始时的当前 document_seq 筛选；specified=按 document_seq 精确筛选。"},
+                    "document_seq": {"type": "integer", "minimum": 0, "description": "可选，仅 query 且 document_scope=specified 时必须提供；其它 scope 禁止提供。文档代次来自此前查询结果。"},
                     "device_id": {"type": "string", "description": "可选。目标执行端ID。不填用当前会话绑定设备。"}
                 },
                 "required": []
@@ -1259,7 +1263,7 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     # 内建浏览器（browser use）——桌面执行端专属
     "local_browser_navigate": ["executor.browser"],
     "local_browser_read": ["executor.browser"],
-    "local_browser_console": ["executor.browser", "executor.browser.console.v1"],
+    "local_browser_console": ["executor.browser", "executor.browser.console.v2"],
     "local_browser_click": ["executor.browser"],
     "local_browser_hover": ["executor.browser"],
     "local_browser_query": ["executor.browser"],
