@@ -6168,7 +6168,7 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
         if data.get("background", data.get("subagent_track", data.get("track")) in ("notify", "none")):
             await _inbox_sse_notify_executor_task(user_id, spawner, task_id,
                 "exited" if saved["finished"] else "running", device_id,
-                data.get("description") or "", data.get("exit_code"),
+                _executor_task_event_label(data), data.get("exit_code"),
                 clear_legacy_id=True)
         if finished and saved["should_notify"] and _executor_event_can_wake(user_id, device_id, task_id):
             # Even a duplicate must retry the wake: the earlier delivery could
@@ -13094,6 +13094,59 @@ async def _inbox_sse_notify_task_status(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+_INTERNAL_AGY_TASK_DESCRIPTIONS = frozenset({"antigravity acp", "antigravity acp recovery"})
+
+
+def _executor_task_event_label(data: Dict[str, Any]) -> str:
+    """Prefer explicit subagent title over raw task description for inbox status."""
+    title = str(data.get("title") or "").strip()
+    if title and title != "[encrypted title]":
+        return title
+    desc = str(data.get("description") or "").strip()
+    if data.get("kind") == "subagent" and desc.lower() in _INTERNAL_AGY_TASK_DESCRIPTIONS:
+        return "Antigravity CLI"
+    return desc
+
+
+def _enrich_subagent_bg_task_rows(rows: List[Any], user_id: str) -> List[Any]:
+    """Fill missing subagent titles from session metadata and scrub internal ACP placeholders."""
+    if not rows:
+        return rows
+    enriched: List[Any] = []
+    session_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            enriched.append(item)
+            continue
+        row = dict(cast(Dict[str, Any], item))
+        if row.get("kind") == "subagent":
+            title = str(row.get("title") or "").strip()
+            if (not title or title == "[encrypted title]") and redis_client_user is not None:
+                sid = str(row.get("session_id") or "").strip()
+                if sid:
+                    if sid not in session_cache:
+                        try:
+                            session_cache[sid] = get_subagent_session(redis_client_user, user_id, sid)
+                        except Exception:
+                            session_cache[sid] = None
+                    rec = session_cache.get(sid)
+                    if isinstance(rec, dict):
+                        rec_title = str(rec.get("title") or "").strip()
+                        if rec_title and rec_title != "[encrypted title]":
+                            row["title"] = rec_title
+                            title = rec_title
+                            rec_source = str(rec.get("title_source") or "").strip()
+                            if rec_source and not row.get("title_source"):
+                                row["title_source"] = rec_source
+                            if not row.get("title_status"):
+                                row["title_status"] = "available"
+            desc = str(row.get("description") or "").strip()
+            if desc.lower() in _INTERNAL_AGY_TASK_DESCRIPTIONS:
+                row["description"] = title if (title and title != "[encrypted title]") else "Antigravity CLI"
+        enriched.append(row)
+    return enriched
+
+
 async def _inbox_sse_notify_executor_task(
     user_id: str, conversation_id: str, task_id: str, status: str,
     device_id: str, description: str, exit_code: Optional[int], *, clear_legacy_id: bool = False,
@@ -13675,7 +13728,7 @@ async def ws_executor(websocket: WebSocket):
                             task_id=bg_tid,
                             status="running",
                             device_id=ev_did,
-                            description=data.get("description") or "",
+                            description=_executor_task_event_label(data),
                             exit_code=None,
                             clear_legacy_id=True,
                         )
@@ -15774,6 +15827,7 @@ async def list_local_executor_bg_tasks(
                     if isinstance(t, dict) and str(cast(Dict[str, Any], t).get("conversation_id") or "") in _mine
                 ]
             rows = logical_executor_task_rows(tasks, device_id) if running_only else tasks
+            rows = _enrich_subagent_bg_task_rows(rows, user_id)
             out["tasks"] = rows
             out["count"] = len(rows)
             if not _list_ref.shared:

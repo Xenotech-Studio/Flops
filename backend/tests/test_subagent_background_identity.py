@@ -129,6 +129,75 @@ async def test_executor_poll_and_inbox_emit_the_same_logical_identity(monkeypatc
     ]
 
 
+@pytest.mark.asyncio
+async def test_executor_bg_tasks_and_task_events_propagate_agy_titles_with_legacy_fallback(monkeypatch):
+    from unittest.mock import AsyncMock
+    import server
+
+    r = redis.Redis()
+    monkeypatch.setattr(server, "redis_client_user", r)
+    user = f"test-{uuid4().hex}"
+    parent, device = "test-parent", "test-device"
+
+    # Redis already knows the title for an older-Core AGY session whose bg task row lacks title.
+    store.upsert_subagent_session(
+        r, user, "agy-legacy-titled",
+        {"kind": "agy", "title": "来自会话记录的 AGY 标题", "title_source": "flops.explicit_title", "status": "running"},
+    )
+    tasks = [
+        {
+            "kind": "subagent", "subagent_kind": "agy", "session_id": "agy-new",
+            "task_id": "t-agy-new", "conversation_id": parent,
+            "title": "AGY 新标题", "title_source": "flops.explicit_title", "description": "AGY 新标题",
+        },
+        {
+            "kind": "subagent", "subagent_kind": "agy", "session_id": "agy-legacy-titled",
+            "task_id": "t-agy-legacy-titled", "conversation_id": parent,
+            "description": "Antigravity ACP",
+        },
+        {
+            "kind": "subagent", "subagent_kind": "agy", "session_id": "agy-legacy-untitled",
+            "task_id": "t-agy-legacy-untitled", "conversation_id": parent,
+            "description": "Antigravity ACP",
+        },
+        {
+            "kind": "subagent", "subagent_kind": "codex", "session_id": "codex-1",
+            "task_id": "t-codex-1", "conversation_id": parent,
+            "title": "Codex 标题", "description": "codex 子 agent：旧摘要",
+        },
+    ]
+    monkeypatch.setattr(server, "_load_accessible_device", lambda *_: {})
+    monkeypatch.setattr(server, "_executor_online_state", lambda *_: {"online": True})
+    monkeypatch.setattr(server, "_send_run_tool_and_wait_stream", AsyncMock(return_value={"tasks": tasks}))
+
+    poll = await server.list_local_executor_bg_tasks(device, running_only=True, user_id=user)
+    by_exec = {t.get("execution_task_id", t["task_id"]): t for t in poll["tasks"]}
+    assert by_exec["t-agy-new"]["title"] == "AGY 新标题"
+    assert by_exec["t-agy-new"]["description"] == "AGY 新标题"
+    assert by_exec["t-agy-legacy-titled"]["title"] == "来自会话记录的 AGY 标题"
+    assert by_exec["t-agy-legacy-titled"]["description"] == "来自会话记录的 AGY 标题"
+    assert "title" not in by_exec["t-agy-legacy-untitled"]
+    assert by_exec["t-agy-legacy-untitled"]["description"] == "Antigravity CLI"
+    assert by_exec["t-codex-1"]["title"] == "Codex 标题"
+
+    # Inbox task event label prefers explicit title and scrubs internal ACP placeholders.
+    assert server._executor_task_event_label(
+        {"kind": "subagent", "title": "AGY 标题", "description": "Antigravity ACP"}
+    ) == "AGY 标题"
+    assert server._executor_task_event_label(
+        {"kind": "subagent", "title": "Codex 标题", "description": "codex 子 agent：prompt"}
+    ) == "Codex 标题"
+    assert server._executor_task_event_label(
+        {"kind": "subagent", "description": "Antigravity ACP"}
+    ) == "Antigravity CLI"
+    assert server._executor_task_event_label(
+        {"kind": "subagent", "title": "[encrypted title]", "description": "Antigravity ACP recovery"}
+    ) == "Antigravity CLI"
+    assert server._executor_task_event_label(
+        {"kind": "command", "description": "Antigravity ACP"}
+    ) == "Antigravity ACP"
+
+
 @pytest.mark.parametrize("control", ["codex_control", "claude_control"])
 def test_newest_terminal_survives_reordered_events_and_replay(control):
     r = redis.Redis()
