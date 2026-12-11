@@ -173,8 +173,21 @@
       <output id="wait-result" aria-live="polite">尚未开始</output>
     </section>
 
+    <section id="console-test" class="panel" aria-labelledby="console-test-title">
+      <h2 id="console-test-title">7. 浏览器 Console 日志</h2>
+      <p>先关闭 F12（开发者工具），再点击按钮；随后请 Agent 读取浏览器 Console，核对固定前缀、日志级别和 UTC 时间。</p>
+      <p class="notice muted">只输出固定测试文案和点击时的时间，不读取或收集输入、凭据、Cookie 等数据，也不执行用户脚本。</p>
+      <div class="actions">
+        <button id="console-log-button" type="button">输出 console.log</button>
+        <button id="console-warn-button" type="button">输出 console.warn</button>
+        <button id="console-error-button" type="button">输出 console.error</button>
+        <button id="console-all-button" type="button" class="primary">一键输出三种</button>
+      </div>
+      <output id="console-result" aria-live="polite">尚未输出</output>
+    </section>
+
     <section class="panel" aria-labelledby="log-title">
-      <h2 id="log-title">7. 时间日志</h2>
+      <h2 id="log-title">8. 时间日志</h2>
       <p class="muted">时间使用 ISO 8601（UTC），最新记录在上，最多保留 100 条；仅存在本页内存中。</p>
       <button id="clear-log-button" type="button">清空本页日志</button>
       <ol id="event-log" aria-label="操作日志" aria-live="polite"></ol>
@@ -210,6 +223,23 @@
       const time = log(action, detail);
       byId(id).textContent = `${detail}\n时间：${time}`;
     }
+
+    const consolePrefix = '[FLOPS_BROWSER_CONSOLE_TEST]';
+    function writeConsole(level) {
+      const time = new Date().toISOString();
+      console[level](`${consolePrefix} ${level.toUpperCase()} ${time}`);
+      return time;
+    }
+
+    function reportConsole(levels) {
+      const times = levels.map(level => `${level}: ${writeConsole(level)}`);
+      result('console-result', 'Console 日志', `已输出 ${levels.join(' / ')}\n${times.join('\n')}`);
+    }
+
+    byId('console-log-button').addEventListener('click', () => reportConsole(['log']));
+    byId('console-warn-button').addEventListener('click', () => reportConsole(['warn']));
+    byId('console-error-button').addEventListener('click', () => reportConsole(['error']));
+    byId('console-all-button').addEventListener('click', () => reportConsole(['log', 'warn', 'error']));
 
     const waitDuration = byId('wait-duration');
     const waitStart = byId('wait-start');

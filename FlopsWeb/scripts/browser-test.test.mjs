@@ -22,6 +22,10 @@ const navigationTargets = [
 function fixture({ confirm = true, prompt = '测试文本', search = '', flops, clock = {} } = {}) {
   const nodes = new Map();
   const calls = [];
+  const consoleCalls = [];
+  const testConsole = Object.fromEntries(['log', 'warn', 'error'].map(level => [level, message => {
+    consoleCalls.push([level, message]);
+  }]));
   const document = {
     activeElement: null,
     getElementById: id => {
@@ -72,8 +76,8 @@ function fixture({ confirm = true, prompt = '测试文本', search = '', flops, 
     flops,
     location: { search, href: 'https://fixture.invalid' + route, reload: () => calls.push('reload') },
   };
-  vm.runInNewContext(script, { document, window, URLSearchParams, URL, ...clock });
-  return { get, calls, document, click: id => get(id).fire('click') };
+  vm.runInNewContext(script, { console: testConsole, document, window, URLSearchParams, URL, ...clock });
+  return { get, calls, consoleCalls, document, click: id => get(id).fire('click') };
 }
 
 test('standalone Chinese HTML has no external dependencies or business entry points', () => {
@@ -127,6 +131,22 @@ test('WeChat is a bare standard link; clicks only log a request and preserve def
   assert.match(f.get('wechat-result').textContent, /^已点击打开微信（weixin:\/\/）；仅记录请求，无法判断确认结果或微信是否实际打开。\n时间：/);
   assert.equal(f.get('event-log').children.length, 1);
   assert.match(f.get('event-log').children[0].textContent, /Z · 外部协议请求：已点击/);
+});
+
+test('Console buttons emit only fixed prefixed levels and current ISO times', () => {
+  const f = fixture();
+  assert.deepEqual(f.consoleCalls, []);
+  for (const level of ['log', 'warn', 'error']) {
+    f.click(`console-${level}-button`);
+    assert.equal(f.consoleCalls.at(-1)[0], level);
+    assert.match(f.consoleCalls.at(-1)[1], new RegExp(`^\\[FLOPS_BROWSER_CONSOLE_TEST\\] ${level.toUpperCase()} \\d{4}-\\d{2}-\\d{2}T.*Z$`));
+  }
+  const beforeAll = f.consoleCalls.length;
+  f.click('console-all-button');
+  assert.deepEqual(f.consoleCalls.slice(beforeAll).map(([level]) => level), ['log', 'warn', 'error']);
+  assert.match(f.get('console-result').textContent,
+    /^已输出 log \/ warn \/ error\nlog: .*Z\nwarn: .*Z\nerror: .*Z\n时间：.*Z$/s);
+  assert.match(html, /只输出固定测试文案和点击时的时间，不读取或收集输入、凭据、Cookie 等数据，也不执行用户脚本/);
 });
 
 test('load and reload are silent and restore a reusable initial state', () => {
@@ -482,11 +502,16 @@ test('browser themes update immediately with readable controls, logs and HTML mo
   for (const initial of ['light', 'dark']) {
     const context = await browser.newContext({ colorScheme: initial, viewport: { width: 1100, height: 900 } });
     const page = await context.newPage();
+    const consoleMessages = [];
+    page.on('console', message => consoleMessages.push([message.type(), message.text()]));
     page.on('dialog', async dialog => { nativeDialogs.push(dialog.type()); await dialog.dismiss(); });
     page.on('pageerror', error => errors.push(error.message));
     const response = await page.goto(url);
     if (origin) { assert.equal(response.status(), 200); assert.equal(await response.text(), html); }
     assert.equal(await page.locator('#html-modal').isVisible(), false);
+    await page.locator('#console-all-button').click();
+    assert.deepEqual(consoleMessages.map(([level]) => level), ['log', 'warning', 'error']);
+    assert.ok(consoleMessages.every(([, message]) => /^\[FLOPS_BROWSER_CONSOLE_TEST\] (?:LOG|WARN|ERROR) \d{4}-\d{2}-\d{2}T.*Z$/.test(message)));
     await page.evaluate(() => { window.themeProbeDocument = {}; });
     const marker = await page.evaluateHandle(() => window.themeProbeDocument);
     await page.locator('#text-input').fill('主题测试文本');
