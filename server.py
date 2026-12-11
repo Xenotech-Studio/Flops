@@ -1807,6 +1807,19 @@ async def _execute_via_executor_inner(
             "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
         }
 
+    if function_name in ("local_browser_scroll", "local_browser_drag") and isinstance(arguments, dict):
+        pointer_args = cast(Dict[str, Any], arguments)
+        if "duration_ms" in pointer_args:
+            duration = pointer_args["duration_ms"]
+            if function_name == "local_browser_scroll" and (
+                pointer_args.get("mode") != "coordinates" or "direction" in pointer_args or "amount" in pointer_args
+            ):
+                return {"success": False, "error_code": "invalid_arguments",
+                        "error": "duration_ms is only available for mode=coordinates"}
+            if type(duration) is not int or not 0 <= duration <= 5000:
+                return {"success": False, "error_code": "invalid_arguments",
+                        "error": "duration_ms must be an integer from 0 to 5000"}
+
     conv_key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(conv_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
         return {"success": False, "error": "Conversation not found while executing local tool"}

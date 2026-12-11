@@ -177,7 +177,7 @@ PACKAGES = [
 - **登录**：优先让用户自己在浏览器里登录（更安全）；若要你代填，分别 type 用户名、密码，再 click 登录按钮（比 submit 更稳）。不要把用户凭据写进普通回复或日志。
 - **元素找不到 / ref 失效**：click/type 报「element not found for ref」说明页面已变，重新 `local_browser_read` 再操作。
 - **等待**：navigate/click 默认会等页面加载；动态内容没出来时可 `local_browser_scroll` 触发懒加载后再 read。
-- **滚轮与拖拽**：支持指针手势的执行端可用 `local_browser_scroll(mode="coordinates", x=..., y=..., delta_x=..., delta_y=...)` 和 `local_browser_drag(path=[{x,y}, ...])`。坐标取自同一设备、同一窗口的最新截图。派发成功后核对页面，部分派发或结果不明时先读取页面，避免重复操作。
+- **滚轮与拖拽**：支持指针手势的执行端可用 `local_browser_scroll(mode="coordinates", x=..., y=..., delta_x=..., delta_y=...)` 和 `local_browser_drag(path=[{x,y}, ...])`。坐标取自同一设备、同一窗口的最新截图。移动到目标时会触发真实 hover。`duration_ms` 控制派发节奏，坐标滚轮默认 500 ms，拖拽默认 1000 ms。页面效果需另行核对，部分派发或结果不明时先读取页面，避免重复操作。
 - **多标签**：`local_browser_tabs(op="list")` 看有哪些页；op=new/select/close 管理。绝大多数操作都在当前活动标签上进行，无需先切换。
 - **越权与安全**：只操作与当前任务相关的页面；不要在与用户意图无关的站点上执行破坏性动作（下单、删除、转账等）前应向用户确认。
 - 该浏览器有独立持久化分区，用户登录过的站点重启后仍在登录态；你无需、也无法拿到明文 cookie。""",

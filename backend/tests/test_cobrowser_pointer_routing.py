@@ -23,6 +23,13 @@ def test_pointer_tools_require_matching_executor_capabilities(monkeypatch, pytes
     definitions = {item["function"]["name"]: item["function"] for item in get_tools_for_domain(domain)}
     assert definitions[drag]["parameters"]["properties"]["path"]["maxItems"] == 200
     assert {"direction", "mode", "delta_y"} <= definitions[scroll]["parameters"]["properties"].keys()
+    for tool, default_ms in ((scroll, 500), (drag, 1000)):
+        duration = definitions[tool]["parameters"]["properties"]["duration_ms"]
+        assert {key: duration[key] for key in ("type", "minimum", "maximum", "default")} == {
+            "type": "integer", "minimum": 0, "maximum": 5000, "default": default_ms,
+        }
+    legacy_scroll = definitions[scroll]["parameters"]["oneOf"][0]
+    assert {"required": ["duration_ms"]} in legacy_scroll["not"]["anyOf"]
     assert server.BROWSER_TOOL_NAMES >= {scroll, drag}
     assert _subagent_required_caps(scroll, {"x": 12}) == [browser, pointer]
     legacy_visible = DEFAULT_REGISTRY.visible_tools([domain], {"executor:online", browser})
@@ -92,10 +99,24 @@ def test_pointer_tools_require_matching_executor_capabilities(monkeypatch, pytes
         for tool, args in ((scroll, wheel), (drag, path)):
             refusal = invoke(tool, {**args, "device_id": old}, [domain])
             assert refusal.get("required_capabilities") == [browser, pointer], refusal
+        for tool, args in ((scroll, wheel), (drag, path)):
+            for invalid in (-1, 5001, True, 1.5, "500", None):
+                result = invoke(tool, {**args, "duration_ms": invalid, "device_id": new}, [domain])
+                assert result["error_code"] == "invalid_arguments"
+        for args in ({"direction": "down"}, {**wheel, "amount": 30}):
+            result = invoke(scroll, {**args, "duration_ms": 500, "device_id": new}, [domain])
+            assert result["error_code"] == "invalid_arguments"
         send_tool.assert_not_awaited()
 
-        for tool, args, device in ((scroll, {"direction": "down", "amount": 30}, old),
-                                   (scroll, wheel, new), (drag, path, new)):
+        for tool, args, device in (
+            (scroll, {"direction": "down", "amount": 30}, old),
+            (scroll, wheel, new),
+            (drag, path, new),
+            (scroll, {**wheel, "duration_ms": 0}, new),
+            (scroll, {**wheel, "duration_ms": 5000}, new),
+            (drag, {**path, "duration_ms": 0}, new),
+            (drag, {**path, "duration_ms": 5000}, new),
+        ):
             arguments = {**args, "device_id": device}
             assert invoke(tool, arguments, [domain]) == receipt
             sent = send_tool.await_args.kwargs
