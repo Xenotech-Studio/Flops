@@ -1764,6 +1764,9 @@ async def _execute_via_executor_inner(
         pointer_args = cast(Dict[str, Any], arguments)
         arguments = {key: value for key, value in pointer_args.items() if key != "duration_ms"}
 
+    if function_name == "local_browser_console":
+        arguments = normalize_local_browser_console_arguments(arguments)
+
     # === 重启续派 ===
     # 框架判定本步是续派（ctx.resume_of = 上一进程登记的派发记录）时，跳过 required_domain /
     # 执行端选择 / 在线 / 能力检查（reload 后执行端还在重连，在线表是空的），拿记录里的旧
@@ -9731,6 +9734,7 @@ from agent.tools.tool_routing import (
     _subagent_required_caps,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _subagent_track,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _subagent_translate_to_executor,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
+    normalize_local_browser_console_arguments,
     validate_subagent_track,
     validate_subagent_title,
 )

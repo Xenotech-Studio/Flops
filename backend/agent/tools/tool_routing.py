@@ -128,6 +128,28 @@ def validate_subagent_track(function_name: str, arguments: Any) -> Optional[str]
     return None
 
 
+def normalize_local_browser_console_arguments(arguments: Any) -> Dict[str, Any]:
+    """Drop strict-gateway filler fields before dispatching the Console tool."""
+    raw: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
+    action = str(raw.get("action") or "query")
+    out: Dict[str, Any] = {"action": action}
+    for key in ("window_id", "device_id"):
+        if raw.get(key) is not None:
+            out[key] = raw[key]
+    if action == "clear":
+        return out
+    if raw.get("levels"):
+        out["levels"] = raw["levels"]
+    for key in ("since_seq", "limit"):
+        if raw.get(key) is not None:
+            out[key] = raw[key]
+    document_scope = str(raw.get("document_scope") or "all")
+    out["document_scope"] = document_scope
+    if document_scope == "specified":
+        out["document_seq"] = raw.get("document_seq")
+    return out
+
+
 SUBAGENT_TOOL_NAMES = frozenset(
     {"subagent_start", "subagent_continue", "subagent_find_sessions", "subagent_get_session", "subagent_stop", "subagent_list_models"}
 )
