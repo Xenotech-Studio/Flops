@@ -971,7 +971,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "滚动当前页面。direction 模式支持 up/down/left/right 按 amount 像素滚动（默认 600），"
                 "以及 top/bottom 直达顶/底，返回 y 和 maxY。"
                 "mode=coordinates 在指定视口坐标派发滚轮，须提供 x/y/delta_x/delta_y，至少一轴增量非零。"
-                "坐标模式可用 duration_ms 控制滚轮派发时长（默认 500 ms），需支持指针手势的桌面执行端。"
+                "浏览器自动选择滚轮派发节奏，坐标模式需支持指针手势的桌面执行端。"
                 "指针移向坐标时会触发真实 hover。dispatch_status 和回执时长描述输入派发，页面位移或缩放需另行确认。"
             ),
             "parameters": {
@@ -985,17 +985,13 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "delta_x": {"type": "number", "description": "滚轮横向增量，CSS 像素，正值向右。"},
                     "delta_y": {"type": "number", "description": "滚轮纵向增量，CSS 像素，正值向下。"},
                     "modifiers": {"type": "array", "items": {"type": "string", "enum": ["Alt", "Control", "Meta", "Shift"]}},
-                    "duration_ms": {
-                        "type": "integer", "minimum": 0, "maximum": 5000, "default": 500,
-                        "description": "仅坐标模式可用。滚轮派发的目标时长，单位毫秒，0 表示不分时派发。",
-                    },
                     "window_id": {"type": "string", "description": "目标窗口 ID，限本对话可操作窗口。省略时用 agent 当前工作窗口。"},
                     "device_id": {"type": "string", "description": "目标执行端 ID。调用时显式指定。"}
                 },
                 "oneOf": [
                     {
                         "required": ["direction"],
-                        "not": {"anyOf": [{"required": [key]} for key in ("mode", "x", "y", "delta_x", "delta_y", "modifiers", "duration_ms")]},
+                        "not": {"anyOf": [{"required": [key]} for key in ("mode", "x", "y", "delta_x", "delta_y", "modifiers")]},
                     },
                     {
                         "required": ["mode", "x", "y", "delta_x", "delta_y"],
@@ -1011,7 +1007,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "name": "local_browser_drag",
             "description": (
                 "按视口坐标完成一次鼠标拖拽。在 path 首点按下，持键依次经过后续点，在末点抬起。"
-                "坐标应取自同一窗口的最新画面。指针移向首点时会触发真实 hover。可用于画布平移、节点拖动和框选。"
+                "坐标应取自同一窗口的最新画面。浏览器自动选择拖动节奏，指针移向首点时会触发真实 hover。可用于画布平移、节点拖动和框选。"
                 "dispatch_status 和回执时长描述输入派发，business_effect_confirmed=false 时须读回核对。"
                 "派发部分完成或结果未知时，先核对页面再决定后续操作。"
             ),
@@ -1034,10 +1030,6 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "button": {"type": "string", "enum": ["left", "middle", "right"], "default": "left"},
                     "modifiers": {"type": "array", "items": {"type": "string", "enum": ["Alt", "Control", "Meta", "Shift"]}},
                     "on_dialog": {"type": "string", "enum": ["ask", "accept", "dismiss"], "default": "ask"},
-                    "duration_ms": {
-                        "type": "integer", "minimum": 0, "maximum": 5000, "default": 1000,
-                        "description": "持键沿路径移动的目标时长，单位毫秒，0 表示不插入移动间隔。",
-                    },
                     "window_id": {"type": "string", "description": "目标窗口 ID，限本对话可操作窗口。省略时用 agent 当前工作窗口。"},
                     "device_id": {"type": "string", "description": "目标执行端 ID。"},
                 },

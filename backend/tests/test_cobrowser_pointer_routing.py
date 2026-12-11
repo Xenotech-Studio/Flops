@@ -23,13 +23,8 @@ def test_pointer_tools_require_matching_executor_capabilities(monkeypatch, pytes
     definitions = {item["function"]["name"]: item["function"] for item in get_tools_for_domain(domain)}
     assert definitions[drag]["parameters"]["properties"]["path"]["maxItems"] == 200
     assert {"direction", "mode", "delta_y"} <= definitions[scroll]["parameters"]["properties"].keys()
-    for tool, default_ms in ((scroll, 500), (drag, 1000)):
-        duration = definitions[tool]["parameters"]["properties"]["duration_ms"]
-        assert {key: duration[key] for key in ("type", "minimum", "maximum", "default")} == {
-            "type": "integer", "minimum": 0, "maximum": 5000, "default": default_ms,
-        }
-    legacy_scroll = definitions[scroll]["parameters"]["oneOf"][0]
-    assert {"required": ["duration_ms"]} in legacy_scroll["not"]["anyOf"]
+    for tool in (scroll, drag):
+        assert "duration_ms" not in definitions[tool]["parameters"]["properties"]
     assert server.BROWSER_TOOL_NAMES >= {scroll, drag}
     assert _subagent_required_caps(scroll, {"x": 12}) == [browser, pointer]
     legacy_visible = DEFAULT_REGISTRY.visible_tools([domain], {"executor:online", browser})
@@ -77,6 +72,11 @@ def test_pointer_tools_require_matching_executor_capabilities(monkeypatch, pytes
         catalog = client.get("/api/tools/catalog", headers={"Authorization": f"Bearer {token}"})
         assert catalog.status_code == 200
         assert all(f'"{name}"' in catalog.text for name in (domain, scroll, drag))
+        cobrowser_catalog = next(package for package in catalog.json()["packages"] if package["path"] == domain)
+        descriptions = {tool["name"]: tool["description"] for tool in cobrowser_catalog["tools"]}
+        for tool in (scroll, drag):
+            assert "duration_ms" not in descriptions[tool]
+            assert "浏览器自动选择" in descriptions[tool]
 
         for ws, device, caps in ((old_ws, old, [browser]), (new_ws, new, [browser, pointer])):
             ws.send_json({
@@ -96,25 +96,18 @@ def test_pointer_tools_require_matching_executor_capabilities(monkeypatch, pytes
         path = {"path": [{"x": 10, "y": 20}, {"x": 30, "y": 20}]}
         assert invoke(drag, {**path, "device_id": new}, [])["required_package_path"] == domain
         assert invoke(drag, path, [domain])["success"] is False
-        for tool, args in ((scroll, wheel), (drag, path)):
-            refusal = invoke(tool, {**args, "device_id": old}, [domain])
-            assert refusal.get("required_capabilities") == [browser, pointer], refusal
-        for tool, args in ((scroll, wheel), (drag, path)):
-            for invalid in (-1, 5001, True, 1.5, "500", None):
-                result = invoke(tool, {**args, "duration_ms": invalid, "device_id": new}, [domain])
-                assert result["error_code"] == "invalid_arguments"
-        for args in ({"direction": "down"}, {**wheel, "amount": 30}):
-            result = invoke(scroll, {**args, "duration_ms": 500, "device_id": new}, [domain])
-            assert result["error_code"] == "invalid_arguments"
+        for tool, args in ((scroll, wheel), (scroll, {"x": 12}), (drag, path)):
+            for supplied in (args, {**args, "duration_ms": 500}):
+                refusal = invoke(tool, {**supplied, "device_id": old}, [domain])
+                assert refusal.get("required_capabilities") == [browser, pointer], refusal
         send_tool.assert_not_awaited()
 
         for tool, args, device in (
             (scroll, {"direction": "down", "amount": 30}, old),
+            (scroll, {"direction": "down", "amount": 30, "duration_ms": 500}, old),
             (scroll, wheel, new),
+            (scroll, {**wheel, "duration_ms": "retired"}, new),
             (drag, path, new),
-            (scroll, {**wheel, "duration_ms": 0}, new),
-            (scroll, {**wheel, "duration_ms": 5000}, new),
-            (drag, {**path, "duration_ms": 0}, new),
             (drag, {**path, "duration_ms": 5000}, new),
         ):
             arguments = {**args, "device_id": device}
@@ -122,4 +115,5 @@ def test_pointer_tools_require_matching_executor_capabilities(monkeypatch, pytes
             sent = send_tool.await_args.kwargs
             assert sent["tool_name"] == tool
             assert sent["device_id"] == device
-            assert sent["arguments"] == arguments
+            assert sent["arguments"] == {key: value for key, value in arguments.items() if key != "duration_ms"}
+            assert arguments == {**args, "device_id": device}

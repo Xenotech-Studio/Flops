@@ -1758,6 +1758,12 @@ async def _execute_via_executor_inner(
                 stream_sink=stream_sink,
             )
 
+    if function_name in ("local_browser_scroll", "local_browser_drag") and isinstance(arguments, dict):
+        # Ignore retired timing on historical calls before selecting a mode or
+        # forwarding to older Core versions. Preserve the original tool record.
+        pointer_args = cast(Dict[str, Any], arguments)
+        arguments = {key: value for key, value in pointer_args.items() if key != "duration_ms"}
+
     # === 重启续派 ===
     # 框架判定本步是续派（ctx.resume_of = 上一进程登记的派发记录）时，跳过 required_domain /
     # 执行端选择 / 在线 / 能力检查（reload 后执行端还在重连，在线表是空的），拿记录里的旧
@@ -1806,19 +1812,6 @@ async def _execute_via_executor_inner(
             "required_package_name": pkg_name,
             "hint": f"先调用 open_tool_packages(package_paths=[\"{required_domain}\"]) 打开「{pkg_name}」后再重试。",
         }
-
-    if function_name in ("local_browser_scroll", "local_browser_drag") and isinstance(arguments, dict):
-        pointer_args = cast(Dict[str, Any], arguments)
-        if "duration_ms" in pointer_args:
-            duration = pointer_args["duration_ms"]
-            if function_name == "local_browser_scroll" and (
-                pointer_args.get("mode") != "coordinates" or "direction" in pointer_args or "amount" in pointer_args
-            ):
-                return {"success": False, "error_code": "invalid_arguments",
-                        "error": "duration_ms is only available for mode=coordinates"}
-            if type(duration) is not int or not 0 <= duration <= 5000:
-                return {"success": False, "error_code": "invalid_arguments",
-                        "error": "duration_ms must be an integer from 0 to 5000"}
 
     conv_key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(conv_key):  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
