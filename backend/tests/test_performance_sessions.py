@@ -283,3 +283,125 @@ def test_authenticated_executor_websocket_reads_real_linux_samples(monkeypatch, 
     finally:
         sampler.stop()
         backing.close()
+
+
+def test_first_sample_wait_uses_one_rpc_and_respects_timeout(monkeypatch):
+    import time
+    import httpx
+    import server
+    from agent.tools import performance_sessions
+
+    async def exercise():
+        requested = asyncio.Event()
+        finish = asyncio.Event()
+        calls = 0
+
+        async def access(*_):
+            return DeviceAccess("online")
+
+        async def fetch(*_):
+            nonlocal calls
+            calls += 1
+            requested.set()
+            await finish.wait()
+            return window("boot", 2).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        monkeypatch.setattr(server, "_performance_sessions", sessions)
+        monkeypatch.setattr(server, "_performance_access", access)
+        monkeypatch.setattr(performance_sessions, "FIRST_SAMPLE_WAIT_SECONDS", 0.10)
+        monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "initial-fixture")
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://testserver") as client:
+                route = "/api/cocoder/performance/sessions"
+                body = {"device_id": "fixture", "view_id": "first", "interval_s": 30}
+                initial = (await client.post(route, json=body)).json()
+                assert initial["samples"] == []
+                await asyncio.wait_for(requested.wait(), 1)
+                path = f'{route}/{initial["session_id"]}'
+                timed_out = await client.get(path, params={"view_id": "first", "wait_first": True})
+                assert timed_out.status_code == 200 and timed_out.json()["samples"] == []
+                second = (await client.post(route, json={**body, "view_id": "second"})).json()
+                assert second["session_id"] == initial["session_id"]
+                started = time.monotonic()
+                readers = [
+                    asyncio.create_task(client.get(path, params={"view_id": view_id, "wait_first": True}))
+                    for view_id in ("first", "second")
+                ]
+                await asyncio.sleep(0.02)
+                assert all(not reader.done() for reader in readers)
+                finish.set()
+                for result in await asyncio.gather(*readers):
+                    assert result.json()["samples"][0]["cpu_percent"] == 0
+                print(f"Two HTTP readers saw the first sample in {(time.monotonic()-started)*1000:.1f} ms")
+                assert calls == 1
+        finally:
+            await sessions.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_first_sample_wait_preserves_shared_cursor_and_revoke(monkeypatch):
+    from agent.tools import performance_sessions
+
+    async def exercise():
+        first = asyncio.Event()
+
+        async def access(*_):
+            return DeviceAccess("online", "fixture-grant")
+
+        async def fetch(*_):
+            first.set()
+            return window("first", 8, 9).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        request = CreatePerformanceSession(device_id="shared-fixture", view_id="view", interval_s=30)
+        session = sessions.create("fixture", request, "fixture-grant")
+        try:
+            await asyncio.wait_for(first.wait(), 1)
+            assert session.seq == 9 and not session.history
+            reader = asyncio.create_task(session.wait_for_first_sample("view"))
+            await asyncio.sleep(0)
+            assert not reader.done()
+            sessions.revoke("fixture", request.device_id)
+            await asyncio.wait_for(reader, 0.1)
+            assert not session.history
+            assert sessions.get("fixture", session.id) is None
+        finally:
+            await sessions.shutdown()
+
+    monkeypatch.setattr(performance_sessions, "FIRST_SAMPLE_WAIT_SECONDS", 0.5)
+    asyncio.run(exercise())
+
+
+def test_first_sample_wait_offline_then_recovers():
+    async def exercise():
+        online = False
+
+        async def access(*_):
+            await asyncio.sleep(0)
+            return DeviceAccess("online" if online else "offline")
+
+        async def fetch(*_):
+            return window("first", 1).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        session = sessions.create("fixture", CreatePerformanceSession(device_id="fixture", view_id="view"))
+        try:
+            await asyncio.wait_for(session.wait_for_first_sample("view"), 0.2)
+            assert session.state == "offline" and not session.history
+            online = True
+            # Advance the next production poll deadline without a wall-clock delay.
+            session.interval_s = 0
+            session.wake.set()
+            # Restore a real interval as soon as the first reconnect sample has landed.
+            async def observe():
+                while not session.history:
+                    await asyncio.sleep(0)
+                session.interval_s = 5
+            await asyncio.wait_for(observe(), 1)
+            assert session.state == "live"
+        finally:
+            await sessions.shutdown()
+
+    asyncio.run(exercise())

@@ -15399,12 +15399,19 @@ async def read_performance_session(
     session_id: str,
     view_id: str,
     after: int = 0,
+    wait_first: bool = False,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
     session = await _require_performance_session(user_id, session_id)
     if view_id not in session.views:
         raise HTTPException(status_code=404, detail="Performance view has expired")
     session.views[view_id] = time.monotonic() + _performance.VIEW_LEASE
+    if wait_first and after <= 0 and not session.history:
+        await session.wait_for_first_sample(view_id)
+        # A grant or view can be removed while the HTTP request is pending.
+        session = await _require_performance_session(user_id, session_id)
+        if view_id not in session.views:
+            raise HTTPException(status_code=404, detail="Performance view has expired")
     return session.snapshot(max(0, after))
 
 

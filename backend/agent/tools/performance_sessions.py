@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 CAPABILITY = "executor.performance.window.v1"
 TOOL = "local_performance_read_window"
 VIEW_LEASE = 90
+FIRST_SAMPLE_WAIT_SECONDS = 7.0
 HISTORY_SECONDS = 600
 MAX_POINTS = 200
 MAX_SESSIONS_PER_USER = 16
@@ -77,6 +78,7 @@ class PerformanceSession:
     )
     task: asyncio.Task[None] | None = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
     state: str = "sampling"
     boot_id: str | None = None
     seq: int = 0
@@ -86,6 +88,22 @@ class PerformanceSession:
     grant_version: str | None = None
     establish_shared_cursor: bool = False
     restart_pending: bool = False
+
+    def notify(self) -> None:
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def wait_for_first_sample(self, view_id: str) -> None:
+        """Wait on the existing sampler, without dispatching another device request."""
+        deadline = time.monotonic() + FIRST_SAMPLE_WAIT_SECONDS
+        while view_id in self.views and not self.history and self.state not in {"offline", "unsupported"}:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(self.changed.wait(), remaining)
+            except asyncio.TimeoutError:
+                return
 
     def prune(self, now: float) -> None:
         for view, deadline in list(self.views.items()):
@@ -204,6 +222,7 @@ class PerformanceSessions:
     def release(self, session: PerformanceSession, view_id: str) -> None:
         session.views.pop(view_id, None)
         if session.views:
+            session.notify()
             session.wake.set()
         else:
             self.close(session)
@@ -218,6 +237,7 @@ class PerformanceSessions:
             return
         session.views.clear()
         session.history.clear()
+        session.notify()
         self._sessions.pop(session.id, None)
         self._devices.pop((session.user_id, session.device_id), None)
         if session.task and session.task is not asyncio.current_task():
@@ -254,7 +274,9 @@ class PerformanceSessions:
                 if access.state == "unavailable" or access.grant_version != session.grant_version:
                     return
                 if access.state != "online":
-                    session.state = access.state
+                    if session.state != access.state:
+                        session.state = access.state
+                        session.notify()
                     continue
                 sent = utc_ms()
                 since = session.last_sent_ms if session.last_sent_ms is not None else sent - 30000
@@ -283,6 +305,7 @@ class PerformanceSessions:
                     return
                 session.last_sent_ms = sent
                 session.ingest(window, sent, received, elapsed)
+                session.notify()
         finally:
             if self._sessions.get(session.id) is session:
                 self.close(session)
