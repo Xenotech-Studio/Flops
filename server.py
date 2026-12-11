@@ -15349,7 +15349,7 @@ async def _performance_fetch(user_id: str, device_id: str, arguments: Dict[str, 
             tool_name=_performance.TOOL,
             arguments=arguments,
             stream_sink=None,
-            timeout_seconds=2.5,
+            timeout_seconds=_performance.WINDOW_RPC_TIMEOUT_SECONDS,
             ephemeral=True,
         )
     except WebSocketDisconnect as exc:
@@ -15369,15 +15369,36 @@ async def create_performance_session(
     body: _performance.CreatePerformanceSession,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
-    access = await _performance_access(user_id, body.device_id)
+    try:
+        access = await asyncio.wait_for(
+            _performance_access(user_id, body.device_id), _performance.CREATE_WAIT_SECONDS
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=503, detail="Performance device check timed out") from exc
     if access.state == "unavailable":
         raise HTTPException(status_code=404, detail="Device is not available")
     if access.state == "unsupported":
         raise HTTPException(status_code=409, detail="Update Executor Core to use performance monitoring")
     try:
-        return _performance_sessions.create(user_id, body, access.grant_version).snapshot()
+        session = _performance_sessions.create(user_id, body, access.grant_version)
     except OverflowError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    try:
+        # The session's one polling task owns the initial RPC, including for
+        # concurrent POSTs from different views of the same device.
+        await asyncio.wait_for(session.initial_poll_done.wait(), _performance.CREATE_WAIT_SECONDS)
+        current = await asyncio.wait_for(
+            _require_performance_session(user_id, session.id), _performance.CREATE_WAIT_SECONDS
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=503, detail="Performance session initialization timed out") from exc
+    if body.view_id not in current.views:
+        raise HTTPException(status_code=404, detail="Performance view has expired")
+    if current.state == "unsupported":
+        _performance_sessions.release(current, body.view_id)
+        raise HTTPException(status_code=409, detail="Update Executor Core to use performance monitoring")
+    return current.snapshot()
 
 
 async def _require_performance_session(user_id: str, session_id: str) -> _performance.PerformanceSession:

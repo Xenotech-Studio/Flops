@@ -200,7 +200,7 @@ def test_new_grant_cannot_reuse_previous_session_or_retained_device_samples():
         replacement = sessions.create("grantee", request, "new-grant")
         assert replacement.id != old.id
         assert not old.history
-        await asyncio.sleep(0)
+        await asyncio.wait_for(replacement.initial_poll_done.wait(), 1)
         assert replacement.seq == 5
         assert not replacement.history
         replacement.ingest(window("boot", 6), 1000, 1120, 120)
@@ -214,6 +214,7 @@ def test_new_grant_cannot_reuse_previous_session_or_retained_device_samples():
 
 
 def test_authenticated_executor_websocket_reads_real_linux_samples(monkeypatch, pytestconfig):
+    from concurrent.futures import ThreadPoolExecutor
     from pathlib import Path
     from uuid import uuid4
 
@@ -261,23 +262,20 @@ def test_authenticated_executor_websocket_reads_real_linux_samples(monkeypatch, 
             assert executor.receive_json()["type"] == "auth_ok"
             request = {"device_id": fake_device, "view_id": "view", "interval_s": 3}
             assert client.post(route, json=request).status_code == 401
-            session = client.post(route, json=request, headers=headers)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(client.post, route, json=request, headers=headers)
+                message = executor.receive_json()
+                assert message["type"] == "run_tool"
+                assert message["tool_name"] == "local_performance_read_window"
+                assert message["delivery"] == "ephemeral"
+                assert not pending.done()
+                result = sampler.read_window(message["arguments"])
+                assert result["samples"][0]["memory_total_bytes"] > 0
+                executor.send_json({"type": "result", "task_id": message["task_id"], "result": result})
+                session = pending.result(timeout=5)
             assert session.status_code == 200, session.text
+            assert session.json()["samples"][0]["memory_total_bytes"] > 0
             current = f'{route}/{session.json()["session_id"]}'
-            message = executor.receive_json()
-            assert message["type"] == "run_tool"
-            assert message["tool_name"] == "local_performance_read_window"
-            assert message["delivery"] == "ephemeral"
-            result = sampler.read_window(message["arguments"])
-            assert result["samples"][0]["memory_total_bytes"] > 0
-            executor.send_json({"type": "result", "task_id": message["task_id"], "result": result})
-            for _ in range(20):
-                response = client.get(current, params={"view_id": "view"}, headers=headers)
-                if response.json().get("samples"):
-                    break
-                import time
-                time.sleep(0.05)
-            assert response.json()["samples"][0]["memory_total_bytes"] > 0
             assert client.delete(f"{current}/views/view", headers=headers).status_code == 200
             assert client.get(current, params={"view_id": "view"}, headers=headers).status_code == 404
     finally:
@@ -285,56 +283,116 @@ def test_authenticated_executor_websocket_reads_real_linux_samples(monkeypatch, 
         backing.close()
 
 
-def test_first_sample_wait_uses_one_rpc_and_respects_timeout(monkeypatch):
+def test_concurrent_posts_share_initial_rpc_and_anchor_the_next_interval(monkeypatch):
     import time
+    import httpx
+    import server
+
+    async def exercise():
+        requested = asyncio.Event()
+        finish = asyncio.Event()
+        calls = []
+
+        async def access(*_):
+            # Authorization time must not shorten the device interval.
+            await asyncio.sleep(0.01)
+            return DeviceAccess("online")
+
+        async def fetch(_user, _device, args):
+            calls.append((time.monotonic(), args))
+            requested.set()
+            await finish.wait()
+            return window("boot", len(calls) + 1).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        monkeypatch.setattr(server, "_performance_sessions", sessions)
+        monkeypatch.setattr(server, "_performance_access", access)
+        monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "initial-fixture")
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://testserver") as client:
+                route = "/api/cocoder/performance/sessions"
+                started = time.monotonic()
+                readers = [
+                    asyncio.create_task(client.post(route, json={"device_id": "fixture", "view_id": view, "interval_s": 3}))
+                    for view in ("first", "second")
+                ]
+                await asyncio.wait_for(requested.wait(), 1)
+                assert len(calls) == 1 and all(not reader.done() for reader in readers)
+                requested.clear()
+                finish.set()
+                initial, joined = [response.json() for response in await asyncio.gather(*readers)]
+                assert initial["session_id"] == joined["session_id"]
+                assert initial["samples"] == joined["samples"]
+                assert initial["samples"][0]["cpu_percent"] == 0
+                print(f"Concurrent POSTs returned cached samples in {(time.monotonic()-started)*1000:.1f} ms with one RPC")
+                await asyncio.wait_for(requested.wait(), 4)
+                assert len(calls) == 2
+                interval = calls[1][0] - calls[0][0]
+                assert 2.99 <= interval < 3.5
+                assert calls[1][1]["after"] == {"boot_id": "boot", "seq": 2}
+                assert calls[0][1]["to_utc_ms"] - calls[0][1]["from_utc_ms"] == 30000
+                print(f"Next window RPC started {interval:.3f} s after the first")
+        finally:
+            await sessions.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_create_timeout_offline_old_core_and_revoked_shared_access(monkeypatch):
     import httpx
     import server
     from agent.tools import performance_sessions
 
     async def exercise():
         requested = asyncio.Event()
-        finish = asyncio.Event()
-        calls = 0
+        state = DeviceAccess("online")
 
         async def access(*_):
-            return DeviceAccess("online")
+            return state
 
-        async def fetch(*_):
-            nonlocal calls
-            calls += 1
+        async def fetch(_user, device, _args):
+            if device == "disconnect":
+                raise ConnectionError("Executor WebSocket disconnected")
+            if device == "cold":
+                return window("cold").model_dump()
+            if device == "shared-ready":
+                return window("shared", 8, 9).model_dump()
             requested.set()
-            await finish.wait()
-            return window("boot", 2).model_dump()
+            await asyncio.Future()
+            raise AssertionError("fixture should timeout")
 
         sessions = PerformanceSessions(access, fetch)
         monkeypatch.setattr(server, "_performance_sessions", sessions)
         monkeypatch.setattr(server, "_performance_access", access)
-        monkeypatch.setattr(performance_sessions, "FIRST_SAMPLE_WAIT_SECONDS", 0.10)
-        monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "initial-fixture")
+        monkeypatch.setattr(performance_sessions, "WINDOW_RPC_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setitem(server.app.dependency_overrides, server.get_current_user_id, lambda: "fixture-owner")
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://testserver") as client:
                 route = "/api/cocoder/performance/sessions"
-                body = {"device_id": "fixture", "view_id": "first", "interval_s": 30}
-                initial = (await client.post(route, json=body)).json()
-                assert initial["samples"] == []
+                body = {"device_id": "slow", "view_id": "view"}
+                timeout = await asyncio.wait_for(client.post(route, json=body), 1)
+                assert timeout.status_code == 200 and timeout.json()["state"] == "timeout"
+                assert timeout.json()["samples"] == []
+                cold = await client.post(route, json={**body, "device_id": "cold"})
+                assert cold.json()["state"] == "waiting" and cold.json()["samples"] == []
+                disconnected = await client.post(route, json={**body, "device_id": "disconnect"})
+                assert disconnected.json()["state"] == "offline" and disconnected.json()["samples"] == []
+                state = DeviceAccess("offline")
+                offline = await client.post(route, json={**body, "device_id": "offline"})
+                assert offline.json()["state"] == "offline"
+                state = DeviceAccess("unsupported")
+                assert (await client.post(route, json={**body, "device_id": "old"})).status_code == 409
+                state = DeviceAccess("online", "grant")
+                shared = await client.post(route, json={**body, "device_id": "shared-ready"})
+                assert shared.json()["samples"] == []
+                assert sessions.get("fixture-owner", shared.json()["session_id"]).seq == 9
+                device = "shared-fixture"
+                requested.clear()
+                pending = asyncio.create_task(client.post(route, json={**body, "device_id": device}))
                 await asyncio.wait_for(requested.wait(), 1)
-                path = f'{route}/{initial["session_id"]}'
-                timed_out = await client.get(path, params={"view_id": "first", "wait_first": True})
-                assert timed_out.status_code == 200 and timed_out.json()["samples"] == []
-                second = (await client.post(route, json={**body, "view_id": "second"})).json()
-                assert second["session_id"] == initial["session_id"]
-                started = time.monotonic()
-                readers = [
-                    asyncio.create_task(client.get(path, params={"view_id": view_id, "wait_first": True}))
-                    for view_id in ("first", "second")
-                ]
-                await asyncio.sleep(0.02)
-                assert all(not reader.done() for reader in readers)
-                finish.set()
-                for result in await asyncio.gather(*readers):
-                    assert result.json()["samples"][0]["cpu_percent"] == 0
-                print(f"Two HTTP readers saw the first sample in {(time.monotonic()-started)*1000:.1f} ms")
-                assert calls == 1
+                state = DeviceAccess("unavailable")
+                sessions.revoke("fixture-owner", device)
+                assert (await asyncio.wait_for(pending, 1)).status_code == 404
         finally:
             await sessions.shutdown()
 
@@ -358,7 +416,8 @@ def test_first_sample_wait_preserves_shared_cursor_and_revoke(monkeypatch):
         request = CreatePerformanceSession(device_id="shared-fixture", view_id="view", interval_s=30)
         session = sessions.create("fixture", request, "fixture-grant")
         try:
-            await asyncio.wait_for(first.wait(), 1)
+            await asyncio.wait_for(session.initial_poll_done.wait(), 1)
+            assert first.is_set()
             assert session.seq == 9 and not session.history
             reader = asyncio.create_task(session.wait_for_first_sample("view"))
             await asyncio.sleep(0)

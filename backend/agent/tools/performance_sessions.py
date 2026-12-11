@@ -14,6 +14,8 @@ CAPABILITY = "executor.performance.window.v1"
 TOOL = "local_performance_read_window"
 VIEW_LEASE = 90
 FIRST_SAMPLE_WAIT_SECONDS = 7.0
+WINDOW_RPC_TIMEOUT_SECONDS = 2.5
+CREATE_WAIT_SECONDS = 4.0
 HISTORY_SECONDS = 600
 MAX_POINTS = 200
 MAX_SESSIONS_PER_USER = 16
@@ -79,6 +81,7 @@ class PerformanceSession:
     task: asyncio.Task[None] | None = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    initial_poll_done: asyncio.Event = field(default_factory=asyncio.Event)
     state: str = "sampling"
     boot_id: str | None = None
     seq: int = 0
@@ -237,6 +240,7 @@ class PerformanceSessions:
             return
         session.views.clear()
         session.history.clear()
+        session.initial_poll_done.set()
         session.notify()
         self._sessions.pop(session.id, None)
         self._devices.pop((session.user_id, session.device_id), None)
@@ -269,43 +273,65 @@ class PerformanceSessions:
                     except asyncio.TimeoutError:
                         pass
                     continue
-                last_poll = now
-                access = await self._access(session.user_id, session.device_id)
-                if access.state == "unavailable" or access.grant_version != session.grant_version:
-                    return
-                if access.state != "online":
-                    if session.state != access.state:
-                        session.state = access.state
-                        session.notify()
-                    continue
-                sent = utc_ms()
-                since = session.last_sent_ms if session.last_sent_ms is not None else sent - 30000
-                arguments: dict[str, Any] = {
-                    "from_utc_ms": max(sent - 30000, min(since - 3000, sent - 1)),
-                    "to_utc_ms": sent,
-                }
-                if session.clock:
-                    arguments["device_offset_ms"] = round(session.clock["device_offset_ms"])
-                if session.boot_id:
-                    arguments["after"] = {"boot_id": session.boot_id, "seq": session.seq}
-                started = time.monotonic()
                 try:
-                    raw = await self._fetch(session.user_id, session.device_id, arguments)
-                    received = utc_ms()
-                    elapsed = (time.monotonic() - started) * 1000
-                    if raw.get("ok") is False or raw.get("success") is False:
-                        session.state = "waiting"
+                    last_poll = now
+                    access = await self._access(session.user_id, session.device_id)
+                    if access.state == "unavailable" or access.grant_version != session.grant_version:
+                        return
+                    if access.state != "online":
+                        if session.state != access.state:
+                            session.state = access.state
+                            session.notify()
                         continue
-                    window = Window.model_validate(raw)
-                except (ValidationError, asyncio.TimeoutError, RuntimeError, OSError):
-                    session.state = "waiting"
-                    continue
-                access = await self._access(session.user_id, session.device_id)
-                if access.state == "unavailable" or access.grant_version != session.grant_version:
-                    return
-                session.last_sent_ms = sent
-                session.ingest(window, sent, received, elapsed)
-                session.notify()
+                    # Each interval runs from the start of the previous window RPC.
+                    last_poll = time.monotonic()
+                    if not await self._fetch_window(session, last_poll):
+                        return
+                finally:
+                    session.initial_poll_done.set()
         finally:
             if self._sessions.get(session.id) is session:
                 self.close(session)
+
+    async def _fetch_window(self, session: PerformanceSession, started: float) -> bool:
+        sent = utc_ms()
+        since = session.last_sent_ms if session.last_sent_ms is not None else sent - 30000
+        arguments: dict[str, Any] = {
+            "from_utc_ms": max(sent - 30000, min(since - 3000, sent - 1)),
+            "to_utc_ms": sent,
+        }
+        if session.clock:
+            arguments["device_offset_ms"] = round(session.clock["device_offset_ms"])
+        if session.boot_id:
+            arguments["after"] = {"boot_id": session.boot_id, "seq": session.seq}
+        window: Window | None = None
+        received, elapsed = sent, 0.0
+        failure_state = "waiting"
+        try:
+            raw = await asyncio.wait_for(
+                self._fetch(session.user_id, session.device_id, arguments),
+                WINDOW_RPC_TIMEOUT_SECONDS,
+            )
+            received = utc_ms()
+            elapsed = (time.monotonic() - started) * 1000
+            if raw.get("ok") is not False and raw.get("success") is not False:
+                window = Window.model_validate(raw)
+            elif str(raw.get("error") or "").startswith("Timeout ("):
+                failure_state = "timeout"
+        except asyncio.TimeoutError:
+            failure_state = "timeout"
+        except ConnectionError:
+            failure_state = "offline"
+        except (ValidationError, RuntimeError, OSError):
+            pass
+        access = await self._access(session.user_id, session.device_id)
+        if access.state == "unavailable" or access.grant_version != session.grant_version:
+            return False
+        if window is None:
+            session.state = failure_state if access.state == "online" else access.state
+            session.notify()
+            return True
+        session.last_sent_ms = sent
+        session.ingest(window, sent, received, elapsed)
+        session.notify()
+        return True
