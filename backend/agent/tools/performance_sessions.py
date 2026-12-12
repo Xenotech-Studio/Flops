@@ -73,6 +73,18 @@ class GpuMetric(BaseModel):
     total_bytes: int | None = Field(default=None, ge=0)
 
 
+class DiskVolumeMetric(BaseModel):
+    id: str = Field(max_length=128)
+    mountpoint: str = Field(max_length=512)
+    name: str = Field(max_length=256)
+    fs_type: str | None = Field(default=None, max_length=64)
+    total_bytes: int | None = Field(default=None, ge=0)
+    used_bytes: int | None = Field(default=None, ge=0)
+    available_bytes: int | None = Field(default=None, ge=0)
+    used_percent: float | None = Field(default=None, ge=0, le=100)
+    is_system: bool = False
+
+
 class CpuInfo(BaseModel):
     name: str | None = Field(default=None, max_length=256)
     physical_cores: int | None = Field(default=None, ge=1)
@@ -88,6 +100,8 @@ class Sample(BaseModel):
     memory_available_bytes: int | None = Field(default=None, ge=0)
     gpu_sampled_utc_ms: int | None = None
     gpus: list[GpuMetric] = Field(default_factory=list[GpuMetric], max_length=32)
+    disks_sampled_utc_ms: int | None = None
+    disks: list[DiskVolumeMetric] = Field(default_factory=list[DiskVolumeMetric], max_length=64)
 
 
 class Window(BaseModel):

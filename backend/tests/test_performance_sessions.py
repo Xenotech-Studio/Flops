@@ -573,3 +573,69 @@ def test_first_sample_wait_offline_then_recovers():
             await sessions.shutdown()
 
     asyncio.run(exercise())
+
+
+def test_disk_volume_metrics_validate_and_old_core_without_disks_remains_compatible():
+    # Old Core omits disks & disks_sampled_utc_ms completely -> still validates cleanly.
+    legacy = Window.model_validate({
+        "boot_id": "old-core",
+        "executor_recv_utc_ms": 1000,
+        "executor_send_utc_ms": 1002,
+        "samples": [{
+            "seq": 1,
+            "sampled_utc_ms": 1000,
+            "cpu_percent": 12.5,
+            "memory_total_bytes": 1024,
+            "memory_available_bytes": 512,
+        }],
+    })
+    assert legacy.samples[0].disks == []
+    assert legacy.samples[0].disks_sampled_utc_ms is None
+
+    # New Core sends multiple mounted volumes including one unavailable volume (honest None).
+    modern = Window.model_validate({
+        "boot_id": "new-core",
+        "executor_recv_utc_ms": 2000,
+        "executor_send_utc_ms": 2004,
+        "samples": [{
+            "seq": 1,
+            "sampled_utc_ms": 2000,
+            "cpu_percent": 25.0,
+            "memory_total_bytes": 1024,
+            "memory_available_bytes": 512,
+            "disks_sampled_utc_ms": 1995,
+            "disks": [
+                {
+                    "id": "uuid:root-1",
+                    "mountpoint": "/",
+                    "name": "/",
+                    "fs_type": "ext4",
+                    "total_bytes": 250_000_000_000,
+                    "used_bytes": 125_000_000_000,
+                    "available_bytes": 112_500_000_000,
+                    "used_percent": 50.0,
+                    "is_system": True,
+                },
+                {
+                    "id": "uuid:slow-2",
+                    "mountpoint": "/mnt/data",
+                    "name": "Data",
+                    "fs_type": "xfs",
+                    "total_bytes": None,
+                    "used_bytes": None,
+                    "available_bytes": None,
+                    "used_percent": None,
+                    "is_system": False,
+                },
+            ],
+        }],
+    })
+    session = PerformanceSession("sid", "u1", "dev1", 5)
+    session.ingest(modern, 1990, 2010, 20.0)
+    snap = session.snapshot()
+    assert len(snap["samples"]) == 1
+    disks = snap["samples"][0]["disks"]
+    assert snap["samples"][0]["disks_sampled_utc_ms"] == 1995
+    assert len(disks) == 2
+    assert disks[0]["id"] == "uuid:root-1" and disks[0]["used_percent"] == 50.0 and disks[0]["is_system"] is True
+    assert disks[1]["id"] == "uuid:slow-2" and disks[1]["used_percent"] is None and disks[1]["total_bytes"] is None
