@@ -91,8 +91,10 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
         messages=with_user_attachment_context([raw])
         refs: list[dict[str, Any]] = raw['metadata'].get('flops_refs') or []
         if refs:
+            from agent.conversation_system.conversation_refs import resolve_meta_refs
             from agent.conversation_system.message_normalize import _format_flops_refs_is_meta_content  # pyright: ignore[reportPrivateUsage] -- shared product helper
-            messages.append({'role':'user','isMeta':True,'content':_format_flops_refs_is_meta_content(refs)})
+            meta_refs = resolve_meta_refs(redis, item['user_id'], item['conversation_id'], key, refs)
+            messages.append({'role':'user','isMeta':True,'content':_format_flops_refs_is_meta_content(meta_refs)})
 
     from .message_list import MessageList
 

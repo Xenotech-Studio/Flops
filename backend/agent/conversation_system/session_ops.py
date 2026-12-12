@@ -258,7 +258,8 @@ def regenerate_anchor_index(session: Any, index: int) -> int:
 
 
 def apply_regenerate_edit(
-    req: Any, *, session: Any, meta: Dict[str, Any], log: Any, log_prefix: Callable[[], str]
+    req: Any, *, session: Any, meta: Dict[str, Any], log: Any, log_prefix: Callable[[], str],
+    redis_client: Any = None,
 ) -> Optional[int]:
     """编辑后重答：把客户端改写的 user 正文就地落到截断后的尾部（附件/引用/设备一并）。
 
@@ -266,24 +267,45 @@ def apply_regenerate_edit(
     None）。编辑后全历史仅剩一条 user 时经 ``session.title`` 重命名（框架 renamed
     事实置位，改名帧由 Runner 发）。"""
     messages = session.messages
+    is_encrypted = bool(meta.get("encrypted"))
     if req.raw_client_message is None:
         if messages and messages[-1].get("role") == "user":
-            log.info(
-                f"{log_prefix()}[用户消息全文-重新生成]\n"
-                f"{_extract_text_from_message_content(messages[-1].get('content') or '')}"
-            )
+            if is_encrypted:
+                log.info(f"{log_prefix()}[用户消息全文-重新生成] (encrypted)")
+            else:
+                log.info(
+                    f"{log_prefix()}[用户消息全文-重新生成]\n"
+                    f"{_extract_text_from_message_content(messages[-1].get('content') or '')}"
+                )
         return None
+    meta_refs_override: Optional[List[Dict[str, Any]]] = None
+    if req.refs and is_encrypted:
+        from agent.conversation_system.conversation_refs import resolve_meta_refs
+        from agent.crypto_system.crypto_context import get_active_kconv
+        from infra import redis_clients
+        r_client = redis_client if redis_client is not None else redis_clients.redis_client_user
+        uid = str(meta.get("user_id") or getattr(session, "user_id", "") or "")
+        cid = str(meta.get("id") or getattr(session, "conversation_id", "") or "")
+        if r_client is not None and uid and cid:
+            meta_refs_override = resolve_meta_refs(r_client, uid, cid, get_active_kconv(), req.refs)
     unchanged_prefix_len, new_title = _regen_prep.apply_client_edit(
         messages, req.message, req.attachments, req.refs,
         active_device_id=req.active_device_id, meta=meta,
+        meta_refs_override=meta_refs_override,
     )
     if new_title:
         session.title = new_title   # 框架 renamed 置位 → Runner 发改名帧
-        log.info(f"{log_prefix()}编辑后仅一条 user，已更新标题: {new_title}")
-    log.info(
-        f"{log_prefix()}[用户消息-编辑后重新生成]\n"
-        f"{req.message if isinstance(req.message, str) else _extract_text_from_message_content(req.message)}"
-    )
+        if is_encrypted:
+            log.info(f"{log_prefix()}编辑后仅一条 user，已更新标题 (encrypted)")
+        else:
+            log.info(f"{log_prefix()}编辑后仅一条 user，已更新标题: {new_title}")
+    if is_encrypted:
+        log.info(f"{log_prefix()}[用户消息-编辑后重新生成] (encrypted)")
+    else:
+        log.info(
+            f"{log_prefix()}[用户消息-编辑后重新生成]\n"
+            f"{req.message if isinstance(req.message, str) else _extract_text_from_message_content(req.message)}"
+        )
     return unchanged_prefix_len
 
 
@@ -536,10 +558,17 @@ def append_user_message(
             }
         )
     if flops_refs_meta:
+        from agent.conversation_system.conversation_refs import resolve_meta_refs
+        from agent.crypto_system.crypto_context import get_active_kconv
+        meta_refs = (
+            resolve_meta_refs(redis_client, user_id, conversation_id, get_active_kconv(), flops_refs_meta)
+            if meta.get("encrypted") and redis_client is not None
+            else flops_refs_meta
+        )
         session.append(
             {
                 "role": "user",
-                "content": _format_flops_refs_is_meta_content(flops_refs_meta),
+                "content": _format_flops_refs_is_meta_content(meta_refs),
                 "isMeta": True,
             }
         )
@@ -548,7 +577,10 @@ def append_user_message(
         # meta 视图与 session.meta 尚未统一（ARCHITECTURE.md §6 殿后项）：
         # 落库走 meta dict，这里镜像一行。改名帧由 Runner 经 take_renamed 发。
         meta["title"] = session.title
-        log.info(f"{log_prefix()}这是第一条消息，设置对话标题: {meta['title']}")
+        if meta.get("encrypted"):
+            log.info(f"{log_prefix()}这是第一条消息，设置对话标题 (encrypted)")
+        else:
+            log.info(f"{log_prefix()}这是第一条消息，设置对话标题: {meta['title']}")
 
     # 更新对话时间
     meta["updated_at"] = current_timestamp

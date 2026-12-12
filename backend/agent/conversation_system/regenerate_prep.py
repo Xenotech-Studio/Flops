@@ -172,6 +172,7 @@ def apply_client_edit(
     *,
     active_device_id: Optional[str],
     meta: Dict[str, Any],
+    meta_refs_override: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Optional[int], Optional[str]]:
     """把客户端改写过的 user 消息落到截断后的历史尾部（"编辑后重新生成"）。
 
@@ -182,6 +183,7 @@ def apply_client_edit(
     edited_idx = _apply_regenerate_user_message_replace(
         cast(List[Dict[str, Any]], messages), message, flops_attachment_meta, flops_refs_meta,
         active_device_id=active_device_id,
+        meta_refs_override=meta_refs_override,
     )
     for attachment in cast(List[Dict[str, Any]], flops_attachment_meta or []):
         _append_conversation_attachment(meta, url=attachment["url"], filename=attachment["filename"],

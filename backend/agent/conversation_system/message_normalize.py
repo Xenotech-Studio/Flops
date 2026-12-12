@@ -18,14 +18,14 @@ import re
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlsplit
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 from fastapi import HTTPException
 from infra.upload_metadata import get_upload_metadata
 
 from .message_crypto import clear_message_flops_refs, replace_message_flops_refs
 from .message_metadata import format_message_metadata as format_message_metadata
-from .conversation_refs import KINDS as CONVERSATION_REF_KINDS, normalize_ref
+from .conversation_refs import KINDS as CONVERSATION_REF_KINDS, normalize_ref, resolve_meta_refs
 
 logger = logging.getLogger(__name__)
 
@@ -746,26 +746,41 @@ def _flops_ref_assistant_attrs(r: Dict[str, Any]) -> str:
     return " ".join(attrs)
 
 
+_FLOPS_REFS_META_PREFIX = "[系统元信息 · 非用户原话] 本轮用户在聊天中插入了以下资源引用。"
+_ENCRYPTED_REF_READ_AUTH_NOTE = "已自动获得只读权限，无需再次授权即可按需读取正文"
+
+
 def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
     """把 flops_refs 渲染为一条 isMeta user 的 content；分"指针"/"摘录"两段，按需省略空段。"""
     if not refs:
         return ""
     pointers = [r for r in refs if not (isinstance(r.get("content_md"), str) and r["content_md"])]
     excerpts = [r for r in refs if isinstance(r.get("content_md"), str) and r["content_md"]]
-    lines: List[str] = ["[系统元信息 · 非用户原话] 本轮用户在聊天中插入了以下资源引用。"]
+    lines: List[str] = [_FLOPS_REFS_META_PREFIX]
     external_note_added = False
     if pointers:
         lines.append("")
         lines.append("【指向资源（用户希望你按需用工具阅读，未直接附带正文）】")
         for i, r in enumerate(pointers, 1):
             kind = str(r.get("kind") or "")
-            title = str(r.get("title") or "")
+            title = " ".join(str(r.get("title") or "").splitlines()).strip()
             label = _flops_ref_kind_label(kind)
             _source_raw = r.get("source")
             source: Dict[str, Any] = cast(Dict[str, Any], _source_raw) if isinstance(_source_raw, dict) else {}
             hint = _flops_ref_refetch_hint(kind, source)
             mention = str(r.get("mention_text") or "").strip()
-            mention_part = f"（用户在正文中以 `{mention}` 提及）" if mention else ""
+            read_authorized = bool(r.get("_read_authorized")) and kind in CONVERSATION_REF_KINDS and bool(source.get("encrypted"))
+            if read_authorized:
+                cid = str(source.get("conversation_id") or "").strip()
+                meta_parts: List[str] = ["加密对话"]
+                if cid:
+                    meta_parts.append(f"对话 ID: {cid}")
+                if mention:
+                    meta_parts.append(f"用户在正文中以 `{mention}` 提及")
+                meta_parts.append(_ENCRYPTED_REF_READ_AUTH_NOTE)
+                mention_part = "（" + "；".join(meta_parts) + "）"
+            else:
+                mention_part = f"（用户在正文中以 `{mention}` 提及）" if mention else ""
             tail = f" — 如需阅读用 {hint}" if hint else ""
             host_note = _flops_ref_host_note(kind, source)
             lines.append(f"{i}. {label}「{title}」{mention_part}{tail}{host_note}")
@@ -795,6 +810,73 @@ def _format_flops_refs_is_meta_content(refs: List[Dict[str, Any]]) -> str:
                 lines.append(external_note)
                 external_note_added = True
     return "\n".join(lines).rstrip() + "\n"
+
+
+def enrich_projected_conversation_ref_meta(
+    projected: List[Dict[str, Any]],
+    tail_history: Sequence[Dict[str, Any]],
+    *,
+    redis: Any,
+    user_id: str,
+    conversation_id: str,
+    key: Optional[bytes],
+) -> List[Dict[str, Any]]:
+    """Wire-only enrichment for historical encrypted conversation ref isMeta messages.
+
+    Upgrades pre-existing generic ``加密对话`` isMeta notices in the projected LLM tail
+    with the verified target plaintext title, conversation ID, and automatic read-only
+    access note without mutating canonical history, IDs, or stored ciphertexts.
+    """
+    if not projected or not tail_history or key is None or redis is None or not user_id or not conversation_id:
+        return projected
+    replacements: List[Tuple[str, str]] = []
+    n_hist = len(tail_history)
+    for i, msg in enumerate(tail_history):
+        if msg.get("role") != "user" or msg.get("isMeta"):
+            continue
+        metadata = msg.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        raw_refs = cast(Dict[str, Any], metadata).get(FLOPS_REFS_FIELD)
+        if not isinstance(raw_refs, list):
+            continue
+        refs_list = [cast(Dict[str, Any], r) for r in cast(List[Any], raw_refs) if isinstance(r, dict)]
+        has_encrypted_conv_ref = any(
+            r.get("kind") in CONVERSATION_REF_KINDS
+            and isinstance(r.get("source"), dict)
+            and bool(cast(Dict[str, Any], r["source"]).get("encrypted"))
+            for r in refs_list
+        )
+        if not has_encrypted_conv_ref:
+            continue
+        for j in range(i + 1, n_hist):
+            companion = tail_history[j]
+            if companion.get("role") != "user" or not companion.get("isMeta"):
+                break
+            old_text = companion.get("content")
+            if not isinstance(old_text, str) or not old_text.startswith(_FLOPS_REFS_META_PREFIX):
+                continue
+            if _ENCRYPTED_REF_READ_AUTH_NOTE not in old_text:
+                resolved = resolve_meta_refs(redis, user_id, conversation_id, key, refs_list)
+                if any(bool(r.get("_read_authorized")) for r in resolved):
+                    upgraded = _format_flops_refs_is_meta_content(resolved)
+                    if upgraded and upgraded != old_text:
+                        replacements.append((old_text, upgraded))
+            break
+    if not replacements:
+        return projected
+    remaining = list(replacements)
+    out: List[Dict[str, Any]] = []
+    for wire_msg in projected:
+        if remaining and wire_msg.get("role") == "user" and isinstance(wire_msg.get("content"), str):
+            text = wire_msg["content"]
+            matched_idx = next((idx for idx, (old_text, _) in enumerate(remaining) if old_text == text), None)
+            if matched_idx is not None:
+                _, upgraded = remaining.pop(matched_idx)
+                out.append({**wire_msg, "content": upgraded})
+                continue
+        out.append(wire_msg)
+    return out
 
 
 _REF_MARKER_RE = re.compile(r"\[\[ref:(.+?)\]\]", re.DOTALL)
@@ -1071,6 +1153,7 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
     flops_refs_meta: List[Dict[str, Any]],
     *,
     active_device_id: Optional[str],
+    meta_refs_override: Optional[List[Dict[str, Any]]] = None,
 ) -> int:
     """重新回答时若请求携带 message：就地替换截断后最后一条非 isMeta user 的正文与 metadata，并重建紧随其后的 isMeta（附件、资源引用）。
 
@@ -1121,10 +1204,11 @@ def _apply_regenerate_user_message_replace(  # pyright: ignore[reportUnusedFunct
             }
         )
     if flops_refs_meta:
+        render_refs = meta_refs_override if meta_refs_override is not None else flops_refs_meta
         messages.append(
             {
                 "role": "user",
-                "content": _format_flops_refs_is_meta_content(flops_refs_meta),
+                "content": _format_flops_refs_is_meta_content(render_refs),
                 "isMeta": True,
             }
         )

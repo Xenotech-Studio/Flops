@@ -241,6 +241,7 @@ from agent.conversation_system.message_normalize import (
     _build_agent_vision_inject_user_message,  # pyright: ignore[reportPrivateUsage]
     _expand_ref_markers_in_assistant,  # pyright: ignore[reportPrivateUsage]
     _extract_agent_vision_attachments_from_tool_result,  # pyright: ignore[reportPrivateUsage]
+    enrich_projected_conversation_ref_meta,
     with_user_attachment_context,
     _maybe_enqueue_video_preview,  # pyright: ignore[reportPrivateUsage]
     _session_default_device_id_for_prompt,  # pyright: ignore[reportPrivateUsage]
@@ -3342,6 +3343,21 @@ class FlopsRunner(Runner):
         self._context_projection_tokens = projection.total_tokens
         self._context_policy_trace = getattr(projection, "policy_trace", None)
         projected = with_user_attachment_context(projection.messages, wire_only=True)
+        if self.session.meta.get("encrypted"):
+            _kconv_for_refs = (self.keys or {}).get("k_conv")
+            if _kconv_for_refs is None:
+                from agent.crypto_system.crypto_context import get_active_kconv
+                _kconv_for_refs = get_active_kconv()
+            if _kconv_for_refs is not None and redis_clients.redis_client_user is not None:
+                projected = await asyncio.to_thread(
+                    enrich_projected_conversation_ref_meta,
+                    projected,
+                    history[projection.tail_start:],
+                    redis=redis_clients.redis_client_user,
+                    user_id=self.user_id,
+                    conversation_id=self.conversation_id,
+                    key=_kconv_for_refs,
+                )
         if self.inject_zwsp_user_for_llm:
             projected = list(projected) + [{"role": "user", "content": "\u200b"}]
         if anchor is not None:

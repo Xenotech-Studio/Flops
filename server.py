@@ -20616,6 +20616,7 @@ async def _chat_stream(
                 lambda: apply_regenerate_edit(
                     _req, session=session, meta=session.meta,
                     log=logger, log_prefix=_cenv["log_prefix"],
+                    redis_client=redis_client_user,
                 )
             )
             await asyncio.to_thread(

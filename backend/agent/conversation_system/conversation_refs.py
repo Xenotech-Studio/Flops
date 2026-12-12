@@ -136,6 +136,101 @@ def target_key(r: Any, uid: str, current: str, target: str, key: bytes | None) -
     return base64.b64decode(child, validate=True) if child else None
 
 
+def _decrypt_title(meta: dict[str, Any], key: bytes | None) -> str | None:
+    """Return verified plaintext title for an encrypted conversation, or None if unavailable."""
+    if not meta.get("encrypted"):
+        plain = str(meta.get("title") or "").strip()
+        return plain or None
+    if key is None or len(key) != 32:
+        return None
+    ct = meta.get("title_ciphertext")
+    if not ct:
+        return None
+    try:
+        value = decrypt_value(str(ct), key)
+    except Exception:
+        return None
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned == "[encrypted title]":
+        return None
+    return cleaned
+
+
+def _resolved_title(meta: dict[str, Any], key: bytes | None) -> str:
+    if not meta.get("encrypted"):
+        return str(meta.get("title") or "对话")
+    return _decrypt_title(meta, key) or "加密对话"
+
+
+def resolve_meta_refs(
+    r: Any, uid: str, current: str, key: bytes | None, refs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build transient ref views for Agent isMeta formatting without mutating stored refs.
+
+    Encrypted same-user targets with a valid read grant receive their decrypted plaintext
+    title and ``_read_authorized=True`` solely for the encrypted isMeta message / LLM wire.
+    Missing keys, revoked grants, cross-owner targets, or plaintext current conversations
+    fail closed with generic labels and no authorization claim.
+    """
+    if not refs:
+        return []
+    out: list[dict[str, Any]] = []
+    current_meta: dict[str, Any] | None = None
+    current_loaded = False
+    for item in refs:
+        if item.get("kind") not in KINDS:
+            out.append(item)
+            continue
+        raw_source = item.get("source")
+        if not isinstance(raw_source, dict):
+            out.append(item)
+            continue
+        source = dict(cast(dict[str, Any], raw_source))
+        cid = str(source.get("conversation_id") or "").strip()
+        if not cid:
+            out.append(item)
+            continue
+        try:
+            target = owned_meta(r, uid, cid)
+        except RefError:
+            out.append(item)
+            continue
+        if not target.get("encrypted"):
+            out.append(item)
+            continue
+        if not current_loaded:
+            current_loaded = True
+            try:
+                current_meta = owned_meta(r, uid, current)
+            except RefError:
+                current_meta = None
+        if current_meta is None or not current_meta.get("encrypted") or key is None or len(key) != 32:
+            out.append(item)
+            continue
+        try:
+            _validate_key(current_meta, current, key)
+            target_k = target_key(r, uid, current, cid, key)
+            _validate_key(target, cid, target_k)
+        except Exception:
+            out.append(item)
+            continue
+        plain_title = _decrypt_title(target, target_k)
+        if plain_title:
+            plain_title = " ".join(plain_title.splitlines()).strip() or None
+        label = "对话" if item["kind"] == "conversation_full" else (
+            "用户消息" if source.get("message_role") == "user" else "Agent 工作"
+        )
+        if plain_title:
+            display_title = plain_title if item["kind"] == "conversation_full" else f"{plain_title} · {label}"
+        else:
+            display_title = "加密对话" if item["kind"] == "conversation_full" else f"加密对话中的{label}"
+        source["encrypted"] = True
+        out.append({**item, "title": display_title, "source": source, "_read_authorized": True})
+    return out
+
+
 def read_ref(
     r: Any, uid: str, ref: dict[str, Any], key: bytes | None, *, include_messages: bool = True,
     conversation_projection: ConversationProjection | None = None,
@@ -145,11 +240,12 @@ def read_ref(
     meta = owned_meta(r, uid, cid)
     source["encrypted"] = bool(meta.get("encrypted"))
     _validate_key(meta, cid, key)
+    title = _resolved_title(meta, key)
     if ref["kind"] == "conversation_full" and include_messages and conversation_projection is not None:
         owned_messages = [message for message in get_conv_messages(cid) if message.get("user_id") == uid]
         projected = conversation_projection(owned_messages, lambda message: _decrypt_message(message, key))
         return {**projected, "success": True, "status": "available", "conversation_id": cid,
-                "title": "加密对话" if meta.get("encrypted") else str(meta.get("title") or "对话"),
+                "title": title,
                 "encrypted": bool(meta.get("encrypted")), "source": source}
     messages: list[dict[str, Any]] = []
     if ref["kind"] == "conversation_message":
@@ -185,9 +281,6 @@ def read_ref(
     elif include_messages:
         # MVP 整对话仍沿用尾部读取上限；精确 run 永不偷偷裁剪。
         messages = [message for message in get_conv_messages(cid, tail_limit=100) if message.get("user_id") == uid]
-    title = str(meta.get("title") or "对话")
-    if meta.get("encrypted"):
-        title = "加密对话"
     fields = ("_msg_id", "_msg_index", "role", "run_id", "content", "tool_calls", "tool_call_id")
     visible: list[dict[str, Any]] = []
     already_decrypted = bool(ref["kind"] == "conversation_message" and source.get("run_id"))

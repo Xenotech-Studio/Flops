@@ -76,8 +76,9 @@ Ref 沿用 `key / kind / title / mention_text / content_md / char_count / captur
 服务端重建 key：`conversation_full:<cid>` 或 `conversation_message:<cid>:<user|assistant>:<msg_id|run_id>`。
 `msg_id` 与 `run_id` 互斥，老 assistant 没有 run_id 时不推断分组。
 `encrypted` 以目标记录为准；`content_md` 恒为空、`char_count` 为 0。
-加密目标的 title 永远使用通用标签（加密对话 / 加密对话中的用户消息 / 加密对话中的 Agent 工作），
+加密目标落库在 `metadata.flops_refs` 中的 `title` 仍使用通用标签（加密对话 / 加密对话中的用户消息 / 加密对话中的 Agent 工作），
 mention 只允许 `@对话`、`@消息`、`@工作` 及可选 `[序号]`，不接受客户端的私密标题。
+当同用户加密目标已验证持有读取凭证时，投递/投影给 Agent 的 `isMeta` 提示（在加密当前对话中以 `content_ciphertext` 加密落库）会包含服务端解密出的目标明文标题、对话 ID 以及“已自动获得只读权限、无需再次授权即可按需读取正文”的说明；`subagent_get_session` 读取时同样返回目标明文标题（无 `title_ciphertext` 时回退 `加密对话`）。正文仍保持按需读取，发送授权（`subagent_continue`）保持独立。
 整个 Ref 数组继续复用 `flops_refs_ciphertext`，兼容写入开关两种状态。
 
 chat_v2（包括编辑后 regenerate）和 send_queue 都接受请求级旁路：
