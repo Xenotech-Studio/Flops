@@ -240,8 +240,12 @@ FILE_TO_URL_MAX_CONCURRENT = 8
 # --------------------
 # 火山引擎 豆包流式语音识别 2.0 — 实时听写中转（WS /api/ws/asr）
 # --------------------
-# 控制台 https://console.volcengine.com/speech/app 创建应用并开通「豆包流式语音识别」，
-# 拿 APP ID 与 Access Token 填到下面两项。计费：小时版按量 1 元/小时（资源包 0.8~0.9）。
+# 推荐（新版豆包语音控制台 https://console.volcengine.com/speech/new）：
+# 在对应项目下开通「豆包流式语音识别模型 2.0」并创建 API Key，填到 VOLC_ASR_API_KEY（走 X-Api-Key 头）。
+# 配置了 VOLC_ASR_API_KEY 时，日常运行只使用新鉴权，不会发送旧双凭据请求头。
+# VOLC_ASR_API_KEY = "你的新版 API Key"
+# 紧急回滚用旧版双凭据（旧版控制台 https://console.volcengine.com/speech/app）：
+# 仅在 VOLC_ASR_API_KEY 未设置时回退生效；切换新 Key 后建议保留原值作为应急回滚。
 # VOLC_ASR_APP_KEY = "你的APP ID"
 # VOLC_ASR_ACCESS_KEY = "你的Access Token"
 # 资源 ID（默认 2.0 小时版；1.0 为 volc.bigasr.sauc.duration，并发版 .concurrent）
@@ -253,15 +257,17 @@ FILE_TO_URL_MAX_CONCURRENT = 8
 # VOLC_ASR_HOTWORDS = ["Flops", "FlowDoc", "FlowTask"]
 
 # --------------------
-# 火山引擎 豆包 语音合成大模型 — 双向流式 TTS 中转（WS /api/ws/tts）
+# 火山引擎 豆包 语音合成大模型 2.0 — 双向流式 TTS 中转（WS /api/ws/tts）
 # --------------------
-# 复用上面 ASR 的同一个火山账号：不填 VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY 时回退到 VOLC_ASR_*。
-# 需在控制台为应用开通「语音合成大模型」；speaker 必须是本账号已开通的音色 ID。
-# VOLC_TTS_SPEAKER = "zh_female_wanwanxiaohe_moon_bigtts"
-# 可选：限定客户端可选音色列表（列表或逗号分隔字符串）；留空则开放内置官方豆包 1.0 音色目录
-# VOLC_TTS_ALLOWED_SPEAKERS = ["zh_female_wanwanxiaohe_moon_bigtts", "zh_female_shuangkuaisisi_moon_bigtts"]
-# 资源 ID（默认大模型双向流式）
-# VOLC_TTS_RESOURCE_ID = "volc.service_type.10029"
+# 优先使用 VOLC_TTS_API_KEY（新版 X-Api-Key）；若未单独设置 VOLC_TTS_*，则自动复用上面的 VOLC_ASR_API_KEY。
+# 需确保 API Key 所在项目下已开通「豆包语音合成模型 2.0（seed-tts-2.0）」及音色 A/B：
+#   音色 A：zh_female_cancan_uranus_bigtts（默认） / 音色 B：zh_male_m191_uranus_bigtts
+# 若仅 ASR 先切新版、TTS 需暂留旧账号，可显式设置 VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY 而不设 VOLC_TTS_API_KEY。
+# VOLC_TTS_API_KEY = "你的新版 API Key（与 ASR 同项目时可留空自动复用）"
+# VOLC_TTS_APP_KEY = "你的旧版 APP ID（紧急回滚 / 分阶段迁移用）"
+# VOLC_TTS_ACCESS_KEY = "你的旧版 Access Token（紧急回滚 / 分阶段迁移用）"
+# 资源 ID（业务入口由 voices.py 强制对齐豆包 2.0：seed-tts-2.0）
+# VOLC_TTS_RESOURCE_ID = "seed-tts-2.0"
 # 端点
 # VOLC_TTS_WS_URL = "wss://openspeech.bytedance.com/api/v3/tts/bidirection"
 # 输出音频（前端按 ready 消息里的 sample_rate/format 播放）

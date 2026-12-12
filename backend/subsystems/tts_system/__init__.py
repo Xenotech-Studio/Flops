@@ -6,7 +6,8 @@
 - 客户端协议见 api.py 模块 docstring
 
 与 asr_system 对称,方向相反:ASR 发音频收文本,TTS 发文本收音频。
-账号复用:未单独配置 VOLC_TTS_* 时,App Key / Access Key 回退到 ASR 的 VOLC_ASR_*。
+账号复用:优先使用 VOLC_TTS_API_KEY（新版 X-Api-Key）；未单独配置 VOLC_TTS_* 时回退复用 VOLC_ASR_API_KEY，
+仍保留旧版 VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY（及 VOLC_ASR_*）作为紧急回滚。
 """
 from subsystems.tts_system.voices import (
     OFFICIAL_DOUBAO_VOICES,

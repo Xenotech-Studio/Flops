@@ -55,6 +55,7 @@ def _cfg(name: str, default: Optional[str] = None) -> Optional[str]:
 
 @dataclass
 class VolcASRSettings:
+    api_key: str = ""
     app_key: str = ""
     access_key: str = ""
     resource_id: str = DEFAULT_RESOURCE_ID
@@ -74,16 +75,26 @@ class VolcASRSettings:
             else hotwords_raw
         )
         return cls(
-            app_key=str(_cfg("VOLC_ASR_APP_KEY", "") or ""),
-            access_key=str(_cfg("VOLC_ASR_ACCESS_KEY", "") or ""),
+            api_key=str(_cfg("VOLC_ASR_API_KEY", "") or "").strip(),
+            app_key=str(_cfg("VOLC_ASR_APP_KEY", "") or "").strip(),
+            access_key=str(_cfg("VOLC_ASR_ACCESS_KEY", "") or "").strip(),
             resource_id=str(_cfg("VOLC_ASR_RESOURCE_ID", DEFAULT_RESOURCE_ID) or DEFAULT_RESOURCE_ID),
             ws_url=str(_cfg("VOLC_ASR_WS_URL", DEFAULT_WS_URL) or DEFAULT_WS_URL),
             hotwords=list(hotwords),
         )
 
     @property
+    def auth_mode(self) -> str:
+        """当前生效的鉴权方式：api_key（新版单 Key，日常默认）| legacy（旧双凭据，紧急回滚）| none。"""
+        if self.api_key:
+            return "api_key"
+        if self.app_key and self.access_key:
+            return "legacy"
+        return "none"
+
+    @property
     def configured(self) -> bool:
-        return bool(self.app_key and self.access_key)
+        return self.auth_mode != "none"
 
 
 @dataclass
@@ -163,16 +174,27 @@ class VolcASRSession:
             cfg["user"] = {"uid": self.uid}
         return cfg
 
-    async def connect(self) -> None:
-        if not self.settings.configured:
-            raise VolcASRError(None, "VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY 未配置")
-        headers = {
-            "X-Api-App-Key": self.settings.app_key,
-            "X-Api-Access-Key": self.settings.access_key,
+    def _build_headers(self) -> Dict[str, str]:
+        """构造握手鉴权头：配置了 api_key 时只发 X-Api-Key，绝不混发旧版双头。"""
+        headers: Dict[str, str] = {
             "X-Api-Resource-Id": self.settings.resource_id,
             "X-Api-Connect-Id": self.connect_id,
             "X-Api-Request-Id": self.request_id,
         }
+        if self.settings.api_key:
+            headers["X-Api-Key"] = self.settings.api_key
+        else:
+            headers["X-Api-App-Key"] = self.settings.app_key
+            headers["X-Api-Access-Key"] = self.settings.access_key
+        return headers
+
+    async def connect(self) -> None:
+        if not self.settings.configured:
+            raise VolcASRError(
+                None,
+                "VOLC_ASR_API_KEY（或回滚用 VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY）未配置",
+            )
+        headers = self._build_headers()
         self._ws = await asyncio.wait_for(
             _ws_connect(self.settings.ws_url, headers), timeout=self.connect_timeout
         )
@@ -185,7 +207,12 @@ class VolcASRSession:
         except Exception:
             pass
         await self._ws.send(proto.build_full_client_request(self._build_config(), sequence=self._seq))
-        logger.info("volc asr connected, logid=%s connect_id=%s", self.logid, self.connect_id)
+        logger.info(
+            "volc asr connected, auth=%s logid=%s connect_id=%s",
+            self.settings.auth_mode,
+            self.logid,
+            self.connect_id,
+        )
 
     async def send_audio(self, pcm: bytes) -> None:
         if self._ws is None or self._finished:

@@ -54,6 +54,7 @@ def _cfg(name: str, default: Any = None) -> Any:
 
 @dataclass
 class VolcTTSSettings:
+    api_key: str = ""
     app_key: str = ""
     access_key: str = ""
     resource_id: str = DEFAULT_RESOURCE_ID
@@ -66,12 +67,27 @@ class VolcTTSSettings:
 
     @classmethod
     def from_config(cls) -> "VolcTTSSettings":
-        # 账号复用:VOLC_TTS_* 未配则回退到 ASR 的同账号 App Key / Access Key
-        app_key = _cfg("VOLC_TTS_APP_KEY") or _cfg("VOLC_ASR_APP_KEY", "") or ""
-        access_key = _cfg("VOLC_TTS_ACCESS_KEY") or _cfg("VOLC_ASR_ACCESS_KEY", "") or ""
+        # 鉴权优先级（支持单 Key 切换、分阶段平滑迁移与旧凭据紧急回滚）：
+        # 1) VOLC_TTS_API_KEY（显式 TTS 新版 API Key）→ X-Api-Key
+        # 2) 未设 VOLC_TTS_API_KEY 但显式配置了 VOLC_TTS_APP_KEY + VOLC_TTS_ACCESS_KEY → 保持旧双凭据
+        #    （允许 ASR 先切新 Key、TTS 暂留旧账号，不互相误伤）
+        # 3) VOLC_ASR_API_KEY（复用同项目新版 API Key）→ X-Api-Key
+        # 4) 回退到 VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY（旧双凭据紧急回滚）
+        tts_api_key = str(_cfg("VOLC_TTS_API_KEY", "") or "").strip()
+        asr_api_key = str(_cfg("VOLC_ASR_API_KEY", "") or "").strip()
+        tts_app_key = str(_cfg("VOLC_TTS_APP_KEY", "") or "").strip()
+        tts_access_key = str(_cfg("VOLC_TTS_ACCESS_KEY", "") or "").strip()
+        asr_app_key = str(_cfg("VOLC_ASR_APP_KEY", "") or "").strip()
+        asr_access_key = str(_cfg("VOLC_ASR_ACCESS_KEY", "") or "").strip()
+
+        has_explicit_tts_legacy = bool(tts_app_key and tts_access_key)
+        api_key = tts_api_key or ("" if has_explicit_tts_legacy else asr_api_key)
+        app_key = tts_app_key or asr_app_key
+        access_key = tts_access_key or asr_access_key
         return cls(
-            app_key=str(app_key),
-            access_key=str(access_key),
+            api_key=api_key,
+            app_key=app_key,
+            access_key=access_key,
             resource_id=str(_cfg("VOLC_TTS_RESOURCE_ID", DEFAULT_RESOURCE_ID) or DEFAULT_RESOURCE_ID),
             ws_url=str(_cfg("VOLC_TTS_WS_URL", DEFAULT_WS_URL) or DEFAULT_WS_URL),
             speaker=str(_cfg("VOLC_TTS_SPEAKER", DEFAULT_SPEAKER) or DEFAULT_SPEAKER),
@@ -82,8 +98,17 @@ class VolcTTSSettings:
         )
 
     @property
+    def auth_mode(self) -> str:
+        """当前生效的鉴权方式：api_key（新版单 Key，日常默认）| legacy（旧双凭据，紧急回滚）| none。"""
+        if self.api_key:
+            return "api_key"
+        if self.app_key and self.access_key:
+            return "legacy"
+        return "none"
+
+    @property
     def configured(self) -> bool:
-        return bool(self.app_key and self.access_key)
+        return self.auth_mode != "none"
 
 
 @dataclass
@@ -156,16 +181,27 @@ class VolcTTSSession:
                 continue
             return proto.parse_server_frame(bytes(raw))
 
-    async def connect(self) -> None:
-        """建连并起会话;返回即代表服务端已 SessionStarted,可以 send_text。"""
-        if not self.settings.configured:
-            raise VolcTTSError(None, "VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY(或复用的 VOLC_ASR_*)未配置")
-        headers = {
-            "X-Api-App-Key": self.settings.app_key,
-            "X-Api-Access-Key": self.settings.access_key,
+    def _build_headers(self) -> Dict[str, str]:
+        """构造握手鉴权头：配置了 api_key 时只发 X-Api-Key，绝不混发旧版双头。"""
+        headers: Dict[str, str] = {
             "X-Api-Resource-Id": self.settings.resource_id,
             "X-Api-Connect-Id": self.connect_id,
         }
+        if self.settings.api_key:
+            headers["X-Api-Key"] = self.settings.api_key
+        else:
+            headers["X-Api-App-Key"] = self.settings.app_key
+            headers["X-Api-Access-Key"] = self.settings.access_key
+        return headers
+
+    async def connect(self) -> None:
+        """建连并起会话;返回即代表服务端已 SessionStarted,可以 send_text。"""
+        if not self.settings.configured:
+            raise VolcTTSError(
+                None,
+                "VOLC_TTS_API_KEY / VOLC_ASR_API_KEY（或回滚用 VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY）未配置",
+            )
+        headers = self._build_headers()
         self._ws = await asyncio.wait_for(
             _ws_connect(self.settings.ws_url, headers), timeout=self.connect_timeout
         )
@@ -191,7 +227,12 @@ class VolcTTSSession:
             )
         )
         await self._await_event(proto.EVENT_SESSION_STARTED, "起会话")
-        logger.info("volc tts connected, logid=%s session=%s", self.logid, self.session_id)
+        logger.info(
+            "volc tts connected, auth=%s logid=%s session=%s",
+            self.settings.auth_mode,
+            self.logid,
+            self.session_id,
+        )
 
     async def _await_event(self, expected_event: int, stage: str) -> proto.ServerFrame:
         """握手阶段:一路读到期望事件;错误帧抛 VolcTTSError。"""

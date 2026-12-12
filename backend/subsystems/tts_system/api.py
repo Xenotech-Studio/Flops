@@ -244,7 +244,10 @@ async def ws_tts(websocket: WebSocket) -> None:
             resolve_user_tts_settings, user_id, override_speaker=requested_speaker
         )
         if not settings.configured:
-            await websocket.close(code=1011, reason="VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY not configured")
+            await websocket.close(
+                code=1011,
+                reason="VOLC_TTS_API_KEY / VOLC_ASR_API_KEY (or legacy VOLC_TTS_APP_KEY / VOLC_TTS_ACCESS_KEY) not configured",
+            )
             return
 
     await websocket.accept()

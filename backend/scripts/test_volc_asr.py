@@ -1,6 +1,6 @@
 """火山豆包流式语音识别端到端测试:wav 文件 → 流式识别 → 终端实时打印。
 
-用法(需先在 config.py 配好 VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY):
+用法(优先读 VOLC_ASR_API_KEY，回退 VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY，config.py 或环境变量均可):
     python backend/scripts/test_volc_asr.py 录音.wav            # 按实际时长节奏发包(模拟实时听写)
     python backend/scripts/test_volc_asr.py 录音.wav --fast     # 不限速,尽快发完
 
@@ -48,12 +48,12 @@ async def main():
 
     settings = VolcASRSettings.from_config()
     if not settings.configured:
-        print("✗ 未配置 VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY(见 config_sample.py)")
+        print("✗ 未配置 VOLC_ASR_API_KEY（或回滚用 VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY，见 config_sample.py）")
         return
     session = VolcASRSession(settings, uid="asr-test")
     t0 = time.monotonic()
     await session.connect()
-    print(f"已连接({(time.monotonic() - t0) * 1000:.0f}ms),logid={session.logid}")
+    print(f"已连接({(time.monotonic() - t0) * 1000:.0f}ms),auth={settings.auth_mode},resource={settings.resource_id},logid={session.logid}")
 
     first_at = [0.0]
 

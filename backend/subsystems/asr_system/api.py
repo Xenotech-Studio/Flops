@@ -86,7 +86,10 @@ async def ws_asr(websocket: WebSocket) -> None:
 
     settings = VolcASRSettings.from_config()
     if not settings.configured:
-        await websocket.close(code=1011, reason="VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY not configured")
+        await websocket.close(
+            code=1011,
+            reason="VOLC_ASR_API_KEY (or legacy VOLC_ASR_APP_KEY / VOLC_ASR_ACCESS_KEY) not configured",
+        )
         return
 
     await websocket.accept()
