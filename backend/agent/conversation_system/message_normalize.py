@@ -523,6 +523,11 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         dev = f', device_id="{device_id}"' if device_id else ""
         # 目录=列目录，非读文件；需递归/筛选/统计时改用 local_exec_command 跑 ls -R / find / tree 等
         return f'local_list_files(path="{path}"{dev}) 列目录内容（需递归/筛选可改用 local_exec_command 跑 ls -R / find / tree）'
+    if kind == "flowtask_project":
+        project_id = str(source.get("project_id") or "").strip()
+        if not project_id:
+            return ""
+        return f'show_task_tree_in_project(project_id="{project_id}")'
     if kind in ("flowtask_task", "flowtask_subtree"):
         project_id = str(source.get("project_id") or "").strip()
         if not project_id:
@@ -643,6 +648,8 @@ def _flops_ref_kind_label(kind: str) -> str:
         return "本地文件"
     if kind == "local_dir":
         return "本地文件夹"
+    if kind == "flowtask_project":
+        return "FlowTask 项目"
     if kind == "flowtask_task":
         return "FlowTask 任务"
     if kind == "flowtask_subtree":
@@ -1225,10 +1232,11 @@ def _client_chat_message_nonempty(message: Any) -> bool:  # pyright: ignore[repo
 
 def replay_opened_tool_packages_from_messages(messages: List[Dict[str, Any]]) -> List[str]:
     """按历史重放 open/close_tool_packages，得到截断后应有的已开包列表。实现在框架
-    ``Session.opened_packages_from_history``（开关包语义归框架）。"""
+    ``Session.opened_packages_from_history``（开关包语义归框架）；失败的工具调用不计入。"""
     from flops_agent import Session
+    from agent.tools.ref_auto_open import filter_failed_package_action_messages
     return Session.opened_packages_from_history(
-        messages,
+        filter_failed_package_action_messages(messages),
         open_action_name="open_tool_packages",
         close_action_name="close_tool_packages",
     )

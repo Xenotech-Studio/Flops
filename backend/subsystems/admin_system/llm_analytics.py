@@ -350,6 +350,8 @@ def _aggregate(
                 if not isinstance(llm_raw, dict):
                     continue
                 llm = cast(_JsonDict, llm_raw)
+                if llm.get("programmatic") is True or llm.get("kind") == "programmatic":
+                    continue
                 all_llm += 1
                 timestamp = parse_ts(ca)
                 if timestamp is None or timestamp < start_ts:

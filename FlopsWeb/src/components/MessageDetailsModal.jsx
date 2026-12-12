@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import './MessageDetailsModal.css';
 import { cacheHitPct, knownTokenCount } from '../utils/messageCache.js';
+import { isProgrammaticLlmCall, programmaticLlmCallLabel } from '../flops-chat-ui/refAutoOpenPackages.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { formatUserDateTime } from '../utils/userTime.js';
 
@@ -42,27 +43,31 @@ function aggregate(calls) {
 }
 
 function CallCard({ call, index, total }) {
-  const hasRequestParams = call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null;
+  const programmatic = isProgrammaticLlmCall(call);
+  const fmtMetric = (n) => (programmatic ? '—' : fmtInt(n));
+  const hasRequestParams = !programmatic && (call.api_base || call.temperature != null || call.max_tokens != null || call.thinking || call.tools_count != null || call.extra_headers != null);
   return (
     <div className="message-details-call">
       <div className="message-details-call-head">
         <span className="message-details-call-title">
-          {total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用'}
+          {programmatic
+            ? (total > 1 ? `第 ${call.step ?? index + 1} 步 · ${programmaticLlmCallLabel(call)}` : programmaticLlmCallLabel(call))
+            : (total > 1 ? `第 ${call.step ?? index + 1} 次调用` : 'LLM 调用')}
         </span>
-        {call.model ? <span className="message-details-model">{call.model}</span> : null}
+        {!programmatic && call.model ? <span className="message-details-model">{call.model}</span> : null}
       </div>
       <dl className="message-details-kv">
         <dt>输入 tokens</dt>
-        <dd>{fmtInt(call.prompt_tokens)}</dd>
+        <dd>{fmtMetric(call.prompt_tokens)}</dd>
         <dt>输出 tokens</dt>
-        <dd>{fmtInt(call.completion_tokens)}</dd>
+        <dd>{fmtMetric(call.completion_tokens)}</dd>
         <dt>合计 tokens</dt>
-        <dd>{fmtInt(call.total_tokens)}</dd>
+        <dd>{fmtMetric(call.total_tokens)}</dd>
         <dt>缓存命中 tokens</dt>
-        <dd>{fmtInt(call.cached_tokens)}</dd>
+        <dd>{fmtMetric(call.cached_tokens)}</dd>
         <dt>cache 命中率</dt>
-        <dd>{cacheHitPct(call)}</dd>
-        {Number(call.cache_creation_input_tokens) > 0 ? (
+        <dd>{programmatic ? '—' : cacheHitPct(call)}</dd>
+        {!programmatic && Number(call.cache_creation_input_tokens) > 0 ? (
           <>
             <dt>缓存写入 tokens</dt>
             <dd>{fmtInt(call.cache_creation_input_tokens)}</dd>
@@ -157,11 +162,12 @@ export default function MessageDetailsModal({ open, onClose, message }) {
   const llmIndex = message._llmIndex != null ? message._llmIndex : null;
   const hasLlmData = allCalls.length > 0;
 
-  // 单次调用视图：只显示该次调用的数据；整轮视图：显示全部调用
+  // 单次调用视图：只显示该次调用的数据；整轮视图：显示全部调用（合计仅累加真实 LLM 调用，避免程序化步污染统计）
   const calls = viewMode === 'single' && llmIndex != null && allCalls[llmIndex]
     ? [allCalls[llmIndex]]
     : allCalls;
-  const agg = viewMode === 'all' && calls.length > 1 ? aggregate(calls) : null;
+  const llmOnlyCalls = calls.filter((c) => !isProgrammaticLlmCall(c));
+  const agg = viewMode === 'all' && llmOnlyCalls.length > 1 ? aggregate(llmOnlyCalls) : null;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
 
   const modal = (

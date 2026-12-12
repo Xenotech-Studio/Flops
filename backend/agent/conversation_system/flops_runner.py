@@ -232,6 +232,13 @@ from agent.tools.chat_toolset import (
     _normalize_workspace_skills_list,  # pyright: ignore[reportPrivateUsage]
     build_available_tools_for_chat,
 )
+from agent.tools.ref_auto_open import (
+    REF_AUTO_OPEN_CALL_ID_SUFFIX,
+    REF_AUTO_OPEN_SOURCE,
+    build_programmatic_call_meta,
+    extract_trailing_unanswered_user_flops_refs,
+    resolve_ref_auto_open_packages,
+)
 from agent.tools.executor_memory import _load_executor_memory
 from agent.tools.executor_routing import _list_online_local_executors
 from subsystems.resource_node_system.manager import list_online_resource_nodes as _list_online_resource_nodes
@@ -938,6 +945,9 @@ class FlopsRunner(Runner):
         self._emit_promoted_text = ""                     # 救回步提升为正文的文本，落轮前补一帧
         self.auto_ask_pending_questions: Any = None
         self.auto_continue_subagent: Any = None
+        self._ref_auto_open_step_active = False
+        self._ref_auto_open_started_at: Optional[float] = None
+        self._ref_auto_open_attempted_anchors: Set[Tuple[str, ...]] = set()
         # ── 收尾 ─────────────────────────────────────────────────────────
         self.final_conversation: Any = None
         self.final_messages: Any = None
@@ -1845,6 +1855,30 @@ class FlopsRunner(Runner):
         self.had_tools = bool(self.tool_calls)
         if not self.had_tools:
             return
+        if self._ref_auto_open_step_active:
+            self._ref_auto_open_step_active = False
+            _started_at = self._ref_auto_open_started_at
+            self._ref_auto_open_started_at = None
+            _raw_prog_meta: Any = self.last_call_meta
+            _prog_meta: Optional[Dict[str, Any]] = (
+                cast(Dict[str, Any], _raw_prog_meta) if isinstance(_raw_prog_meta, dict) else None
+            )
+            if _prog_meta is not None:
+                if _started_at is not None:
+                    _prog_meta["duration_ms"] = max(0, int(round((time.time() - _started_at) * 1000)))
+                _raw_asst: Any = self.assistant_msg
+                if isinstance(_raw_asst, dict):
+                    _asst_dict = cast(Dict[str, Any], _raw_asst)
+                    _asst_meta = _asst_dict.get("metadata")
+                    if not isinstance(_asst_meta, dict):
+                        _asst_meta = {}
+                        _asst_dict["metadata"] = _asst_meta
+                    cast(Dict[str, Any], _asst_meta)["llm"] = dict(_prog_meta)
+                if self.llm_call_identity:
+                    await self.emit(_ev.ProductEvent("llm_call_end", {
+                        "type": "llm_call_end",
+                        "metadata": {"llm": dict(_prog_meta)},
+                    }))
         self.tool_calls_dict = []
         self.last_call_meta = None
         self._active_tool_index = None
@@ -3222,6 +3256,8 @@ class FlopsRunner(Runner):
         request_start_time = (self.request_start_time or 0.0)
         messages = self.chat_messages
         self.resume_dispatch_only_this_step = False
+        self._ref_auto_open_step_active = False
+        self._ref_auto_open_started_at = None
 
         # 1) 重启续派（框架判定：尾条 assistant.tool_calls + RunStore 派发登记）。
         #    产品这边只需把尾条认领为本步的 assistant 轮、标记本步不调 LLM。
@@ -3301,7 +3337,81 @@ class FlopsRunner(Runner):
             )
             return StepPlan.dispatch([_cont_tc])
 
+        # 4) structured flops_refs pre-LLM auto-open bridge
+        auto_open_plan = self._plan_ref_auto_open_step()
+        if auto_open_plan is not None:
+            return auto_open_plan
+
         return StepPlan.call_llm()
+
+    def _plan_ref_auto_open_step(self) -> Optional[StepPlan]:
+        """Before the first LLM request for a user message carrying structured refs,
+        programmatically dispatch ``open_tool_packages`` for required unopened packages.
+
+        Idempotent on retry/resume: once the programmatic assistant+tool turn lands
+        (whether it succeeded or failed), ``extract_trailing_unanswered_user_flops_refs``
+        stops at that assistant message and never loops.
+        """
+        if self.resume_user_interaction:
+            return None
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+
+        messages = self.chat_messages
+        window_lo = (
+            messages.window_start
+            if isinstance(messages, MessageList) and _is_on_running_event_loop()
+            else 0
+        )
+        refs, anchors = extract_trailing_unanswered_user_flops_refs(messages, min_index=window_lo)
+        if not refs or anchors in self._ref_auto_open_attempted_anchors:
+            return None
+        packages = resolve_ref_auto_open_packages(
+            refs,
+            opened_packages=self.session.opened_packages,
+            overlay_packages=self.session.overlay_packages,
+        )
+        if not packages:
+            return None
+
+        self._ref_auto_open_attempted_anchors.add(anchors)
+        run_id = self.chat_run_id or self.request_id
+        call_identity = new_call_identity(
+            run_id, self.step + 1, getattr(self, "llm_call_identity", None),
+        )
+        call_meta = build_programmatic_call_meta(
+            source=REF_AUTO_OPEN_SOURCE,
+            identity=call_identity,
+            packages=packages,
+        )
+        tc_id = f"call_{uuid.uuid4().hex[:12]}{REF_AUTO_OPEN_CALL_ID_SUFFIX}"
+        tc: Dict[str, Any] = {
+            "id": tc_id,
+            "type": "function",
+            "function": {
+                "name": "open_tool_packages",
+                "arguments": json.dumps({"package_paths": packages}, ensure_ascii=False),
+            },
+        }
+        asst_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [tc],
+            "run_id": self.chat_run_id or "",
+            "metadata": {"llm": call_meta},
+        }
+        messages.append(asst_msg)
+        self.assistant_msg = asst_msg
+        self.tool_message_content = ""
+        self.resume_dispatch_only_this_step = True
+        self.llm_call_identity = call_identity
+        self.last_call_meta = call_meta
+        self._ref_auto_open_started_at = time.time()
+        self._ref_auto_open_step_active = True
+        logger.info(
+            f"[{self.request_id}] {_time_offset(self.request_start_time or 0.0)} "
+            f"引用自动激活工具包（程序化步，跳过首轮 LLM）→ open_tool_packages({packages})"
+        )
+        return StepPlan.dispatch([tc])
 
     @override
     async def project_messages(self) -> List[Dict[str, Any]]:
@@ -5036,7 +5146,13 @@ class FlopsRunner(Runner):
     @override
     async def on_tool_result(self, call: Any, result: Any, index: int) -> None:
         """tool_call_done + CoWriter/CoPlanner 布局帧 → per-slot 副作用 → 槽位推进。"""
-        _ok = not (isinstance(result, dict) and cast(Dict[str, Any], result).get("error"))
+        _ok = not (
+            isinstance(result, dict)
+            and (
+                cast(Dict[str, Any], result).get("error")
+                or cast(Dict[str, Any], result).get("success") is False
+            )
+        )
         await self.emit(_ev.ProductEvent('tool_call_done', {
             'type': 'tool_call_done', 'index': index, 'success': _ok,
         }))

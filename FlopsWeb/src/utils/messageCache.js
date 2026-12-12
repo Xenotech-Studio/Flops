@@ -1,3 +1,5 @@
+import { isProgrammaticLlmCall } from '../flops-chat-ui/refAutoOpenPackages.js';
+
 /** Per-call message details: missing metrics stay unknown, never a cache miss. */
 export function knownTokenCount(value) {
   if (value == null || !['number', 'string'].includes(typeof value) || (typeof value === 'string' && !value.trim())) return null;
@@ -6,6 +8,7 @@ export function knownTokenCount(value) {
 }
 
 export function cacheHitPct(call) {
+  if (isProgrammaticLlmCall(call)) return '—';
   const cached = knownTokenCount(call?.cached_tokens);
   const input = knownTokenCount(call?.prompt_tokens);
   if (cached == null || input == null || input <= 0) return '未知';

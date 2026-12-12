@@ -111,9 +111,8 @@ def wire_assistant_messages_for_model(
     """
     out = copy.deepcopy(messages)
     wire_key = reasoning_wire_key_for_model(model_id)
-    replay_reasoning = (
-        has_tools and reasoning_history_policy_for_model(model_id) != "omit"
-    )
+    policy = reasoning_history_policy_for_model(model_id)
+    replay_reasoning = has_tools and policy != "omit"
     for m in out:
         if not isinstance(m, dict):
             continue
@@ -123,11 +122,10 @@ def wire_assistant_messages_for_model(
         text = extract_canonical_reasoning_text(m)
         for k in INBOUND_REASONING_ALIASES:
             m.pop(k, None)
-        if replay_reasoning and text:
-            m[wire_key] = text
         # 清理非法 tool_calls：只有「非空、且每个元素都是 dict 的 list」才是合法工具调用，
         # 其余一切形态（None / [] / 字符串 sentinel / 混入非 dict 元素）一律移除该键
         # （等价于「本轮无工具调用」）。真实工具调用的 tool_calls 必是非空 dict list，不受影响。
+        _tc_valid = False
         if "tool_calls" in m:
             _tc = m.get("tool_calls")
             _tc_valid = (
@@ -137,4 +135,20 @@ def wire_assistant_messages_for_model(
             )
             if not _tc_valid:
                 m.pop("tool_calls", None)
+        if replay_reasoning and text:
+            m[wire_key] = text
+        elif (
+            has_tools
+            and policy == "required_with_tools"
+            and _tc_valid
+            and any(
+                isinstance(cast(Dict[str, Any], _t).get("id"), str)
+                and str(cast(Dict[str, Any], _t).get("id")).endswith("_flops_ref_auto_open")
+                for _t in cast(List[Any], m.get("tool_calls") or [])
+            )
+        ):
+            # Programmatic pre-LLM auto-open turns intentionally store no synthetic
+            # reasoning_content in canonical history/UI; DeepSeek thinking routes still
+            # require the wire key to be present on assistant tool-call turns.
+            m[wire_key] = ""
     return out

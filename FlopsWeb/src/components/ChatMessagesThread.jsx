@@ -236,8 +236,18 @@ function ChatMessagesThreadInner({
     if (block.type === 'tool') {
       if (isToolPackageNav(block.tool_name)) {
         return (
-          <div key={`${keyPrefix}-tool-nav-${blockIdx}`} className="tool-package-nav-line">
-            <ToolPackageNavLineContent name={block.tool_name} args={block.arguments} />
+          <div
+            key={`${keyPrefix}-tool-nav-${blockIdx}`}
+            className="tool-package-nav-line"
+            onContextMenu={onBlockContextMenu}
+            data-llm-index={block.llm_index != null ? block.llm_index : undefined}
+          >
+            <ToolPackageNavLineContent
+              name={block.tool_name}
+              args={block.arguments}
+              result={block.result}
+              status={block.status}
+            />
           </div>
         );
       }

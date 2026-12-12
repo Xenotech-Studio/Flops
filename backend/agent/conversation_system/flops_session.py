@@ -516,9 +516,12 @@ class FlopsSession(Session):
 
     def replay_opened_tool_packages(self) -> List[str]:
         """Replay open/close tool-package calls across canonical history without loading all N."""
+        from agent.tools.ref_auto_open import filter_failed_package_action_messages
         ml = self._windowed_ml()
         if ml is None or ml.base_head is None or not self.session_id:
-            return self.opened_packages_from_history(self.messages)
+            return self.opened_packages_from_history(
+                filter_failed_package_action_messages(self.messages)
+            )
         tail_cut = min(len(ml), ml.delta().tail_cut)
         max_pos: Optional[int] = None
         if tail_cut > 0:
@@ -545,9 +548,12 @@ class FlopsSession(Session):
         tail_candidates = [
             ml.raw_at(i)
             for i in range(ml.window_start, len(ml))
-            if ml.raw_at(i).get("role") == "assistant" and ml.raw_at(i).get("tool_calls")
+            if (ml.raw_at(i).get("role") == "assistant" and ml.raw_at(i).get("tool_calls"))
+            or ml.raw_at(i).get("role") == "tool"
         ]
-        return self.opened_packages_from_history(prefix_candidates + tail_candidates)
+        return self.opened_packages_from_history(
+            filter_failed_package_action_messages(prefix_candidates + tail_candidates)
+        )
 
     @override
     def is_user_turn(self, message: Dict[str, Any]) -> bool:

@@ -92,6 +92,9 @@ import {
   CocoderRefContext,
   CocoderWorkspaceContext,
   useTopBarWidgets,
+  ComposerAutoOpenPackagesHint,
+  resolvePendingAutoOpenPackages,
+  applyToolPackageNavResultToOpened,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -959,6 +962,31 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 发送时按 composerSnapshot.refKeys 的顺序去 Map 取整条记录组装 flops_refs。
    */
   const refDataByKeyRef = useRef(new Map());
+  /** 发送前预览：当前草稿里的结构化引用在发送后将自动激活哪些尚未打开的工具包（纯只读预告，不改变状态）。 */
+  const pendingAutoOpenPackages = useMemo(() => {
+    const keys = Array.isArray(composerSnapshot.refKeys) ? composerSnapshot.refKeys : [];
+    if (keys.length === 0 && !composerSnapshot.pendingRefCount) return [];
+    const refs = keys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === 'object');
+    return resolvePendingAutoOpenPackages(refs, {
+      openedPackages: conversation?.opened_tool_packages,
+      overlayPackages: conversation?.skill_tool_package_overlay,
+    });
+  }, [
+    composerSnapshot.refKeys,
+    composerSnapshot.pendingRefCount,
+    conversation?.opened_tool_packages,
+    conversation?.skill_tool_package_overlay,
+  ]);
+  const syncOpenedToolPackagesFromToolResult = useCallback((toolName, result) => {
+    if (toolName !== 'open_tool_packages' && toolName !== 'close_tool_packages') return;
+    setConversation((prev) => {
+      if (!prev) return prev;
+      const next = applyToolPackageNavResultToOpened(prev.opened_tool_packages, toolName, result);
+      return next === prev.opened_tool_packages ? prev : { ...prev, opened_tool_packages: next };
+    });
+  }, []);
   /** 编辑历史用户消息时，Cowriter/附件菜单插入的引用目标改为该条消息内的 composer */
   const editComposerBridgeRef = useRef(null);
   const onEditComposerBridgeReady = useCallback((bridge) => {
@@ -6183,6 +6211,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   }
                 }
                 if (isRestoreActive()) setThinkingStatus('tool_result');
+                syncOpenedToolPackagesFromToolResult(data.tool_name, data.result);
                 dispatchCowriterAnchorSubdocsRefreshForToolResult(data.tool_name, data.result);
                 dispatchDocTitleUpdatedForToolResult(data.tool_name, data.result);
                 syncBlocks();
@@ -7101,6 +7130,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   }
                 }
                 if (streamAlive()) setThinkingStatus('tool_result');
+                syncOpenedToolPackagesFromToolResult(data.tool_name, data.result);
                 dispatchCowriterAnchorSubdocsRefreshForToolResult(data.tool_name, data.result);
                 dispatchDocTitleUpdatedForToolResult(data.tool_name, data.result);
                 syncBlocks();
@@ -8075,6 +8105,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       }
                     }
                     if (streamAlive()) setThinkingStatus('tool_result');
+                    syncOpenedToolPackagesFromToolResult(data.tool_name, data.result);
                     dispatchCowriterAnchorSubdocsRefreshForToolResult(data.tool_name, data.result);
                     dispatchDocTitleUpdatedForToolResult(data.tool_name, data.result);
                     syncBlocks();
@@ -10169,6 +10200,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         </div>
                       ) : null}
 
+                      <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                       <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
                         <input
                           key={composerScope}
