@@ -2494,6 +2494,10 @@ html[data-theme="dark"] .cowriter-doc-md-wrap:hover::-webkit-scrollbar-thumb:hov
   min-width: 0;
 }
 
+.chat-messages-inner:has(.empty-state) {
+  min-height: 100%;
+}
+
 .chat-load-older-hint {
   text-align: center;
   font-size: 12px;
@@ -2821,9 +2825,14 @@ html[data-theme="dark"] .chat-messages .tool-package-nav-line {
 
 .empty-state {
   display: flex;
+  flex-direction: column;
   justify-content: center;
   align-items: center;
-  height: 100%;
+  flex: 1 0 auto;
+  min-height: 100%;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 24px 16px 32px;
   color: var(--color-text-subtle);
   font-size: var(--text-base);
 }
@@ -3925,6 +3934,27 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.chat-composer-wrap .model-trigger:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.chat-composer-wrap .model-trigger--status {
+  cursor: default;
+  color: var(--color-text-subtle);
+}
+
+.chat-composer-wrap .model-trigger--action {
+  color: var(--color-text-strong);
+  font-weight: 500;
+}
+
+.chat-composer-wrap .model-trigger--action:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .chat-composer-wrap .model-value {

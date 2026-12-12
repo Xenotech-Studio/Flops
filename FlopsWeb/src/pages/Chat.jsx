@@ -29,7 +29,7 @@ import {
   getConversationContextCompressMessagePercent,
 } from '../utils/formatUsage.js';
 import { flushSync } from 'react-dom';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuthContext } from '../userSystem/app/index.js';
 import {
   authStorage,
@@ -162,6 +162,7 @@ import ContextRingHoverCard from '../components/ContextRingHoverCard.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
 import { settingsSectionHref } from '../constants/settingsNavigation.js';
+import { deriveModelLandingState, resolveLandingLanguage } from '../utils/modelLandingState.js';
 import { Paperclip, ListTree } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
@@ -523,6 +524,28 @@ function modelConfigSnapshotFromApiData(data) {
     data.model_capabilities && typeof data.model_capabilities === 'object' && !Array.isArray(data.model_capabilities)
       ? data.model_capabilities
       : {};
+  const officialSub =
+    data.official_subscription && typeof data.official_subscription === 'object' && !Array.isArray(data.official_subscription)
+      ? data.official_subscription
+      : {};
+  const providerKeyStatus =
+    data.provider_key_status && typeof data.provider_key_status === 'object' && !Array.isArray(data.provider_key_status)
+      ? data.provider_key_status
+      : {};
+  const siwc =
+    data.siwc && typeof data.siwc === 'object' && !Array.isArray(data.siwc)
+      ? data.siwc
+      : {};
+  const codex =
+    data.codex && typeof data.codex === 'object' && !Array.isArray(data.codex)
+      ? data.codex
+      : {};
+  const flopsOnlineModelIds = Array.isArray(data.flops_online_model_ids)
+    ? data.flops_online_model_ids
+    : [];
+  const allowlistProviderCatalog = Array.isArray(data.allowlist_provider_catalog)
+    ? data.allowlist_provider_catalog
+    : [];
   return {
     model_price_reference: ref,
     selected_model: sel,
@@ -532,6 +555,12 @@ function modelConfigSnapshotFromApiData(data) {
     model_capabilities: capsMap,
     model_context_window_info: data.model_context_window_info || {},
     model_context_window_default_info: data.model_context_window_default_info,
+    official_subscription: officialSub,
+    provider_key_status: providerKeyStatus,
+    siwc,
+    codex,
+    flops_online_model_ids: flopsOnlineModelIds,
+    allowlist_provider_catalog: allowlistProviderCatalog,
   };
 }
 /* server reload 实测：3s shutdown 优雅期 + ~1-3s startup hooks + recovery sweep dispatch ≈ 5-8s。
@@ -843,9 +872,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const conversationId =
     routeConversationId !== undefined ? routeConversationId : params.conversationId;
   const navigate = useNavigate();
+  const location = useLocation();
   const handleOpenDeviceListInSettings = useCallback(() => {
     navigate(settingsSectionHref('devices'));
   }, [navigate]);
+  const handleOpenModelSettings = useCallback(
+    (action = 'models') => {
+      const base = settingsSectionHref('models');
+      if (action === 'add-provider' || action === 'siwc' || action === 'codex') {
+        navigate(`${base}?action=${encodeURIComponent(action)}`);
+        return;
+      }
+      navigate(base);
+    },
+    [navigate],
+  );
   const { user, token, authenticated, getAuthHeaders, logout } = useAuthContext();
   const { showTokenUsageInChat, usageCurrencyDisplay, ttsAutoplay, setTtsAutoplay } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
@@ -1080,7 +1121,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     available_models: {},
     model_thinking_strengths: {},
     model_capabilities: {},
+    official_subscription: {},
+    provider_key_status: {},
+    siwc: {},
+    codex: {},
+    flops_online_model_ids: [],
+    allowlist_provider_catalog: [],
   });
+  const [modelConfigStatus, setModelConfigStatus] = useState('idle');
+  const [modelConfigError, setModelConfigError] = useState('');
+  const modelConfigRequestSeqRef = useRef(0);
+  const [landingLang, setLandingLang] = useState(() => resolveLandingLanguage());
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
   const [agentIds, setAgentIds] = useState([]);
@@ -5156,46 +5207,118 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return () => ac.abort();
   }, [authenticated, conversationId, draftAgentId, getAuthHeaders]);
 
-  useEffect(() => {
-    if (!authenticated) return;
-    const ac = new AbortController();
-    (async () => {
+  const fetchModelConfig = useCallback(
+    async ({ signal, silent = false } = {}) => {
+      if (!authenticated) return;
+      const reqId = ++modelConfigRequestSeqRef.current;
+      if (!silent) {
+        setModelConfigStatus((prev) => (prev === 'loaded' ? prev : 'loading'));
+        setModelConfigError('');
+      }
       try {
         const res = await fetch(`${API_BASE}/models/config`, {
           headers: getAuthHeaders(),
-          signal: ac.signal,
+          signal,
         });
-        if (!res.ok) return;
-        const data = await res.json();
-        const snap = modelConfigSnapshotFromApiData(data);
-        if (snap) setModelConfigSnapshot(snap);
-      } catch (e) {
-        if (e?.name !== 'AbortError') {
-          /* 目录价可选 */
+        if (reqId !== modelConfigRequestSeqRef.current) return;
+        if (!res.ok) {
+          setModelConfigStatus('error');
+          setModelConfigError(`HTTP ${res.status}`);
+          return;
         }
+        const data = await res.json();
+        if (reqId !== modelConfigRequestSeqRef.current) return;
+        const snap = modelConfigSnapshotFromApiData(data);
+        if (snap) {
+          setModelConfigSnapshot(snap);
+          setModelConfigStatus('loaded');
+          setModelConfigError('');
+        } else {
+          setModelConfigStatus('error');
+          setModelConfigError('Invalid model config response');
+        }
+      } catch (e) {
+        if (e?.name === 'AbortError') return;
+        if (reqId !== modelConfigRequestSeqRef.current) return;
+        setModelConfigStatus('error');
+        setModelConfigError(e?.message || String(e));
       }
-    })();
+    },
+    [authenticated, getAuthHeaders],
+  );
+
+  const handleRetryModelConfig = useCallback(() => {
+    setModelConfigStatus('loading');
+    setModelConfigError('');
+    void fetchModelConfig();
+  }, [fetchModelConfig]);
+
+  useEffect(() => {
+    if (!authenticated) {
+      modelConfigRequestSeqRef.current += 1;
+      setModelConfigSnapshot({
+        model_price_reference: {},
+        selected_model: null,
+        selected_model_label: null,
+        available_models: {},
+        model_thinking_strengths: {},
+        model_capabilities: {},
+        official_subscription: {},
+        provider_key_status: {},
+        siwc: {},
+        codex: {},
+        flops_online_model_ids: [],
+        allowlist_provider_catalog: [],
+      });
+      setModelConfigStatus('idle');
+      setModelConfigError('');
+      return;
+    }
+    const ac = new AbortController();
+    setModelConfigStatus('loading');
+    setModelConfigError('');
+    void fetchModelConfig({ signal: ac.signal });
     return () => ac.abort();
-  }, [authenticated, getAuthHeaders]);
+  }, [authenticated, user?.user_id, user?.id, fetchModelConfig]);
 
   useEffect(() => {
     if (!authenticated) return;
     const onRefresh = () => {
-      void (async () => {
-        try {
-          const res = await fetch(`${API_BASE}/models/config`, { headers: getAuthHeaders() });
-          if (!res.ok) return;
-          const data = await res.json();
-          const snap = modelConfigSnapshotFromApiData(data);
-          if (snap) setModelConfigSnapshot(snap);
-        } catch {
-          /* ignore */
-        }
-      })();
+      void fetchModelConfig({ silent: true });
     };
     window.addEventListener(FLOPS_MODELS_CONFIG_REFRESH_EVENT, onRefresh);
     return () => window.removeEventListener(FLOPS_MODELS_CONFIG_REFRESH_EVENT, onRefresh);
-  }, [authenticated, getAuthHeaders]);
+  }, [authenticated, fetchModelConfig]);
+
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (!e.key || e.key === 'flops_public_language') {
+        setLandingLang(resolveLandingLanguage());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  const modelLandingState = useMemo(
+    () =>
+      deriveModelLandingState({
+        authenticated,
+        fetchStatus: modelConfigStatus,
+        fetchError: modelConfigError,
+        snapshot: modelConfigSnapshot,
+      }),
+    [authenticated, modelConfigStatus, modelConfigError, modelConfigSnapshot],
+  );
+
+  const wasInSettingsPathRef = useRef(false);
+  useEffect(() => {
+    const inSettings = (location.pathname || '').startsWith('/settings');
+    if (wasInSettingsPathRef.current && !inSettings && authenticated && modelLandingState.kind !== 'ready') {
+      void fetchModelConfig({ silent: true });
+    }
+    wasInSettingsPathRef.current = inSettings;
+  }, [location.pathname, authenticated, modelLandingState.kind, fetchModelConfig]);
 
   const modelOptions = useMemo(() => {
     const am = modelConfigSnapshot.available_models || {};
@@ -6475,6 +6598,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (!conversationId || loading || streaming) return;
     } else {
       if ((!textPart && !hasReadyAttachments && !hasRefs) || loading || streaming) return;
+      if (!isOverride && modelLandingState.needsSetup) {
+        handleOpenModelSettings(modelLandingState.primaryAction || 'models');
+        return;
+      }
       if (filesSnapshot.some((a) => a.status === 'uploading')) {
         alert('附件仍在上传，请稍候再发送');
         return;
@@ -9856,6 +9983,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     onShowMessageDetails={handleShowMessageDetails}
                     onOpenSubagentView={handleOpenSubagentView}
                     onOpenConversation={handleOpenConversation}
+                    modelLandingState={modelLandingState}
+                    selectedModelLabel={selectedModelLabel}
+                    landingLang={landingLang}
+                    onOpenModelSettings={handleOpenModelSettings}
+                    onRetryModelConfig={handleRetryModelConfig}
                   />
                   {reloadPending ? (
                     <div className="chat-reload-pending-banner" aria-live="polite">
@@ -10127,7 +10259,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             placeholder={
                               composerSnapshot.skillSlug
                                 ? '追加内容（可选）…'
-                                : '输入消息…（/ 快速选技能）'
+                                : modelLandingState.needsSetup
+                                  ? (landingLang === 'en'
+                                      ? 'Configure a model to start…'
+                                      : '配置模型后即可开始对话…')
+                                  : '输入消息…（/ 快速选技能）'
                             }
                             onChange={handleComposerSnapshotChange}
                             onKeyDown={handleComposerKeyDown}
@@ -10230,6 +10366,42 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               modelThinkingStrengthsMap={modelConfigSnapshot.model_thinking_strengths}
                               onSelect={handleSelectModel}
                             />
+                          ) : authenticated ? (
+                            <div className="model-row">
+                              <div className="model-select-wrap">
+                                {modelLandingState.kind === 'loading' ? (
+                                  <span
+                                    className="model-trigger model-trigger--status"
+                                    role="status"
+                                    aria-live="polite"
+                                  >
+                                    {landingLang === 'en' ? 'Loading models…' : '正在加载模型…'}
+                                  </span>
+                                ) : modelLandingState.kind === 'error' ? (
+                                  <button
+                                    type="button"
+                                    className="model-trigger model-trigger--action"
+                                    onClick={handleRetryModelConfig}
+                                  >
+                                    {landingLang === 'en' ? 'Models unavailable · Retry' : '模型加载失败 · 重试'}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="model-trigger model-trigger--action"
+                                    onClick={() =>
+                                      handleOpenModelSettings(modelLandingState.primaryAction || 'models')
+                                    }
+                                  >
+                                    {modelLandingState.kind === 'siwc_needs_reauth'
+                                      ? (landingLang === 'en' ? 'Reconnect ChatGPT…' : 'ChatGPT 需重新授权…')
+                                      : modelLandingState.kind === 'configured_none_enabled'
+                                        ? (landingLang === 'en' ? 'Enable models…' : '去启用模型…')
+                                        : (landingLang === 'en' ? 'Configure models…' : '配置模型…')}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
                           ) : null}
                           <ThinkingStrengthPicker
                             options={currentThinkingStrengths}

@@ -1298,6 +1298,32 @@ export default function Settings({ onClose }) {
   }, [activeSection]);
 
   useEffect(() => {
+    if (activeSection !== 'models' || modelAllowlistLoading || modelConfigForSettings == null) return;
+    const params = new URLSearchParams(location.search);
+    const action = (params.get('action') || '').trim();
+    if (!action) return;
+    if (action === 'add-provider') {
+      openAddProviderModal();
+    } else if (action === 'siwc' || action === 'codex') {
+      pickAddProvider(action);
+    } else {
+      return;
+    }
+    params.delete('action');
+    const nextSearch = params.toString();
+    navigate(`/settings/models${nextSearch ? `?${nextSearch}` : ''}${location.hash || ''}`, { replace: true });
+  }, [
+    activeSection,
+    modelAllowlistLoading,
+    modelConfigForSettings,
+    location.search,
+    location.hash,
+    navigate,
+    openAddProviderModal,
+    pickAddProvider,
+  ]);
+
+  useEffect(() => {
     const hash = (location.hash || '').replace(/^#/, '');
     if (hash !== SETTINGS_AGENT_MEMORY_HASH) return;
     setAgentFileTab('memory-long');

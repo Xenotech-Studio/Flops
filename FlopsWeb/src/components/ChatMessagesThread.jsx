@@ -10,6 +10,7 @@ import AssistantMarkdownWithRefs from '../flops-chat-ui/AssistantMarkdownWithRef
 import VirtualMessageList from './VirtualMessageList.jsx';
 import ThinkingBlock from './ThinkingBlock.jsx';
 import TaskEventCard from './TaskEventCard.jsx';
+import ChatEmptyLanding from './ChatEmptyLanding.jsx';
 import { isToolPackageNav } from '../utils/chatToolPackageNav.js';
 
 function areChatMessagesThreadPropsEqual(prev, next) {
@@ -55,7 +56,12 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.onEditComposerBridgeClear === next.onEditComposerBridgeClear &&
     prev.onShowMessageDetails === next.onShowMessageDetails &&
     prev.onOpenSubagentView === next.onOpenSubagentView &&
-    prev.onOpenConversation === next.onOpenConversation
+    prev.onOpenConversation === next.onOpenConversation &&
+    prev.modelLandingState === next.modelLandingState &&
+    prev.selectedModelLabel === next.selectedModelLabel &&
+    prev.landingLang === next.landingLang &&
+    prev.onOpenModelSettings === next.onOpenModelSettings &&
+    prev.onRetryModelConfig === next.onRetryModelConfig
   );
 }
 
@@ -102,6 +108,11 @@ function ChatMessagesThreadInner({
   onShowMessageDetails,
   onOpenSubagentView,
   onOpenConversation,
+  modelLandingState,
+  selectedModelLabel,
+  landingLang,
+  onOpenModelSettings,
+  onRetryModelConfig,
 }) {
   const referenceExecutorContext = useMemo(
     () => ({ executorDeviceNames: conversation?.executor_device_names }),
@@ -264,7 +275,13 @@ function ChatMessagesThreadInner({
       ) : null}
       {!conversationFetchLoading && messages.length === 0 && !streaming && (
         <div className="empty-state">
-          <p>开始新的对话吧！</p>
+          <ChatEmptyLanding
+            modelLandingState={modelLandingState}
+            selectedModelLabel={selectedModelLabel}
+            lang={landingLang}
+            onOpenModelSettings={onOpenModelSettings}
+            onRetryModelConfig={onRetryModelConfig}
+          />
         </div>
       )}
       {!conversationFetchLoading && (
