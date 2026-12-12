@@ -15452,13 +15452,13 @@ async def create_performance_session(
         raise HTTPException(status_code=429, detail=str(exc)) from exc
 
     try:
-        # The session's one polling task owns the initial RPC, including for
-        # concurrent POSTs from different views of the same device.
+        # Each independent session owns its own initial RPC before POST returns.
         await asyncio.wait_for(session.initial_poll_done.wait(), _performance.CREATE_WAIT_SECONDS)
         current = await asyncio.wait_for(
             _require_performance_session(user_id, session.id), _performance.CREATE_WAIT_SECONDS
         )
     except asyncio.TimeoutError as exc:
+        _performance_sessions.release(session, body.view_id)
         raise HTTPException(status_code=503, detail="Performance session initialization timed out") from exc
     if body.view_id not in current.views:
         raise HTTPException(status_code=404, detail="Performance view has expired")
@@ -15506,13 +15506,12 @@ async def read_performance_session(
 @app.patch("/api/cocoder/performance/sessions/{session_id}")
 async def set_performance_session_interval(
     session_id: str,
-    body: _performance.SetPerformanceInterval,
+    body: _performance.UpdatePerformanceSession,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
     session = await _require_performance_session(user_id, session_id)
-    session.interval_s = body.interval_s
-    session.wake.set()
-    return {"interval_s": session.interval_s}
+    session.update_config(interval_s=body.interval_s, retention_s=body.retention_s)
+    return {"interval_s": session.interval_s, "retention_s": session.retention_s}
 
 
 @app.delete("/api/cocoder/performance/sessions/{session_id}/views/{view_id}")

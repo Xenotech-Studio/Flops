@@ -8,7 +8,7 @@ import time
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 CAPABILITY = "executor.performance.window.v1"
 TOOL = "local_performance_read_window"
@@ -16,20 +16,53 @@ VIEW_LEASE = 90
 FIRST_SAMPLE_WAIT_SECONDS = 7.0
 WINDOW_RPC_TIMEOUT_SECONDS = 2.5
 CREATE_WAIT_SECONDS = 4.0
-HISTORY_SECONDS = 600
+EXECUTOR_SAMPLE_INTERVAL_SECONDS = 3
+DEFAULT_RETENTION_SECONDS = 600
+MIN_RETENTION_SECONDS = 30
+MAX_RETENTION_SECONDS = 3600
+HISTORY_SECONDS = DEFAULT_RETENTION_SECONDS
+MAX_POINTS_CAP = 1220
 MAX_POINTS = 200
-MAX_SESSIONS_PER_USER = 16
+MAX_SESSIONS_PER_USER = 32
+MAX_SESSIONS_PER_DEVICE = 8
 MAX_VIEWS = 16
+
+
+def max_points_for_retention(retention_s: int) -> int:
+    """Bound ring capacity to cover retention_s at Executor's fixed 3s sampling rate."""
+    needed = (retention_s + EXECUTOR_SAMPLE_INTERVAL_SECONDS - 1) // EXECUTOR_SAMPLE_INTERVAL_SECONDS + 10
+    return min(MAX_POINTS_CAP, max(20, needed))
 
 
 class CreatePerformanceSession(BaseModel):
     device_id: str = Field(min_length=1, max_length=512)
     view_id: str = Field(min_length=1, max_length=80)
     interval_s: int = Field(default=5, strict=True, ge=3, le=30)
+    retention_s: int = Field(
+        default=DEFAULT_RETENTION_SECONDS,
+        strict=True,
+        ge=MIN_RETENTION_SECONDS,
+        le=MAX_RETENTION_SECONDS,
+    )
 
 
-class SetPerformanceInterval(BaseModel):
-    interval_s: int = Field(strict=True, ge=3, le=30)
+class UpdatePerformanceSession(BaseModel):
+    interval_s: int | None = Field(default=None, strict=True, ge=3, le=30)
+    retention_s: int | None = Field(
+        default=None,
+        strict=True,
+        ge=MIN_RETENTION_SECONDS,
+        le=MAX_RETENTION_SECONDS,
+    )
+
+    @model_validator(mode="after")
+    def _require_any_field(self) -> "UpdatePerformanceSession":
+        if self.interval_s is None and self.retention_s is None:
+            raise ValueError("interval_s or retention_s is required")
+        return self
+
+
+SetPerformanceInterval = UpdatePerformanceSession
 
 
 class GpuMetric(BaseModel):
@@ -68,16 +101,19 @@ def utc_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def _empty_history() -> deque[tuple[float, int, dict[str, Any]]]:
+    return deque(maxlen=max_points_for_retention(DEFAULT_RETENTION_SECONDS))
+
+
 @dataclass
 class PerformanceSession:
     id: str
     user_id: str
     device_id: str
     interval_s: int
+    retention_s: int = DEFAULT_RETENTION_SECONDS
     views: dict[str, float] = field(default_factory=dict[str, float])
-    history: deque[tuple[float, int, dict[str, Any]]] = field(
-        default_factory=lambda: deque(maxlen=MAX_POINTS)
-    )
+    history: deque[tuple[float, int, dict[str, Any]]] = field(default_factory=_empty_history)
     task: asyncio.Task[None] | None = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -91,6 +127,11 @@ class PerformanceSession:
     grant_version: str | None = None
     establish_shared_cursor: bool = False
     restart_pending: bool = False
+
+    def __post_init__(self) -> None:
+        target = max_points_for_retention(self.retention_s)
+        if self.history.maxlen != target:
+            self.history = deque(self.history, maxlen=target)
 
     def notify(self) -> None:
         self.changed.set()
@@ -112,14 +153,30 @@ class PerformanceSession:
         for view, deadline in list(self.views.items()):
             if deadline <= now:
                 del self.views[view]
-        while self.history and now - self.history[0][0] >= HISTORY_SECONDS:
+        while self.history and now - self.history[0][0] >= self.retention_s:
             self.history.popleft()
+
+    def update_config(
+        self,
+        *,
+        interval_s: int | None = None,
+        retention_s: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        if interval_s is not None:
+            self.interval_s = interval_s
+        if retention_s is not None:
+            self.retention_s = retention_s
+            self.history = deque(self.history, maxlen=max_points_for_retention(retention_s))
+            self.prune(time.monotonic() if now is None else now)
+        self.wake.set()
 
     def snapshot(self, after: int = 0) -> dict[str, Any]:
         return {
             "session_id": self.id,
             "device_id": self.device_id,
             "interval_s": self.interval_s,
+            "retention_s": self.retention_s,
             "state": self.state,
             "clock": self.clock,
             "samples": [sample for _, cursor, sample in self.history if cursor > after],
@@ -187,29 +244,45 @@ class PerformanceSessions:
         self._access = access
         self._fetch = fetch
         self._sessions: dict[str, PerformanceSession] = {}
-        self._devices: dict[tuple[str, str], str] = {}
+        self._devices: dict[tuple[str, str], set[str]] = {}
 
-    def create(self, user_id: str, request: CreatePerformanceSession, grant_version: str | None = None) -> PerformanceSession:
+    def create(
+        self,
+        user_id: str,
+        request: CreatePerformanceSession,
+        grant_version: str | None = None,
+    ) -> PerformanceSession:
         key = (user_id, request.device_id)
-        session = self._sessions.get(self._devices.get(key, ""))
         now = time.monotonic()
-        if session:
-            session.prune(now)
-            if not session.views or session.grant_version != grant_version:
-                self.close(session)
-                session = None
-        if session is None:
-            if sum(uid == user_id for uid, _ in self._devices) >= MAX_SESSIONS_PER_USER:
-                raise OverflowError("too many performance sessions")
-            session = PerformanceSession(uuid4().hex, user_id, request.device_id, request.interval_s)
-            session.grant_version = grant_version
-            session.establish_shared_cursor = grant_version is not None
-            self._sessions[session.id] = session
-            self._devices[key] = session.id
-            session.task = asyncio.create_task(self._run(session))
-        if request.view_id not in session.views and len(session.views) >= MAX_VIEWS:
-            raise OverflowError("too many performance views")
+        for sid in list(self._devices.get(key, ())):
+            existing = self._sessions.get(sid)
+            if existing is None:
+                self._devices[key].discard(sid)
+                continue
+            existing.prune(now)
+            if not existing.views or existing.grant_version != grant_version:
+                self.close(existing)
+        if not self._devices.get(key):
+            self._devices.pop(key, None)
+
+        if len(self._devices.get(key, ())) >= MAX_SESSIONS_PER_DEVICE:
+            raise OverflowError("too many performance sessions for this device")
+        if sum(1 for item in self._sessions.values() if item.user_id == user_id) >= MAX_SESSIONS_PER_USER:
+            raise OverflowError("too many performance sessions")
+
+        session = PerformanceSession(
+            uuid4().hex,
+            user_id,
+            request.device_id,
+            request.interval_s,
+            retention_s=request.retention_s,
+        )
+        session.grant_version = grant_version
+        session.establish_shared_cursor = grant_version is not None
         session.views[request.view_id] = now + VIEW_LEASE
+        self._sessions[session.id] = session
+        self._devices.setdefault(key, set()).add(session.id)
+        session.task = asyncio.create_task(self._run(session))
         return session
 
     def get(self, user_id: str, session_id: str) -> PerformanceSession | None:
@@ -231,9 +304,10 @@ class PerformanceSessions:
             self.close(session)
 
     def revoke(self, user_id: str, device_id: str) -> None:
-        session = self._sessions.get(self._devices.get((user_id, device_id), ""))
-        if session:
-            self.close(session)
+        for sid in list(self._devices.get((user_id, device_id), ())):
+            session = self._sessions.get(sid)
+            if session is not None:
+                self.close(session)
 
     def close(self, session: PerformanceSession) -> None:
         if self._sessions.get(session.id) is not session:
@@ -243,7 +317,12 @@ class PerformanceSessions:
         session.initial_poll_done.set()
         session.notify()
         self._sessions.pop(session.id, None)
-        self._devices.pop((session.user_id, session.device_id), None)
+        key = (session.user_id, session.device_id)
+        bucket = self._devices.get(key)
+        if bucket is not None:
+            bucket.discard(session.id)
+            if not bucket:
+                self._devices.pop(key, None)
         if session.task and session.task is not asyncio.current_task():
             session.task.cancel()
 

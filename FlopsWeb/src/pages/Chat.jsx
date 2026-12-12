@@ -91,6 +91,7 @@ import {
   // Cocoder 代码引用 pill（Web W1）：点 [[ref:...]] pill → 只读片段预览
   CocoderRefContext,
   CocoderWorkspaceContext,
+  useTopBarWidgets,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -1752,6 +1753,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [cocoderPreviewFileKey, setCocoderPreviewFileKey] = useState(null);
   const [cocoderExpandedKeys, setCocoderExpandedKeys] = useState([]);
   const [cocoderAddOpen, setCocoderAddOpen] = useState(false);
+  const topBarWidgets = useTopBarWidgets();
   const [cocoderWorkspacePick, setCocoderWorkspacePick] = useState(null);
   const cocoderRefPickNonceRef = useRef(0);
   const [cocoderOpenAfterRoot, setCocoderOpenAfterRoot] = useState(null);
@@ -9783,6 +9785,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onRetryDevice={refreshCocoderDevices}
                   deviceWorkspaceRoots={cocoderDeviceWorkspaceRoots}
                   onResolveWorkspaceRoot={registerCocoderWorkspaceRoot}
+                  onPinPerformanceWidget={topBarWidgets?.enablePerformanceWidget}
+                  isPerformanceWidgetPinned={topBarWidgets?.isPerformanceWidgetEnabled}
                   activeFile={cocoderActiveFile}
                   openFiles={cocoderOpenFiles}
                   activeFileKey={cocoderActiveFileKey}

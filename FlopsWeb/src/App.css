@@ -2,3 +2,11 @@
 * {
   box-sizing: border-box;
 }
+
+.web-topbar-widgets {
+  position: fixed;
+  top: 10px;
+  right: 52px;
+  z-index: 60;
+  max-width: min(440px, calc(100vw - 120px));
+}

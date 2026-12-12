@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { DeviceManagementView } from '../flops-chat-ui';
+import { DeviceManagementView, useTopBarWidgets } from '../flops-chat-ui';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { formatUserDateTime } from '../utils/userTime.js';
@@ -16,6 +16,7 @@ const REFRESH_INTERVAL_MS = 3000;
 export function DevicesSettingsPanel({ pollIntervalMs = REFRESH_INTERVAL_MS } = {}) {
   const { getAuthHeaders } = useAuthContext();
   const { timeZone } = useDisplaySettings();
+  const topBarWidgets = useTopBarWidgets();
 
   const loadDevices = useCallback(async () => {
     const response = await fetch(`${API_BASE}/local_executor/devices`, {
@@ -101,6 +102,8 @@ export function DevicesSettingsPanel({ pollIntervalMs = REFRESH_INTERVAL_MS } = 
       shareSupported
       formatTime={formatTime}
       pollIntervalMs={pollIntervalMs}
+      isPerformanceWidgetActive={topBarWidgets?.isPerformanceWidgetEnabled}
+      onTogglePerformanceWidget={topBarWidgets?.togglePerformanceWidget}
       embedded
     />
   );

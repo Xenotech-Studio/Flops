@@ -46,36 +46,144 @@ def test_cpu_info_survives_window_validation_and_old_samples_remain_valid():
     }
 
 
-def test_background_session_reuses_views_and_cancels_pending_rpc():
+def test_same_device_independent_sessions_isolate_interval_retention_and_lifecycle():
     async def exercise():
-        started = asyncio.Event()
-        cancelled = asyncio.Event()
+        started = 0
+        cancelled = []
 
         async def access(*_):
             return DeviceAccess("online")
 
         async def fetch(_user, _device, arguments):
+            nonlocal started
             assert arguments["to_utc_ms"] - arguments["from_utc_ms"] == 30000
-            started.set()
+            started += 1
+            idx = started
             try:
                 await asyncio.Future()
             finally:
-                cancelled.set()
+                cancelled.append(idx)
 
         sessions = PerformanceSessions(access, fetch)
-        first = sessions.create("account", CreatePerformanceSession(device_id="device", view_id="first"))
-        second = sessions.create("account", CreatePerformanceSession(device_id="device", view_id="second"))
-        assert first is second
+        first = sessions.create(
+            "account",
+            CreatePerformanceSession(device_id="device", view_id="cocoder", interval_s=5, retention_s=600),
+        )
+        second = sessions.create(
+            "account",
+            CreatePerformanceSession(device_id="device", view_id="widget", interval_s=15, retention_s=120),
+        )
+        assert first is not second
+        assert first.id != second.id
+        assert first.interval_s == 5 and first.retention_s == 600
+        assert second.interval_s == 15 and second.retention_s == 120
         assert sessions.get("other", first.id) is None
-        await asyncio.wait_for(started.wait(), timeout=1)
-        sessions.release(first, "first")
-        assert sessions.get("account", first.id) is first
-        assert not cancelled.is_set()
-        sessions.release(first, "second")
-        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        await asyncio.sleep(0.05)
+        assert started == 2
+        # Adjusting first session's interval/retention must not affect second session.
+        first.update_config(interval_s=30, retention_s=180)
+        assert first.interval_s == 30 and first.retention_s == 180
+        assert second.interval_s == 15 and second.retention_s == 120
+        # Releasing first session cancels only first; second keeps running.
+        sessions.release(first, "cocoder")
+        await asyncio.sleep(0.05)
         assert sessions.get("account", first.id) is None
+        assert sessions.get("account", second.id) is second
+        assert len(cancelled) == 1
+        sessions.release(second, "widget")
+        await asyncio.sleep(0.05)
+        assert sessions.get("account", second.id) is None
+        assert len(cancelled) == 2
 
     asyncio.run(exercise())
+
+
+def test_dynamic_retention_shrink_prunes_and_grow_accumulates():
+    session = PerformanceSession("session", "owner", "device", 5, retention_s=300)
+    # Seed 5 points spanning 240s ending at t=1000.
+    for i, ts in enumerate((760.0, 820.0, 880.0, 940.0, 995.0), start=1):
+        session.cursor = i
+        session.history.append((ts, i, {"seq": i, "cursor": i, "sampled_utc_ms": int(ts * 1000), "cpu_percent": float(i)}))
+    assert [s["cursor"] for s in session.snapshot()["samples"]] == [1, 2, 3, 4, 5]
+    assert session.snapshot()["retention_s"] == 300
+    # Shrink to 120s at now=1000 -> drops points at 760, 820, 880 (1000-880=120 >= 120).
+    session.update_config(retention_s=120, now=1000.0)
+    assert [s["cursor"] for s in session.snapshot()["samples"]] == [4, 5]
+    assert session.snapshot(1)["history_truncated"] is True
+    # Grow to 900s -> existing points retained, maxlen expanded to cover 900s at 3s sampling.
+    session.update_config(retention_s=900, now=1001.0)
+    assert [s["cursor"] for s in session.snapshot()["samples"]] == [4, 5]
+    assert session.history.maxlen is not None and session.history.maxlen >= 300
+    for j in range(6, 260):
+        session.cursor = j
+        session.history.append((1001.0 + j * 3, j, {"seq": j, "cursor": j, "sampled_utc_ms": int((1001 + j * 3) * 1000)}))
+    assert len(session.history) == 256
+
+
+def test_revoke_closes_all_independent_sessions_for_device():
+    async def exercise():
+        async def access(_user, device):
+            return DeviceAccess("online", "grant-v1" if "@shared:" in device else None)
+
+        async def fetch(*_):
+            return window("boot", 1, 2).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        s1 = sessions.create("grantee", CreatePerformanceSession(device_id="dev@shared:owner", view_id="v1", interval_s=5), "grant-v1")
+        s2 = sessions.create("grantee", CreatePerformanceSession(device_id="dev@shared:owner", view_id="v2", interval_s=15, retention_s=90), "grant-v1")
+        other = sessions.create("grantee", CreatePerformanceSession(device_id="own-dev", view_id="v3", interval_s=5))
+        try:
+            await asyncio.wait_for(asyncio.gather(s1.initial_poll_done.wait(), s2.initial_poll_done.wait(), other.initial_poll_done.wait()), 1)
+            assert s1.id != s2.id
+            sessions.revoke("grantee", "dev@shared:owner")
+            assert sessions.get("grantee", s1.id) is None
+            assert sessions.get("grantee", s2.id) is None
+            assert not s1.history and not s2.history
+            assert sessions.get("grantee", other.id) is other
+        finally:
+            await sessions.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_per_device_quota_bounds_independent_sessions():
+    async def exercise():
+        from agent.tools.performance_sessions import MAX_SESSIONS_PER_DEVICE
+
+        async def access(*_):
+            return DeviceAccess("online")
+
+        async def fetch(*_):
+            return window("boot", 1).model_dump()
+
+        sessions = PerformanceSessions(access, fetch)
+        try:
+            created = [
+                sessions.create("owner", CreatePerformanceSession(device_id="dev", view_id=f"v{i}", interval_s=5))
+                for i in range(MAX_SESSIONS_PER_DEVICE)
+            ]
+            assert len({s.id for s in created}) == MAX_SESSIONS_PER_DEVICE
+            try:
+                sessions.create("owner", CreatePerformanceSession(device_id="dev", view_id="overflow", interval_s=5))
+            except OverflowError:
+                pass
+            else:
+                raise AssertionError("expected OverflowError on exceeding MAX_SESSIONS_PER_DEVICE")
+        finally:
+            await sessions.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_30s_interval_reports_honest_missing_samples_gap():
+    session = PerformanceSession("session", "owner", "device", 30, retention_s=600)
+    # First pull gets seq 1..10; next pull after >30s Executor retention misses seq 11 and gets 12..21.
+    session.ingest(window("boot", *range(1, 11)), 1000, 1050, 50)
+    session.ingest(window("boot", *range(12, 22)), 32000, 32050, 50)
+    samples = session.snapshot()["samples"]
+    assert [s["seq"] for s in samples[:11]] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]
+    assert samples[10]["gap_before"] == "missing_samples"
+    assert samples[11]["gap_before"] is None
 
 
 def test_revocation_during_fetch_drops_response():
@@ -283,24 +391,24 @@ def test_authenticated_executor_websocket_reads_real_linux_samples(monkeypatch, 
         backing.close()
 
 
-def test_concurrent_posts_share_initial_rpc_and_anchor_the_next_interval(monkeypatch):
+def test_concurrent_posts_create_independent_sessions_with_real_initial_polls(monkeypatch):
     import time
     import httpx
     import server
 
     async def exercise():
-        requested = asyncio.Event()
-        finish = asyncio.Event()
         calls = []
+        two_started = asyncio.Event()
+        finish = asyncio.Event()
 
         async def access(*_):
-            # Authorization time must not shorten the device interval.
             await asyncio.sleep(0.01)
             return DeviceAccess("online")
 
         async def fetch(_user, _device, args):
             calls.append((time.monotonic(), args))
-            requested.set()
+            if len(calls) >= 2:
+                two_started.set()
             await finish.wait()
             return window("boot", len(calls) + 1).model_dump()
 
@@ -311,27 +419,28 @@ def test_concurrent_posts_share_initial_rpc_and_anchor_the_next_interval(monkeyp
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://testserver") as client:
                 route = "/api/cocoder/performance/sessions"
-                started = time.monotonic()
                 readers = [
-                    asyncio.create_task(client.post(route, json={"device_id": "fixture", "view_id": view, "interval_s": 3}))
-                    for view in ("first", "second")
+                    asyncio.create_task(client.post(route, json={"device_id": "fixture", "view_id": "first", "interval_s": 3, "retention_s": 120})),
+                    asyncio.create_task(client.post(route, json={"device_id": "fixture", "view_id": "second", "interval_s": 15})),
                 ]
-                await asyncio.wait_for(requested.wait(), 1)
-                assert len(calls) == 1 and all(not reader.done() for reader in readers)
-                requested.clear()
+                await asyncio.wait_for(two_started.wait(), 1)
+                assert len(calls) == 2 and all(not reader.done() for reader in readers)
                 finish.set()
-                initial, joined = [response.json() for response in await asyncio.gather(*readers)]
-                assert initial["session_id"] == joined["session_id"]
-                assert initial["samples"] == joined["samples"]
-                assert initial["samples"][0]["cpu_percent"] == 0
-                print(f"Concurrent POSTs returned cached samples in {(time.monotonic()-started)*1000:.1f} ms with one RPC")
-                await asyncio.wait_for(requested.wait(), 4)
-                assert len(calls) == 2
-                interval = calls[1][0] - calls[0][0]
-                assert 2.99 <= interval < 3.5
-                assert calls[1][1]["after"] == {"boot_id": "boot", "seq": 2}
-                assert calls[0][1]["to_utc_ms"] - calls[0][1]["from_utc_ms"] == 30000
-                print(f"Next window RPC started {interval:.3f} s after the first")
+                first_res, second_res = [response.json() for response in await asyncio.gather(*readers)]
+                assert first_res["session_id"] != second_res["session_id"]
+                assert first_res["interval_s"] == 3 and first_res["retention_s"] == 120
+                assert second_res["interval_s"] == 15 and second_res["retention_s"] == 600
+                assert first_res["samples"] and second_res["samples"]
+                # PATCH first session does not alter second session
+                patch_res = await client.patch(f"{route}/{first_res['session_id']}", json={"interval_s": 10, "retention_s": 90})
+                assert patch_res.status_code == 200
+                assert patch_res.json() == {"interval_s": 10, "retention_s": 90}
+                second_get = (await client.get(f"{route}/{second_res['session_id']}", params={"view_id": "second"})).json()
+                assert second_get["interval_s"] == 15 and second_get["retention_s"] == 600
+                # Legacy PATCH with only interval_s remains supported
+                legacy_patch = await client.patch(f"{route}/{second_res['session_id']}", json={"interval_s": 30})
+                assert legacy_patch.status_code == 200
+                assert legacy_patch.json() == {"interval_s": 30, "retention_s": 600}
         finally:
             await sessions.shutdown()
 

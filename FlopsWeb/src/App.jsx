@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuthContext } from './userSystem/app/index.js';
+import { TopBarWidgetsProvider, TopBarWidgets } from './flops-chat-ui';
 import { ADMIN_USER_IDS } from './constants.js';
 import Login from './pages/Login';
 import Intro from './pages/Intro';
@@ -82,6 +83,7 @@ function AdminRoute({ children }) {
  * 仅随 location 更新「当前会话 id」。
  */
 function ChatPersistentLayout() {
+  const { user, getAuthHeaders } = useAuthContext();
   const location = useLocation();
   const navigate = useNavigate();
   const prevNonSettingsPathRef = useRef('/');
@@ -135,11 +137,16 @@ function ChatPersistentLayout() {
   }, [navigate]);
 
   return (
-    <>
+    <TopBarWidgetsProvider
+      userId={user?.user_id || user?.id || ''}
+      serverBaseUrl=""
+      getAuthHeaders={getAuthHeaders}
+    >
       <Outlet />
+      <TopBarWidgets slot="top-right" className="web-topbar-widgets" />
       <Chat routeConversationId={routeConversationId} routeFlowtaskProjectId={routeFlowtaskProjectId} />
       {showSettingsModal ? <SettingsModalOverlay onClose={closeSettingsModal} /> : null}
-    </>
+    </TopBarWidgetsProvider>
   );
 }
 
