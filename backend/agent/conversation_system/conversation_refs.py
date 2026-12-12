@@ -122,6 +122,18 @@ def _validate_key(meta: dict[str, Any], cid: str, key: bytes | None) -> None:
     # 的建会话协议。后续出现密文后，每次读取仍会校验密钥，不能返回解密占位符。
 
 
+def validated_self_key(r: Any, uid: str, cid: str, key: bytes | None) -> bytes | None:
+    """Return key only when cid is owned by uid and key decrypts cid's authoritative ciphertext."""
+    if key is None or len(key) != 32:
+        return None
+    try:
+        meta = owned_meta(r, uid, cid)
+        _validate_key(meta, cid, key)
+        return key
+    except RefError:
+        return None
+
+
 def target_key(r: Any, uid: str, current: str, target: str, key: bytes | None) -> bytes | None:
     if key is None:
         return None

@@ -1618,8 +1618,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     getAuthHeaders, getKUserBytes: getKUserBytesLocal, getTransportPubkey,
     getCurrentId: () => conversationIdRef.current,
     isNewEncrypted: () => pendingNewChatEncryptedRef.current,
-    open: id => navigate(`/c/${encodeURIComponent(id)}`),
-  }), [getAuthHeaders, getKUserBytesLocal, navigate]);
+    open: id => handleOpenSubagentView({ sessionId: id, agentType: 'flops' }),
+  }), [getAuthHeaders, getKUserBytesLocal, handleOpenSubagentView]);
 
   /** 按 agent_id 拉 agent profile（只为拿 k_agent_blob 现场派生目标 K_agent）。
    *  同 fetchConvMetaForCrypto，须在授权回调之前定义以避开 useCallback 依赖数组的 TDZ。 */

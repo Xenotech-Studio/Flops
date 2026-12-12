@@ -628,5 +628,60 @@ def test_encrypted_ref_meta_fail_closed_and_plain_target_compat(env, server_env)
     assert [m["content"] for m in plain_read["messages"]] == ["plain body"]
 
 
+def test_subagent_view_endpoint_serves_referenced_and_self_encrypted_conversations_safely(
+    env, server_env, monkeypatch
+):
+    """复用 SubagentViewModal 的 /subagent_view 端点支持已授权引用对话与加密自引用，未授权/错密钥仍 fail closed。"""
+    server = server_env
+    monkeypatch.setattr(server, "_get_encrypted_child_kconv", lambda *args: None)
+    monkeypatch.setattr(server, "_keystash", SimpleNamespace(take=lambda *args: None))
+    monkeypatch.setattr(server, "decrypt_with_transport_priv", lambda _priv, raw: raw)
+
+    env.save(env.current, "cur-u1", 0, key=CURRENT_KEY, content="self secret message")
+    env.save(env.target, "tgt-u1", 0, key=TARGET_KEY, content="referenced secret message")
+    cur_wire = base64.b64encode(CURRENT_KEY).decode("ascii")
+    wrong_wire = base64.b64encode(b"w" * 32).decode("ascii")
+
+    # 未建立引用授权前，外部加密目标不得经 /subagent_view 泄露正文。
+    unauth = asyncio.run(server.get_subagent_conversation_view(
+        env.current,
+        {"target": env.target, "agent_type": "flops", "limit_rounds": 1, "k_conv_wire": cur_wire},
+        user_id=env.uid,
+    ))
+    assert unauth["status"] == "needs_authorization"
+    assert "referenced secret message" not in json.dumps(unauth, ensure_ascii=False)
+
+    # 建立只读引用授权后，/subagent_view 可直接解密展示最近一轮供 SubagentViewModal 复用。
+    env.prepare([pointer(env.target)])
+    ref_view = asyncio.run(server.get_subagent_conversation_view(
+        env.current,
+        {"target": env.target, "agent_type": "flops", "limit_rounds": 1, "k_conv_wire": cur_wire},
+        user_id=env.uid,
+    ))
+    assert ref_view["success"] is True
+    assert ref_view.get("status") != "needs_authorization"
+    assert [m["content"] for m in ref_view["messages_full"]] == ["referenced secret message"]
+
+    # 加密自引用：有效当前对话 k_conv_wire 可读；缺密钥或错密钥必须 fail closed。
+    self_view = asyncio.run(server.get_subagent_conversation_view(
+        env.current,
+        {"target": env.current, "agent_type": "flops", "limit_rounds": 1, "k_conv_wire": cur_wire},
+        user_id=env.uid,
+    ))
+    assert self_view["success"] is True and self_view["access"] == "self_conversation"
+    assert [m["content"] for m in self_view["messages_full"]] == ["self secret message"]
+
+    for bad_req in (
+        {"target": env.current, "agent_type": "flops", "limit_rounds": 1},
+        {"target": env.current, "agent_type": "flops", "limit_rounds": 1, "k_conv_wire": wrong_wire},
+    ):
+        denied_self = asyncio.run(server.get_subagent_conversation_view(
+            env.current, bad_req, user_id=env.uid,
+        ))
+        assert denied_self["status"] == "needs_authorization"
+        assert "self secret message" not in json.dumps(denied_self, ensure_ascii=False)
+
+
+
 
 

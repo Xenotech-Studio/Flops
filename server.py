@@ -10422,6 +10422,20 @@ async def _flops_read_conversation_or_authorize(
             return content
         return {"success": True, "grade": "A", "access": "plaintext_own", **content,
                 **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
+    # 档 A-1b：本对话自引用（target == requester_conversation_id 且 ambient K_conv 通过本对话密文校验）→ 免授权
+    if target == requester_conversation_id:
+        from agent.crypto_system.crypto_context import get_active_kconv as _get_self_kconv
+        _self_k = await asyncio.to_thread(
+            _conversation_refs.validated_self_key, redis_client_user, user_id, target, _get_self_kconv(),
+        )
+        if _self_k:
+            content = await read_content(_self_k)
+            if content is None:
+                return {"success": False, "error": "读取目标对话失败"}
+            if content.get("success") is False:
+                return content
+            return {"success": True, "grade": "A", "access": "self_conversation", **content,
+                    **_authorization_fields(AUTHZ_NOT_REQUIRED), "note": _authz_note(AUTHZ_NOT_REQUIRED)}
     # 档 A-2：本对话自己 spawn 的加密子对话（父镜像 key，ambient=本对话 K_conv）→ 免授权
     _ck = _get_encrypted_child_kconv(user_id, target, tmeta)
     if _ck:

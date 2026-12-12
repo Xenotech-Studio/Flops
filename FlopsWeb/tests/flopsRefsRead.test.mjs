@@ -38,7 +38,8 @@ const bundled = await build({ stdin: { contents: `
   export const content = props => renderToStaticMarkup(React.createElement(Content, props));
   export const row = props => renderToStaticMarkup(React.createElement(Row, props));
 `, resolveDir: web, loader: 'jsx' }, bundle: true, format: 'cjs', platform: 'node',
-  packages: 'external', write: false, plugins: [{ name: 'unused-image-preview', setup(builder) {
+  external: ['react', 'react-dom', 'react-dom/server', 'react/jsx-runtime'], alias: { '@': path.join(web, 'src') },
+  write: false, loader: { '.css': 'empty' }, plugins: [{ name: 'unused-image-preview', setup(builder) {
     builder.onResolve({ filter: /^@\/flowdoc-editor-core\/AttachmentPreviewModal.jsx$/ }, () => ({ path: 'image-preview', namespace: 'stub' }));
     builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export default () => null;' }));
   } }] });
@@ -70,7 +71,8 @@ test('both conversation kinds render as pointer chips with generic encrypted lab
     const ref = buildConversationRef(target, anchor);
     const html = module.exports.content({ content: `read ${ref.mention_text}`, metadata: { flops_refs: [ref] } });
     assert.match(html, /ref-chip--pointer/);
-    assert.match(html, /点击查看/);
+    assert.doesNotMatch(html, /点击查看/);
+    assert.doesNotMatch(html, /ref-chip__sub/);
     assert.match(html, /lucide-message/);
     assert.doesNotMatch(html, /private title|target_k_conv_wire/);
   }
