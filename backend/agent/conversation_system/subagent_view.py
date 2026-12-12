@@ -36,8 +36,15 @@ def parse_anchor(arguments: dict[str, Any]) -> tuple[str, str] | None:
             ref=True,
         )
     if present and not anchors:
+        # Strict/schema-filling callers populate both unused string anchor fields with "".
+        # Single-anchor empty values or whitespace placeholders remain invalid_ref so exact
+        # reads never silently expand to whole-conversation scope.
+        if present == ["msg_id", "run_id"] and arguments["msg_id"] == "" and arguments["run_id"] == "":
+            return None
         raise ViewArgumentError(
-            present, "请从原引用复制一个真实 ID。精确读取缺少锚时无法继续，勿改读整段对话。",
+            present,
+            "请从原引用复制一个真实 ID；若是普通整对话读取，请省略 msg_id 与 run_id。"
+            "精确读取缺少锚时无法继续，勿改读整段对话。",
             ref=True,
         )
     return anchors[0] if anchors else None
@@ -120,7 +127,7 @@ class ConversationView:
 
 def parse_view(arguments: dict[str, Any]) -> ConversationView | None:
     mode = arguments.get("mode")
-    if "mode" not in arguments:
+    if "mode" not in arguments or mode == "":
         # Some older callers fill unused fields with zero/empty placeholders.
         _reject_unused(arguments, ("offset", "tail", "keyword", "context"), "省略 mode 时只支持 limit，读取对话尾部消息。")
         return None

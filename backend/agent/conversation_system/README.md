@@ -109,7 +109,7 @@ SQLite 事务独占更新这三个授权字段，普通会话保存保留权威�
 失败返回 `success=false` 与稳定 status：`work_replaced`（原工作已被替换）、
 `message_replaced`、`anchor_unavailable`、`conversation_unavailable`、`work_in_progress`、
 `credential_required`、`credential_invalid`。不读取 orphan，不自动跳转新 run，不递归展开 Ref。
-模型通过 `subagent_get_session(agent_type="flops", session_id=..., msg_id=... | run_id=...)` 精确读取。
+模型通过 `subagent_get_session(agent_type="flops", session_id=...)` 读取普通 `@对话`（省略 `msg_id` / `run_id`；兼容严格网关同时填入 `msg_id=""`、`run_id=""` 空占位），或传单个真实 `msg_id` / `run_id` 精确读取；单锚空值、空白或 `/` 等占位仍返回 `invalid_ref` 不降级扩权。
 新 tool 消息同时写入 run_id；旧 tool 根据调用 ID 和对应 assistant 的调用区间关联，
 run 的身份仍只来自 assistant 上已有的 run_id。
 

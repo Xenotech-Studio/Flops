@@ -184,7 +184,7 @@ def read_ref(
             messages.sort(key=lambda m: int(m.get("_msg_index") or 0))
     elif include_messages:
         # MVP 整对话仍沿用尾部读取上限；精确 run 永不偷偷裁剪。
-        messages = get_conv_messages(cid, tail_limit=100)
+        messages = [message for message in get_conv_messages(cid, tail_limit=100) if message.get("user_id") == uid]
     title = str(meta.get("title") or "对话")
     if meta.get("encrypted"):
         title = "加密对话"

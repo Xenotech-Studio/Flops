@@ -495,8 +495,10 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
         if kind == "conversation_message":
             anchor = "msg_id" if source.get("message_role") == "user" else "run_id"
             args[anchor] = source.get(anchor)
+            return ("subagent_get_session(" + ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
+                    + ") 读取当前内容；只读引用，不授权发送消息。原身份失效时说明原因，不改读新的 run。")
         return ("subagent_get_session(" + ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
-                + ") 读取当前内容；只读引用，不授权发送消息。原身份失效时说明原因，不改读新的 run。")
+                + ") 读取当前内容；普通对话只读引用，省略 msg_id 与 run_id，不授权发送消息。")
     if kind in ("flowdoc_full", "flowdoc_selection"):
         doc_id = str(source.get("doc_id") or "").strip()
         if doc_id:

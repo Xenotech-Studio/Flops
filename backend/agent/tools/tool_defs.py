@@ -371,11 +371,13 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "subagent_get_session",
+            "strict": False,
             "description": (
                 "查看已知 session_id 的会话。需打开 /tools/subagent。"
                 "claude/cursor/codex/agy 读执行端原生 transcript，省略 mode 默认 outline；"
                 "grok 读取 X 研究结果，仅用 limit 控制尾部消息数。"
-                "\n\nFlops：普通读取必须属于当前用户。推荐显式 mode=outline，按用户消息及其后所有回复和工具消息分轮，"
+                "\n\nFlops：普通读取或 @对话 整对话引用必须属于当前用户，且省略 msg_id、run_id（勿传空串或占位值）。"
+                "推荐显式 mode=outline，按用户消息及其后所有回复和工具消息分轮，"
                 "total_blocks 是轮数，按 next_offset 翻页。range 用 offset/limit 或只用 tail；grep 用 keyword，"
                 "可带 context，offset/limit 对展开并去重后的匹配轮次分页。full 首次最多 30 轮，余下改用 range。"
                 "轮内正文及工具详情有上限，见 truncated。省略 mode 保留旧式尾部 20 条消息读取，可用 limit 调整。"
@@ -390,8 +392,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "properties": {
                     "agent_type": {"type": "string", "enum": ["claude", "cursor", "codex", "agy", "flops"], "description": "会话所属的子 agent 类型。"},
                     "session_id": {"type": "string", "description": "要查看的会话 ID（来自 subagent_find_sessions / subagent_start 返回）。"},
-                    "msg_id": {"type": "string", "description": "可省略，仅 Flops。精确读取用户消息，从引用原样复制 msg_id；省略 run_id 和分页字段。勿传 /、null 或占位值。"},
-                    "run_id": {"type": "string", "description": "可省略，仅 Flops。精确读取已完成工作及其工具调用/结果，从引用或通知复制 run_id；省略 msg_id 和分页字段。旧 run 失效时保持原范围。"},
+                    "msg_id": {"type": "string", "description": "可省略，仅 Flops 精确读取用户消息。从引用原样复制 msg_id；普通整对话读取或使用 run_id 时完全省略，勿传空串、/、null 或占位值。"},
+                    "run_id": {"type": "string", "description": "可省略，仅 Flops 精确读取已完成工作及其工具调用/结果。从引用或通知复制 run_id；普通整对话读取或使用 msg_id 时完全省略，勿传空串、/、null 或占位值。旧 run 失效时保持原范围。"},
                     "device_id": {"type": "string", "description": "可选。executor 类型的目标执行端 ID。"},
                     "cwd": {"type": "string", "description": "可选。该会话所在工作目录，建议绝对路径；给定可加速定位。"},
                     "mode": {"type": "string", "enum": ["outline", "range", "grep", "full"], "description": "Flops 普通读取建议 outline，省略时保留旧式尾部读取；CLI 默认 outline。range 取区间，grep 按词搜索，full 有上限。精确引用和 grok 省略。"},
