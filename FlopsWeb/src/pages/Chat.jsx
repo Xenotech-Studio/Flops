@@ -4169,6 +4169,38 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const pasteConversationReference = useConversationReferencePaste({
     api: conversationRefsApi, beginRef: beginComposerRef, recordsRef: refDataByKeyRef,
   });
+  const handleDropTabRef = useCallback(
+    (refDesc) => {
+      if (!refDesc || !composerAccessRef.current.canAct) return;
+      if (refDesc.kind === 'flowdoc_full') {
+        const id = String(refDesc.docId || '').trim();
+        if (!id) return;
+        const name = String(refDesc.title || '').trim() || id;
+        insertRefIntoComposer({
+          key: `flowdoc_full:${id}`,
+          kind: 'flowdoc_full',
+          title: name,
+          content_md: '',
+          char_count: 0,
+          captured_at: Math.floor(Date.now() / 1000),
+          source: { doc_id: id },
+          mention_text: `@${truncateMentionTitle(name)}`,
+        });
+        requestAnimationFrame(() => composerRef.current?.focus?.());
+        return;
+      }
+      if (refDesc.kind === 'local_file_full') {
+        const p = String(refDesc.path || '').trim();
+        if (!p) return;
+        insertCocoderFileRef({
+          deviceId: refDesc.deviceId,
+          path: p,
+          name: refDesc.name,
+        });
+      }
+    },
+    [insertRefIntoComposer, insertCocoderFileRef],
+  );
   const onComposerPasteText = useCallback(
     (text) => {
       if (pasteConversationReference(text)) return true;
@@ -10298,7 +10330,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       ) : null}
 
                       <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
-                      <div className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}>
+                      <div
+                        className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}
+                        onDragOver={(e) => composerRef.current?.handleTabDragOver?.(e, e.currentTarget)}
+                        onDragLeave={(e) => composerRef.current?.handleTabDragLeave?.(e, e.currentTarget)}
+                        onDrop={(e) => composerRef.current?.handleTabDrop?.(e)}
+                      >
                         <input
                           key={composerScope}
                           ref={attachmentInputRef}
@@ -10402,6 +10439,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             onKeyDown={handleComposerKeyDown}
                             onSend={handleComposerSend}
                             onPasteText={composerCanAct ? onComposerPasteText : undefined}
+                            onDropTabRef={composerCanAct ? handleDropTabRef : undefined}
                           />
                         </div>
                         {dictationError ? (

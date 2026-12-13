@@ -19,7 +19,7 @@ import WebPageEditor from '../flowdoc-editor-core/WebPageEditor.jsx';
 import DocumentBlockEditor from '../flowdoc-editor-core/DocumentBlockEditor.jsx';
 import { FastapiWSProvider } from '../flowdoc-editor-core/SyncProvider.js';
 import { DocTreeManager } from '../tree/DocTreeManager.js';
-import { useFlowDocItemTitle } from '../flops-chat-ui';
+import { useFlowDocItemTitle, TAB_DRAG_MIMES, tabDragSession } from '../flops-chat-ui';
 import { FlowBaseView, setFlowBaseAuthProvider } from '../flowdoc-editor-core/flowbase';
 import CowriterFlowDocTreeSidebar from './CowriterFlowDocTreeSidebar.jsx';
 import FlowDocToast from './FlowDocToast.jsx';
@@ -127,10 +127,48 @@ function CowriterDocTabSegment({ docId, conversationId, isActive, onSelect, onCl
     [onContextMenu, docId, label],
   );
 
+  const canRef = !isCowriterCreateDraftDocId(docId);
+  const dragSessionIdRef = useRef(null);
+  useEffect(() => () => {
+    if (dragSessionIdRef.current != null) {
+      tabDragSession.endSession(dragSessionIdRef.current);
+      dragSessionIdRef.current = null;
+    }
+  }, []);
+
   return (
     <div
       className={`cowriter-doc-tab-segment${isActive ? ' cowriter-doc-tab-segment--active' : ''}`}
       role="none"
+      data-cowriter-doc-tab={docId}
+      draggable={canRef}
+      onDragStart={
+        canRef
+          ? (e) => {
+              e.dataTransfer.setData(TAB_DRAG_MIMES.FLOWDOC, docId);
+              e.dataTransfer.effectAllowed = 'copyMove';
+              const sid = tabDragSession.startSession({
+                sourceKind: 'flowdoc',
+                mime: TAB_DRAG_MIMES.FLOWDOC,
+                dragItemId: docId,
+                refDescriptor: { kind: 'flowdoc_full', docId, title: label },
+                onEnd: () => {
+                  if (dragSessionIdRef.current === sid) dragSessionIdRef.current = null;
+                },
+              });
+              dragSessionIdRef.current = sid;
+            }
+          : undefined
+      }
+      onDragEnd={
+        canRef
+          ? () => {
+              if (dragSessionIdRef.current != null) {
+                tabDragSession.endSession(dragSessionIdRef.current);
+              }
+            }
+          : undefined
+      }
       onContextMenu={handleContextMenu}
     >
       <button
