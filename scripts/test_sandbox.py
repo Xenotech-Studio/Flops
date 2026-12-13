@@ -199,19 +199,38 @@ class TestSandbox:
             finally:
                 probe.close()
             repo = Path(__file__).resolve().parents[1]
+            # Product modules load both transport and dad2026 RSA keys at import
+            # time. Tests must never depend on, or accidentally use, deployment
+            # private keys, so generate disposable keypairs inside the sandbox.
+            dad_key_dir = self.root / 'dad2026'
+            dad_key_dir.mkdir(mode=0o700)
+            dad_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            dad_priv_path = dad_key_dir / 'dad2026_priv.pem'
+            dad_priv_path.write_bytes(
+                dad_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            )
+            dad_priv_path.chmod(0o600)
+            (dad_key_dir / 'dad2026_pub.pem').write_bytes(
+                dad_key.public_key().public_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                )
+            )
             values = {
                 'FLOPS_TESTING': '1', 'FLOPS_TEST_ROOT': str(self.root),
                 'FLOPS_TEST_REDIS_SOCKET': self.socket,
                 'FLOPS_SQLITE_PATH': str(self.root / 'flops.sqlite'),
+                'FLOPS_DAD2026_KEY_DIR': str(dad_key_dir),
                 'TMPDIR': str(self.root),
                 'PYTHONPATH': os.pathsep.join([str(repo / 'scripts/test_bootstrap'), str(repo), os.environ.get('PYTHONPATH', '')]),
             }
             self.environ = {key: os.environ.get(key) for key in values}
             os.environ.update(values)
             tempfile.tempdir = str(self.root)
-            # Product modules load the transport key at import time. Tests must
-            # never depend on, or accidentally use, the deployment's private
-            # key, so provide an isolated key in the sandbox before collection.
             transport_key_path = self.root / 'transport-private.pem'
             transport_key_path.write_bytes(
                 rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(

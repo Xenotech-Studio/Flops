@@ -48,6 +48,53 @@ GOLDEN_DIR = os.path.join(_HERE, "golden", "server")
 TEST_USER = "golden_harness_test"
 DEVICE_ID = "golden-harness-dev"
 
+# Pin the deterministic golden-contract flags in-memory before importing server /
+# tool_defs / compress so host-specific config.py overrides (e.g. unset
+# SUSPEND_RESUME_USER_INPUT causing ask_suspend to block in-place, or stale
+# FLOPS_TOK_* overrides shifting context_token_estimate_v1) never cause false
+# hangs or cross-machine DRIFT.
+_GOLDEN_CONFIG_DEFAULTS = {
+    "SUSPEND_RESUME_USER_INPUT": True,
+    "FLOPS_TOK_CJK_CHARS_PER_TOKEN": 1.5,
+    "FLOPS_TOK_LATIN_CHARS_PER_TOKEN": 4.0,
+    "FLOPS_TOK_IMAGE_TOKENS": 1500,
+    "FLOPS_TOK_SAFETY_MARGIN": 1.25,
+    "FLOPS_TOK_GLOBAL_CALIBRATION": 1.0,
+    "FLOPS_CONTEXT_COMPRESS_ENABLED": True,
+}
+
+
+def _pin_golden_config():
+    """Apply deterministic golden-contract flags onto ``config`` in-memory."""
+    from types import ModuleType
+    try:
+        import config as _cfg
+    except ModuleNotFoundError:
+        _cfg = ModuleType("config")
+        sys.modules["config"] = _cfg
+    prev = {}
+    for key, value in _GOLDEN_CONFIG_DEFAULTS.items():
+        prev[key] = _cfg.__dict__.get(key, None) if key in _cfg.__dict__ else _UNSET_CFG
+        setattr(_cfg, key, value)
+    # If tool_defs / flops_runner were already imported earlier in this process,
+    # synchronize their module-level SUSPEND_RESUME_USER_INPUT binding as well.
+    for mod_name in ("agent.tools.tool_defs", "agent.conversation_system.flops_runner"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "SUSPEND_RESUME_USER_INPUT"):
+            setattr(mod, "SUSPEND_RESUME_USER_INPUT", True)
+    return _cfg, prev
+
+
+_UNSET_CFG = object()
+
+
+def _restore_golden_config(cfg, prev):
+    for key, old in prev.items():
+        if old is _UNSET_CFG:
+            cfg.__dict__.pop(key, None)
+        else:
+            setattr(cfg, key, old)
+
 
 # ── 脚本化 LLM ───────────────────────────────────────────────────────────────
 
@@ -558,20 +605,25 @@ async def _amain(args):
 
 
 def main():
-    from agent.conversation_system import reply_recommendations
+    cfg, prev_cfg = _pin_golden_config()
+    try:
+        from agent.conversation_system import reply_recommendations
 
-    # Keep scripted model responses for the main SSE stream. Recommendations
-    # have their own coverage in test_reply_recommendations.py.
-    reply_recommendations.schedule = lambda *args, **kwargs: None
+        # Keep scripted model responses for the main SSE stream. Recommendations
+        # have their own coverage in test_reply_recommendations.py.
+        reply_recommendations.schedule = lambda *args, **kwargs: None
 
-    p = argparse.ArgumentParser()
-    p.add_argument("--scenario", help="只跑一个场景")
-    p.add_argument("--check", action="store_true",
-                   help="与已有 golden 对比（flip 验证），不覆盖 golden")
-    p.add_argument("--kernel", action="store_true",
-                   help="已废弃（内联老路径已删除，只剩框架一条路）；保留以兼容旧命令行")
-    args = p.parse_args()
-    sys.exit(asyncio.new_event_loop().run_until_complete(_amain(args)))
+        p = argparse.ArgumentParser()
+        p.add_argument("--scenario", help="只跑一个场景")
+        p.add_argument("--check", action="store_true",
+                       help="与已有 golden 对比（flip 验证），不覆盖 golden")
+        p.add_argument("--kernel", action="store_true",
+                       help="已废弃（内联老路径已删除，只剩框架一条路）；保留以兼容旧命令行")
+        args = p.parse_args()
+        rc = asyncio.new_event_loop().run_until_complete(_amain(args))
+    finally:
+        _restore_golden_config(cfg, prev_cfg)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
