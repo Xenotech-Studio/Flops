@@ -82,10 +82,12 @@ def test_mapping_flowtask_project_task_subtree_dedup_and_extensibility() -> None
     assert resolve_ref_auto_open_packages(refs, opened_packages=["/tools/planning"]) == []
     assert resolve_ref_auto_open_packages(refs, overlay_packages=["/tools/planning"]) == []
 
-    # Unstructured / plain-text-like junk must not trigger.
+    # Unstructured / plain-text-like junk or no-package kinds must not trigger.
     assert resolve_ref_auto_open_packages([{"kind": "flowtask_project", "source": {}}]) == []
     assert resolve_ref_auto_open_packages([{"kind": "flowtask_task", "source": {}}]) == []
-    assert resolve_ref_auto_open_packages([{"kind": "url_full", "source": {"url": "https://example.com"}}]) == []
+    assert resolve_ref_auto_open_packages([{"kind": "url_full", "source": {"url": "javascript:alert(1)"}}]) == []
+    assert resolve_ref_auto_open_packages([{"kind": "shell_selection", "source": {"cwd": "/tmp"}}]) == []
+    assert resolve_ref_auto_open_packages([{"kind": "external:hololab:workflow_node", "source": {"external": {"provider": "hololab"}}}]) == []
 
     # Extensible mapping + custom rule.
     custom_refs = [
@@ -99,6 +101,282 @@ def test_mapping_flowtask_project_task_subtree_dedup_and_extensibility() -> None
         rules=[lambda r: ["/tools/web_search"] if (r.get("source") or {}).get("needs_web") else []],
     )
     assert planned == ["/tools/planning", "/tools/flowdoc", "/tools/web_search"]
+
+
+def test_all_18_real_ref_kinds_flowdoc_doc_types_and_no_package_exclusions() -> None:
+    """Every real structured ref kind maps to its exact tool package(s), while
+    root-tool / snapshot-only / untrusted external / invalid refs stay empty."""
+    # FlowDoc variants (both full and selection with attached content_md)
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_full", "source": {"doc_id": "d1"}},
+    ]) == ["/tools/flowdoc"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_selection", "content_md": "已附带摘录正文", "source": {"doc_id": "d1", "doc_type": "document"}},
+    ]) == ["/tools/flowdoc"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_full", "source": {"doc_id": "d-web", "doc_type": "webpage"}},
+    ]) == ["/tools/flowdoc"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_full", "source": {"doc_id": "p1", "doc_type": "paper"}},
+    ]) == ["/tools/flowdoc/paper"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_selection", "content_md": "论文片段", "source": {"doc_id": "p1", "doc_type": "paper"}},
+    ]) == ["/tools/flowdoc/paper"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_full", "source": {"doc_id": "t1", "doc_type": "transcription"}},
+    ]) == ["/tools/flowdoc/transcription"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_selection", "content_md": "转写片段", "source": {"doc_id": "t1", "doc_type": "transcription"}},
+    ]) == ["/tools/flowdoc/transcription"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "flowdoc_full", "source": {"doc_id": "fb1", "doc_type": "flowbase"}},
+    ]) == ["/tools/flowdoc/base"]
+    # Embedded subdoc inside a paper: needs both /tools/flowdoc (subdoc) and /tools/flowdoc/paper (host paper)
+    assert resolve_ref_auto_open_packages([
+        {
+            "kind": "flowdoc_selection",
+            "content_md": "子笔记摘录",
+            "source": {"doc_id": "sub1", "doc_type": "document", "host_doc_id": "p1", "host_doc_type": "paper"},
+        },
+    ]) == ["/tools/flowdoc", "/tools/flowdoc/paper"]
+
+    # Local code / files / directories -> /tools/on_executor/basic
+    assert resolve_ref_auto_open_packages([
+        {"kind": "local_file_full", "source": {"path": "/repo/app.py", "device_id": "dev-1"}},
+    ]) == ["/tools/on_executor/basic"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "local_file_lines", "content_md": "print(1)", "source": {"path": "/repo/app.py", "start_line": 1, "end_line": 5}},
+    ]) == ["/tools/on_executor/basic"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "local_dir", "source": {"path": "/repo/src"}},
+    ]) == ["/tools/on_executor/basic"]
+
+    # Local Git workspace refs -> /tools/on_executor/basic (NEVER /tools/github!)
+    git_pkgs = resolve_ref_auto_open_packages([
+        {"kind": "git_commit", "source": {"repo_path": "/repo", "sha": "abcdef123456"}},
+        {"kind": "git_commit_file", "source": {"repo_path": "/repo", "short_sha": "abcdef1", "rel_path": "a.py"}},
+        {"kind": "git_working_file", "source": {"repo_path": "/repo", "rel_path": "b.py"}},
+    ])
+    assert git_pkgs == ["/tools/on_executor/basic"]
+    assert "/tools/github" not in git_pkgs
+
+    # Interactive terminal: ONLY when term_id is present -> /tools/on_executor/cocoder
+    assert resolve_ref_auto_open_packages([
+        {"kind": "shell_session", "source": {"term_id": "term-1", "device_id": "dev-1"}},
+    ]) == ["/tools/on_executor/cocoder"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "shell_selection", "content_md": "$ ls", "source": {"term_id": "term-1"}},
+    ]) == ["/tools/on_executor/cocoder"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "shell_selection", "content_md": "$ ls", "source": {"cwd": "/repo"}},
+    ]) == []
+    assert resolve_ref_auto_open_packages([
+        {"kind": "shell_session", "source": {}},
+    ]) == []
+
+    # CoBrowser tabs -> /tools/on_executor/cobrowser
+    assert resolve_ref_auto_open_packages([
+        {"kind": "browser_tab_full", "source": {"window_id": "win-1"}},
+        {"kind": "browser_tab_selection", "content_md": "excerpt", "source": {"window_id": "win-1"}},
+    ]) == ["/tools/on_executor/cobrowser"]
+
+    # URL -> /tools/web_search (http/https only)
+    assert resolve_ref_auto_open_packages([
+        {"kind": "url_full", "source": {"url": "https://example.com/docs"}},
+    ]) == ["/tools/web_search"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "url_full", "source": {"url": "http://example.com/a"}},
+    ]) == ["/tools/web_search"]
+    assert resolve_ref_auto_open_packages([
+        {"kind": "url_full", "source": {"url": "file:///etc/passwd"}},
+    ]) == []
+
+    # Conversation refs -> /tools/subagent
+    assert resolve_ref_auto_open_packages([
+        {"kind": "conversation_full", "source": {"conversation_id": "conv-1"}},
+        {"kind": "conversation_message", "source": {"conversation_id": "conv-1", "msg_id": "m-1"}},
+        {"kind": "conversation_message", "source": {"conversation_id": "conv-2", "run_id": "run-1"}},
+    ]) == ["/tools/subagent"]
+
+    # Missing required source identity or untrusted external / unknown kinds -> []
+    for invalid_ref in [
+        {"kind": "flowdoc_full", "source": {}},
+        {"kind": "flowdoc_selection", "source": {"doc_id": ""}},
+        {"kind": "local_file_full", "source": {}},
+        {"kind": "local_file_lines", "source": {"start_line": 1}},
+        {"kind": "local_dir", "source": {}},
+        {"kind": "git_commit", "source": {"repo_path": "/repo"}},
+        {"kind": "git_commit", "source": {"sha": "abc123"}},
+        {"kind": "git_commit_file", "source": {"repo_path": "/repo", "sha": "abc123"}},
+        {"kind": "git_working_file", "source": {"repo_path": "/repo"}},
+        {"kind": "browser_tab_full", "source": {}},
+        {"kind": "browser_tab_selection", "source": {}},
+        {"kind": "conversation_full", "source": {}},
+        {"kind": "conversation_message", "source": {"conversation_id": "c1"}},
+        {"kind": "external:hololab:node", "source": {"external": {"provider": "hololab"}}},
+        {"kind": "unknown_future_kind", "source": {"id": "123"}},
+    ]:
+        assert resolve_ref_auto_open_packages([invalid_ref]) == [], f"expected [] for {invalid_ref}"
+
+
+def test_flowdoc_refetch_hint_respects_doc_type() -> None:
+    from agent.conversation_system.message_normalize import _flops_ref_refetch_hint
+
+    assert "doc_paper_get_sections" in _flops_ref_refetch_hint(
+        "flowdoc_full", {"doc_id": "p1", "doc_type": "paper"}
+    )
+    assert "doc_transcription_read" in _flops_ref_refetch_hint(
+        "flowdoc_selection", {"doc_id": "t1", "doc_type": "transcription"}
+    )
+    assert "flowbase_content_list" in _flops_ref_refetch_hint(
+        "flowdoc_full", {"doc_id": "fb1", "doc_type": "flowbase"}
+    )
+    assert "doc_read" in _flops_ref_refetch_hint(
+        "flowdoc_full", {"doc_id": "d1", "doc_type": "document"}
+    )
+
+
+def test_cross_layer_mapping_parity_backend_web_desktop_mobile() -> None:
+    """Strict parity test: Python backend, flops-chat-ui (Web/Desktop), and FlopsMobile
+    TypeScript MUST produce identical auto-open package lists on every test vector."""
+    import pathlib
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin, "node is required to verify cross-layer refAutoOpenPackages parity"
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    web_ui_js = repo_root / "FlopsWeb/src/flops-chat-ui/refAutoOpenPackages.js"
+    mobile_ts = repo_root / "FlopsMobile/src/chat/refAutoOpenPackages.ts"
+    esbuild_js = repo_root / "FlopsWeb/node_modules/esbuild/lib/main.js"
+    assert web_ui_js.exists(), f"missing {web_ui_js}"
+    assert mobile_ts.exists(), f"missing {mobile_ts}"
+
+    cases: List[Dict[str, Any]] = [
+        {"name": "flowtask_project", "refs": [{"kind": "flowtask_project", "source": {"project_id": "p1"}}]},
+        {"name": "flowtask_task", "refs": [{"kind": "flowtask_task", "source": {"task_id": "t1"}}]},
+        {"name": "flowtask_subtree", "refs": [{"kind": "flowtask_subtree", "source": {"project_id": "p1", "task_id": "t2"}}]},
+        {"name": "flowtask_invalid", "refs": [{"kind": "flowtask_project", "source": {}}]},
+        {"name": "flowdoc_default", "refs": [{"kind": "flowdoc_full", "source": {"doc_id": "d1"}}]},
+        {"name": "flowdoc_document", "refs": [{"kind": "flowdoc_selection", "source": {"doc_id": "d1", "doc_type": "document"}}]},
+        {"name": "flowdoc_webpage", "refs": [{"kind": "flowdoc_full", "source": {"doc_id": "d2", "doc_type": "webpage"}}]},
+        {"name": "flowdoc_paper", "refs": [{"kind": "flowdoc_full", "source": {"doc_id": "p1", "doc_type": "paper"}}]},
+        {"name": "flowdoc_transcription", "refs": [{"kind": "flowdoc_selection", "source": {"doc_id": "t1", "doc_type": "transcription"}}]},
+        {"name": "flowdoc_flowbase", "refs": [{"kind": "flowdoc_full", "source": {"doc_id": "fb1", "doc_type": "flowbase"}}]},
+        {
+            "name": "flowdoc_embedded_subdoc_in_paper",
+            "refs": [{"kind": "flowdoc_selection", "source": {"doc_id": "sub1", "doc_type": "document", "host_doc_id": "p1", "host_doc_type": "paper"}}],
+        },
+        {"name": "flowdoc_missing_id", "refs": [{"kind": "flowdoc_full", "source": {"doc_type": "paper"}}]},
+        {"name": "local_file_full", "refs": [{"kind": "local_file_full", "source": {"path": "/a/b.py"}}]},
+        {"name": "local_file_lines", "refs": [{"kind": "local_file_lines", "source": {"path": "/a/b.py", "start_line": 1, "end_line": 10}}]},
+        {"name": "local_dir", "refs": [{"kind": "local_dir", "source": {"path": "/a"}}]},
+        {"name": "local_file_missing_path", "refs": [{"kind": "local_file_lines", "source": {"start_line": 1}}]},
+        {"name": "git_commit_sha", "refs": [{"kind": "git_commit", "source": {"repo_path": "/repo", "sha": "abc123"}}]},
+        {"name": "git_commit_short_sha", "refs": [{"kind": "git_commit", "source": {"repo_path": "/repo", "short_sha": "abc"}}]},
+        {"name": "git_commit_invalid", "refs": [{"kind": "git_commit", "source": {"repo_path": "/repo"}}]},
+        {"name": "git_commit_file", "refs": [{"kind": "git_commit_file", "source": {"repo_path": "/repo", "sha": "abc", "rel_path": "x.py"}}]},
+        {"name": "git_commit_file_invalid", "refs": [{"kind": "git_commit_file", "source": {"repo_path": "/repo", "sha": "abc"}}]},
+        {"name": "git_working_file", "refs": [{"kind": "git_working_file", "source": {"repo_path": "/repo", "rel_path": "y.py"}}]},
+        {"name": "git_working_file_invalid", "refs": [{"kind": "git_working_file", "source": {"repo_path": "/repo"}}]},
+        {"name": "shell_session_live", "refs": [{"kind": "shell_session", "source": {"term_id": "t-1"}}]},
+        {"name": "shell_session_no_term", "refs": [{"kind": "shell_session", "source": {}}]},
+        {"name": "shell_selection_live", "refs": [{"kind": "shell_selection", "source": {"term_id": "t-1"}}]},
+        {"name": "shell_selection_snapshot_only", "refs": [{"kind": "shell_selection", "source": {"cwd": "/repo"}}]},
+        {"name": "browser_tab_full", "refs": [{"kind": "browser_tab_full", "source": {"window_id": "w1"}}]},
+        {"name": "browser_tab_selection", "refs": [{"kind": "browser_tab_selection", "source": {"window_id": "w1"}}]},
+        {"name": "browser_tab_invalid", "refs": [{"kind": "browser_tab_full", "source": {}}]},
+        {"name": "url_https", "refs": [{"kind": "url_full", "source": {"url": "https://example.com"}}]},
+        {"name": "url_http", "refs": [{"kind": "url_full", "source": {"url": "http://example.com"}}]},
+        {"name": "url_invalid_scheme", "refs": [{"kind": "url_full", "source": {"url": "javascript:void(0)"}}]},
+        {"name": "conversation_full", "refs": [{"kind": "conversation_full", "source": {"conversation_id": "c1"}}]},
+        {"name": "conversation_message_msgid", "refs": [{"kind": "conversation_message", "source": {"conversation_id": "c1", "msg_id": "m1"}}]},
+        {"name": "conversation_message_runid", "refs": [{"kind": "conversation_message", "source": {"conversation_id": "c1", "run_id": "r1"}}]},
+        {"name": "conversation_message_invalid", "refs": [{"kind": "conversation_message", "source": {"conversation_id": "c1"}}]},
+        {"name": "external_untrusted", "refs": [{"kind": "external:hololab:workflow_node", "source": {"external": {"provider": "hololab"}}}]},
+        {
+            "name": "multi_combo_with_opened_and_overlay",
+            "refs": [
+                {"kind": "flowtask_task", "source": {"task_id": "t1"}},
+                {"kind": "flowdoc_full", "source": {"doc_id": "d1"}},
+                {"kind": "flowdoc_selection", "source": {"doc_id": "p1", "doc_type": "paper"}},
+                {"kind": "local_file_lines", "source": {"path": "/repo/a.py"}},
+                {"kind": "git_working_file", "source": {"repo_path": "/repo", "rel_path": "a.py"}},
+                {"kind": "shell_selection", "source": {"term_id": "term-1"}},
+                {"kind": "browser_tab_full", "source": {"window_id": "w1"}},
+                {"kind": "url_full", "source": {"url": "https://example.com"}},
+                {"kind": "conversation_full", "source": {"conversation_id": "c1"}},
+            ],
+            "opened": ["/tools/flowdoc", "/tools/web_search"],
+            "overlay": ["/tools/planning"],
+        },
+    ]
+
+    py_results = {
+        c["name"]: resolve_ref_auto_open_packages(
+            c["refs"],
+            opened_packages=c.get("opened"),
+            overlay_packages=c.get("overlay"),
+        )
+        for c in cases
+    }
+
+    node_script = r"""
+import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+
+const payload = JSON.parse(fs.readFileSync(0, 'utf8'));
+const webMod = await import(pathToFileURL(payload.web_ui_js).href);
+const webOut = {};
+for (const c of payload.cases) {
+  webOut[c.name] = webMod.resolvePendingAutoOpenPackages(c.refs, {
+    openedPackages: c.opened || [],
+    overlayPackages: c.overlay || [],
+  });
+}
+
+let mobileOut = null;
+if (fs.existsSync(payload.esbuild_js)) {
+  const require = createRequire(import.meta.url);
+  const esbuild = require(payload.esbuild_js);
+  const tsSrc = fs.readFileSync(payload.mobile_ts, 'utf8');
+  const transformed = esbuild.transformSync(tsSrc, { loader: 'ts', format: 'esm' });
+  const dataUrl = 'data:text/javascript;base64,' + Buffer.from(transformed.code, 'utf8').toString('base64');
+  const mobileMod = await import(dataUrl);
+  mobileOut = {};
+  for (const c of payload.cases) {
+    mobileOut[c.name] = mobileMod.resolvePendingAutoOpenPackages(c.refs, {
+      openedPackages: c.opened || [],
+      overlayPackages: c.overlay || [],
+    });
+  }
+}
+process.stdout.write(JSON.stringify({ web: webOut, mobile: mobileOut }));
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", node_script],
+        input=json.dumps({
+            "web_ui_js": str(web_ui_js),
+            "mobile_ts": str(mobile_ts),
+            "esbuild_js": str(esbuild_js),
+            "cases": cases,
+        }),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    js_results = json.loads(proc.stdout)
+    assert js_results["web"] == py_results, (
+        f"flops-chat-ui mismatch vs Python backend:\n"
+        f"py={py_results}\nweb={js_results['web']}"
+    )
+    assert js_results["mobile"] is not None, "esbuild unavailable to verify FlopsMobile TS parity"
+    assert js_results["mobile"] == py_results, (
+        f"FlopsMobile TS mismatch vs Python backend:\n"
+        f"py={py_results}\nmobile={js_results['mobile']}"
+    )
 
 
 def test_extract_trailing_user_refs_stops_at_assistant_and_handles_encrypted_locked() -> None:
@@ -681,5 +959,379 @@ def test_e2e_retry_continue_idempotency_and_regenerate_reopens_cleanly(e2e_serve
                 and any((tc.get("function") or {}).get("name") == "open_tool_packages" for tc in (m.get("tool_calls") or []))
             ]
             assert len(open_calls_after_regen) == 1
+
+    asyncio.run(_run())
+
+
+def test_e2e_multi_ref_docs_code_git_browser_conversation_with_online_executor(
+    e2e_server: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-ref E2E across FlowDoc (doc/paper/transcription/flowbase), local code/files,
+    local Git workspace, snapshot-only vs live terminal, CoBrowser tab, URL, conversation,
+    and untrusted external ref:
+    - Single programmatic open_tool_packages opens the exact deduplicated package set.
+    - First LLM request tools[] genuinely contains the real schemas for all opened packages.
+    - Local Git workspace NEVER opens /tools/github or exposes github_* tools.
+    - Device refs NEVER switch session_default_device_id / active_executor_id.
+    - Zero resource-reading tools are auto-executed (only open_tool_packages).
+    """
+    from agent.conversation_system import flops_runner as _flops_runner_mod
+    from flops_agent.tools import DEFAULT_REGISTRY as _default_registry
+
+    all_local_caps = sorted({
+        str(cap)
+        for pkg, defs in _default_registry.tools.items()
+        if pkg.startswith("/tools/on_executor")
+        for tdef in defs.values()
+        for cap in (tdef.get("_requires") or [])
+        if isinstance(cap, str)
+    })
+    fake_executors = [
+        {
+            "device_id": "exec-dev-1",
+            "name": "Test MacBook",
+            "os": "darwin",
+            "capabilities": all_local_caps,
+            "online": True,
+        }
+    ]
+    monkeypatch.setattr(
+        _flops_runner_mod,
+        "_list_online_local_executors",
+        lambda _uid: list(fake_executors),
+    )
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=e2e_server.server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # Create a real prior conversation owned by uid_a so conversation_message ref
+            # passes real cross-conversation authorization & anchor validation.
+            cid_prev = (await client.post("/api/conversations", json={"title": "Prior Conv"})).json()["id"]
+            await _run_chat_v2(
+                client,
+                cid_prev,
+                {"message": "之前的讨论记录", "model": e2e_server.model_a},
+            )
+            prev_conv = (await client.get(f"/api/conversations/{cid_prev}")).json()
+            prev_user_msg = next(m for m in prev_conv["messages"] if m.get("role") == "user")
+            prev_msg_id = str(prev_user_msg.get("_msg_id") or prev_user_msg.get("msg_id") or prev_user_msg.get("id"))
+            assert prev_msg_id
+
+            cid = (await client.post("/api/conversations", json={"title": "MultiRef E2E"})).json()["id"]
+            e2e_server.llm.requests.clear()
+
+            # Turn 1: mix all major ref categories (including excerpt with content_md,
+            # local git, snapshot-only shell_selection without term_id, and untrusted external ref).
+            await _run_chat_v2(
+                client,
+                cid,
+                {
+                    "message": "请综合分析这些引用内容",
+                    "model": e2e_server.model_a,
+                    "flops_refs": [
+                        {
+                            "key": "flowdoc_selection:d1:1",
+                            "kind": "flowdoc_selection",
+                            "title": "设计文档",
+                            "mention_text": "@设计文档",
+                            "content_md": "已附带正文摘录",
+                            "char_count": 7,
+                            "source": {"doc_id": "d1", "doc_type": "document"},
+                        },
+                        {
+                            "key": "flowdoc_full:p1",
+                            "kind": "flowdoc_full",
+                            "title": "Attention Paper",
+                            "mention_text": "@Attention Paper",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"doc_id": "p1", "doc_type": "paper"},
+                        },
+                        {
+                            "key": "flowdoc_selection:t1:1",
+                            "kind": "flowdoc_selection",
+                            "title": "会议转写",
+                            "mention_text": "@会议转写",
+                            "content_md": "会议要点",
+                            "char_count": 4,
+                            "source": {"doc_id": "t1", "doc_type": "transcription"},
+                        },
+                        {
+                            "key": "flowdoc_full:fb1",
+                            "kind": "flowdoc_full",
+                            "title": "客户库",
+                            "mention_text": "@客户库",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"doc_id": "fb1", "doc_type": "flowbase"},
+                        },
+                        {
+                            "key": "local_file_lines:exec-dev-1:/repo/app.py:10-20",
+                            "kind": "local_file_lines",
+                            "title": "app.py:10-20",
+                            "mention_text": "@app.py:10-20",
+                            "content_md": "def run(): pass",
+                            "char_count": 15,
+                            "source": {"device_id": "exec-dev-1", "path": "/repo/app.py", "start_line": 10, "end_line": 20},
+                        },
+                        {
+                            "key": "git_working_file:exec-dev-1:/repo:app.py",
+                            "kind": "git_working_file",
+                            "title": "app.py (diff)",
+                            "mention_text": "@app.py (diff)",
+                            "content_md": "+print('hi')",
+                            "char_count": 12,
+                            "source": {"device_id": "exec-dev-1", "repo_path": "/repo", "rel_path": "app.py"},
+                        },
+                        {
+                            "key": "git_commit:exec-dev-1:/repo:abcdef1",
+                            "kind": "git_commit",
+                            "title": "abcdef1",
+                            "mention_text": "@abcdef1",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"device_id": "exec-dev-1", "repo_path": "/repo", "sha": "abcdef123456"},
+                        },
+                        {
+                            "key": "shell_selection:snapshot-only",
+                            "kind": "shell_selection",
+                            "title": "terminal snapshot",
+                            "mention_text": "@terminal snapshot",
+                            "content_md": "$ pytest",
+                            "char_count": 8,
+                            "source": {"cwd": "/repo"},
+                        },
+                        {
+                            "key": "browser_tab_selection:exec-dev-1:win-1",
+                            "kind": "browser_tab_selection",
+                            "title": "Docs Tab",
+                            "mention_text": "@Docs Tab",
+                            "content_md": "API docs excerpt",
+                            "char_count": 16,
+                            "source": {"device_id": "exec-dev-1", "window_id": "win-1", "url": "https://docs.example.com"},
+                        },
+                        {
+                            "key": "url_full:https://example.com/spec",
+                            "kind": "url_full",
+                            "title": "Spec",
+                            "mention_text": "@Spec",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"url": "https://example.com/spec"},
+                        },
+                        {
+                            "key": f"conversation_message:{cid_prev}:user:{prev_msg_id}",
+                            "kind": "conversation_message",
+                            "title": "用户消息",
+                            "mention_text": "@消息",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {
+                                "conversation_id": cid_prev,
+                                "message_role": "user",
+                                "msg_id": prev_msg_id,
+                            },
+                        },
+                        {
+                            "key": "external:hololab:node-1",
+                            "kind": "external:hololab:workflow_node",
+                            "title": "External Node",
+                            "mention_text": "@External Node",
+                            "content_md": "untrusted",
+                            "char_count": 9,
+                            "source": {"external": {"provider": "hololab", "type": "workflow_node"}},
+                        },
+                    ],
+                },
+            )
+
+            assert len(e2e_server.llm.requests) == 1
+            first_req = e2e_server.llm.requests[0]
+            names = set(_tool_names(first_req))
+
+            # Every expected package's real tool schemas are present on the VERY FIRST LLM request!
+            assert "doc_read" in names
+            assert "doc_paper_read" in names
+            assert "doc_transcription_read" in names
+            assert "flowbase_content_list" in names
+            assert "local_read_file" in names
+            assert "local_exec_command" in names
+            assert "local_browser_read" in names
+            assert "fetch_url" in names
+            assert "subagent_get_session" in names
+
+            # Critical exclusions: NO github tools, NO cocoder terminal tools (snapshot-only ref)
+            assert not any(n.startswith("github_") for n in names), f"unexpected github tools: {names}"
+            assert "local_terminal_read" not in names
+
+            # Verify single programmatic open_tool_packages call & zero auto-read tool calls
+            wire_msgs = first_req["messages"]
+            prog_calls = [
+                tc
+                for m in wire_msgs
+                if m.get("role") == "assistant"
+                for tc in (m.get("tool_calls") or [])
+            ]
+            assert len(prog_calls) == 1
+            assert prog_calls[0]["function"]["name"] == "open_tool_packages"
+            assert json.loads(prog_calls[0]["function"]["arguments"]) == {
+                "package_paths": [
+                    "/tools/flowdoc",
+                    "/tools/flowdoc/paper",
+                    "/tools/flowdoc/transcription",
+                    "/tools/flowdoc/base",
+                    "/tools/on_executor/basic",
+                    "/tools/on_executor/cobrowser",
+                    "/tools/web_search",
+                    "/tools/subagent",
+                ]
+            }
+
+            # Verify persisted conversation state & device isolation (no default device switch!)
+            conv1 = (await client.get(f"/api/conversations/{cid}")).json()
+            assert sorted(conv1["opened_tool_packages"]) == sorted([
+                "/tools/flowdoc",
+                "/tools/flowdoc/paper",
+                "/tools/flowdoc/transcription",
+                "/tools/flowdoc/base",
+                "/tools/on_executor/basic",
+                "/tools/on_executor/cobrowser",
+                "/tools/web_search",
+                "/tools/subagent",
+            ])
+            assert "/tools/github" not in conv1["opened_tool_packages"]
+            assert "/tools/on_executor/cocoder" not in conv1["opened_tool_packages"]
+            assert not conv1.get("session_default_device_id")
+            assert not conv1.get("active_executor_id")
+
+            # Turn 2: send live shell_session (with term_id) + already-opened local_file_full ->
+            # opens ONLY /tools/on_executor/cocoder and exposes local_terminal_read!
+            e2e_server.llm.requests.clear()
+            await _run_chat_v2(
+                client,
+                cid,
+                {
+                    "message": "再看一下终端输出",
+                    "model": e2e_server.model_a,
+                    "flops_refs": [
+                        {
+                            "key": "local_file_full:exec-dev-1:/repo/app.py",
+                            "kind": "local_file_full",
+                            "title": "app.py",
+                            "mention_text": "@app.py",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"device_id": "exec-dev-1", "path": "/repo/app.py"},
+                        },
+                        {
+                            "key": "shell_session:exec-dev-1:term-9",
+                            "kind": "shell_session",
+                            "title": "zsh #9",
+                            "mention_text": "@zsh #9",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"device_id": "exec-dev-1", "term_id": "term-9"},
+                        },
+                    ],
+                },
+            )
+            assert len(e2e_server.llm.requests) == 1
+            turn2_names = set(_tool_names(e2e_server.llm.requests[0]))
+            assert "local_terminal_read" in turn2_names
+            turn2_open_calls = [
+                json.loads(tc["function"]["arguments"])["package_paths"]
+                for m in e2e_server.llm.requests[0]["messages"]
+                if m.get("role") == "assistant"
+                for tc in (m.get("tool_calls") or [])
+                if (tc.get("function") or {}).get("name") == "open_tool_packages"
+            ]
+            assert turn2_open_calls[-1] == ["/tools/on_executor/cocoder"]
+
+    asyncio.run(_run())
+
+
+def test_e2e_encrypted_multi_ref_docs_code_git_preserves_ciphertext(e2e_server: Any) -> None:
+    """Encrypted conversation with doc + code + git refs keeps tool_calls/tool results
+    encrypted at rest and never leaks filenames/doc titles into metadata.llm."""
+    from flops_agent.crypto.transport import encrypt_with_transport_pub
+
+    k_conv = b"m" * 32
+    k_conv_wire = base64.b64encode(
+        encrypt_with_transport_pub(e2e_server.server.TRANSPORT_KEY, k_conv)
+    ).decode("ascii")
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=e2e_server.server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_create = await client.post(
+                "/api/conversations",
+                json={"title": "加密多引用", "encrypted": True, "k_conv_blob": "dummy-blob"},
+            )
+            assert r_create.status_code == 200
+            cid = r_create.json()["id"]
+
+            secret_path = "/Users/alice/secret_algo_99.py"
+            secret_doc = "机密白皮书Draft99"
+            e2e_server.llm.requests.clear()
+            await _run_chat_v2(
+                client,
+                cid,
+                {
+                    "message": f"核对 @{secret_doc} 和 @{secret_path}",
+                    "model": e2e_server.model_a,
+                    "k_conv_wire": k_conv_wire,
+                    "flops_refs": [
+                        {
+                            "key": "flowdoc_selection:doc-sec:1",
+                            "kind": "flowdoc_selection",
+                            "title": secret_doc,
+                            "mention_text": f"@{secret_doc}",
+                            "content_md": "密文摘录",
+                            "char_count": 4,
+                            "source": {"doc_id": "doc-sec", "doc_type": "paper"},
+                        },
+                        {
+                            "key": f"local_file_lines:dev-1:{secret_path}:1-5",
+                            "kind": "local_file_lines",
+                            "title": secret_path,
+                            "mention_text": f"@{secret_path}",
+                            "content_md": "secret = 42",
+                            "char_count": 11,
+                            "source": {"device_id": "dev-1", "path": secret_path, "start_line": 1, "end_line": 5},
+                        },
+                        {
+                            "key": "git_commit:dev-1:/Users/alice/secret_repo:deadbeef",
+                            "kind": "git_commit",
+                            "title": "deadbeef",
+                            "mention_text": "@deadbeef",
+                            "content_md": "",
+                            "char_count": 0,
+                            "source": {"device_id": "dev-1", "repo_path": "/Users/alice/secret_repo", "sha": "deadbeef1234"},
+                        },
+                    ],
+                },
+            )
+            assert len(e2e_server.llm.requests) == 1
+            assert "doc_paper_read" in _tool_names(e2e_server.llm.requests[0])
+
+            raw_rows = messages_store.list_conv_messages(cid)
+            prog_rows = [
+                row for row in raw_rows
+                if row.get("role") == "assistant"
+                and isinstance((row.get("metadata") or {}).get("llm"), dict)
+                and (row["metadata"]["llm"].get("programmatic") is True)
+            ]
+            assert len(prog_rows) == 1
+            prog_row = prog_rows[0]
+            assert prog_row.get("tool_calls_ciphertext")
+            assert not prog_row.get("tool_calls")
+            meta_json = json.dumps(prog_row.get("metadata"), ensure_ascii=False)
+            assert secret_doc not in meta_json
+            assert secret_path not in meta_json
+            assert "secret_repo" not in meta_json
+            dec = decrypt_message_for_use(prog_row, k_conv)
+            assert json.loads(dec["tool_calls"][0]["function"]["arguments"]) == {
+                "package_paths": ["/tools/flowdoc/paper", "/tools/on_executor/basic"]
+            }
 
     asyncio.run(_run())

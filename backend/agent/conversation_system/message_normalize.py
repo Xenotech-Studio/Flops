@@ -501,9 +501,16 @@ def _flops_ref_refetch_hint(kind: str, source: Dict[str, Any]) -> str:
                 + ") 读取当前内容；普通对话只读引用，省略 msg_id 与 run_id，不授权发送消息。")
     if kind in ("flowdoc_full", "flowdoc_selection"):
         doc_id = str(source.get("doc_id") or "").strip()
-        if doc_id:
-            return f'doc_read(doc_id="{doc_id}")'
-        return ""
+        if not doc_id:
+            return ""
+        doc_type = str(source.get("doc_type") or "").strip().lower()
+        if doc_type == "paper":
+            return f'doc_paper_get_sections(doc_id="{doc_id}") / doc_paper_read(doc_id="{doc_id}")'
+        if doc_type == "transcription":
+            return f'doc_transcription_read(doc_id="{doc_id}")'
+        if doc_type == "flowbase":
+            return f'flowbase_content_list(base_id="{doc_id}")'
+        return f'doc_read(doc_id="{doc_id}")'
     if kind in ("local_file_full", "local_file_lines"):
         path = str(source.get("path") or "").strip()
         if not path:
@@ -715,7 +722,7 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
         attrs.append(_flops_ref_attr("mention", mention))
     # 旧版 + git/shell source 字段全部走 _flops_ref_attr 转义
     for sk in (
-        "doc_id", "host_doc_id", "host_title",
+        "doc_id", "doc_type", "host_doc_id", "host_doc_type", "host_title",
         "path", "line_start", "line_end", "device_id",
         "url", "task_id", "project_id", "task_count",
         # git

@@ -3977,10 +3977,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 用户从 FlowDoc 文档树挑了一篇 → 创建一条 flowdoc_full 指针引用。
    * 不在前端拉文档正文：模型若需要读会自己调 doc_read(doc_id)，避免炸上下文。
    */
-  const insertFlowDocReferenceInComposer = useCallback((docId, label) => {
+  const insertFlowDocReferenceInComposer = useCallback((docId, label, docType = '') => {
     const id = typeof docId === 'string' ? docId.trim() : '';
     if (!id) return;
     const name = String(label || '').trim() || id;
+    const dt = typeof docType === 'string' ? docType.trim().toLowerCase() : '';
     /* 全文引用：只截短标题，没有行号后缀 */
     const refPayload = {
       key: `flowdoc_full:${id}`,
@@ -3988,7 +3989,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       title: name,
       content_md: '',
       char_count: 0,
-      source: { doc_id: id },
+      source: {
+        doc_id: id,
+        ...(dt ? { doc_type: dt } : {}),
+      },
       mention_text: `@${truncateMentionTitle(name)}`,
     };
     const bridge = editComposerBridgeRef.current;
@@ -4006,14 +4010,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * key 用 doc_id + 选区前缀哈希以避免同一段重复添加；不同选区可并存。
    */
   const handlePickSelectionAsChatRef = useCallback(
-    ({ docId, title, selectionMd, lineStart, lineEnd, hostDocId, hostTitle }) => {
+    ({ docId, title, selectionMd, lineStart, lineEnd, docType, hostDocId, hostDocType, hostTitle }) => {
       const id = typeof docId === 'string' ? docId.trim() : '';
       const md = typeof selectionMd === 'string' ? selectionMd : '';
       if (!id || !md.trim()) return;
       const titleStr = String(title || id);
       const titleShort = truncateMentionTitle(titleStr);
       const lineSuffix = formatMentionLineRange(lineStart, lineEnd);
+      const dt = typeof docType === 'string' ? docType.trim().toLowerCase() : '';
       const hostId = typeof hostDocId === 'string' ? hostDocId.trim() : '';
+      const hostDt = typeof hostDocType === 'string' ? hostDocType.trim().toLowerCase() : '';
       const hostTitleStr = typeof hostTitle === 'string' ? hostTitle.trim() : '';
       /*
        * 同一篇文档的多段引用 mention 必须在「显示与文本去重」上都唯一。
@@ -4038,9 +4044,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         char_count: md.length,
         source: {
           doc_id: id,
+          ...(dt ? { doc_type: dt } : {}),
           ...(Number.isInteger(lineStart) && lineStart > 0 ? { line_start: lineStart } : {}),
           ...(Number.isInteger(lineEnd) && lineEnd > 0 ? { line_end: lineEnd } : {}),
           ...(hostId ? { host_doc_id: hostId } : {}),
+          ...(hostId && hostDt ? { host_doc_type: hostDt } : {}),
           ...(hostId && hostTitleStr ? { host_title: hostTitleStr } : {}),
         },
         mention_text: mention,
@@ -4176,6 +4184,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         const id = String(refDesc.docId || '').trim();
         if (!id) return;
         const name = String(refDesc.title || '').trim() || id;
+        const dt = typeof refDesc.docType === 'string' ? refDesc.docType.trim().toLowerCase() : '';
         insertRefIntoComposer({
           key: `flowdoc_full:${id}`,
           kind: 'flowdoc_full',
@@ -4183,7 +4192,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           content_md: '',
           char_count: 0,
           captured_at: Math.floor(Date.now() / 1000),
-          source: { doc_id: id },
+          source: {
+            doc_id: id,
+            ...(dt ? { doc_type: dt } : {}),
+          },
           mention_text: `@${truncateMentionTitle(name)}`,
         });
         requestAnimationFrame(() => composerRef.current?.focus?.());
@@ -4210,13 +4222,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       onActivateCowriterFromDoc(docId);
       (async () => {
         let label = '';
+        let docType = '';
         try {
           const item = await flowdocPickTreeManager.getItem(docId);
           label = String(item?.name || '').trim();
+          docType = String(item?.type || '').trim();
         } catch {
           /* 离线 / 无权限：用 docId 兜底，仍能插入 pill */
         }
-        insertFlowDocReferenceInComposer(docId, label);
+        insertFlowDocReferenceInComposer(docId, label, docType);
       })();
       return true;
     },
@@ -9852,7 +9866,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   localDraftMarkdownByDocId={cowriterDraftMarkdownByDocId}
                   hideInlineTreeUI={cowriterWideTreeActive}
                   onPickSelectionAsChatRef={handlePickSelectionAsChatRef}
-                  onPickDocAsChatRef={(id, detail) => insertFlowDocReferenceInComposer(id, detail?.label)}
+                  onPickDocAsChatRef={(id, detail) => insertFlowDocReferenceInComposer(id, detail?.label, detail?.docType)}
                 />
                 <div
                   className="cowriter-doc-pane-resize-handle"
@@ -10673,7 +10687,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               openDocIds={[]}
               onPickDocument={(id, detail) => {
                 setComposerFlowdocPickOpen(false);
-                insertFlowDocReferenceInComposer(id, detail?.label);
+                insertFlowDocReferenceInComposer(id, detail?.label, detail?.docType);
                 onActivateCowriterFromDoc(id);
               }}
             />

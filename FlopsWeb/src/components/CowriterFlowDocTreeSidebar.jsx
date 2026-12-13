@@ -90,7 +90,7 @@ function FlowDocTreeRows({
               onClick={(e) => {
                 if (e.target.closest("input, .cowriter-flowdoc-tree-chevron, .cowriter-flowdoc-tree-row-more")) return;
                 if (!selection.selectRow(e, node.id) || !isOpenableDoc) return;
-                if (onPickDocument) onPickDocument(String(node.id), { label });
+                if (onPickDocument) onPickDocument(String(node.id), { label, docType: node.type });
                 else onOpenDocument?.(node.id, e, { preview: true });
               }}
               className={`cowriter-flowdoc-tree-row${active ? " cowriter-flowdoc-tree-row--active" : ""}${

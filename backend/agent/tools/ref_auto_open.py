@@ -31,12 +31,18 @@ def _nonempty_str(value: Any) -> str:
     return str(value).strip()
 
 
-def _is_valid_flowtask_ref(kind: str, ref: Mapping[str, Any]) -> bool:
-    """Require structured FlowTask identity in ``source``; plain text never triggers."""
+def _source_mapping(ref: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     source_raw = ref.get("source")
     if not isinstance(source_raw, Mapping):
+        return None
+    return cast(Mapping[str, Any], source_raw)
+
+
+def _is_valid_flowtask_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    """Require structured FlowTask identity in ``source``; plain text never triggers."""
+    source = _source_mapping(ref)
+    if source is None:
         return False
-    source = cast(Mapping[str, Any], source_raw)
     project_id = _nonempty_str(source.get("project_id"))
     task_id = _nonempty_str(source.get("task_id"))
     if kind == "flowtask_project":
@@ -46,13 +52,149 @@ def _is_valid_flowtask_ref(kind: str, ref: Mapping[str, Any]) -> bool:
     return False
 
 
+def _is_valid_flowdoc_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    if kind not in ("flowdoc_full", "flowdoc_selection"):
+        return False
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    return bool(_nonempty_str(source.get("doc_id")))
+
+
+def _is_valid_local_fs_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    if kind not in ("local_file_full", "local_file_lines", "local_dir"):
+        return False
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    return bool(_nonempty_str(source.get("path")))
+
+
+def _is_valid_git_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    """Local workspace Git refs always route to ``/tools/on_executor/basic``, never ``/tools/github``."""
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    repo_path = _nonempty_str(source.get("repo_path"))
+    sha = _nonempty_str(source.get("sha")) or _nonempty_str(source.get("short_sha"))
+    rel_path = _nonempty_str(source.get("rel_path"))
+    if kind == "git_commit":
+        return bool(repo_path and sha)
+    if kind == "git_commit_file":
+        return bool(repo_path and sha and rel_path)
+    if kind == "git_working_file":
+        return bool(repo_path and rel_path)
+    return False
+
+
+def _is_valid_shell_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    """Only traceable terminal refs with a live ``term_id`` open ``/tools/on_executor/cocoder``.
+
+    Snapshot-only ``shell_selection`` refs without ``term_id`` cannot call
+    ``local_terminal_read`` and therefore intentionally do not auto-open any package.
+    """
+    if kind not in ("shell_session", "shell_selection"):
+        return False
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    return bool(_nonempty_str(source.get("term_id")))
+
+
+def _is_valid_browser_tab_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    if kind not in ("browser_tab_full", "browser_tab_selection"):
+        return False
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    return bool(_nonempty_str(source.get("window_id")))
+
+
+def _is_valid_url_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    if kind != "url_full":
+        return False
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    url = _nonempty_str(source.get("url")).lower()
+    return url.startswith("http://") or url.startswith("https://")
+
+
+def _is_valid_conversation_ref(kind: str, ref: Mapping[str, Any]) -> bool:
+    source = _source_mapping(ref)
+    if source is None:
+        return False
+    cid = _nonempty_str(source.get("conversation_id"))
+    if not cid:
+        return False
+    if kind == "conversation_full":
+        return True
+    if kind == "conversation_message":
+        return bool(_nonempty_str(source.get("msg_id")) or _nonempty_str(source.get("run_id")))
+    return False
+
+
+# FlowDoc sub-type refinement for ``flowdoc_full`` / ``flowdoc_selection`` when
+# ``source.doc_type`` (or ``source.host_doc_type``) specifies a specialized FlowDoc
+# node whose read/write tools live in a FlowDoc subpackage rather than ``/tools/flowdoc``.
+FLOWDOC_DOC_TYPE_AUTO_OPEN_PACKAGES: Dict[str, Tuple[str, ...]] = {
+    "document": ("/tools/flowdoc",),
+    "webpage": ("/tools/flowdoc",),
+    "paper": ("/tools/flowdoc/paper",),
+    "transcription": ("/tools/flowdoc/transcription",),
+    "flowbase": ("/tools/flowdoc/base",),
+}
+
+
+def _resolve_flowdoc_packages(
+    ref: Mapping[str, Any],
+    fallback: Sequence[str],
+) -> Tuple[str, ...]:
+    source = _source_mapping(ref)
+    if source is None:
+        return tuple(fallback)
+    doc_type = _nonempty_str(source.get("doc_type")).lower()
+    pkgs: List[str] = list(FLOWDOC_DOC_TYPE_AUTO_OPEN_PACKAGES.get(doc_type, tuple(fallback)))
+    host_doc_id = _nonempty_str(source.get("host_doc_id"))
+    host_doc_type = _nonempty_str(source.get("host_doc_type")).lower()
+    if host_doc_id and host_doc_type in FLOWDOC_DOC_TYPE_AUTO_OPEN_PACKAGES:
+        for p in FLOWDOC_DOC_TYPE_AUTO_OPEN_PACKAGES[host_doc_type]:
+            if p not in pkgs:
+                pkgs.append(p)
+    return tuple(pkgs)
+
+
 # Default static structured-ref kind → tool package paths mapping.
 # Kept explicit (no loose prefix wildcard) so only vetted structured ref kinds
-# auto-open packages.
+# auto-open packages. Keep in sync with ``flops-chat-ui/refAutoOpenPackages.js``
+# and ``FlopsMobile/src/chat/refAutoOpenPackages.ts`` (enforced by parity tests).
 REF_KIND_AUTO_OPEN_PACKAGES: Dict[str, Tuple[str, ...]] = {
+    # FlowTask project / task / subtree
     "flowtask_project": ("/tools/planning",),
     "flowtask_task": ("/tools/planning",),
     "flowtask_subtree": ("/tools/planning",),
+    # FlowDoc document & excerpt (refined by source.doc_type for paper/transcription/flowbase)
+    "flowdoc_full": ("/tools/flowdoc",),
+    "flowdoc_selection": ("/tools/flowdoc",),
+    # Local files, code snippets & directories (executor basic; never switches default device)
+    "local_file_full": ("/tools/on_executor/basic",),
+    "local_file_lines": ("/tools/on_executor/basic",),
+    "local_dir": ("/tools/on_executor/basic",),
+    # Local Git workspace / commit refs (via local_exec_command in basic; NEVER /tools/github)
+    "git_commit": ("/tools/on_executor/basic",),
+    "git_commit_file": ("/tools/on_executor/basic",),
+    "git_working_file": ("/tools/on_executor/basic",),
+    # Interactive terminal refs (traceable term_id only)
+    "shell_session": ("/tools/on_executor/cocoder",),
+    "shell_selection": ("/tools/on_executor/cocoder",),
+    # CoBrowser built-in browser tab & selection (identity is window_id)
+    "browser_tab_full": ("/tools/on_executor/cobrowser",),
+    "browser_tab_selection": ("/tools/on_executor/cobrowser",),
+    # Public web URL
+    "url_full": ("/tools/web_search",),
+    # Cross-conversation refs (subagent_get_session lives in /tools/subagent, not root /tools)
+    "conversation_full": ("/tools/subagent",),
+    "conversation_message": ("/tools/subagent",),
 }
 
 # Optional per-kind structural validators. Kinds absent from this dict only
@@ -61,6 +203,21 @@ _REF_KIND_VALIDATORS: Dict[str, Callable[[str, Mapping[str, Any]], bool]] = {
     "flowtask_project": _is_valid_flowtask_ref,
     "flowtask_task": _is_valid_flowtask_ref,
     "flowtask_subtree": _is_valid_flowtask_ref,
+    "flowdoc_full": _is_valid_flowdoc_ref,
+    "flowdoc_selection": _is_valid_flowdoc_ref,
+    "local_file_full": _is_valid_local_fs_ref,
+    "local_file_lines": _is_valid_local_fs_ref,
+    "local_dir": _is_valid_local_fs_ref,
+    "git_commit": _is_valid_git_ref,
+    "git_commit_file": _is_valid_git_ref,
+    "git_working_file": _is_valid_git_ref,
+    "shell_session": _is_valid_shell_ref,
+    "shell_selection": _is_valid_shell_ref,
+    "browser_tab_full": _is_valid_browser_tab_ref,
+    "browser_tab_selection": _is_valid_browser_tab_ref,
+    "url_full": _is_valid_url_ref,
+    "conversation_full": _is_valid_conversation_ref,
+    "conversation_message": _is_valid_conversation_ref,
 }
 
 # Additional predicate rules registered dynamically (evaluated in registration order).
@@ -107,8 +264,8 @@ def _normalize_package_set(paths: Sequence[Any]) -> Set[str]:
 def resolve_ref_auto_open_packages(
     flops_refs: Any,
     *,
-    opened_packages: Sequence[Any] = (),
-    overlay_packages: Sequence[Any] = (),
+    opened_packages: Optional[Sequence[Any]] = (),
+    overlay_packages: Optional[Sequence[Any]] = (),
     mapping: Optional[Mapping[str, Sequence[str]]] = None,
     rules: Sequence[RefPackageRule] = (),
 ) -> List[str]:
@@ -125,7 +282,9 @@ def resolve_ref_auto_open_packages(
     effective_rules: Tuple[RefPackageRule, ...] = (
         tuple(rules) if rules else tuple(_CUSTOM_REF_AUTO_OPEN_RULES)
     )
-    already_open = _normalize_package_set(list(opened_packages) + list(overlay_packages))
+    already_open = _normalize_package_set(
+        list(opened_packages or ()) + list(overlay_packages or ())
+    )
 
     planned: List[str] = []
     seen: Set[str] = set()
@@ -150,7 +309,10 @@ def resolve_ref_auto_open_packages(
         if kind and kind in kind_map:
             validator = _REF_KIND_VALIDATORS.get(kind)
             if validator is None or validator(kind, ref):
-                _add(kind_map[kind])
+                if mapping is None and kind in ("flowdoc_full", "flowdoc_selection"):
+                    _add(_resolve_flowdoc_packages(ref, kind_map[kind]))
+                else:
+                    _add(kind_map[kind])
         for rule in effective_rules:
             try:
                 _add(rule(ref))
@@ -320,6 +482,7 @@ def filter_failed_package_action_messages(
 
 
 __all__ = [
+    "FLOWDOC_DOC_TYPE_AUTO_OPEN_PACKAGES",
     "PROGRAMMATIC_LLM_KIND",
     "REF_AUTO_OPEN_CALL_ID_SUFFIX",
     "REF_AUTO_OPEN_SOURCE",
