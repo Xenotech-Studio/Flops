@@ -29,6 +29,7 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.streamBlocks === next.streamBlocks &&
     prev.liveInjections === next.liveInjections &&
     prev.streamStatusLabel === next.streamStatusLabel &&
+    prev.trailingThinkingText === next.trailingThinkingText &&
     prev.assistantBubbleName === next.assistantBubbleName &&
     prev.editingUserAfterIndex === next.editingUserAfterIndex &&
     prev.setEditingUserAfterIndex === next.setEditingUserAfterIndex &&
@@ -82,6 +83,7 @@ function ChatMessagesThreadInner({
   streamBlocks,
   liveInjections,
   streamStatusLabel,
+  trailingThinkingText = null,
   assistantBubbleName,
   editingUserAfterIndex,
   setEditingUserAfterIndex,
@@ -321,6 +323,7 @@ function ChatMessagesThreadInner({
           streamBlocks={withoutPersistedInjections(streamBlocks, messages)}
           liveInjections={liveInjections}
           streamStatusLabel={streamStatusLabel}
+          trailingThinkingText={trailingThinkingText}
           assistantBubbleName={assistantBubbleName}
           editingUserAfterIndex={editingUserAfterIndex}
           setEditingUserAfterIndex={setEditingUserAfterIndex}

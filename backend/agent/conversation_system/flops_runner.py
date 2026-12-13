@@ -866,6 +866,7 @@ class FlopsRunner(Runner):
         self._compaction_activity_task: Optional[asyncio.Task[None]] = None
         self._compaction_activity_visible = False
         self._prefill_progress_task: Optional[asyncio.Task[None]] = None
+        self._prefill_progress_started_mono: Optional[float] = None
         # on_loop_start 已经起过本轮第一个 prefill task；before_llm_call 据此判断第一次
         # 调用是不是紧跟在 on_loop_start 后面（那样已经覆盖，不用再起一次），见 before_llm_call。
         self._prefill_started_at_run_start = False
@@ -3956,12 +3957,21 @@ class FlopsRunner(Runner):
         messages = request["messages"]
         self._recommendation_request = {**request, "messages": copy.deepcopy(messages)}
 
-    async def _start_prefill_progress(self) -> None:
+    async def _start_prefill_progress(self, *, emit_immediately: bool = False) -> None:
         """幂等起一个 prefill 脉冲 task：自己先收掉旧的（如果有）再建新的，调用方
         不用记得先停——on_loop_start / before_llm_call 两处调用点都直接靠这份
         幂等性，不必关心对方是否已经起过。"""
         await self._stop_prefill_progress()
-        self._prefill_progress_task = asyncio.create_task(self._emit_prefill_progress())
+        self._prefill_progress_started_mono = time.monotonic()
+        if emit_immediately:
+            await self._emit_prefill_progress_frame(0)
+            self._prefill_progress_task = asyncio.create_task(
+                self._emit_prefill_progress(initial_phase=1, sleep_first=True)
+            )
+        else:
+            self._prefill_progress_task = asyncio.create_task(
+                self._emit_prefill_progress(initial_phase=0, sleep_first=False)
+            )
 
     @override
     async def before_llm_call(self) -> None:
@@ -3982,7 +3992,8 @@ class FlopsRunner(Runner):
           为 True，这里跳过（不重复起，避免刚起没多久就被重置回 phase 0 的空转），
           并把标记清掉——本轮往后不管是这一步的重试、还是下一步的新调用，都要正常起。
         - 除此之外的任何情况（第 2+ 步、第 1 步的重试、on_loop_start 因故没起到——
-          比如未来内部调用路径绕过它）：正常幂等起停，与之前行为一致。"""
+          比如未来内部调用路径绕过它）：正常幂等起停，且立即发出带本轮 llm_call 的
+          phase 0 首拍，消除无 yield 场景下后续轮心跳缺失。"""
         await self._check_bound_agent_authorization()
         self.llm_call_identity = new_call_identity(
             self.chat_run_id, self.step + 1, getattr(self, "llm_call_identity", None),
@@ -3996,7 +4007,7 @@ class FlopsRunner(Runner):
         if self._prefill_started_at_run_start:
             self._prefill_started_at_run_start = False
             return
-        await self._start_prefill_progress()
+        await self._start_prefill_progress(emit_immediately=True)
 
     @override
     async def on_stream_open(self) -> None:
@@ -4035,25 +4046,37 @@ class FlopsRunner(Runner):
         if getattr(self, "_compaction_activity_visible", False):
             await self._emit_compaction_activity(False)
 
-    async def _emit_prefill_progress(self) -> None:
+    async def _emit_prefill_progress_frame(self, phase: int) -> None:
+        started = getattr(self, "_prefill_progress_started_mono", None)
+        elapsed_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else 0
+        await self.emit(_ev.ProductEvent("prefill_progress", {
+            "type": "prefill_progress",
+            "phase": phase,
+            "text": PREFILL_PROGRESS_TEXTS[phase],
+            "elapsed_ms": elapsed_ms,
+        }, ensure_ascii=False))
+
+    async def _emit_prefill_progress(self, *, initial_phase: int = 0, sleep_first: bool = False) -> None:
         """按服务器定义的四态文本发轻量事件，直到本 attempt 收到首个实质输出。"""
-        phase = 0
-        interval = float(
-            getattr(self, "_prefill_progress_interval_seconds", PREFILL_PROGRESS_INTERVAL_SECONDS)
+        phase = initial_phase % len(PREFILL_PROGRESS_TEXTS)
+        interval = max(
+            0.001,
+            float(
+                getattr(self, "_prefill_progress_interval_seconds", PREFILL_PROGRESS_INTERVAL_SECONDS)
+            ),
         )
+        if sleep_first:
+            await asyncio.sleep(interval)
         while True:
-            await self.emit(_ev.ProductEvent("prefill_progress", {
-                "type": "prefill_progress",
-                "phase": phase,
-                "text": PREFILL_PROGRESS_TEXTS[phase],
-            }, ensure_ascii=False))
+            await self._emit_prefill_progress_frame(phase)
             phase = (phase + 1) % len(PREFILL_PROGRESS_TEXTS)
-            await asyncio.sleep(max(0.001, interval))
+            await asyncio.sleep(interval)
 
     async def _stop_prefill_progress(self) -> None:
         """取消并回收本 Runner 的 prefill task；可安全重复调用。"""
         task = getattr(self, "_prefill_progress_task", None)
         self._prefill_progress_task = None
+        self._prefill_progress_started_mono = None
         if task is None:
             return
         task.cancel()
@@ -4762,10 +4785,15 @@ class FlopsRunner(Runner):
             self._absorb_finish_chunk(chunk)
             return
 
-        # 正文 / 思考 / 工具分片三型都是实质输出：停在 chunk 边界（早于 event
+        # 正文 / 思考 / 工具分片三型且内容非空才是实质输出：停在 chunk 边界（早于 event
         # accumulator / SSE 下游），保证首个实质内容到达后不会再有迟到的 prefill 脉冲
-        # 覆盖真实内容。role-only 空开场帧与 usage-only 帧转不出这三型，天然被跳过
-        # （这就是原 ``_chunk_has_substantive_model_output`` 那条判据，四型下成了类型本身）。
+        # 覆盖真实内容。role-only 空开场帧、空增量与 usage-only 帧不构成有效输出。
+        has_substantive_output = (
+            (isinstance(chunk, (TextStreamChunk, ReasoningStreamChunk)) and bool(chunk.text))
+            or (isinstance(chunk, ToolCallStreamChunk) and bool(chunk.id or chunk.name or chunk.arguments_delta))
+        )
+        if not has_substantive_output:
+            return
         await self._stop_prefill_progress()
         if not self._ts_substantive_marked:                    # 真实 TTFT
             self._ts_substantive_marked = True

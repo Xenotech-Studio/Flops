@@ -37,6 +37,7 @@ import {
 } from '../userSystem/index.js';
 import {
   mergeDocumentBlocks,
+  createThinkingHeartbeatController,
   UsageHoverTooltip,
   USAGE_HINT_INLINE_ELLIPSIS_CLASS,
   resolveContextCompressDividerPlacement,
@@ -1141,6 +1142,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [reloadPending, setReloadPending] = useState(false);
   const [currentAssistantBlocks, setCurrentAssistantBlocks] = useState([]);
   const [thinkingStatus, setThinkingStatus] = useState('');
+  const [trailingThinkingText, setTrailingThinkingText] = useState(null);
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   /** 目录价与当前选用模型，供用量悬停与底部模型切换 */
   const [modelConfigSnapshot, setModelConfigSnapshot] = useState({
@@ -5854,6 +5856,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     messagesScrollBeforeComposerLayoutRef.current = null;
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
+    setTrailingThinkingText(null);
     setStreamingFromResume(false);
     setAgentMenuOpen(false);
     if (skipOutboundStreamResetOnRouteRef.current) {
@@ -5882,12 +5885,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     resumeStreamAbortRef.current = ac;
     let cancelled = false;
     const isRestoreActive = () => conversationIdRef.current === effectConvId && !cancelled;
+    const thinkingHeartbeat = createThinkingHeartbeatController({
+      onChange: (text) => {
+        if (isRestoreActive()) setTrailingThinkingText(text);
+      },
+    });
 
     (async () => {
       setStreaming(true);
       setStreamingFromResume(true);
       setCurrentAssistantBlocks([]);
       setThinkingStatus('');
+      setTrailingThinkingText(null);
+      thinkingHeartbeat.beginRun({ resume: true });
 
       let v2RunId = rid;
       let replayFrom = 0;
@@ -6007,7 +6017,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   } catch (e) { console.warn('[encrypted_chunk restore] decrypt failed:', e?.message || e); continue; }
                 } else { console.warn('[encrypted_chunk restore] no cached K_conv'); continue; }
               }
-              if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
+              const isLiveFrame =
+                typeof data._replay_from === 'number' && Number.isFinite(data._replay_from);
+              const isReplayed =
+                !isLiveFrame &&
+                data.type !== 'v2_buffer_cursor' &&
+                data.type !== 'v2_reload_pending';
+              if (isLiveFrame) {
                 replayFrom = data._replay_from;
               } else if (
                 data.type === 'v2_buffer_cursor' &&
@@ -6018,13 +6034,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               } else {
                 replayFrom += 1;
               }
+              thinkingHeartbeat.onEvent(data, { replayed: isReplayed });
               if (data.type === 'v2_run') {
                 if (typeof data.run_id === 'string' && data.run_id) v2RunId = data.run_id;
                 continue;
               }
               if (data.error) throw new Error(data.error);
 
-              if (data.type === 'provider_activity') {
+              if (data.type === 'prefill_progress' || data.type === 'llm_call_end') {
+                continue;
+              } else if (data.type === 'llm_call_start') {
+                if (!isReplayed && isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
+              } else if (data.type === 'llm_retrying') {
+                closeOpenThinking();
+                if (stepStartBlocksIdx < localAssistantBlocks.length) {
+                  localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+                  if (isRestoreActive()) syncBlocks();
+                }
+                assistantMessageContent = '';
+                isNewStep = true;
+                if (isRestoreActive()) flushSync(() => setThinkingStatus('thinking'));
+              } else if (data.type === 'provider_activity') {
                 closeOpenThinking();
                 localAssistantBlocks = mergeProviderActivity(localAssistantBlocks, data, stepStartBlocksIdx);
                 syncBlocks();
@@ -6465,23 +6495,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           setMessages(rawMessagesToLocal(decryptIncomingMessagesIfNeeded(updatedConv).messages || []));
         }
       } finally {
+        thinkingHeartbeat.dispose();
         if (!cancelled && conversationIdRef.current === effectConvId) {
           setStreaming(false);
           setStreamingFromResume(false);
           setCurrentAssistantBlocks([]);
           setThinkingStatus('');
+          setTrailingThinkingText(null);
         }
       }
     })();
 
     return () => {
       cancelled = true;
+      thinkingHeartbeat.dispose();
       resumeStreamAbortRef.current = null;
       ac.abort();
       setStreaming(false);
       setStreamingFromResume(false);
       setCurrentAssistantBlocks([]);
       setThinkingStatus('');
+      setTrailingThinkingText(null);
     };
   }, [conversationId, conversation?.active_chat_v2_run_id, authenticated, getAuthHeaders, refetchConversationCanonical]);
 
@@ -6580,6 +6614,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
     setThinkingStatus('');
+    setTrailingThinkingText(null);
     manualStopRef.current = false;
     window.dispatchEvent(new Event('conversation-updated'));
   }, [loading, streaming, currentAssistantBlocks, postCancelConversation]);
@@ -6649,7 +6684,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     setLoading(true);
     setCurrentAssistantBlocks([]);
-    setThinkingStatus('');
+    setThinkingStatus('thinking');
+    setTrailingThinkingText(null);
 
     // 认领续发：队列里存的 content 原样重发（含图片段），不经 buildChatOutboundMessage 重拼
     const userMessage = isContinueAgent
@@ -6802,6 +6838,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
     setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
+    setTrailingThinkingText(null);
+    const thinkingHeartbeat = createThinkingHeartbeatController({
+      onChange: (text) => {
+        if (streamAlive()) setTrailingThinkingText(text);
+      },
+    });
+    thinkingHeartbeat.beginRun({ resume: false });
 
     let inputAccepted = false;
     try {
@@ -6927,7 +6970,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 setDirectInputs(current => current.map(item => item.id === clientMessageId ? { ...item, pending: false, local_pending: false } : item));
                 continue; // Admission control frames are not run-buffer cursor positions.
               }
-              if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
+              const isLiveFrame =
+                typeof data._replay_from === 'number' && Number.isFinite(data._replay_from);
+              const isReplayed =
+                reconnectAttempt > 0 &&
+                !isLiveFrame &&
+                data.type !== 'v2_buffer_cursor' &&
+                data.type !== 'v2_reload_pending';
+              if (isLiveFrame) {
                 replayFrom = data._replay_from;
               } else if (
                 data.type === 'v2_buffer_cursor' &&
@@ -6938,13 +6988,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               } else {
                 replayFrom += 1;
               }
+              thinkingHeartbeat.onEvent(data, { replayed: isReplayed });
               if (data.type === 'v2_run') {
                 if (typeof data.run_id === 'string' && data.run_id) v2RunId = data.run_id;
                 continue;
               }
               if (data.error) throw new Error(data.error);
 
-              if (data.type === 'provider_activity') {
+              if (data.type === 'prefill_progress' || data.type === 'llm_call_end') {
+                continue;
+              } else if (data.type === 'llm_call_start') {
+                if (!isReplayed && streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+              } else if (data.type === 'llm_retrying') {
+                closeOpenThinking();
+                if (stepStartBlocksIdx < localAssistantBlocks.length) {
+                  localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+                  if (streamAlive()) syncBlocks();
+                }
+                assistantMessageContent = '';
+                isNewStep = true;
+                if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+              } else if (data.type === 'provider_activity') {
                 closeOpenThinking();
                 localAssistantBlocks = mergeProviderActivity(localAssistantBlocks, data, stepStartBlocksIdx);
                 syncBlocks();
@@ -7435,6 +7499,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
       }
     } finally {
+      thinkingHeartbeat.dispose();
       if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
       setLoading(false);
       setStreamingContinuesLastAssistant(false);
@@ -7446,6 +7511,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setStreamingFromResume(false);
         setCurrentAssistantBlocks([]);
         setThinkingStatus('');
+        setTrailingThinkingText(null);
       }
     }
   };
@@ -7792,7 +7858,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setStreaming(true);
     setStreamingFromResume(false);
     setCurrentAssistantBlocks([]);
-    setThinkingStatus('');
+    setThinkingStatus('thinking');
+    setTrailingThinkingText(null);
 
     outboundStreamAbortRef.current?.abort();
     const streamAc = new AbortController();
@@ -7800,6 +7867,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const streamConvId = cid;
     const streamAlive = () =>
       conversationIdRef.current === streamConvId && !streamAc.signal.aborted;
+    const thinkingHeartbeat = createThinkingHeartbeatController({
+      onChange: (text) => {
+        if (streamAlive()) setTrailingThinkingText(text);
+      },
+    });
+    thinkingHeartbeat.beginRun({ resume: false });
 
     let assistantMessageContent = '';
     let isNewStep = false;
@@ -7910,7 +7983,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       } catch (e) { console.warn('[encrypted_chunk regen] decrypt failed:', e?.message || e); continue; }
                     } else { console.warn('[encrypted_chunk regen] no cached K_conv'); continue; }
                   }
-                  if (typeof data._replay_from === 'number' && Number.isFinite(data._replay_from)) {
+                  const isLiveFrame =
+                    typeof data._replay_from === 'number' && Number.isFinite(data._replay_from);
+                  const isReplayed =
+                    reconnectAttempt > 0 &&
+                    !isLiveFrame &&
+                    data.type !== 'v2_buffer_cursor' &&
+                    data.type !== 'v2_reload_pending';
+                  if (isLiveFrame) {
                     replayFrom = data._replay_from;
                   } else if (
                     data.type === 'v2_buffer_cursor' &&
@@ -7921,12 +8001,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   } else {
                     replayFrom += 1;
                   }
+                  thinkingHeartbeat.onEvent(data, { replayed: isReplayed });
                   if (data.type === 'v2_run') {
                     if (typeof data.run_id === 'string' && data.run_id) v2RunId = data.run_id;
                     continue;
                   }
                   if (data.error) throw new Error(data.error);
-                  if (data.type === 'provider_activity') {
+                  if (data.type === 'prefill_progress' || data.type === 'llm_call_end') {
+                    continue;
+                  } else if (data.type === 'llm_call_start') {
+                    if (!isReplayed && streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                  } else if (data.type === 'llm_retrying') {
+                    closeOpenThinking();
+                    if (stepStartBlocksIdx < localAssistantBlocks.length) {
+                      localAssistantBlocks = localAssistantBlocks.slice(0, stepStartBlocksIdx);
+                      if (streamAlive()) syncBlocks();
+                    }
+                    assistantMessageContent = '';
+                    isNewStep = true;
+                    if (streamAlive()) flushSync(() => setThinkingStatus('thinking'));
+                  } else if (data.type === 'provider_activity') {
                 closeOpenThinking();
                 localAssistantBlocks = mergeProviderActivity(localAssistantBlocks, data, stepStartBlocksIdx);
                 syncBlocks();
@@ -8387,6 +8481,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
       }
     } finally {
+      thinkingHeartbeat.dispose();
       if (outboundStreamAbortRef.current === streamAc) outboundStreamAbortRef.current = null;
       setLoading(false);
       if (conversationIdRef.current === streamConvId) {
@@ -8394,6 +8489,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         setStreamingFromResume(false);
         setCurrentAssistantBlocks([]);
         setThinkingStatus('');
+        setTrailingThinkingText(null);
       }
     }
   };
@@ -8780,7 +8876,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const streamStatusLabel =
     currentAssistantBlocks.some((b) => b.type === 'tool' && b.status === 'running')
       ? 'calling tools'
-      : thinkingStatus === 'thinking'
+      : trailingThinkingText || thinkingStatus === 'thinking'
         ? 'thinking'
         : thinkingStatus === 'checking_tools'
           ? 'checking tools'
@@ -9992,6 +10088,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     streamBlocks={streamBlocks}
                     liveInjections={liveInjections}
                     streamStatusLabel={streamStatusLabel}
+                    trailingThinkingText={trailingThinkingText}
                     assistantBubbleName={assistantBubbleName}
                     editingUserAfterIndex={editingUserAfterIndex}
                     setEditingUserAfterIndex={setEditingUserAfterIndex}

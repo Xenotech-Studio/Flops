@@ -6,6 +6,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { defaultRangeExtractor } from '@tanstack/virtual-core';
 import {
   MarkdownContent,
+  ThinkingHeartbeatSlot,
   ContextCompressDivider,
   UserMessageBubbleRow,
   isStreamResumeContinuation,
@@ -118,6 +119,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
   streamBlocks,
   liveInjections,
   streamStatusLabel,
+  trailingThinkingText = null,
   assistantBubbleName,
   editingUserAfterIndex,
   setEditingUserAfterIndex,
@@ -566,7 +568,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           )}
           {pinContinueStream ? (
             <div className="assistant-continue-stream" aria-live="polite">
-              {streamBlocksForRender.length > 0 ? (
+              {streamBlocksForRender.length > 0 || trailingThinkingText ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
                     renderBlock(
@@ -582,20 +584,26 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       onActivateCowriterFromDoc,
                     ),
                   )}
+                  {trailingThinkingText ? (
+                    <ThinkingHeartbeatSlot
+                      text={trailingThinkingText}
+                      className={streamBlocksForRender.length === 0 ? 'assistant-continue-hint' : ''}
+                    />
+                  ) : null}
                 </div>
               ) : (
-                <div className="assistant-text-block assistant-continue-hint">
-                  <MarkdownContent
-                    deferredMarkdown={false}
-                    text={
-                      currentAssistantBlocks
-                        .filter((b) => b.type === 'text')
-                        .map((b) => b.content)
-                        .join('')
-                        .trim() || 'Thinking…'
-                    }
-                  />
-                </div>
+                (() => {
+                  const _text = currentAssistantBlocks
+                    .filter((b) => b.type === 'text')
+                    .map((b) => b.content)
+                    .join('')
+                    .trim();
+                  return _text ? (
+                    <div className="assistant-text-block assistant-continue-hint">
+                      <MarkdownContent deferredMarkdown={false} text={_text} />
+                    </div>
+                  ) : null;
+                })()
               )}
               {renderLiveInjections('stream-cont')}
             </div>
@@ -676,7 +684,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   {assistantBubbleName} ({streamStatusLabel})
                 </span>
               ) : null}
-              {streamBlocksForRender.length > 0 ? (
+              {streamBlocksForRender.length > 0 || trailingThinkingText ? (
                 <div className="tool-cards-wrap">
                   {streamBlocksForRender.map((block, blockIdx) =>
                     renderBlock(
@@ -692,20 +700,23 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                       onActivateCowriterFromDoc,
                     ),
                   )}
+                  {trailingThinkingText ? (
+                    <ThinkingHeartbeatSlot text={trailingThinkingText} />
+                  ) : null}
                 </div>
               ) : (
-                <div className="assistant-text-block">
-                  <MarkdownContent
-                    deferredMarkdown={false}
-                    text={
-                      currentAssistantBlocks
-                        .filter((b) => b.type === 'text')
-                        .map((b) => b.content)
-                        .join('')
-                        .trim() || 'Thinking…'
-                    }
-                  />
-                </div>
+                (() => {
+                  const _text = currentAssistantBlocks
+                    .filter((b) => b.type === 'text')
+                    .map((b) => b.content)
+                    .join('')
+                    .trim();
+                  return _text ? (
+                    <div className="assistant-text-block">
+                      <MarkdownContent deferredMarkdown={false} text={_text} />
+                    </div>
+                  ) : null;
+                })()
               )}
               {renderLiveInjections('stream')}
             </div>

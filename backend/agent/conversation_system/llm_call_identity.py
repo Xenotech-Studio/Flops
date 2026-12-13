@@ -65,6 +65,7 @@ def scope_sse(frame: str, identity: Optional[Dict[str, Any]]) -> str:
     kind = payload.get("type")
     scoped = kind in {
         "llm_call_start", "llm_call_end", "thinking", "thinking_delta", "step_complete",
+        "prefill_progress",
         "llm_retrying", "llm_attempt_reset", "provider_activity", "cancelled",
         "tool_start", "tool_stream", "tool_result", "tool_result_chunk",
         "tool_call_start", "tool_call_delta", "tool_call_ready", "tool_call_executing", "tool_call_done",
