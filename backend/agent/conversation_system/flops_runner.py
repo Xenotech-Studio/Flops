@@ -1426,7 +1426,7 @@ class FlopsRunner(Runner):
                 if selection is None or selection.input_id != item["client_msg_id"]:
                     selection = run_thinking.capture(
                         get_conversation_model(self.user_id, self.session.meta), fields,
-                        input_id=item["client_msg_id"],
+                        input_id=item["client_msg_id"], user_id=self.user_id,
                     )
                 if not selection.model and durable_inbound.is_direct_subagent_payload(messages[0]):
                     self._thinking_selection = selection
@@ -3093,12 +3093,15 @@ class FlopsRunner(Runner):
                 source = "accepted_input"
         if selection is None:
             resuming = req.internal_resume or req.resume_user_interaction
+            ignore_request_choices = resuming or req.background_trigger
             if resuming:
                 source = "unverifiable_original_choice"
                 logger.warning("RUN_THINKING_FALLBACK run=%s source_run=%s reason=%s; using existing model default",
                                self.chat_run_id, source_run, source)
             selection = run_thinking.capture(
-                get_conversation_model(self.user_id, self.session.meta), {} if resuming else req.body,
+                get_conversation_model(self.user_id, self.session.meta),
+                {} if ignore_request_choices else req.body,
+                user_id=self.user_id,
             )
         self._select_thinking(selection)
         logger.info("RUN_THINKING_BOUND run=%s source_run=%s source=%s model=%s requested=%s",
@@ -4085,6 +4088,19 @@ class FlopsRunner(Runner):
             _completion_kw["messages"] = native_messages
             from agent.llm_system.codex_stream import session_cache_key
             _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
+        if selection is not None and selection.service_tier is not None:
+            from agent.llm_system import codex_catalog
+            from agent.llm_system.responses_backend import ResponsesUpstreamError
+            try:
+                _, wire_tier = codex_catalog.resolve_speed_preference(
+                    self.user_id, model_for_user, selection.speed_preference,
+                )
+            except codex_catalog.SpeedPreferenceError as exc:
+                raise ResponsesUpstreamError(
+                    exc.status_code, f"Codex: {exc.message}", retryable=False,
+                ) from None
+            if wire_tier is not None:
+                _completion_kw["service_tier"] = wire_tier
         if any(channel in (model_for_user or "") for channel in (":siwc/", ":codex/")):
             from agent.llm_system.cache_diagnostics import for_request, CACHE_DIAGNOSTIC_KWARG
             probe = for_request(user_id=self.user_id, conversation_id=self.conversation_id,
@@ -4114,7 +4130,8 @@ class FlopsRunner(Runner):
             if self._recommendation_agent is not None and (self.keys or {}).get("k_agent") is None:
                 return
         messages = request["messages"]
-        self._recommendation_request = {**request, "messages": copy.deepcopy(messages)}
+        cleaned = {k: v for k, v in request.items() if k != "service_tier"}
+        self._recommendation_request = {**cleaned, "messages": copy.deepcopy(messages)}
 
     async def _start_prefill_progress(self, *, emit_immediately: bool = False) -> None:
         """幂等起一个 prefill 脉冲 task：自己先收掉旧的（如果有）再建新的，调用方

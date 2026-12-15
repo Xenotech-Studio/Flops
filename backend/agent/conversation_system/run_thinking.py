@@ -10,6 +10,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence, cast
 
+from agent.llm_system import codex_catalog
+from agent.llm_system.model_identity import split_owner
 from agent.llm_system.thinking_config import thinking_kwargs_smart
 from agent.llm_system.vision_caps import get_model_vision_capabilities
 
@@ -59,11 +61,22 @@ class ThinkingSelection:
     requested: str | None
     thinking: dict[str, Any]
     input_id: str = ""
+    speed_preference: str = "standard"
+    service_tier: str | None = None
 
     def dump(self) -> dict[str, Any]:
-        return {"version": 1, "model": self.model, "supplied": self.supplied,
-                "requested": self.requested, "thinking": _checked_thinking(self.thinking),
-                "input_id": self.input_id}
+        out: dict[str, Any] = {
+            "version": 1, "model": self.model, "supplied": self.supplied,
+            "requested": self.requested, "thinking": _checked_thinking(self.thinking),
+            "input_id": self.input_id,
+        }
+        if self.speed_preference != "standard" or self.service_tier is not None:
+            expected_tier = codex_catalog.SPEED_TO_WIRE_TIER.get(self.speed_preference)
+            if self.speed_preference not in codex_catalog.SPEED_MODES or self.service_tier != expected_tier:
+                raise ValueError("invalid speed selection")
+            out["speed_preference"] = self.speed_preference
+            out["service_tier"] = self.service_tier
+        return out
 
     @classmethod
     def load(cls, raw: Any) -> ThinkingSelection | None:
@@ -71,33 +84,65 @@ class ThinkingSelection:
             return None
         data = cast(dict[str, Any], raw)
         model, requested, input_id = data.get("model"), data.get("requested"), data.get("input_id", "")
+        raw_speed = data.get("speed_preference", "standard")
+        raw_tier = data.get("service_tier")
         if (data.get("version") != 1 or not isinstance(model, str) or not model
                 or len(model) > 256 or any(c.isspace() for c in model)
                 or type(data.get("supplied")) is not bool
                 or (requested is not None and (not isinstance(requested, str) or requested not in _STRENGTHS))
-                or not isinstance(input_id, str) or len(input_id) > 128):
+                or not isinstance(input_id, str) or len(input_id) > 128
+                or not isinstance(raw_speed, str) or raw_speed not in codex_catalog.SPEED_PREFERENCES):
             return None
+        expected_tier = codex_catalog.SPEED_TO_WIRE_TIER.get(raw_speed)
+        if raw_speed == "standard":
+            if raw_tier is not None:
+                return None
+            service_tier = None
+        else:
+            if raw_tier != expected_tier:
+                return None
+            service_tier = expected_tier
         try:
-            return cls(model, data["supplied"], requested, _checked_thinking(data.get("thinking")), input_id)
+            return cls(
+                model, data["supplied"], requested, _checked_thinking(data.get("thinking")),
+                input_id, raw_speed, service_tier,
+            )
         except ValueError:
             return None
 
     def kwargs(self) -> dict[str, Any]:
         return deepcopy(self.thinking)
 
+    def speed_kwargs(self) -> dict[str, Any]:
+        return {"service_tier": self.service_tier} if self.service_tier else {}
+
     def bound(self, user_id: str, conversation_id: str, run_id: str) -> dict[str, Any]:
         return {"user_id": user_id, "conversation_id": conversation_id, "run_id": run_id,
                 FIELD: self.dump()}
 
 
-def capture(model: str, fields: Mapping[str, Any], *, input_id: str = "") -> ThinkingSelection:
+def capture(
+    model: str,
+    fields: Mapping[str, Any],
+    *,
+    input_id: str = "",
+    user_id: str = "",
+) -> ThinkingSelection:
     raw = fields.get("thinking_strength")
     strength = str(raw).strip().lower() if raw is not None else ""
     requested = strength if strength in _STRENGTHS else None
     thinking = thinking_kwargs_smart(model, user_strength=requested,
                                      measured=get_model_vision_capabilities(model))
-    return ThinkingSelection(model, "thinking_strength" in fields, requested,
-                             _checked_thinking(thinking), input_id)
+    raw_speed = fields.get("speed_preference")
+    if raw_speed is None:
+        speed_pref, service_tier = "standard", None
+    else:
+        effective_owner = user_id or (split_owner(model)[0] or "")
+        speed_pref, service_tier = codex_catalog.resolve_speed_preference(effective_owner, model, raw_speed)
+    return ThinkingSelection(
+        model, "thinking_strength" in fields, requested,
+        _checked_thinking(thinking), input_id, speed_pref, service_tier,
+    )
 
 
 def from_bound(raw: Any, user_id: str, conversation_id: str, run_id: str) -> ThinkingSelection | None:

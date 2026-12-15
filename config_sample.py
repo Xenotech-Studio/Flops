@@ -302,3 +302,9 @@ APNS_USE_SANDBOX = True
 # GITHUB_OAUTH_REDIRECT_URI = "https://flops.xenotech.studio/api/integrations/github/oauth/callback"
 # GITHUB_OAUTH_SCOPE = "repo read:user"
 # GITHUB_OAUTH_FRONTEND_URL = "https://flops.xenotech.studio"
+
+# --------------------
+# Codex 模型目录 wire-schema 版本按 owner 局部覆盖（可选；未命中者使用内置默认 0.170.0）
+# --------------------
+# 仅填本地 config.py，不写入公开源码；值须为 x.y.z 三段版本号。
+# CODEX_CATALOG_SCHEMA_VERSION_BY_OWNER = {"example-owner": "0.177.4"}

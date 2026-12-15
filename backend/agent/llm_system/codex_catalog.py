@@ -1,6 +1,8 @@
 """Per-owner Codex catalog, with real Flops identity and no CLI discovery."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+import re
 import time
 from typing import Any, cast
 
@@ -22,7 +24,27 @@ FLOPS_VERSION = "0.1.5"
 # https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway.md
 # No Codex UA, originator, installation discovery or version header is sent.
 CATALOG_SCHEMA_VERSION = "0.170.0"
+_SCHEMA_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def catalog_schema_version(user_id: str) -> str:
+    """Resolve the catalog wire-schema selector for an owner (default 0.170.0)."""
+    if not user_id or user_id == OFFICIAL_OWNER:
+        return CATALOG_SCHEMA_VERSION
+    try:
+        import config as _config
+    except ImportError:
+        return CATALOG_SCHEMA_VERSION
+    overrides: Any = getattr(_config, "CODEX_CATALOG_SCHEMA_VERSION_BY_OWNER", None)
+    if not isinstance(overrides, Mapping):
+        return CATALOG_SCHEMA_VERSION
+    raw = cast(Mapping[Any, Any], overrides).get(user_id)
+    if isinstance(raw, str):
+        candidate = raw.strip()
+        if _SCHEMA_VERSION_RE.fullmatch(candidate):
+            return candidate
+    return CATALOG_SCHEMA_VERSION
 
 
 def is_codex_market_id(value: str) -> bool:
@@ -97,8 +119,9 @@ def refresh_models(user_id: str) -> Record:
     raw, current = store.read(user_id, "credentials")
     if not current or current.get("access_token") != cred.get("access_token"):
         raise CodexError("session_changed", 409)
+    schema_version = catalog_schema_version(user_id)
     try:
-        result = _get(f"/models?client_version={CATALOG_SCHEMA_VERSION}", str(cred["access_token"]))
+        result = _get(f"/models?client_version={schema_version}", str(cred["access_token"]))
         models = _parse_models(result)
     except CodexError as exc:
         # Only fixed local codes/status are stored. Preserve the last successful
@@ -109,7 +132,7 @@ def refresh_models(user_id: str) -> Record:
         raise
     current.pop("catalog_error", None)
     current.pop("catalog_error_status", None)
-    current.update(models=models, models_at=int(time.time()), catalog_schema_version=CATALOG_SCHEMA_VERSION)
+    current.update(models=models, models_at=int(time.time()), catalog_schema_version=schema_version)
     current["catalog_checked_at"] = current["models_at"]
     if not store.compare_write(user_id, {"credentials": raw}, {"credentials": (current, None)}):
         raise CodexError("session_changed", 409)
@@ -149,6 +172,7 @@ def _parse_models(result: Record) -> list[Record]:
         safe["input_modalities"] = [v for v in cast(list[Any], modalities) if v in ("text", "image")] if isinstance(modalities, list) else []
         if row.get("web_search_tool_type") in ("text", "text_and_image"):
             safe["web_search_tool_type"] = row["web_search_tool_type"]
+        safe["service_tiers"] = _parse_service_tiers(row.get("service_tiers"))
         models.append(safe)
     if not models:
         raise CodexError("catalog_no_visible_models", 502)
@@ -194,6 +218,132 @@ def model_metadata(model_id: str) -> Record:
 
 def model_reasoning_efforts(model_id: str) -> list[str]:
     return [e for e in EFFORTS if e in (model_metadata(model_id).get("supported_reasoning_levels") or [])]
+
+
+SPEED_MODES = ("fast", "ultrafast")
+SPEED_PREFERENCES = ("standard", "fast", "ultrafast")
+SPEED_TO_WIRE_TIER: dict[str, str] = {"fast": "priority", "ultrafast": "ultrafast"}
+_WIRE_TIER_TO_SPEED: dict[str, str] = {"priority": "fast", "fast": "fast", "ultrafast": "ultrafast"}
+_WIRE_TIER_ORDER = ("priority", "ultrafast")
+
+
+def _parse_service_tiers(raw: Any) -> list[Record]:
+    """Parse official Codex ModelInfo.service_tiers into canonical wire tier entries.
+
+    Only explicit service_tiers declared by the owner's /models response are trusted;
+    deprecated additional_speed_tiers and reasoning efforts (e.g. ultra) are never inferred here.
+    """
+    if not isinstance(raw, list):
+        return []
+    by_wire_id: dict[str, Record] = {}
+    for candidate in cast(list[Any], raw):
+        if not isinstance(candidate, dict):
+            continue
+        item = cast(Record, candidate)
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        speed = _WIRE_TIER_TO_SPEED.get(raw_id.strip().lower())
+        if speed is None:
+            continue
+        wire_id = SPEED_TO_WIRE_TIER[speed]
+        if wire_id in by_wire_id:
+            continue
+        entry: Record = {"id": wire_id}
+        name = item.get("name")
+        if isinstance(name, str) and name.strip():
+            entry["name"] = name.strip()[:64]
+        desc = item.get("description")
+        if isinstance(desc, str) and desc.strip():
+            entry["description"] = desc.strip()[:256]
+        by_wire_id[wire_id] = entry
+    return [by_wire_id[tid] for tid in _WIRE_TIER_ORDER if tid in by_wire_id]
+
+
+def model_speed_modes(model_id: str) -> list[str]:
+    """Return speed modes ('fast', 'ultrafast') explicitly declared in this owner's catalog."""
+    raw_tiers = model_metadata(model_id).get("service_tiers")
+    if not isinstance(raw_tiers, list):
+        return []
+    found: set[str] = set()
+    for item in cast(list[Any], raw_tiers):
+        if not isinstance(item, dict):
+            continue
+        tid = cast(Record, item).get("id")
+        if isinstance(tid, str):
+            speed = _WIRE_TIER_TO_SPEED.get(tid.strip().lower())
+            if speed is not None:
+                found.add(speed)
+    return [mode for mode in SPEED_MODES if mode in found]
+
+
+class SpeedPreferenceError(ValueError):
+    """Explicit rejection for invalid, cross-owner, or unsupported speed preferences."""
+
+    def __init__(self, code: str, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def normalize_speed_preference(raw: Any) -> str:
+    """Normalize client speed_preference; None/empty/'standard' -> 'standard'."""
+    if raw is None:
+        return "standard"
+    if not isinstance(raw, str):
+        raise SpeedPreferenceError(
+            "invalid_speed_preference",
+            "speed_preference 须为 'standard'、'fast' 或 'ultrafast'。",
+            400,
+        )
+    value = raw.strip().lower()
+    if not value or value == "standard":
+        return "standard"
+    if value in SPEED_MODES:
+        return value
+    raise SpeedPreferenceError(
+        "invalid_speed_preference",
+        f"不支持的速度偏好 '{raw.strip()}'，仅支持 'standard'、'fast' 或 'ultrafast'。",
+        400,
+    )
+
+
+def resolve_speed_preference(user_id: str, model_id: str, raw: Any) -> tuple[str, str | None]:
+    """Validate speed_preference against the actual owner, provider, and cached catalog.
+
+    Returns (normalized_preference, wire_service_tier_or_none). Never downgrades silently.
+    """
+    pref = normalize_speed_preference(raw)
+    if pref == "standard":
+        return ("standard", None)
+    owner, market = split_owner(str(model_id or "").strip())
+    if not is_codex_market_id(market):
+        raise SpeedPreferenceError(
+            "speed_preference_unsupported_provider",
+            f"当前模型不支持速度偏好 '{pref}'（仅支持已声明该加速档的 Codex 订阅模型）。",
+            400,
+        )
+    if not owner or owner == OFFICIAL_OWNER or owner != user_id:
+        raise SpeedPreferenceError(
+            "speed_preference_owner_mismatch",
+            "Codex 模型归属与当前账号不匹配，无法使用加速档位。",
+            403,
+        )
+    if not has_connection(user_id):
+        raise SpeedPreferenceError(
+            "speed_preference_codex_disconnected",
+            "Codex 订阅未连接或授权已失效，无法使用加速档位。",
+            400,
+        )
+    supported = model_speed_modes(model_id)
+    if pref not in supported:
+        raise SpeedPreferenceError(
+            "speed_preference_unsupported_model",
+            f"当前账号下的模型 {market} 未声明支持 '{pref}' 速度档位。",
+            400,
+        )
+    return (pref, SPEED_TO_WIRE_TIER[pref])
 
 
 def model_window_info(model_id: str) -> ContextWindowInfo:

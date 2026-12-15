@@ -25,7 +25,7 @@ def receive(uid: str, cid: str, mid: str, message: dict[str,Any], key: bytes | N
     # the user's thinking_strength is identity, the frozen translation is not.
     # Older receipts omitted null/empty choices; keep retries compatible while
     # retaining presence/null in the stored snapshot.
-    identity['metadata']={k:v for k,v in cast(dict[str, Any], message.get('metadata') or {}).items() if k not in ('timestamp','device_id','origin_device_id','supersede_suspension','thinking_selection') and not (k == 'thinking_strength' and not v)}
+    identity['metadata']={k:v for k,v in cast(dict[str, Any], message.get('metadata') or {}).items() if k not in ('timestamp','device_id','origin_device_id','supersede_suspension','thinking_selection') and not (k == 'thinking_strength' and not v) and not (k == 'speed_preference' and (not v or (isinstance(v, str) and v.strip().lower() == 'standard')))}
     return inbound.accept(uid,cid,mid,stored,fingerprint(identity,key),encrypted=key is not None)
 
 

@@ -39,7 +39,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
 
 ## 第二站：HTTP 入口
 
-[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L21343) → `chat_stream`。
+[`@app.post("/api/conversations/{conversation_id}/chat_v2")`](../../server.py#L21358) → `chat_stream`。
 用户常规发消息走这个入口；重启后续跑、后台任务触发、挂起后续起也直接调它并传 `http_request=None`。
 普通对话绑定加密 Agent 时，未采纳的推荐选项经 `GET /api/conversations/{conversation_id}/protected-replies/snapshot` 在 Core 解密，用户采纳（点击或 Tab 选中/编辑）后作为普通用户文本复用本 `chat_v2` 入口发送（旧端点 `POST /api/conversations/{conversation_id}/protected-replies` 仅作历史与旧客户端兼容保留）。
 
@@ -51,7 +51,7 @@ runtime.agent = FlopsAgent(memory=FlopsMemory(runtime.llm))
    后面 `runtime.start(keys={"k_conv": …, "k_agent": …})` 原样透传，Database 看到 `None` 就按明文读写；
    两位独立（对话加密而绑定 agent 未加密时只有 k_conv 有值）。端点不为加密分叉。
 2. **贡献落位**：把请求翻成一个 `Query`（新消息 / 重答 / 继续 / 续跑）。这是产品协议，框架不管。
-3. **起 run**：[`context=_req,`](../../server.py#L22102) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
+3. **起 run**：[`context=_req,`](../../server.py#L22132) `runtime.start(session, _query, run_id=…, keys=…, context=_req)`。
 4. **订阅流**：返回 SSE，内容是 `_chat_v2_subscribe_stream(run)`。端点到此结束。
 
 ## 第三站：起 run 和订阅
@@ -181,13 +181,13 @@ drive
 
 ## 第九站：发出去、落盘、快照
 
-- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L3781) 不调框架的：system 要在
+- 产品的 [`async def build_request(`](../../backend/agent/conversation_system/flops_runner.py#L3784) 不调框架的：system 要在
   dashscope 显式缓存整形**之前**就位，所以走自己的 `_build_completion_kw`。
 - `_build_completion_kw` 每步调用 `project_messages()` 从 `session.messages` 现算历史投影，再把 `_step_system_content`
   套到首条 system 前；因此续起注入的 answered 工具结果不会被旧快照漏掉。
-- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3964)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
+- 请求原文落盘（[`if capture_request and not protected_agent_run:`](../../backend/agent/conversation_system/flops_runner.py#L3967)）：全局 `FLOPS_DEBUG_LLM_LOGS` 开启时全记；否则仅会话 meta 的 `llm_request_log` 为 True 时写，显式传 `force=True`。关闭单会话须写 False，不能删除字段。
   （逐对话开关默认关闭。加密会话和受保护的 Agent run 会拦截明文请求归档）。
-- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L4569)）：上下文投影的**数字**（含第七站量出的尺寸）写进
+- run 快结束时（[`conversation["context_projection_snapshot"] = _proj_snap`](../../backend/agent/conversation_system/flops_runner.py#L4586)）：上下文投影的**数字**（含第七站量出的尺寸）写进
   会话 meta 的 `context_projection_snapshot`，带 `as_of`。无正文，只有数。
 
 ## 第十站：读回来

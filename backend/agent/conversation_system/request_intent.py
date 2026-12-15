@@ -198,10 +198,22 @@ class ChatRequest:
     confirm_truncate: bool = False
     intent: Intent = field(default=Intent.SUBSCRIBE)
     background_event_anchor: str = ""  # Assigned from canonical history by the server.
+    speed_preference: Optional[str] = None
 
     def validate(self) -> None:
         """组合合法性检查（逐条与历史端点内联版同序同文案）。"""
         b = self
+        if b.background_trigger and b.speed_preference in ("fast", "ultrafast"):
+            raise HTTPException(
+                status_code=400,
+                detail="speed_preference_unsupported_trigger: 后台触发请求不支持加速档位。",
+            )
+        if b.body.get("speed_preference") is not None:
+            from agent.llm_system import codex_catalog
+            try:
+                codex_catalog.normalize_speed_preference(b.body.get("speed_preference"))
+            except codex_catalog.SpeedPreferenceError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from None
         if b.regenerate_reply_message_id and b.raw_client_message is not None:
             raise HTTPException(status_code=400, detail="回复消息锚点不接受编辑正文；编辑用户消息请使用用户消息锚点。")
         stable_anchors = (bool(b.regenerate_after_message_id) + bool(b.regenerate_after_task_id)
@@ -324,6 +336,12 @@ def parse_chat_request(
     ) or None
     if thinking_strength and thinking_strength.lower() == "auto":
         thinking_strength = None
+    _raw_speed = b.get("speed_preference")
+    speed_preference: Optional[str] = (
+        _raw_speed.strip().lower() if isinstance(_raw_speed, str) else None
+    ) or None
+    if speed_preference == "standard":
+        speed_preference = None
     run_id_from_client = str(b.get("run_id") or "").strip()
     replay_from = b.get("replay_from")
     try:
@@ -371,6 +389,7 @@ def parse_chat_request(
         origin_device_id=origin_device_id,
         subscribe_only=subscribe_only,
         thinking_strength=thinking_strength,
+        speed_preference=speed_preference,
         run_id_from_client=run_id_from_client,
         replay_from=replay_from,
         msg_nonempty=bool(msg_nonempty),

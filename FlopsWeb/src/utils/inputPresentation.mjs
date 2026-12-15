@@ -10,12 +10,14 @@ export function isDirectInput(item) {
 }
 
 export function startInputPresentation({ id, content, refs = [], conversationId, direct,
-  thinkingStrength, historyLength, clearComposer, publish }) {
+  thinkingStrength, speedPreference, historyLength, clearComposer, publish }) {
   const metadata = { client_msg_id: id, flops_refs: structuredClone(refs) };
   metadata.flops_attachments = inputAttachments(content);
   const snapshot = { id, content: structuredClone(content), metadata, refs: metadata.flops_refs,
     conversation_id: conversationId || '', direct_input: direct, pending: true,
-    local_pending: false, thinking_strength: thinkingStrength, history_length: historyLength };
+    local_pending: false, thinking_strength: thinkingStrength,
+    ...(speedPreference && speedPreference !== 'standard' ? { speed_preference: speedPreference } : {}),
+    history_length: historyLength };
   // Both callbacks run synchronously before any network/IPC wait. Preserve the
   // complete immutable payload before clearing attachment/reference widgets.
   clearComposer();

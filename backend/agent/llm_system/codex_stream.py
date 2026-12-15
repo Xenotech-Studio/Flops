@@ -34,21 +34,55 @@ def session_cache_key(user_id: str, conversation_id: str) -> str:
         ["flops", "codex", user_id, conversation_id], separators=(",", ":"))))
 
 
-def _session_headers(payload: Mapping[str, Any]) -> Mapping[str, str]:
-    # Official codex core/client.rs: ChatGPT cache affinity uses session-id.
-    # This is our conversation identity, not an official-client/UA impersonation.
-    value = payload.get("prompt_cache_key")
+_ALLOWED_WIRE_SERVICE_TIERS = frozenset({"priority", "ultrafast"})
+
+
+def _safe_routing_value(value: Any) -> str:
     if not isinstance(value, str):
-        return {}
-    try:
-        if str(uuid.UUID(value)) != value:
-            return {}
-    except ValueError:
-        return {}
-    return {"session-id": value, "thread-id": value}
+        return ""
+    text = value.strip()
+    if not text or len(text) > 128:
+        return ""
+    if any(ord(c) < 33 or ord(c) >= 127 or c in (";", "\r", "\n") for c in text):
+        return ""
+    return text
+
+
+def _session_headers(payload: Mapping[str, Any]) -> Mapping[str, str]:
+    # Official codex core/client.rs: ChatGPT cache affinity uses session-id, and
+    # accelerated service tiers attach x-codex-routing-hint: model={model};tier={tier}.
+    # Standard requests (no service_tier) keep exact existing headers unchanged.
+    headers: dict[str, str] = {}
+    value = payload.get("prompt_cache_key")
+    if isinstance(value, str):
+        try:
+            if str(uuid.UUID(value)) == value:
+                headers["session-id"] = value
+                headers["thread-id"] = value
+        except ValueError:
+            pass
+    tier = _safe_routing_value(payload.get("service_tier"))
+    if tier in _ALLOWED_WIRE_SERVICE_TIERS:
+        model = _safe_routing_value(payload.get("model"))
+        if model:
+            headers["x-codex-routing-hint"] = f"model={model};tier={tier}"
+    return headers
 
 
 def _adapt(body: dict[str, Any], payload: dict[str, Any]) -> None:
+    if "service_tier" in payload:
+        raw_tier = payload.get("service_tier")
+        if not isinstance(raw_tier, str):
+            raise ResponsesUpstreamError(400, "unsupported Codex service_tier")
+        normalized_tier = raw_tier.strip().lower()
+        if not normalized_tier or normalized_tier in ("default", "standard"):
+            payload.pop("service_tier", None)
+        elif normalized_tier in ("fast", "priority"):
+            payload["service_tier"] = "priority"
+        elif normalized_tier == "ultrafast":
+            payload["service_tier"] = "ultrafast"
+        else:
+            raise ResponsesUpstreamError(400, "unsupported Codex service_tier")
     payload.setdefault("instructions", "You are a helpful assistant.")
     include = list(payload.get("include") or [])
     if "reasoning.encrypted_content" not in include:

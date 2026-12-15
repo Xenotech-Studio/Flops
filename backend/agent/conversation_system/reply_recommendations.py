@@ -263,7 +263,7 @@ def build_request(
     request = dict(main)
     for key in (
         "fallbacks", "context_window_fallback_dict", "model_group_alias", "mock_response",
-        "stop", "num_retries", CACHE_DIAGNOSTIC_KWARG, request_capture.CAPTURE_KWARG,
+        "stop", "num_retries", "service_tier", CACHE_DIAGNOSTIC_KWARG, request_capture.CAPTURE_KWARG,
     ):
         request.pop(key, None)
     extra_body = dict(request.get("extra_body") or {})

@@ -213,6 +213,7 @@ import AccountMenu from '../components/AccountMenu';
 import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
 import { useThinkingStrength } from '../hooks/useThinkingStrength.js';
+import { useSpeedPreference } from '../hooks/useSpeedPreference.js';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
@@ -532,6 +533,10 @@ function modelConfigSnapshotFromApiData(data) {
     data.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
       ? data.model_thinking_strengths
       : {};
+  const speedModesMap =
+    data.model_speed_modes && typeof data.model_speed_modes === 'object' && !Array.isArray(data.model_speed_modes)
+      ? data.model_speed_modes
+      : null;
   // 每个 model_id → admin 能力测试持久化的画像（basic_text / image_understanding /
   // text_reading / thinking / thinking_adaptive / thinking_disabled 各 supports + last_run_id）。
   // ModelPicker 与 allowlist 编辑用同一份数据展示能力 icon。
@@ -567,6 +572,7 @@ function modelConfigSnapshotFromApiData(data) {
     selected_model_label: label,
     available_models: am,
     model_thinking_strengths: tsMap,
+    model_speed_modes: speedModesMap,
     model_capabilities: capsMap,
     model_context_window_info: data.model_context_window_info || {},
     model_context_window_default_info: data.model_context_window_default_info,
@@ -1174,6 +1180,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     selected_model_label: null,
     available_models: {},
     model_thinking_strengths: {},
+    model_speed_modes: null,
     model_capabilities: {},
     official_subscription: {},
     provider_key_status: {},
@@ -5363,6 +5370,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         selected_model_label: null,
         available_models: {},
         model_thinking_strengths: {},
+        model_speed_modes: null,
         model_capabilities: {},
         official_subscription: {},
         provider_key_status: {},
@@ -5499,6 +5507,29 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     defaultStrength: defaultThinkingStrength,
   });
 
+  /** 当前完整模型（含 owner）在账号目录中声明可用的加速档（null=目录暂缺/旧后端；[]=已确认无加速档）。 */
+  const currentSpeedModes = useMemo(() => {
+    const sel = effectiveSelectedModel;
+    if (!sel) return null;
+    const m = modelConfigSnapshot.model_speed_modes;
+    if (!m || typeof m !== 'object') return null;
+    const arr = m[sel];
+    return Array.isArray(arr) ? arr : [];
+  }, [effectiveSelectedModel, modelConfigSnapshot]);
+
+  const {
+    speedPreference,
+    setSpeedPreference,
+    adoptDraftSpeedPreference,
+    unavailableSpeedPreference,
+  } = useSpeedPreference({
+    apiBase: API_BASE,
+    userId: authenticated ? user?.id : null,
+    conversationId,
+    modelId: conversationId && conversation?.id !== conversationId ? '' : effectiveSelectedModel,
+    supportedSpeedModes: currentSpeedModes,
+  });
+
   const handleSelectModel = useCallback(
     async (modelId) => {
       const model = String(modelId || '').trim();
@@ -5578,6 +5609,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             data?.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
               ? data.model_thinking_strengths
               : s.model_thinking_strengths;
+          const speedMap =
+            data?.model_speed_modes && typeof data.model_speed_modes === 'object' && !Array.isArray(data.model_speed_modes)
+              ? data.model_speed_modes
+              : s.model_speed_modes;
           return {
             ...s,
             model_price_reference: ref,
@@ -5586,6 +5621,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             available_models: am,
             model_capabilities: capsMap,
             model_thinking_strengths: tsMap,
+            model_speed_modes: speedMap,
           };
         });
       } catch (e) {
@@ -6781,9 +6817,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
     const sendThinkingStrength = opts && Object.prototype.hasOwnProperty.call(opts, 'thinkingStrength')
       ? opts.thinkingStrength : thinkingStrength;
+    const sendSpeedPreference = opts && Object.prototype.hasOwnProperty.call(opts, 'speedPreference')
+      ? opts.speedPreference : speedPreference;
+    const sendSpeedField =
+      sendSpeedPreference && sendSpeedPreference !== 'standard'
+        ? { speed_preference: sendSpeedPreference }
+        : {};
     const clientMessageId = opts?.clientMsgId || crypto.randomUUID();
     if (!isContinueAgent) startInputPresentation({ id: clientMessageId, content: userMessage, refs: refsSnapshot,
-      conversationId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: opts?.historyLength ?? messages.length,
+      conversationId, direct: true, thinkingStrength: sendThinkingStrength, speedPreference: sendSpeedPreference,
+      historyLength: opts?.historyLength ?? messages.length,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
         if (directSubagentPayload) directSubagentRef.current?.resetAll();
@@ -6888,6 +6931,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         currentConversationId = newConv.id;
         // 在路由切换前归属本次草稿的显式选择；首条请求仍使用发送时冻结的档位。
         adoptDraftThinkingStrength(currentConversationId);
+        adoptDraftSpeedPreference(currentConversationId);
         setDirectInputs(current => current.map(item => item.id === clientMessageId
           ? { ...item, conversation_id: newConv.id } : item));
         currentConversationObj = newConv;
@@ -6914,6 +6958,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           client_msg_id: clientMessageId, message: userMessage, ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
           ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
           ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
+          ...sendSpeedField,
           _input_endpoint: 'chat_v2',
         }, Boolean((currentConversationObj || conversation)?.encrypted));
       } catch (error) {
@@ -7497,12 +7542,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             ? {
                 continue_agent: true,
                 ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
+                ...sendSpeedField,
               }
             : {
                 message: userMessage,
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
                 ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
                 ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
+                ...sendSpeedField,
               };
         // 加密 conv：用缓存 K_conv 算 k_conv_wire 附在 body 里（每次重发 / 重连都重算 nonce）
         {
@@ -8686,9 +8733,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       convId: conversationId,
       ...target,
       editedPayload: editedMessage,
-      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength,
+      userCountBefore: messageWindowMeta?.userCountBefore || 0, thinkingStrength, speedPreference,
     }));
-  }, [conversationId, messageWindowMeta?.userCountBefore, thinkingStrength]);
+  }, [conversationId, messageWindowMeta?.userCountBefore, thinkingStrength, speedPreference]);
   const requestReprocess = useCallback((messageId) => {
     const mid = typeof messageId === 'string' ? messageId.trim() : '';
     if (mid) requestRegenerate({ reprocessMessageId: mid });
@@ -8734,7 +8781,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           } catch { /* Keep unconfirmed drafts on network errors. */ }
         }));
         if (conversationIdRef.current !== id) return;
-        const local = outbox.list(scope).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
+        const local = outbox.list(scope).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, speed_preference: record.payload.speed_preference, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
             text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
         const normalizedRemote = decItems.map((m, idx) => ({
           id: items[idx]?.id,
@@ -8781,7 +8828,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       } catch {
         try {
           const local = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted))
-            .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
+            .list(`${API_BASE}:${id}`).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, speed_preference: record.payload.speed_preference, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
               text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
           if (conversationIdRef.current === id) setSendQueue((current) => mergePendingInputs(current, local));
         } catch { /* Encrypted drafts remain stored until their key is available. */ }
@@ -8855,6 +8902,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       ? dsQueueCheck.displayMessage
       : buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
+    const queueSpeedField =
+      speedPreference && speedPreference !== 'standard' ? { speed_preference: speedPreference } : {};
     queueSubmitPendingRef.current = true;
     let durableRecord;
     try {
@@ -8865,6 +8914,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           message: outbound,
           flops_refs: refsSnapshot,
           ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+          ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+          ...queueSpeedField,
         },
         Boolean(conversationRef.current?.encrypted),
       );
@@ -8882,6 +8933,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
       : { flops_refs: refsSnapshot };
     startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
+      thinkingStrength, speedPreference,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
         removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
@@ -8895,6 +8947,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       message: outbound,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+      ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
+      ...queueSpeedField,
     };
     try {
       const kc = getCachedKConv(id);
@@ -8936,6 +8990,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     getTransportPubkey,
     pendingAttachments,
     removePendingAttachmentsByIds,
+    thinkingStrength,
+    speedPreference,
   ]);
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
@@ -10712,7 +10768,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       )}
 
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
+                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length })}>
                   发送未确认，重试</button>)}
                       {inputPresentation.queue.length > 0 ? (
                         <div className="send-queue" aria-label="待发消息队列">
@@ -11012,6 +11068,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             options={currentThinkingStrengths}
                             value={thinkingStrength}
                             onChange={setThinkingStrength}
+                            speedOptions={currentSpeedModes}
+                            speedValue={speedPreference}
+                            onSpeedChange={setSpeedPreference}
+                            unavailableSpeed={unavailableSpeedPreference}
+                            lang={landingLang}
                           />
                           {authenticated ? (
                             <AgentPicker

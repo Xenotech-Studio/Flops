@@ -20392,13 +20392,26 @@ async def _enqueue_send_message_internal(
         meta[DIRECT_SUBAGENT_METADATA_KEY] = direct_subagent_spec
         meta[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
     item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
-    # Freeze the model and translated effort at acceptance, before queue delay
-    # or a later UI/model change. Only non-secret thinking fields are retained.
+    # Freeze the model, translated effort, and validated speed tier at acceptance,
+    # before queue delay or a later UI/model change. Never silently downgrade.
     from agent.conversation_system import run_thinking as _run_thinking
+    from agent.llm_system import codex_catalog as _codex_catalog
     from agent.llm_system.model_config import get_conversation_model as _thinking_model
-    meta[_run_thinking.FIELD] = _run_thinking.capture(
-        _thinking_model(user_id, conversation_id=conversation_id), request, input_id=item_id,
-    ).dump()
+    _target_model = _thinking_model(user_id, conversation_id=conversation_id)
+    try:
+        _speed_pref, _ = _codex_catalog.resolve_speed_preference(
+            user_id, _target_model, request.get("speed_preference"),
+        )
+    except _codex_catalog.SpeedPreferenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from None
+    if "speed_preference" in request or _speed_pref != "standard":
+        meta["speed_preference"] = _speed_pref
+    try:
+        meta[_run_thinking.FIELD] = _run_thinking.capture(
+            _target_model, request, input_id=item_id, user_id=user_id,
+        ).dump()
+    except _codex_catalog.SpeedPreferenceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from None
     item_msg: Dict[str, Any] = {"role": "user", "content": message, "metadata": meta, "arrival": "trigger"}
     if expected_agent_binding is not None:
         item_msg["_expected_agent_binding"] = [
@@ -20596,6 +20609,8 @@ async def _spawn_send_queue_drain_run_unlocked(
         body["device_id"] = head_meta["device_id"]
     if "thinking_strength" in head_meta:
         body["thinking_strength"] = head_meta["thinking_strength"]
+    if "speed_preference" in head_meta:
+        body["speed_preference"] = head_meta["speed_preference"]
 
     if _can_reuse:
         # 入口 unwrap_request_keys 据此复用 contextvar 里已在的 K_conv/K_agent
@@ -21675,6 +21690,21 @@ async def _chat_stream(
         if session is None or not session.meta:
             raise HTTPException(status_code=404, detail="Conversation not found")
         session = cast(FlopsSession, session)  # runtime.session_class=FlopsSession（构建期装配）
+        if (_req.body.get("speed_preference") is not None
+                and not _req.internal_resume
+                and not _req.resume_user_interaction
+                and not _req.send_queue_trigger
+                and not _req.background_trigger):
+            from agent.llm_system import codex_catalog as _codex_catalog
+            from agent.llm_system.model_config import get_conversation_model as _speed_model
+            try:
+                _codex_catalog.resolve_speed_preference(
+                    user_id,
+                    _speed_model(user_id, session.meta),
+                    _req.body.get("speed_preference"),
+                )
+            except _codex_catalog.SpeedPreferenceError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from None
         # 装载一致性断言（2026-07-24 排查「大会话每轮丢上一轮问答」）：load 出的消息数
         # 与 message_order 不一致 = 读写分家，随后的等长全量重写会把缺失版写回去抹掉
         # 上一轮 —— 必须当场现形。

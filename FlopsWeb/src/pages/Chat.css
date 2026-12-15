@@ -3959,6 +3959,7 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
 
 .chat-composer-wrap .model-value {
   display: inline-block;
+  white-space: nowrap;
 }
 
 .chat-composer-wrap .model-chevron {
@@ -4056,6 +4057,152 @@ html[data-theme="dark"] .chat-composer-wrap .model-option-caps .cap-icon-wrap--o
   margin-left: auto;
   font-size: 11px;
   color: var(--color-text-muted);
+}
+
+/* 思考强度上拉框：次要描述与底部紧凑「速度偏好」切换区 */
+.chat-composer-wrap .model-option-sub {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.chat-composer-wrap .thinking-speed-alert-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #d97706;
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .chat-composer-wrap .thinking-speed-alert-dot {
+  background: #f59e0b;
+}
+
+.chat-composer-wrap .thinking-speed-menu {
+  min-width: 236px;
+  max-width: min(300px, calc(100vw - 24px));
+  overflow-x: hidden;
+}
+
+.chat-composer-wrap .thinking-speed-options {
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-composer-wrap .thinking-speed-divider {
+  height: 1px;
+  background: var(--color-border);
+  margin: 0;
+}
+
+.chat-composer-wrap .thinking-speed-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 9px;
+  background: var(--color-bg-muted);
+}
+
+html[data-theme="dark"] .chat-composer-wrap .thinking-speed-section {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.chat-composer-wrap .thinking-speed-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.chat-composer-wrap .thinking-speed-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  line-height: 1.2;
+}
+
+.chat-composer-wrap .thinking-speed-segmented {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--color-border);
+}
+
+html[data-theme="dark"] .chat-composer-wrap .thinking-speed-segmented {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.chat-composer-wrap .thinking-speed-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: center;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.chat-composer-wrap .thinking-speed-btn:hover {
+  color: var(--color-text-strong);
+}
+
+.chat-composer-wrap .thinking-speed-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -1px;
+}
+
+.chat-composer-wrap .thinking-speed-btn.is-selected {
+  background: var(--color-bg);
+  color: var(--color-text-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+html[data-theme="dark"] .chat-composer-wrap .thinking-speed-btn.is-selected {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+.chat-composer-wrap .thinking-speed-status {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #b45309;
+  white-space: normal;
+}
+
+html[data-theme="dark"] .chat-composer-wrap .thinking-speed-status {
+  color: #fbbf24;
+}
+
+.chat-composer-wrap .thinking-speed-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--color-text-subtle);
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  .chat-composer-wrap .thinking-speed-menu {
+    min-width: 224px;
+    max-width: calc(100vw - 24px);
+  }
+
+  .chat-composer-wrap .thinking-speed-btn {
+    padding: 5px 6px;
+    font-size: 12px;
+  }
 }
 
 /* 工具调用状态样式 - Cursor 风格 */

@@ -1369,6 +1369,19 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         }
     else:
         context_windows = {mid: model_context_window_info(mid) for mid in unique_catalog_mids}
+    # 速度偏好档位按「完整模型 ID（含 owner）」为键：Codex 加速档归属本人账号目录声明，
+    # 不剥 owner 以避免跨账号混淆，仅下发本人 Codex 目录中确有声明的模型。
+    speed_modes_map: Dict[str, List[str]] = {}
+    for _mid in unique_catalog_mids:
+        _owner, _m = split_owner(_mid)
+        if _owner != user_id or not codex_catalog.is_codex_market_id(_m):
+            continue
+        try:
+            _modes = codex_catalog.model_speed_modes(_mid)
+        except Exception:
+            _modes = []
+        if _modes:
+            speed_modes_map[_mid] = _modes
     return {
         "available_models": enabled_map,
         "all_models": catalog,
@@ -1384,6 +1397,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "flops_online_model_ids": get_flops_online_model_ids(),
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "model_thinking_strengths": thinking_strengths_map,
+        "model_speed_modes": speed_modes_map,
         "model_context_window_info": context_windows,
         "model_context_window_default_info": default_context_window_info(),
         "model_context_windows": {
