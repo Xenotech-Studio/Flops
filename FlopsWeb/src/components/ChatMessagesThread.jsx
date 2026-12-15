@@ -5,7 +5,7 @@ import { UserInjectionContent } from "../flops-chat-ui/UserMessageContent.jsx";
 import ProviderActivity from './ProviderActivity.jsx';
 import { injectionText, withoutPersistedInjections } from "../utils/injectionIdentity.mjs";
 import { memo, useMemo } from 'react';
-import { ConversationDefaultExecutorContext, ToolBlockRenderer, ToolPackageNavLineContent } from '../flops-chat-ui';
+import { ConversationDefaultExecutorContext, ToolBlockRenderer, ToolPackageNavLineContent, UserInjectionRecallButton } from '../flops-chat-ui';
 import AssistantMarkdownWithRefs from '../flops-chat-ui/AssistantMarkdownWithRefs.jsx';
 import VirtualMessageList from './VirtualMessageList.jsx';
 import ThinkingBlock from './ThinkingBlock.jsx';
@@ -234,17 +234,12 @@ function ChatMessagesThreadInner({
           <InjectionAttachmentIndicators attachments={attachments} />
           <div className="user-injection-text">{body}</div>
           {canRecall && (
-            <button
-              type="button"
-              className="user-injection-recall-btn"
-              disabled={isRecalling || Boolean(block.pending) || !composerCanAct}
-              onClick={() => onRecallInjection(recallId)}
-              title="收回待发：若助手尚未消化，移回待发队列"
-              aria-label="收回待发"
-              aria-busy={isRecalling || undefined}
-            >
-              {isRecalling ? '收回中…' : '收回待发'}
-            </button>
+            <UserInjectionRecallButton
+              recalling={isRecalling}
+              pending={Boolean(block.pending)}
+              canAct={Boolean(composerCanAct)}
+              onRecall={() => onRecallInjection(recallId)}
+            />
           )}
           {attachments.length > 0 && <UserMessageImages images={attachments} compact />}
         </div>
