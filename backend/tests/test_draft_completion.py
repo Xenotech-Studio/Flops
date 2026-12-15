@@ -53,13 +53,49 @@ def test_parse_continuation_options_strict_single_and_no_templates() -> None:
             "帮我",
         )
 
-    # Exceeding max_options=1 fails closed
-    with pytest.raises(reply_recommendations.InvalidRecommendation):
+    # Shared recommend_replies schema allows 1-3 items: validate all 1-3 and slice to first `limit`
+    sliced_two = draft_completion.parse_continuation_options(
+        json.dumps({"common_ids": [], "custom_replies": ["选项一", "选项二"]}, ensure_ascii=False),
+        "请",
+        max_options=1,
+    )
+    assert sliced_two == ["选项一"]
+
+    sliced_three = draft_completion.parse_continuation_options(
+        json.dumps({"common_ids": [], "custom_replies": ["选项一", "选项二", "选项三"]}, ensure_ascii=False),
+        "请",
+        max_options=1,
+    )
+    assert sliced_three == ["选项一"]
+
+    # Every candidate in 1-3 is still validated before slicing (fail closed on illegal tail item!)
+    with pytest.raises(draft_completion.InvalidContinuationOutput) as exc_sec:
         draft_completion.parse_continuation_options(
-            json.dumps({"common_ids": [], "custom_replies": ["选项一", "选项二"]}, ensure_ascii=False),
+            json.dumps(
+                {"common_ids": [], "custom_replies": ["选项一", "sk-proj-1234567890abcdefghij12345"]},
+                ensure_ascii=False,
+            ),
             "请",
             max_options=1,
         )
+    assert exc_sec.value.reason == "length_or_secret_guard"
+
+    # 0 or >3 candidates still fails closed with fixed enum reason
+    with pytest.raises(draft_completion.InvalidContinuationOutput) as exc_zero:
+        draft_completion.parse_continuation_options(
+            json.dumps({"common_ids": [], "custom_replies": []}, ensure_ascii=False),
+            "请",
+            max_options=1,
+        )
+    assert exc_zero.value.reason == "count_out_of_range"
+
+    with pytest.raises(draft_completion.InvalidContinuationOutput) as exc_four:
+        draft_completion.parse_continuation_options(
+            json.dumps({"common_ids": [], "custom_replies": ["一", "二", "三", "四"]}, ensure_ascii=False),
+            "请",
+            max_options=1,
+        )
+    assert exc_four.value.reason == "count_out_of_range"
 
     # Multi-option mode (max_options=3) succeeds
     multi = draft_completion.parse_continuation_options(
@@ -568,3 +604,62 @@ def test_endpoint_guards_cross_user_active_run_and_concurrent_supersede(
     assert isinstance(res1, asyncio.CancelledError)
     assert res2["options"] == ["后发结果"]
     assert slow_llm.cancelled_count >= 1
+
+
+def test_endpoint_slices_multi_candidate_and_logs_enum_reason_without_plaintext(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    uid = "test-user-draft-enum-log"
+    cid = "conv-draft-enum-log-1"
+
+    class _RawArgsFakeLLM:
+        def __init__(self, args_payload: dict[str, Any]) -> None:
+            self._args = json.dumps(args_payload, ensure_ascii=False)
+
+        async def acompletion(self, **kwargs: Any) -> Any:
+            async def _gen() -> Any:
+                yield ToolCallStreamChunk(
+                    index=0,
+                    id="call_enum_1",
+                    name=reply_recommendations.TOOL_NAME,
+                    arguments_delta=self._args,
+                )
+                yield FinishStreamChunk(reason="tool_calls", usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+            return _gen()
+
+    # 1. Model returns 3 valid candidates under max_options=1 -> sliced cleanly to first 1
+    llm_multi = _RawArgsFakeLLM({"common_ids": [], "custom_replies": ["主候选续写", "备选二", "备选三"]})
+    server, _ = _setup_server(monkeypatch, uid, llm_multi)
+    _seed_conversation(uid, cid)
+    tc = TestClient(server.app)
+
+    caplog.set_level(logging.INFO, logger=draft_completion.logger.name)
+    caplog.clear()
+    r_ok = tc.post(
+        f"/api/conversations/{cid}/reply-continuation",
+        json={"draft_text": "SECRET_DRAFT_ALPHA", "max_options": 1},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["options"] == ["主候选续写"]
+    ok_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "outcome=ready" in ok_logs
+    assert "reject_reason=none" in ok_logs
+    assert "SECRET_DRAFT_ALPHA" not in ok_logs
+    assert "主候选续写" not in ok_logs
+
+    # 2. Invalid output (template forbidden) -> empty options + enum reject_reason logged, zero plaintext!
+    llm_bad = _RawArgsFakeLLM({"common_ids": ["continue"], "custom_replies": ["SECRET_BAD_CANDIDATE"]})
+    monkeypatch.setattr(server.runtime, "llm", llm_bad)
+    caplog.clear()
+    r_bad = tc.post(
+        f"/api/conversations/{cid}/reply-continuation",
+        json={"draft_text": "SECRET_DRAFT_BETA", "max_options": 1},
+    )
+    assert r_bad.status_code == 200
+    assert r_bad.json()["options"] == []
+    bad_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "outcome=invalid_output" in bad_logs
+    assert "reject_reason=templates_forbidden" in bad_logs
+    assert "SECRET_DRAFT_BETA" not in bad_logs
+    assert "SECRET_BAD_CANDIDATE" not in bad_logs

@@ -92,6 +92,14 @@ class DraftContinuationError(Exception):
         self.detail = detail
 
 
+class InvalidContinuationOutput(reply_recommendations.InvalidRecommendation):
+    """Fail-closed invalid model output tagged with a fixed, non-sensitive enum code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def _clean_meta_str(value: Any, max_chars: int = MAX_META_FIELD_CHARS) -> str:
     if not isinstance(value, str):
         return ""
@@ -213,21 +221,27 @@ def parse_continuation_options(
     *,
     max_options: int = DEFAULT_MAX_OPTIONS,
 ) -> list[str]:
-    """Validate tool call JSON for draft continuation (fail-closed, no templates)."""
+    """Validate tool call JSON for draft continuation (fail-closed, no templates).
+
+    The shared ``recommend_replies`` tool schema permits 1–3 candidates even when
+    the caller requests ``max_options=1``. Validate all 1–3 returned candidates
+    strictly (rejecting 0, >3, templates, secrets, control chars, or duplicates)
+    and then slice to the requested ``limit``.
+    """
     limit = max(1, min(int(max_options), MAX_ALLOWED_OPTIONS))
     try:
         payload = json.loads(arguments, object_pairs_hook=reply_recommendations._unique_object)  # pyright: ignore[reportPrivateUsage]
     except (ValueError, RecursionError) as exc:
-        raise reply_recommendations.InvalidRecommendation() from exc
+        raise InvalidContinuationOutput("invalid_json") from exc
     if not isinstance(payload, dict):
-        raise reply_recommendations.InvalidRecommendation()
+        raise InvalidContinuationOutput("invalid_schema")
     fields = cast(dict[str, Any], payload)
     keys = fields.keys()
     raw_customs: list[Any]
     if keys == {"common_ids", "custom_replies"}:
         raw_val = fields["custom_replies"]
         if not isinstance(raw_val, list):
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("invalid_schema")
         raw_customs = cast(list[Any], raw_val)
     elif keys == {"common_ids", "custom_reply"}:
         raw_single = fields["custom_reply"]
@@ -236,16 +250,16 @@ def parse_continuation_options(
         elif isinstance(raw_single, str):
             raw_customs = [raw_single]
         else:
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("invalid_schema")
     else:
-        raise reply_recommendations.InvalidRecommendation()
+        raise InvalidContinuationOutput("invalid_schema")
 
     raw_ids = fields["common_ids"]
     if not isinstance(raw_ids, list) or len(cast(list[Any], raw_ids)) != 0:
         # Templates are explicitly disabled for draft continuation.
-        raise reply_recommendations.InvalidRecommendation()
-    if not 1 <= len(raw_customs) <= limit:
-        raise reply_recommendations.InvalidRecommendation()
+        raise InvalidContinuationOutput("templates_forbidden")
+    if not 1 <= len(raw_customs) <= MAX_ALLOWED_OPTIONS:
+        raise InvalidContinuationOutput("count_out_of_range")
 
     draft_norm = unicodedata.normalize("NFC", draft_text)
     draft_ends_space = bool(draft_norm) and draft_norm[-1] in (" ", "\t")
@@ -254,16 +268,16 @@ def parse_continuation_options(
 
     for item in raw_customs:
         if not isinstance(item, str) or len(item) > MAX_CONTINUATION_RAW_CHARS:
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("candidate_type_or_length")
         if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in item):
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("control_chars")
         normalized = unicodedata.normalize("NFC", item)
         suffix = _strip_exact_draft_prefix(normalized, draft_norm)
         if draft_ends_space and suffix[:1] in (" ", "\t"):
             suffix = suffix.lstrip(" \t")
         suffix = suffix.rstrip(" \t")
         if not suffix.strip() or len(suffix) > MAX_CONTINUATION_CHARS:
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("empty_after_strip")
         han = len(reply_recommendations._han.findall(suffix))  # pyright: ignore[reportPrivateUsage]
         words = len(reply_recommendations._words.findall(reply_recommendations._han.sub(" ", suffix)))  # pyright: ignore[reportPrivateUsage]
         punct = len(reply_recommendations._ws.sub(  # pyright: ignore[reportPrivateUsage]
@@ -276,14 +290,14 @@ def parse_continuation_options(
             or punct > MAX_CONTINUATION_PUNCT_CHARS
             or reply_recommendations._secret_literal.search(suffix)  # pyright: ignore[reportPrivateUsage]
         ):
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("length_or_secret_guard")
         folded = suffix.casefold()
         if folded in seen:
-            raise reply_recommendations.InvalidRecommendation()
+            raise InvalidContinuationOutput("duplicate_candidate")
         seen.add(folded)
         options.append(suffix)
 
-    return options
+    return options[:limit]
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -673,10 +687,10 @@ async def _collect_continuation(
                             usage[field] = count
                 elif isinstance(chunk, ToolCallStreamChunk):
                     if chunk.index != 0:
-                        raise reply_recommendations.InvalidRecommendation()
+                        raise InvalidContinuationOutput("invalid_tool_call_chunk")
                     if chunk.id:
                         if call_id is not None and call_id != chunk.id:
-                            raise reply_recommendations.InvalidRecommendation()
+                            raise InvalidContinuationOutput("invalid_tool_call_chunk")
                         call_id = chunk.id
                     for _ in acc.feed(chunk):
                         pass
@@ -686,13 +700,14 @@ async def _collect_continuation(
                 await close()
 
     calls = acc.tool_calls()
-    if (
-        rejected_terminal is not None
-        or accepted_terminal is None
-        or len(calls) != 1
-        or calls[0].function.name != reply_recommendations.TOOL_NAME
-    ):
-        raise reply_recommendations.InvalidRecommendation()
+    if rejected_terminal is not None or accepted_terminal is None:
+        raise InvalidContinuationOutput("rejected_terminal")
+    if len(calls) == 0:
+        raise InvalidContinuationOutput("missing_tool_call")
+    if len(calls) != 1:
+        raise InvalidContinuationOutput("multiple_tool_calls")
+    if calls[0].function.name != reply_recommendations.TOOL_NAME:
+        raise InvalidContinuationOutput("wrong_tool_name")
     return parse_continuation_options(
         calls[0].function.arguments,
         draft_text,
@@ -733,9 +748,10 @@ async def generate_draft_continuation(
     started = time.monotonic()
     usage: dict[str, int] = {}
     outcome = "error"
+    reject_reason = "none"
 
     async def _run() -> dict[str, Any]:
-        nonlocal outcome
+        nonlocal outcome, reject_reason
         key_map = dict(keys or {})
         k_conv: bytes | None = key_map.get("k_conv")
         k_agent: bytes | None = key_map.get("k_agent")
@@ -882,8 +898,9 @@ async def generate_draft_continuation(
 
             try:
                 options = collect_task.result()
-            except reply_recommendations.InvalidRecommendation:
+            except reply_recommendations.InvalidRecommendation as exc:
                 outcome = "invalid_output"
+                reject_reason = exc.reason if isinstance(exc, InvalidContinuationOutput) else "invalid_output"
                 return {
                     "conversation_id": conversation_id,
                     "tail_id": _format_tail_id(tail),
@@ -991,9 +1008,10 @@ async def generate_draft_continuation(
             _active_tasks.pop(slot, None)
         duration_ms = round((time.monotonic() - started) * 1000)
         logger.info(
-            "draft_continuation request_id=%s outcome=%s duration_ms=%d usage=%s",
+            "draft_continuation request_id=%s outcome=%s reject_reason=%s duration_ms=%d usage=%s",
             request_id,
             outcome,
+            reject_reason,
             duration_ms,
             usage,
         )
