@@ -42,7 +42,12 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
-from agent.tools.executor_directory import device_key, devices_set_key, load_owned_device
+from agent.tools.executor_directory import (
+    DEVICE_NAME_MAX_LEN,
+    device_key,
+    devices_set_key,
+    load_owned_device,
+)
 
 SHARED_MARK = "@shared:"
 
@@ -108,6 +113,96 @@ def share_key(owner_user_id: str, device_id: str) -> str:
 def shared_with_key(grantee_user_id: str) -> str:
     """SET ``owner|device_id``：被授权方的反查索引（可能有陈旧项，读时以 share_key 为准）。"""
     return f"executor_shared_with:{grantee_user_id}"
+
+
+def shared_alias_key(grantee_user_id: str) -> str:
+    """HASH ``[owner,device_id]`` → 个人备注名（按被共享人+设备隔离，不改主人设备记录）。"""
+    return f"executor_shared_alias:{grantee_user_id}"
+
+
+def validate_shared_device_alias(raw: Any) -> str:
+    """校验共享设备的个人备注：空串 / 空白 / None 归一化为 ``""``（表示清除备注，回退设备主人名）。"""
+    if raw is None:
+        return ""
+    name = str(raw).strip()
+    if len(name) > DEVICE_NAME_MAX_LEN:
+        raise ValueError(f"device_name too long (max {DEVICE_NAME_MAX_LEN})")
+    return name
+
+
+def get_shared_device_alias(
+    r: Any, grantee_user_id: str, owner_user_id: str, device_id: str
+) -> str:
+    if r is None or not grantee_user_id or not owner_user_id or not device_id:
+        return ""
+    try:
+        return _s(
+            r.hget(
+                shared_alias_key(grantee_user_id),
+                _shared_with_member(owner_user_id, device_id),
+            )
+        )
+    except Exception:
+        return ""
+
+
+def list_shared_device_aliases(r: Any, grantee_user_id: str) -> Dict[Tuple[str, str], str]:
+    if r is None or not grantee_user_id:
+        return {}
+    try:
+        raw: Dict[Any, Any] = r.hgetall(shared_alias_key(grantee_user_id)) or {}
+    except Exception:
+        return {}
+    out: Dict[Tuple[str, str], str] = {}
+    for k, v in raw.items():
+        parsed = _parse_shared_with_member(k)
+        if parsed is None:
+            continue
+        alias = _s(v)
+        if alias:
+            out[parsed] = alias
+    return out
+
+
+def clear_shared_device_alias(
+    r: Any, grantee_user_id: str, owner_user_id: str, device_id: str
+) -> bool:
+    if r is None or not grantee_user_id or not owner_user_id or not device_id:
+        return False
+    try:
+        removed = int(
+            r.hdel(
+                shared_alias_key(grantee_user_id),
+                _shared_with_member(owner_user_id, device_id),
+            )
+            or 0
+        )
+        return removed > 0
+    except Exception:
+        return False
+
+
+def set_shared_device_alias(
+    r: Any,
+    grantee_user_id: str,
+    owner_user_id: str,
+    device_id: str,
+    raw_alias: Any,
+) -> str:
+    """设置或清除被共享人对 ``(owner, device_id)`` 的个人备注。
+
+    仅在当前仍拥有有效共享授权时允许写入或清除；空串表示清除备注（回退设备主人名）。
+    """
+    alias = validate_shared_device_alias(raw_alias)
+    if not is_granted(r, owner_user_id, device_id, grantee_user_id):
+        raise PermissionError("shared device access denied or revoked")
+    key = shared_alias_key(grantee_user_id)
+    field = _shared_with_member(owner_user_id, device_id)
+    if not alias:
+        r.hdel(key, field)
+        return ""
+    r.hset(key, field, alias)
+    return alias
 
 
 def _shared_with_member(owner_user_id: str, device_id: str) -> str:
@@ -176,6 +271,10 @@ def revoke(r: Any, owner_user_id: str, device_id: str, grantee_user_id: str) -> 
     removed = int(r.hdel(share_key(owner_user_id, device_id), grantee_user_id) or 0)
     try:
         r.srem(shared_with_key(grantee_user_id), _shared_with_member(owner_user_id, device_id))
+    except Exception:
+        pass
+    try:
+        clear_shared_device_alias(r, grantee_user_id, owner_user_id, device_id)
     except Exception:
         pass
     return removed > 0
@@ -312,14 +411,25 @@ def filter_shared_capabilities(caps: Any) -> List[str]:
     return out
 
 
-def decorate_shared(payload: Dict[str, Any], owner_user_id: str, device_id: str) -> Dict[str, Any]:
-    """主账号的注册信息 → 被授权方视角（组合 id、shared 标记、摘掉不共享的能力）。"""
+def decorate_shared(
+    payload: Dict[str, Any],
+    owner_user_id: str,
+    device_id: str,
+    *,
+    alias: Optional[str] = None,
+) -> Dict[str, Any]:
+    """主账号的注册信息 → 被授权方视角（组合 id、shared 标记、个人备注、摘掉不共享的能力）。"""
     out = dict(payload)
+    owner_name = _s(payload.get("device_name"))
+    clean_alias = _s(alias)
     out["device_id"] = compose_shared_id(owner_user_id, device_id)
     out["raw_device_id"] = device_id
     out["shared"] = True
     out["owner_user_id"] = owner_user_id
     out["user_id"] = owner_user_id
+    out["owner_device_name"] = owner_name
+    out["personal_device_name"] = clean_alias
+    out["device_name"] = clean_alias or owner_name
     out["capabilities"] = filter_shared_capabilities(payload.get("capabilities"))
     out["key_custody_notice"] = KEY_CUSTODY_NOTICE
     return out
@@ -328,26 +438,31 @@ def decorate_shared(payload: Dict[str, Any], owner_user_id: str, device_id: str)
 def load_record(r: Any, acting_user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
     """读一台调用方**有权使用**的执行端注册信息（自己的或共享来的）；无权 / 不存在 → None。
 
-    共享设备返回 :func:`decorate_shared` 之后的视图。
+    共享设备返回 :func:`decorate_shared` 之后的视图（附带当前用户的个人备注）。
     """
     ref = resolve_ref(r, acting_user_id, device_id)
     payload = load_owned_device(r, ref.owner, ref.device_id)
     if payload is None:
         return None
     if ref.shared:
-        return decorate_shared(payload, ref.owner, ref.device_id)
+        alias = get_shared_device_alias(r, acting_user_id, ref.owner, ref.device_id)
+        return decorate_shared(payload, ref.owner, ref.device_id, alias=alias)
     return payload
 
 
 def list_shared_devices(
     r: Any, grantee_user_id: str, online_state: Callable[[Dict[str, Any]], Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
+    refs = list_shared_refs(r, grantee_user_id)
+    if not refs:
+        return []
+    aliases = list_shared_device_aliases(r, grantee_user_id)
     out: List[Dict[str, Any]] = []
-    for owner, did in list_shared_refs(r, grantee_user_id):
+    for owner, did in refs:
         payload = load_owned_device(r, owner, did)
         if payload is None:
             continue
-        merged = decorate_shared(payload, owner, did)
+        merged = decorate_shared(payload, owner, did, alias=aliases.get((owner, did), ""))
         merged.update(online_state(payload))
         out.append(merged)
     return out
@@ -584,6 +699,12 @@ __all__ = [
     "is_shared_id",
     "share_key",
     "shared_with_key",
+    "shared_alias_key",
+    "validate_shared_device_alias",
+    "get_shared_device_alias",
+    "list_shared_device_aliases",
+    "set_shared_device_alias",
+    "clear_shared_device_alias",
     "is_granted",
     "grant",
     "revoke",

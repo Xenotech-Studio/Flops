@@ -9999,6 +9999,7 @@ from agent.tools.executor_target import (
 )
 from agent.tools.executor_directory import (
     device_display_name,
+    device_key,
     list_owned_devices,
     load_owned_device,
     save_device,
@@ -12026,12 +12027,8 @@ def _executor_conn_key(user_id: str, device_id: Any) -> Tuple[str, str]:
 
 
 def _load_accessible_device(r: Any, user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
-    """调用方有权使用的执行端注册信息（自己的原样；共享来的转成被授权方视角）。无权 / 不存在 → None。"""
-    ref = _xref(user_id, device_id)
-    payload = load_owned_device(r, ref.owner, ref.device_id)
-    if payload is None:
-        return None
-    return _xshare.decorate_shared(payload, ref.owner, ref.device_id) if ref.shared else payload
+    """调用方有权使用的执行端注册信息（自己的原样；共享来的转成被授权方视角并叠加个人备注）。无权 / 不存在 → None。"""
+    return _xshare.load_record(r, user_id, device_id)
 
 
 def _shared_browser_refusal(user_id: str, device_id: Any, tool_name: str) -> Optional[str]:
@@ -12045,15 +12042,22 @@ def _shared_browser_refusal(user_id: str, device_id: Any, tool_name: str) -> Opt
 
 
 def _executor_display_name(user_id: str, device_id: str) -> str:
-    """读 Redis 拿 device_name；用于把执行端友好名注入 local_* 工具返回，给前端卡片图标 tooltip 用。"""
+    """读 Redis 拿 device_name；共享设备优先返回当前用户的个人备注，未设时回退设备主人名。"""
     if not redis_client_user or not device_id:
         return ""
     try:
-        raw = redis_client_user.get(_executor_record_key(user_id, device_id))
+        ref = _xref(user_id, device_id)
+        raw = redis_client_user.get(device_key(ref.owner, ref.device_id))
         if not raw:
             return ""
         payload: Dict[str, Any] = json.loads(raw)
-        return str(payload.get("device_name") or "").strip() if isinstance(payload, dict) else ""  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+        if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
+            return ""
+        owner_name = str(payload.get("device_name") or "").strip()
+        if ref.shared:
+            alias = _xshare.get_shared_device_alias(redis_client_user, user_id, ref.owner, ref.device_id)
+            return alias or owner_name
+        return owner_name
     except Exception:
         return ""
 
@@ -12065,7 +12069,7 @@ def _executor_offline_display(user_id: str, device_id: str) -> str:
 
 
 def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, str]:
-    """批量版 _executor_display_name：一次 MGET 拿多台机器的 device_name。
+    """批量版 _executor_display_name：一次 MGET 拿多台机器的 device_name（含共享设备个人备注）。
 
     没注册 / 注册信息过期 / 没设过名的 device_id 不进 map（调用方据此决定是否退回显示 id），
     所以返回的 map 可能比传入的 id 少。逐台 GET 会在一次会话加载里打出 N 次往返，故走 MGET。
@@ -12077,12 +12081,18 @@ def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, st
             ids.append(s)
     if not redis_client_user or not user_id or not ids:
         return {}
+    refs = [_xref(user_id, d) for d in ids]
     try:
-        raws: List[Any] = redis_client_user.mget([_executor_record_key(user_id, d) for d in ids])
+        raws: List[Any] = redis_client_user.mget([device_key(ref.owner, ref.device_id) for ref in refs])
     except Exception:
         return {}
+    aliases = (
+        _xshare.list_shared_device_aliases(redis_client_user, user_id)
+        if any(ref.shared for ref in refs)
+        else {}
+    )
     out: Dict[str, str] = {}
-    for did, raw in zip(ids, raws or []):
+    for did, ref, raw in zip(ids, refs, raws or []):
         if not raw:
             continue
         try:
@@ -12091,7 +12101,8 @@ def _executor_display_names(user_id: str, device_ids: List[str]) -> Dict[str, st
             continue
         if not isinstance(payload, dict):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis 载荷未必是 dict
             continue
-        nm = str(payload.get("device_name") or "").strip()
+        owner_name = str(payload.get("device_name") or "").strip()
+        nm = (aliases.get((ref.owner, ref.device_id), "") or owner_name) if ref.shared else owner_name
         if nm:
             out[did] = nm
     return out
@@ -12383,7 +12394,7 @@ def _list_workspace_skills_payload(
     return {
         "success": True,
         "device_id": active_device_id,
-        "device_name": payload.get("device_name"),
+        "device_name": _executor_display_name(user_id, active_device_id) or payload.get("device_name"),
         "workspace_root": payload.get("workspace_root"),
         "executor_online": bool(st.get("online")),
         "workspace_skills": skills,
@@ -16585,14 +16596,63 @@ async def rename_local_executor(
     payload: Dict[str, Any] = Body(...),
     user_id: str = Depends(get_current_user_id),
 ):
-    """改设备名：通过 WS 让本地 core 落本地 JSON 配置；ack 成功后服务端 Redis 也同步更新。
+    """改设备名（自有设备）或改/清共享设备的个人备注（被共享人）。
 
     设计选择：
-    - **离线设备不能改名**：避免 Web 写了 server 但 core 不知道、core 重连上报旧名又把别名冲掉的幽灵态。
-    - **core 本地配置即唯一源**：服务端不维护额外别名表；core 收到指令写本地 JSON，下次 auth 上报新名。
+    - **自有设备**：离线不能改名；通过 WS 让本地 core 落本地 JSON 配置，ack 后服务端 Redis 同步更新。
+    - **共享设备**（组合 id ``<raw>@shared:<owner>``）：仅写服务端按 ``(被共享人, 主人, 设备)`` 隔离的个人备注，
+      **不改设备主人的执行端或 Redis 记录**，离线也可编辑/清除；空串/null 表示清除备注并回退设备主人名称；
+      无授权或已撤权返回 403。
     """
+    body: Dict[str, Any] = payload if isinstance(payload, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御
+    if _xshare.is_shared_id(device_id):
+        raw_alias: Any = (
+            body.get("device_name")
+            if "device_name" in body
+            else body.get("personal_device_name")
+            if "personal_device_name" in body
+            else body.get("alias")
+        )
+        try:
+            new_alias = _xshare.validate_shared_device_alias(raw_alias)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        ref = await asyncio.to_thread(_xref, user_id, device_id)
+        if not ref.shared:
+            raise HTTPException(status_code=403, detail="shared device access denied or revoked")
+
+        owner_payload = await asyncio.to_thread(
+            load_owned_device, redis_client_user, ref.owner, ref.device_id
+        )
+        if owner_payload is None:
+            raise HTTPException(status_code=404, detail="device not found")
+
+        try:
+            saved_alias = await asyncio.to_thread(
+                _xshare.set_shared_device_alias,
+                redis_client_user,
+                user_id,
+                ref.owner,
+                ref.device_id,
+                new_alias,
+            )
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+        owner_name = str(owner_payload.get("device_name") or "").strip()
+        effective_name = saved_alias or owner_name
+        return {
+            "ok": True,
+            "device_id": device_id,
+            "device_name": effective_name,
+            "personal_device_name": saved_alias,
+            "owner_device_name": owner_name,
+            "shared": True,
+        }
+
     try:
-        new_name = validate_device_name((payload or {}).get("device_name"))
+        new_name = validate_device_name(body.get("device_name"))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

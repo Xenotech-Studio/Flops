@@ -41,8 +41,8 @@ redis_client_user: "Optional[SyncRedisLike]" = None
 
 def _normalize_executor_token(value: Any) -> str:
     s = str(value or "").strip().casefold()
-    # 高容错：忽略空格/下划线/连字符等分隔符
-    return re.sub(r"[^0-9a-z]+", "", s)
+    # 高容错：忽略空格/下划线/连字符等分隔符，同时保留中文等 Unicode 字符避免中文备注归约成空串误匹配
+    return re.sub(r"[\W_]+", "", s)
 
 
 def _executor_online_state(executor_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -196,10 +196,11 @@ def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
     norm_raw = _normalize_executor_token(raw)
 
     # 2) device_id 规范化精确
-    for ex in all_executors:
-        did = str(ex.get("device_id") or "").strip()
-        if _normalize_executor_token(did) == norm_raw:
-            return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_normalized"}
+    if norm_raw:
+        for ex in all_executors:
+            did = str(ex.get("device_id") or "").strip()
+            if _normalize_executor_token(did) == norm_raw:
+                return {"ok": True, "device_id": did, "executor": ex, "match": "device_id_normalized"}
 
     # 3) device_name 大小写精确
     for ex in all_executors:
@@ -209,11 +210,12 @@ def _resolve_executor_id(user_id: str, requested: str) -> Dict[str, Any]:
             return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_exact"}
 
     # 4) device_name 规范化精确
-    for ex in all_executors:
-        name = str(ex.get("device_name") or "").strip()
-        did = str(ex.get("device_id") or "").strip()
-        if name and _normalize_executor_token(name) == norm_raw:
-            return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_normalized"}
+    if norm_raw:
+        for ex in all_executors:
+            name = str(ex.get("device_name") or "").strip()
+            did = str(ex.get("device_id") or "").strip()
+            if name and _normalize_executor_token(name) == norm_raw:
+                return {"ok": True, "device_id": did, "executor": ex, "match": "device_name_normalized"}
 
     # 5) 子串模糊匹配（唯一命中）
     fuzzy_hits: List[Dict[str, Any]] = []
