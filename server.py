@@ -12631,12 +12631,26 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
 async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> AsyncIterator[str]:
     """订阅一个框架 Run 的 SSE 流（Run 统一第 6 步起走 ``run.subscribe(from_cursor)``）。
 
-    对客户端字节不变的三条约定：
-    - 回放段（Delivery.replayed=True，来自合并后 log）原样吐，不注入游标；
-    - 实时段注入 ``_replay_from``（值 = Delivery.cursor，与历史 buf_len 同口径 ——
-      单实例合并，见 PersistingChatV2Coalescer）；
-    - SIGTERM 时抢在 ASGI cancel 之前吐 reload_pending。
+    对客户端字节不变的四条约定：
+    - 回放段（Delivery.replayed=True，来自合并后 log）原样吐，不注入游标（加密 run 在
+      入 log/Redis 前已由 coalescer 用本 run 的 K_conv 封成 encrypted_chunk）；
+    - 实时段先注入 ``_replay_from``（值 = Delivery.cursor），加密 run 再用本 run 的
+      ``run.encrypt_kconv`` 封装为 encrypted_chunk（保持 ``_replay_from`` 在内层 JSON，
+      兼容 Web/Mobile/Desktop）；
+    - SIGTERM 时抢在 ASGI cancel 之前吐 reload_pending（加密 run 同样以本 run 的 K_conv 封装）；
+    - 绝不用订阅方传入的 k_conv_wire 重加密已有 buffer。
     """
+    run_kconv: Optional[bytes] = getattr(run, "encrypt_kconv", None)
+    kconv_protected: bool = bool(getattr(run, "kconv_protected", False))
+
+    def _seal_live(chunk: str) -> str:
+        if run_kconv is not None:
+            from agent.crypto_system.sse_crypto import encrypt_sse_frame
+            return encrypt_sse_frame(chunk, run_kconv)
+        if kconv_protected:
+            raise RuntimeError("Encrypted chat_v2 run missing K_conv for live frame")
+        return chunk
+
     # subscribe 按协议标 AsyncIterator，实现是 async generator（下方要 __anext__ 进 create_task / aclose）
     agen = cast("AsyncGenerator[Delivery, None]", run.subscribe(from_cursor=max(0, int(replay_from or 0))))
     get_task = None
@@ -12645,7 +12659,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
             shutdown_evt = _chatv2_shutdown_event
             if shutdown_evt is not None and shutdown_evt.is_set():
                 # SIGTERM 已经触发：主动 yield reload_pending（在 ASGI cancel 之前）让 nginx 转发到 client。
-                yield _CHATV2_RELOAD_PENDING_CHUNK
+                yield _seal_live(_CHATV2_RELOAD_PENDING_CHUNK)
                 return
             if shutdown_evt is None:
                 # 启动阶段 event 还没建：退化为直取
@@ -12666,7 +12680,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
                 if shutdown_task in done_set and not get_task.done():
                     # 真关机：先取消挂着的 __anext__ 再吐 reload_pending（finally 会 aclose 生成器）
                     get_task.cancel()
-                    yield _CHATV2_RELOAD_PENDING_CHUNK
+                    yield _seal_live(_CHATV2_RELOAD_PENDING_CHUNK)
                     return
                 try:
                     delivery = get_task.result()
@@ -12699,7 +12713,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
             if delivery.replayed:
                 yield delivery.event
             else:
-                yield sse_inject_replay_cursor(delivery.event, delivery.cursor)
+                yield _seal_live(sse_inject_replay_cursor(delivery.event, delivery.cursor))
     finally:
         # 断连竞态：ASGI cancel 打在 asyncio.wait 上不会连带取消 get_task，
         # agen 帧仍在 __anext__ 里 running，直接 aclose 会炸
@@ -20276,7 +20290,9 @@ async def _enqueue_send_message_internal(
     if _research_target.get("purpose") == "x_research":
         raise HTTPException(403, "X 研究会话仅可通过 subagent_continue 续接，不接受普通聊天消息。")
     if request.get("drain_only") is True:
-        _resolve_kconv_for_queue(request, user_id, conversation_id)
+        _drain_kc = _resolve_kconv_for_queue(request, user_id, conversation_id)
+        if _drain_kc is not None:
+            await _verify_encrypted_conv_kconv(user_id, conversation_id, _drain_kc, require_proof=False)
         await _spawn_send_queue_drain_run(user_id, conversation_id,
             str(request.get("k_conv_wire") or "") or None,
             str(request.get("k_agent_wire") or "") or None)
@@ -20303,6 +20319,8 @@ async def _enqueue_send_message_internal(
         )
         message = f"{direct_subagent_spec['command']} @{_ds_dev} @{_ds_sess}\n{direct_subagent_spec['prompt']}"
     kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
+    if kconv is not None and not from_chat_stream:
+        await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
     flops_refs, _ = await asyncio.to_thread(
         _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
         kconv, flops_refs, ref_credentials,
@@ -20797,13 +20815,170 @@ def _flops_session_log_open(user_id: str, conversation_id: str):
     return _Handle()
 
 
-def _sse_response(stream: AsyncIterator[str], *, force_kconv: Optional[bytes] = None) -> StreamingResponse:
-    """SSE 出口统一形状。加密对话把每个 chunk 整体加密成 encrypted_chunk（客户端用 K_conv
-    解开还原内层 JSON 分发），明文对话 pass-through。force_kconv 显式带钥 —— contextvar
-    在 worker task 里可能丢，不能依赖环境。"""
-    from agent.crypto_system.sse_crypto import maybe_encrypt_sse_stream
+def _verify_encrypted_conv_kconv_sync(
+    user_id: str,
+    conversation_id: str,
+    k_conv: bytes,
+    *,
+    run: Optional[_ChatV2Run] = None,
+    require_proof: bool = False,
+) -> None:
+    """Cryptographically verify caller-supplied K_conv against authoritative run or
+    conversation ciphertexts before admitting ``subscribe_only`` or encrypted execution.
+
+    Raises HTTP 403 on mismatch, or (when ``require_proof=True``) if no authoritative
+    cryptographic artifact exists to prove key possession.
+    """
+    import hmac as _hmac
+    from agent.crypto_system.sse_crypto import (
+        compute_run_kconv_tag,
+        verify_aes_gcm_b64_key,
+        verify_encrypted_sse_frame_key,
+    )
+    from agent.conversation_system.data import (
+        conversation as _conv_data,
+        message as _msg_data,
+    )
+
+    if not isinstance(k_conv, (bytes, bytearray)) or len(k_conv) != 32:  # pyright: ignore[reportUnnecessaryIsInstance] -- defensive runtime guard
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "k_conv_invalid", "message": "Invalid conversation encryption key"},
+        )
+    key_bytes = bytes(k_conv)
+
+    # 1. In-memory live run K_conv (authoritative, constant-time).
+    if run is not None:
+        live_kc = getattr(run, "encrypt_kconv", None)
+        if isinstance(live_kc, (bytes, bytearray)) and len(live_kc) == 32:
+            if not _hmac.compare_digest(key_bytes, bytes(live_kc)):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "k_conv_mismatch", "message": "Conversation encryption key mismatch"},
+                )
+            return
+
+    # 2. Per-run HMAC-SHA256 tag in chatv2:run:{rid}:meta (works post-finish & across reloads).
+    check_run_id = run.run_id if run is not None else ""
+    if not check_run_id and _chatv2_store is not None:
+        check_run_id = _chatv2_store.get_latest_run_id(user_id, conversation_id) or ""
+    if check_run_id and _chatv2_store is not None:
+        saved_tag = _chatv2_store.get_kconv_tag(check_run_id)
+        if saved_tag:
+            expected_tag = compute_run_kconv_tag(key_bytes, user_id, conversation_id, check_run_id)
+            if not _hmac.compare_digest(saved_tag, expected_tag):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "k_conv_mismatch", "message": "Conversation encryption key mismatch"},
+                )
+            return
+
+    # 3. Any K_conv-encrypted frame already in run._log (AES-GCM tag verify).
+    if run is not None:
+        for frame in getattr(run, "_log", ()) or ():
+            if not isinstance(frame, str):
+                continue
+            res = verify_encrypted_sse_frame_key(frame, key_bytes)
+            if res is False:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "k_conv_mismatch", "message": "Conversation encryption key mismatch"},
+                )
+            if res is True:
+                return
+
+    # 4. Authoritative conversation ciphertexts (title_ciphertext / canonical message ciphertext).
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    title_ct: Optional[str] = None
+    if redis_client_user is not None:
+        raw_root = redis_client_user.get(conv_key)
+        if raw_root:
+            try:
+                root_obj = json.loads(raw_root)
+                if isinstance(root_obj, dict):
+                    raw_t = cast(Dict[str, Any], root_obj).get("title_ciphertext")
+                    if isinstance(raw_t, str) and raw_t.strip():
+                        title_ct = raw_t.strip()
+            except Exception:
+                pass
+    if not title_ct:
+        row = _conv_data.get_conversation(conversation_id)
+        if row and row.get("user_id") == user_id:
+            raw_t = row.get("title_ciphertext")
+            if isinstance(raw_t, str) and raw_t.strip():
+                title_ct = raw_t.strip()
+    if title_ct:
+        if not verify_aes_gcm_b64_key(title_ct, key_bytes):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "k_conv_mismatch", "message": "Conversation encryption key mismatch"},
+            )
+        return
+
+    sample_ct = _msg_data.get_first_ciphertext_in_db(conversation_id, owner_id=user_id)
+    if sample_ct:
+        if not verify_aes_gcm_b64_key(sample_ct, key_bytes):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "k_conv_mismatch", "message": "Conversation encryption key mismatch"},
+            )
+        return
+
+    # 5. Pending durable inbound items (protects brand-new encrypted conv before first canonical write).
+    for pending_item in _inbound.pending(user_id, conversation_id):
+        p_ct = pending_item.get("content_ciphertext")
+        if isinstance(p_ct, str) and p_ct.strip():
+            if not verify_aes_gcm_b64_key(p_ct.strip(), key_bytes):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "k_conv_mismatch", "message": "Conversation encryption key mismatch"},
+                )
+            return
+
+    if require_proof:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "k_conv_verification_failed",
+                "message": "Unable to verify conversation encryption key",
+            },
+        )
+
+
+async def _verify_encrypted_conv_kconv(
+    user_id: str,
+    conversation_id: str,
+    k_conv: bytes,
+    *,
+    run: Optional[_ChatV2Run] = None,
+    require_proof: bool = False,
+) -> None:
+    await asyncio.to_thread(
+        _verify_encrypted_conv_kconv_sync,
+        user_id,
+        conversation_id,
+        k_conv,
+        run=run,
+        require_proof=require_proof,
+    )
+
+
+def _sse_response(
+    stream: AsyncIterator[str],
+    *,
+    force_kconv: Optional[bytes] = None,
+    encrypt_egress: bool = True,
+) -> StreamingResponse:
+    """SSE 出口统一形状。默认保留加密包装选项供非 run 流使用；``chat_v2`` run 流
+    已在 coalescer/``_chat_v2_subscribe_stream`` 层按 run 自身 K_conv 封帧，调用方传
+    ``encrypt_egress=False``，绝不在 HTTP 出口用订阅方密钥重加密。"""
+    if encrypt_egress:
+        from agent.crypto_system.sse_crypto import maybe_encrypt_sse_stream
+        body_stream: AsyncIterator[str] = maybe_encrypt_sse_stream(stream, force_kconv=force_kconv)
+    else:
+        body_stream = stream
     return StreamingResponse(
-        maybe_encrypt_sse_stream(stream, force_kconv=force_kconv),
+        body_stream,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
@@ -21166,9 +21341,35 @@ async def _chat_stream(
             if run is None:
                 await _chat_v2_clear_stale_active_marker(user_id, conversation_id, key, _req.run_id_from_client)
                 raise HTTPException(status_code=404, detail="chat_v2 run not found")
+            if _kconv_bytes is not None:
+                await _verify_encrypted_conv_kconv(
+                    user_id, conversation_id, _kconv_bytes, run=run, require_proof=True,
+                )
             return _sse_response(
                 _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
-                force_kconv=_kconv_bytes,
+                encrypt_egress=False,
+            )
+
+        if _kconv_bytes is not None:
+            _existing_active_id = runtime.active_run(conversation_id, owner_id=user_id)
+            _existing_active_run = (
+                await _chat_v2_get_run(user_id, conversation_id, _existing_active_id)
+                if _existing_active_id and not _protected_wait.is_protected_run(_existing_active_id)
+                else None
+            )
+            _require_exec_proof = bool(
+                _existing_active_run is not None
+                or _req.regenerate
+                or _req.continue_agent
+                or _req.resume_user_interaction
+                or _req.internal_resume
+            )
+            await _verify_encrypted_conv_kconv(
+                user_id,
+                conversation_id,
+                _kconv_bytes,
+                run=_existing_active_run,
+                require_proof=_require_exec_proof,
             )
 
         _specialist_meta: Dict[str, Any] = json.loads(redis_client_user.get(key) or "{}") if redis_client_user else {}
@@ -21266,6 +21467,13 @@ async def _chat_stream(
             # across admission and enqueue, serializing against concurrent chat_v2 adoptions,
             # legacy POST /protected-replies, and conversation agent rebinding.
             accepted = await _admit_new_message()
+
+            def _maybe_seal_accept_frame(frame: str) -> str:
+                if _kconv_bytes is None:
+                    return frame
+                from agent.crypto_system.sse_crypto import encrypt_sse_frame
+                return encrypt_sse_frame(frame, _kconv_bytes)
+
             async def acceptance_stream():
                 if _expected_binding_for_queue is not None:
                     from agent.conversation_system import protected_reply as _pr_accept
@@ -21273,12 +21481,16 @@ async def _chat_stream(
                         _pr_accept.binding, redis_client_user, user_id, conversation_id,
                     ) != _expected_binding_for_queue:
                         await asyncio.to_thread(_inbound.cancel, user_id, conversation_id, accepted["id"], clear_payload=True)
-                        yield "data: " + json.dumps(
-                            {"error": "Agent binding changed before chat execution", "error_status": 409, "done": True},
-                            ensure_ascii=False,
-                        ) + "\n\n"
+                        yield _maybe_seal_accept_frame(
+                            "data: " + json.dumps(
+                                {"error": "Agent binding changed before chat execution", "error_status": 409, "done": True},
+                                ensure_ascii=False,
+                            ) + "\n\n"
+                        )
                         return
-                yield "data: " + json.dumps({"type": "input_accepted", **accepted}, ensure_ascii=False) + "\n\n"
+                yield _maybe_seal_accept_frame(
+                    "data: " + json.dumps({"type": "input_accepted", **accepted}, ensure_ascii=False) + "\n\n"
+                )
                 await _spawn_send_queue_drain_run(user_id, conversation_id,
                     str(_req.body.get("k_conv_wire") or "") or None,
                     str(_req.body.get("k_agent_wire") or "") or None)
@@ -21289,11 +21501,18 @@ async def _chat_stream(
                     else None
                 )
                 if active is not None:
+                    if _kconv_bytes is not None:
+                        try:
+                            await _verify_encrypted_conv_kconv(
+                                user_id, conversation_id, _kconv_bytes, run=active, require_proof=True,
+                            )
+                        except HTTPException:
+                            return
                     async for frame in _chat_v2_subscribe_stream(active):
                         yield frame
                 else:
-                    yield 'data: {"done":true,"accepted_only":true}\n\n'
-            response = _sse_response(acceptance_stream(), force_kconv=_kconv_bytes)
+                    yield _maybe_seal_accept_frame('data: {"done":true,"accepted_only":true}\n\n')
+            response = _sse_response(acceptance_stream(), encrypt_egress=False)
             response.headers["X-Flops-Input-Id"] = str(accepted["id"])
             return response
 
@@ -21736,6 +21955,8 @@ async def _chat_stream(
         ))
         run.user_id = user_id
         run.conversation_id = conversation_id
+        if _kconv_bytes is not None and agent_run_crypto is None:
+            run.install_kconv_protection(_kconv_bytes)
         _continues_turn = bool(_req.resume_user_interaction or _req.continue_agent)
         if _req.internal_resume and not _continues_turn:
             try:
@@ -21749,15 +21970,22 @@ async def _chat_stream(
                 pass
         run.continues_turn = _continues_turn
 
-        if _chat_has_shared_run_store():
+        if _chat_has_shared_run_store() or (_kconv_bytes is not None and agent_run_crypto is None and _chatv2_store is not None):
             await run.initialize_store()
+        if _kconv_bytes is not None and agent_run_crypto is None and _chatv2_store is not None:
+            from agent.crypto_system.sse_crypto import compute_run_kconv_tag
+            await asyncio.to_thread(
+                _chatv2_store.save_kconv_tag,
+                run_id,
+                compute_run_kconv_tag(_kconv_bytes, user_id, conversation_id, run_id),
+            )
 
         # active_chat_v2_run_id 由框架在 runtime.start() 内单一 owner 写入
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。
 
         return _sse_response(
             _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
-            force_kconv=_kconv_bytes,
+            encrypt_egress=False,
         )
 
     except BaseException:

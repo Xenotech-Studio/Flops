@@ -25,10 +25,12 @@ RunStore 前调用 encrypt_sse_frame；此处会透传已包裹的回放帧。
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 from typing import Any, AsyncIterator, Optional, cast
 
-from flops_agent.crypto.aes import aes_gcm_encrypt
+from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 
 from agent.crypto_system.crypto_context import get_active_kconv
 
@@ -37,36 +39,107 @@ _DATA_PREFIX = "data: "
 _DATA_SUFFIX = "\n\n"
 
 
-def _wrap_sse_chunk_with_kconv(chunk: str, kconv: bytes) -> str:
-    """parse "data: {JSON}\n\n" → 加密 inner JSON → 重组为 encrypted_chunk SSE 字符串。
-
-    任何格式异常（非 data: 前缀 / 内部不是 JSON）→ 原样返回，让上层路径不卡。
-    这是 best-effort 加密；流式生成器里偶尔的 heartbeat / 协议性字符串能透传。
-    """
+def _parse_sse_json(chunk: str) -> Optional[tuple[str, Any]]:
     if not isinstance(chunk, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
-        return chunk
+        return None
     if not chunk.startswith(_DATA_PREFIX):
-        return chunk
+        return None
     body = chunk[len(_DATA_PREFIX):]
     if body.endswith(_DATA_SUFFIX):
         body = body[: -len(_DATA_SUFFIX)]
     body = body.strip()
     if not body:
-        return chunk
-    # 不解析 JSON 也行，但解析一下能确认这是 SSE 数据帧（不是奇怪东西）
+        return None
     try:
         parsed = json.loads(body)
-        if isinstance(parsed, dict) and cast(dict[str, Any], parsed).get("type") == "encrypted_chunk":
-            return chunk  # A product Runner may already protect its persisted run buffer.
     except Exception:
+        return None
+    return body, parsed
+
+
+def _is_terminal_sse_payload(parsed: Any) -> bool:
+    if not isinstance(parsed, dict):
+        return False
+    d = cast(dict[str, Any], parsed)
+    return bool(d.get("done")) or d.get("type") == "cancelled"
+
+
+def _wrap_sse_chunk_with_kconv(
+    chunk: str,
+    kconv: bytes,
+    *,
+    mark_terminal: bool = False,
+) -> str:
+    """parse "data: {JSON}\n\n" → 加密 inner JSON → 重组为 encrypted_chunk SSE 字符串。
+
+    任何格式异常（非 data: 前缀 / 内部不是 JSON）→ 原样返回，让上层路径不卡。
+    这是 best-effort 加密；流式生成器里偶尔的 heartbeat / 协议性字符串能透传。
+    """
+    parsed_pair = _parse_sse_json(chunk)
+    if parsed_pair is None:
         return chunk
+    body, parsed = parsed_pair
+    if isinstance(parsed, dict) and cast(dict[str, Any], parsed).get("type") == "encrypted_chunk":
+        return chunk  # A product Runner may already protect its persisted run buffer.
     blob = aes_gcm_encrypt(body.encode("utf-8"), kconv)
     ct_b64 = base64.b64encode(blob).decode("ascii")
-    wrapper = json.dumps(
-        {"type": "encrypted_chunk", "ciphertext": ct_b64},
-        ensure_ascii=False,
-    )
+    envelope: dict[str, Any] = {"type": "encrypted_chunk", "ciphertext": ct_b64}
+    if mark_terminal and _is_terminal_sse_payload(parsed):
+        # Non-sensitive structural bit for ChatV2RunStore._trim_trailing_done on hot-reload resume.
+        envelope["_terminal"] = True
+    wrapper = json.dumps(envelope, ensure_ascii=False)
     return f"{_DATA_PREFIX}{wrapper}{_DATA_SUFFIX}"
+
+
+def protect_kconv_buffer_frame(chunk: str, kconv: bytes) -> str:
+    """Protect a coalesced SSE frame with K_conv before it enters Run._log / Redis buffer.
+
+    Non-sensitive SSE keepalive comments (``: ...``) pass through unchanged; every JSON
+    frame is sealed into an ``encrypted_chunk`` (preserving ``_terminal`` only on
+    ``done``/``cancelled`` frames so reload resume can still trim trailing terminal frames).
+    """
+    return _wrap_sse_chunk_with_kconv(chunk, kconv, mark_terminal=True)
+
+
+def compute_run_kconv_tag(kconv: bytes, user_id: str, conversation_id: str, run_id: str) -> str:
+    """Compute a per-run HMAC-SHA256 key-identity tag for ``chatv2:run:{run_id}:meta``."""
+    msg = f"flops:chatv2-run-kconv:v1:{user_id}:{conversation_id}:{run_id}".encode("utf-8")
+    digest = hmac.new(kconv, msg, hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def verify_aes_gcm_b64_key(ciphertext_b64: str, key: bytes) -> bool:
+    """Return True iff ``key`` authenticates ``ciphertext_b64`` (AES-GCM tag check; plaintext discarded)."""
+    if not ciphertext_b64.strip() or len(key) != 32:
+        return False
+    try:
+        blob = base64.b64decode(ciphertext_b64.strip())
+        aes_gcm_decrypt(blob, key)
+        return True
+    except Exception:
+        return False
+
+
+def verify_encrypted_sse_frame_key(chunk: str, key: bytes) -> Optional[bool]:
+    """Verify ``key`` against a K_conv-encrypted SSE frame.
+
+    Returns ``True`` if authenticated, ``False`` if it is a K_conv ``encrypted_chunk``
+    that fails authentication, or ``None`` if ``chunk`` is not a K_conv ``encrypted_chunk``
+    (e.g., plaintext/keepalive/protected_agent_run frame).
+    """
+    parsed_pair = _parse_sse_json(chunk)
+    if parsed_pair is None:
+        return None
+    _, parsed = parsed_pair
+    if not isinstance(parsed, dict):
+        return None
+    d = cast(dict[str, Any], parsed)
+    if d.get("type") != "encrypted_chunk" or d.get("protected_agent_run") is not None:
+        return None
+    ct = d.get("ciphertext")
+    if not isinstance(ct, str) or not ct.strip():
+        return False
+    return verify_aes_gcm_b64_key(ct, key)
 
 
 def encrypt_sse_frame(chunk: str, kconv: bytes, *, strict: bool = False) -> str:
@@ -104,7 +177,11 @@ async def maybe_encrypt_sse_stream(
 
 
 __all__ = [
+    "compute_run_kconv_tag",
     "encrypt_sse_frame",
     "maybe_encrypt_sse_stream",
+    "protect_kconv_buffer_frame",
+    "verify_aes_gcm_b64_key",
+    "verify_encrypted_sse_frame_key",
     "_wrap_sse_chunk_with_kconv",
 ]

@@ -406,12 +406,35 @@ class ChatV2RunStore:
                 or '"done":true' in s
                 or '"type": "cancelled"' in s
                 or '"type":"cancelled"' in s
+                or '"_terminal": true' in s
+                or '"_terminal":true' in s
             ):
                 self.r.rpop(key)
                 removed += 1
             else:
                 break
         return removed
+
+    def save_kconv_tag(self, run_id: str, kconv_tag: str) -> None:
+        """Persist the per-run HMAC-SHA256 K_conv identity tag in ``chatv2:run:{run_id}:meta``."""
+        if not run_id or not kconv_tag:
+            return
+        try:
+            if self.r.exists(_meta_key(run_id)):
+                self.r.hset(_meta_key(run_id), "kconv_tag", str(kconv_tag))
+        except Exception:
+            pass
+
+    def get_kconv_tag(self, run_id: str) -> Optional[str]:
+        """Read the per-run K_conv identity tag from ``chatv2:run:{run_id}:meta`` (or None)."""
+        if not run_id:
+            return None
+        try:
+            raw = self.r.hget(_meta_key(run_id), "kconv_tag")
+        except Exception:
+            return None
+        val = _decode(raw).strip()
+        return val or None
 
     def delete_run(self, run_id: str) -> None:
         pipe = self.r.pipeline()

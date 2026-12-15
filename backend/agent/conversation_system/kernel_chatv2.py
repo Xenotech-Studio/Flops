@@ -42,6 +42,44 @@ class KernelChatV2Run(Run):
     user_id: str = ""
     conversation_id: str = ""
     continues_turn: bool = False
+    _encrypt_kconv: Optional[bytes] = None
+    _kconv_protected: bool = False
+
+    @property
+    def encrypt_kconv(self) -> Optional[bytes]:
+        """In-memory K_conv used to seal live and persisted frames for this run (cleared on teardown)."""
+        return self._encrypt_kconv
+
+    @property
+    def kconv_protected(self) -> bool:
+        """True once K_conv buffer/live sealing has been enabled on this run."""
+        return self._kconv_protected
+
+    def install_kconv_protection(self, kconv: bytes) -> None:
+        """Seal all coalesced frames entering ``_log`` / Redis buffer with ``kconv`` and retain
+        ``kconv`` in memory for live subscriber encryption until ``clear_kconv_protection``."""
+        if not isinstance(kconv, (bytes, bytearray)) or len(kconv) != 32:  # pyright: ignore[reportUnnecessaryIsInstance] -- defensive runtime guard
+            raise ValueError("K_conv must be 32 bytes")
+        key = bytes(kconv)
+        self._encrypt_kconv = key
+        self._kconv_protected = True
+        coalescer = getattr(self, "_coalescer", None)
+        setter = getattr(coalescer, "set_protect_frame", None)
+        if callable(setter):
+            from agent.crypto_system.sse_crypto import protect_kconv_buffer_frame
+
+            def _protect(frame: str) -> str:
+                return protect_kconv_buffer_frame(frame, key)
+
+            setter(_protect)
+
+    def clear_kconv_protection(self) -> None:
+        """Drop the in-memory K_conv reference once ``run.finish()`` has completed."""
+        self._encrypt_kconv = None
+        coalescer = getattr(self, "_coalescer", None)
+        setter = getattr(coalescer, "set_protect_frame", None)
+        if callable(setter):
+            setter(None)
 
     # ── 外围沿用的面（registry / abort / sanitize / shutdown 清扫）──────────
 

@@ -1521,19 +1521,23 @@ def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quie
     for sec in all_secrets:
         assert sec not in http_resp.text, f"Encrypted /chat_v2 HTTP SSE leaked plaintext secret {sec!r}"
 
-    # B) ALL persistent/subagent/conversation Redis keys MUST exist where expected AND contain ZERO plaintext secrets!
-    #    (Exclude only the pre-existing ephemeral `chatv2:run:*:buffer` replay buffer, which is encrypted at HTTP egress.)
+    # B) ALL Redis keys (INCLUDING ephemeral `chatv2:run:*:buffer`!) MUST exist where expected AND contain ZERO plaintext secrets!
     r = redis_clients.redis_client_user
     assert r is not None
     assert r.get(f"subagent_task:{uid}:{cursor_tid}") is not None
     assert r.get(f"subagent_session:{uid}:{cursor_sid}") is not None
     assert r.get(f"subagent_task:{uid}:{codex_tid}") is not None
     assert r.get(f"subagent_session:{uid}:{codex_sid}") is not None
+    conv_buffer_keys: list[str] = []
     redis_dump: list[str] = []
     for rk in r.keys("*"):
         kname = rk.decode() if isinstance(rk, bytes) else str(rk)
         if kname.startswith("chatv2:run:") and kname.endswith(":buffer"):
-            continue
+            rid_candidate = kname[len("chatv2:run:") : -len(":buffer")]
+            meta_cid_raw = r.hget(f"chatv2:run:{rid_candidate}:meta", "conversation_id")
+            meta_cid = meta_cid_raw.decode("utf-8", errors="replace") if isinstance(meta_cid_raw, bytes) else str(meta_cid_raw or "")
+            if meta_cid == cid:
+                conv_buffer_keys.append(kname)
         ktype = r.type(rk)
         if isinstance(ktype, bytes):
             ktype = ktype.decode()
@@ -1544,9 +1548,37 @@ def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quie
             redis_dump.append(f"{kname}={r.lrange(rk, 0, -1)}")
         elif ktype == "hash":
             redis_dump.append(f"{kname}={r.hgetall(rk)}")
+    assert len(conv_buffer_keys) >= 1, f"Expected chatv2:run:*:buffer key for conv={cid} to exist and be scanned"
+    for bk in conv_buffer_keys:
+        frames = r.lrange(bk, 0, -1)
+        assert len(frames) >= 1, f"Expected non-empty encrypted buffer in {bk}"
+        for raw_frame in frames:
+            frame_s = raw_frame.decode("utf-8", errors="replace") if isinstance(raw_frame, bytes) else str(raw_frame)
+            if frame_s.startswith("data: "):
+                parsed_frame = json.loads(frame_s[len("data: "):].strip())
+                assert parsed_frame.get("type") == "encrypted_chunk", (
+                    f"Unencrypted JSON frame leaked into {bk}: {frame_s}"
+                )
     redis_blob = "\n".join(redis_dump)
     for sec in all_secrets:
         assert sec not in redis_blob, f"Redis leaked plaintext secret {sec!r} in:\n{redis_blob}"
+
+    # B2) Attacker with valid JWT + wrong 32B K_conv MUST be rejected (HTTP 403) on subscribe_only (no oracle!).
+    attacker_k_conv = os.urandom(32)
+    attacker_wire = base64.b64encode(
+        pub.encrypt(attacker_k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+    ).decode("ascii")
+    with TestClient(_asgi_app) as oracle_client:
+        oracle_resp = oracle_client.post(
+            f"/api/conversations/{cid}/chat_v2",
+            headers=enc_headers,
+            json={"subscribe_only": True, "k_conv_wire": attacker_wire, "replay_from": 0},
+        )
+    assert oracle_resp.status_code == 403, (
+        f"Expected 403 for wrong-key subscribe_only, got {oracle_resp.status_code}: {oracle_resp.text}"
+    )
+    for sec in all_secrets:
+        assert sec not in oracle_resp.text
 
     # C) ALL raw SQLite message rows (EVERY column) MUST contain ZERO plaintext secrets!
     conn = get_conn()

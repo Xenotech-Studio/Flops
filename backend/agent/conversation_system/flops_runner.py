@@ -1092,8 +1092,18 @@ class FlopsRunner(Runner):
         if run_crypto is not None and run_crypto.run_id == self.run.id:
             if s not in (": ask-keepalive\n\n", ": safety-keepalive\n\n"):
                 s = run_crypto.protect_frame(s)
-        elif _FRAME_TAP is not None:
-            _FRAME_TAP(s)
+        else:
+            if self.session.meta.get("encrypted"):
+                kc = (self.keys or {}).get("k_conv")
+                if not isinstance(kc, (bytes, bytearray)) or len(kc) != 32:
+                    raise RuntimeError(
+                        "Refusing to emit frame into encrypted conversation without 32-byte K_conv"
+                    )
+                install_fn = getattr(self.run, "install_kconv_protection", None)
+                if callable(install_fn) and getattr(self.run, "encrypt_kconv", None) is None:
+                    install_fn(bytes(kc))
+            if _FRAME_TAP is not None:
+                _FRAME_TAP(s)
         await super().emit(s)
         await asyncio.sleep(0)
 
@@ -3175,6 +3185,9 @@ class FlopsRunner(Runner):
         # active 指针撤下已归框架（Runner.drive 终态守卫清除 + on_session_run_cleared
         # 产品钩子做 unread/inbox 广播）；teardown 不再自清。
         inflight_run_keys.pop(rid, None)
+        clear_kconv = getattr(self.run, "clear_kconv_protection", None)
+        if callable(clear_kconv):
+            clear_kconv()
         keys = self.keys or {}
         if keys.get("k_conv") is not None or keys.get("k_agent") is not None:
             try:

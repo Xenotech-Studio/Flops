@@ -264,6 +264,10 @@ class ChatV2StreamCoalescer:
         self._tcd_index: int = 0
         self._tcd_args: str = ""
 
+    def set_protect_frame(self, protect_frame: Optional[Callable[[str], str]]) -> None:
+        """Install or clear the per-frame buffer protector (e.g. K_conv AES-GCM sealing)."""
+        self._protect_frame = protect_frame
+
     def _trc_snapshot_sse(self) -> str:
         return _format_sse(
             {
