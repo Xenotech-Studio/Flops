@@ -18248,6 +18248,102 @@ async def get_protected_reply_snapshot(
     return await asyncio.to_thread(build_response)
 
 
+@app.post("/api/conversations/{conversation_id}/reply-continuation")
+async def create_reply_continuation(
+    conversation_id: str,
+    request: Request,
+    body: Dict[str, Any] = Body(...),
+    user_id: str = Depends(get_current_user_id),
+) -> JSONResponse:
+    """按需为 Composer 已输入草稿生成后续续写（仅复用原 agent 对话上下文与 recommend_replies 工具）。
+
+    只读无副作用：不落库、不改消息历史、不写推荐表或 protected-replies 表、不触发压缩/录制、
+    不记录草稿明文日志；加密对话与加密 Agent 沿用 unwrap_request_keys 现场解包并在 finally 清除。
+    """
+    from agent.conversation_system import draft_completion
+    from agent.identity_system.storage import _agent_record_key  # pyright: ignore[reportPrivateUsage]
+
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(key):
+        await asyncio.to_thread(_durable_input.restore_conversation_cache, redis_client_user, user_id, conversation_id)
+    if not redis_client_user.exists(key):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    req_body: Dict[str, Any] = dict(body)
+    draft_text = req_body.get("draft_text")
+    if not isinstance(draft_text, str) or not draft_text.strip():
+        return JSONResponse(
+            status_code=400,
+            content={"code": "empty_draft", "detail": "草稿内容不能为空。"},
+            headers={"Cache-Control": "no-store"},
+        )
+    if len(draft_text) > draft_completion.MAX_DRAFT_CHARS:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "draft_too_long", "detail": "草稿内容过长，无法续写。"},
+            headers={"Cache-Control": "no-store"},
+        )
+    raw_max = req_body.get("max_options", draft_completion.DEFAULT_MAX_OPTIONS)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+        max_options = draft_completion.DEFAULT_MAX_OPTIONS
+    else:
+        max_options = min(raw_max, draft_completion.MAX_ALLOWED_OPTIONS)
+
+    raw_meta = redis_client_user.get(key)
+    _kconv_token = None
+    _kagent_token = None
+    try:
+        _kconv_bytes, _kagent_bytes, _kconv_token, _kagent_token = unwrap_request_keys(
+            transport_key=TRANSPORT_KEY,
+            conv_raw_meta=raw_meta,
+            body=req_body,
+            internal_resume=False,
+            load_agent_raw=lambda aid: redis_client_user.get(_agent_record_key(user_id, aid)),  # pyright: ignore[reportOptionalMemberAccess]
+            log=logger,
+            log_prefix="[draft-continuation] ",
+        )
+        result = await draft_completion.generate_draft_continuation(
+            runtime=runtime,
+            redis=redis_client_user,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            draft_text=draft_text,
+            max_options=max_options,
+            draft_refs=req_body.get("draft_refs"),
+            draft_attachments=req_body.get("draft_attachments"),
+            keys={"k_conv": _kconv_bytes, "k_agent": _kagent_bytes},
+            is_disconnected=request.is_disconnected,
+        )
+    except draft_completion.DraftContinuationError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"code": exc.code, "detail": exc.detail},
+            headers={"Cache-Control": "no-store"},
+        )
+    except asyncio.CancelledError:
+        return JSONResponse(
+            status_code=409,
+            content={"code": "cancelled", "detail": "续写请求已取消。"},
+            headers={"Cache-Control": "no-store"},
+        )
+    finally:
+        if _kconv_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_kconv_token)
+            except Exception:
+                pass
+        if _kagent_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kagent
+                clear_active_kagent(_kagent_token)
+            except Exception:
+                pass
+    return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
 
 @app.get("/api/conversations/{conversation_id}/meta")
 async def get_conversation_meta(
