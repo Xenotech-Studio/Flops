@@ -514,12 +514,28 @@ def test_mid_generation_send_mode_preference_roundtrip_and_validation(monkeypatc
             transport=httpx.ASGITransport(app=server.app),
             base_url="http://testserver",
         ) as client:
-            # Default: unset (does not alter unselected users)
+            # Default: unset (server does not write an implicit value; clients apply unified enter_interject default)
             r0 = await client.get("/api/user/layout-preferences")
             assert r0.status_code == 200
             assert "mid_generation_send_mode" not in r0.json()
 
-            # Set enter_interject
+            # Explicit enter_queue choice is persisted and survives unrelated preference updates
+            rq = await client.post(
+                "/api/user/layout-preferences",
+                json={"mid_generation_send_mode": "enter_queue"},
+            )
+            assert rq.status_code == 200
+            assert rq.json()["preferences"]["mid_generation_send_mode"] == "enter_queue"
+
+            r_other = await client.post(
+                "/api/user/layout-preferences",
+                json={"hide_short_thinking": True},
+            )
+            assert r_other.status_code == 200
+            assert r_other.json()["preferences"]["mid_generation_send_mode"] == "enter_queue"
+            assert (await client.get("/api/user/layout-preferences")).json()["mid_generation_send_mode"] == "enter_queue"
+
+            # Explicit enter_interject choice is persisted and survives unrelated preference updates
             r1 = await client.post(
                 "/api/user/layout-preferences",
                 json={"mid_generation_send_mode": "enter_interject"},
@@ -539,12 +555,13 @@ def test_mid_generation_send_mode_preference_roundtrip_and_validation(monkeypatc
             assert r3.status_code == 200
             assert r3.json()["preferences"]["mid_generation_send_mode"] == "enter_queue"
 
-            # Reject invalid values
+            # Reject invalid values without clobbering existing choice
             for bad in ("", "invalid", True, 123, None):
                 rb = await client.post(
                     "/api/user/layout-preferences",
                     json={"mid_generation_send_mode": bad},
                 )
                 assert rb.status_code == 422
+            assert (await client.get("/api/user/layout-preferences")).json()["mid_generation_send_mode"] == "enter_queue"
 
     asyncio.run(exercise())

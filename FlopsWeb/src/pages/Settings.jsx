@@ -2149,7 +2149,7 @@ export default function Settings({ onClose }) {
               <section className="settings-card">
                 <h2 className="settings-card-title">回复生成中的发送快捷键</h2>
                 <p className="settings-card-desc">
-                  切换助手正在生成回复时发送中途消息的按键分工（Shift + Enter 仍为换行，输入法选字不受影响）。已穿插但尚未被助手消化的消息可点击「收回待发」退回待发队列，待发消息也可随时转为立即穿插。
+                  默认在助手生成回复时按 Enter 立即穿插、按 {midGenerationModifierLabel()} 加入待发队列，也可切换为相反分工（非生成中的普通 Enter 发送、Shift + Enter 换行与输入法选字不受影响）。已穿插但尚未被助手消化的消息可点击「收回待发」退回待发队列，待发消息也可随时转为立即穿插。
                 </p>
                 <fieldset className="settings-currency-fieldset" disabled={!prefsLoaded}>
                   <legend className="settings-currency-legend">回复生成中的按键分工</legend>
@@ -2157,19 +2157,19 @@ export default function Settings({ onClose }) {
                     <input
                       type="radio"
                       name="mid-generation-send-mode"
-                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_QUEUE}
-                      onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_ENTER_QUEUE)}
+                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT}
+                      onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_ENTER_INTERJECT)}
                     />
-                    <span>Enter 待发 / {midGenerationModifierLabel()} 立即穿插（默认）</span>
+                    <span>Enter 立即穿插 / {midGenerationModifierLabel()} 加入待发（默认）</span>
                   </label>
                   <label className="settings-currency-option">
                     <input
                       type="radio"
                       name="mid-generation-send-mode"
-                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT}
-                      onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_ENTER_INTERJECT)}
+                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_QUEUE}
+                      onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_ENTER_QUEUE)}
                     />
-                    <span>Enter 立即穿插 / {midGenerationModifierLabel()} 待发</span>
+                    <span>Enter 加入待发 / {midGenerationModifierLabel()} 立即穿插</span>
                   </label>
                 </fieldset>
               </section>

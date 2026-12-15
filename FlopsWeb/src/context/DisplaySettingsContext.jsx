@@ -19,7 +19,7 @@ import {
   writeLocalTtsEnabled,
 } from '../utils/ttsDevicePreference.js';
 import {
-  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
 } from '../flops-chat-ui';
 
@@ -46,7 +46,7 @@ export function DisplaySettingsProvider({ children }) {
   const { token, getAuthHeaders } = useAuthContext();
   const [showTokenUsageInChat, setShowTokenUsageInChatState] = useState(true);
   const [hideShortThinking, setHideShortThinkingState] = useState(true);
-  const [midGenerationSendMode, setMidGenerationSendModeState] = useState(MID_GEN_SEND_MODE_ENTER_QUEUE);
+  const [midGenerationSendMode, setMidGenerationSendModeState] = useState(DEFAULT_MID_GEN_SEND_MODE);
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [ttsAutoplay, setTtsAutoplayState] = useState(() => readLocalTtsEnabled());
@@ -67,7 +67,7 @@ export function DisplaySettingsProvider({ children }) {
     if (!token) {
       setShowTokenUsageInChatState(true);
       setHideShortThinkingState(true);
-      setMidGenerationSendModeState(MID_GEN_SEND_MODE_ENTER_QUEUE);
+      setMidGenerationSendModeState(DEFAULT_MID_GEN_SEND_MODE);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
       setTtsAutoplayState(readLocalTtsEnabled());
@@ -97,9 +97,7 @@ export function DisplaySettingsProvider({ children }) {
         if (typeof prefs.hide_short_thinking === 'boolean') {
           setHideShortThinkingState(prefs.hide_short_thinking);
         }
-        if (prefs.mid_generation_send_mode != null) {
-          setMidGenerationSendModeState(normalizeMidGenerationSendMode(prefs.mid_generation_send_mode));
-        }
+        setMidGenerationSendModeState(normalizeMidGenerationSendMode(prefs.mid_generation_send_mode));
         if (prefs.usage_currency_display != null) {
           setUsageCurrencyDisplayState(normalizeUsageCurrencyMode(prefs.usage_currency_display));
         }

@@ -10809,8 +10809,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 ? '语音输入'
                                 : (loading || streaming) && !composerSnapshot.isEmpty
                                   ? midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
-                                    ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 待发`
-                                    : `Enter 待发 / ${midGenerationModifierLabel()} 立即穿插`
+                                    ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 加入待发`
+                                    : `Enter 加入待发 / ${midGenerationModifierLabel()} 立即穿插`
                                   : undefined
                           }
                         >
