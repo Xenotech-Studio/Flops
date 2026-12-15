@@ -623,7 +623,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
         {pending.map((inj, i) =>
           renderBlock(
             // content 优先（穿插的可能是含图片段的多模态数组，块渲染器自己抽 text）
-            { ...inj, type: 'user_injection', content: inj.content ?? inj.text, arrival: 'injection' },
+            { ...inj, type: 'user_injection', content: inj.content ?? inj.text, arrival: 'injection', _recallable: !inj.consumed },
             i,
             `${keyPrefix}-inj`,
           ),

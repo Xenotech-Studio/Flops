@@ -96,6 +96,9 @@ import {
   ComposerAutoOpenPackagesHint,
   resolvePendingAutoOpenPackages,
   applyToolPackageNavResultToOpened,
+  MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  midGenerationModifierLabel,
+  resolveMidGenerationEnterAction,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -893,7 +896,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     [navigate],
   );
   const { user, token, authenticated, getAuthHeaders, logout } = useAuthContext();
-  const { showTokenUsageInChat, usageCurrencyDisplay, ttsAutoplay, setTtsAutoplay } = useDisplaySettings();
+  const {
+    showTokenUsageInChat,
+    usageCurrencyDisplay,
+    ttsAutoplay,
+    setTtsAutoplay,
+    midGenerationSendMode,
+  } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
@@ -1128,6 +1137,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const autoFiringQueueRef = useRef(false);
   /** P2 点「立刻穿插」后，乐观钉在当前流式消息末尾的消息；持久化版到达 messages 后移除。每项 { id, text }。 */
   const [liveInjections, setLiveInjections] = useState([]);
+  const liveInjectionsRef = useRef([]);
+  liveInjectionsRef.current = liveInjections;
+  const [recallingInjectionIds, setRecallingInjectionIds] = useState(() => new Set());
+  const recallingInjectionIdsRef = useRef(new Set());
+  const injectingIdsRef = useRef(new Set());
+  const isGeneratingRef = useRef(false);
+  isGeneratingRef.current = Boolean(streaming || loading);
   /** 当前为「继续生成」请求：将 SSE 并到最后一条助手气泡，不另起 FLOPS(状态) 抬头 */
   const [streamingContinuesLastAssistant, setStreamingContinuesLastAssistant] = useState(false);
   /** 当前流式是否来自「恢复未完成 chat_v2」（刷新/重连 subscribe_only），用于占位与角标 copy */
@@ -7741,38 +7757,72 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    */
   const handleComposerKeyDown = useCallback(
     (e) => {
-      if (!slashMenuOpen) return;
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setSlashMenuActiveIdx((i) => {
-          const next = Math.min(i + 1, slashMenuFilteredRef.current.length - 1);
-          scrollSlashMenuItemIntoView(next);
-          return next;
-        });
-        return;
+      if (slashMenuOpen) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSlashMenuActiveIdx((i) => {
+            const next = Math.min(i + 1, slashMenuFilteredRef.current.length - 1);
+            scrollSlashMenuItemIntoView(next);
+            return next;
+          });
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSlashMenuActiveIdx((i) => {
+            const next = Math.max(i - 1, 0);
+            scrollSlashMenuItemIntoView(next);
+            return next;
+          });
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSlashMenuOpen(false);
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+          /* Tab / Enter（无修饰键）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send */
+          e.preventDefault();
+          const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
+          if (skill) handleSlashSelect(skill);
+          return;
+        }
       }
-      if (e.key === 'ArrowUp') {
+      if ((streaming || loading) && conversationIdRef.current) {
+        const resolved = resolveMidGenerationEnterAction(e, { mode: midGenerationSendMode });
+        if (!resolved) return;
         e.preventDefault();
-        setSlashMenuActiveIdx((i) => {
-          const next = Math.max(i - 1, 0);
-          scrollSlashMenuItemIntoView(next);
-          return next;
-        });
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setSlashMenuOpen(false);
-        return;
-      }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
-        /* Tab / Enter（无 shift）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send */
-        e.preventDefault();
-        const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
-        if (skill) handleSlashSelect(skill);
+        if (resolved.action === 'consume') return;
+        if (!composerAccessRef.current.canAct || composerRef.current?.hasPendingRefs?.()) return;
+        const imageAtts = pendingAttachments;
+        if (imageAtts.some((a) => a.status === 'uploading')) {
+          alert('附件仍在上传，请稍候再发送');
+          return;
+        }
+        if (imageAtts.some((a) => a.status === 'error')) {
+          alert('有附件上传失败，请移除后再发送');
+          return;
+        }
+        const hasQueueableImages = getReadyAttachmentsForSend(pendingAttachments).length > 0;
+        if (composerSnapshot.isEmpty && !hasQueueableImages) return;
+        if (resolved.action === 'interject') {
+          void enqueueAndInjectRef.current?.();
+        } else {
+          void enqueueMessageRef.current?.();
+        }
       }
     },
-    [slashMenuOpen, slashMenuActiveIdx, handleSlashSelect],
+    [
+      slashMenuOpen,
+      slashMenuActiveIdx,
+      handleSlashSelect,
+      streaming,
+      loading,
+      midGenerationSendMode,
+      pendingAttachments,
+      composerSnapshot.isEmpty,
+    ],
   );
 
   /**
@@ -7782,8 +7832,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleComposerSend = useCallback(() => {
     if (!composerAccessRef.current.canAct) return;
     if (composerRef.current?.hasPendingRefs?.()) return;
-    // P2：agent 在跑时（loading 或 streaming 都算运行中）按 Enter —— 有字则入待发队列
-    // （默认攒队），空则不动（停止走按钮）。仅在已有对话上排队。
+    // P2：agent 在跑时（loading 或 streaming 都算运行中）按 Enter —— 按用户偏好入待发或立即穿插
     if ((streaming || loading) && conversationIdRef.current) {
       // 图片能随消息一起入队 → 与普通发送同款上传门槛：还在传/传失败时先拦住，
       // 否则这张图会被留在待发行里、和它本该同行的文字分家。
@@ -7797,7 +7846,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         return;
       }
       const hasQueueableImages = getReadyAttachmentsForSend(pendingAttachments).length > 0;
-      if (!composerSnapshot.isEmpty || hasQueueableImages) void enqueueMessage();
+      if (!composerSnapshot.isEmpty || hasQueueableImages) {
+        if (midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT) {
+          void enqueueAndInjectRef.current?.();
+        } else {
+          void enqueueMessage();
+        }
+      }
       return;
     }
     if (loading || streaming) return;
@@ -7814,7 +7869,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     /* sendMessage 是组件内 async 函数，未 useCallback；用 sendMessageRef 拿到最新闭包，避免依赖踩坑 */
     void sendMessageRef.current?.();
     // 注：enqueueMessage 在本函数之后定义，故不入 deps（body 在调用时解析；它本身只读 ref，无陈旧）
-  }, [loading, streaming, pendingAttachments, composerSnapshot.isEmpty]);
+  }, [loading, streaming, pendingAttachments, composerSnapshot.isEmpty, midGenerationSendMode]);
 
   /**
    * Composer onChange 同步 + slash 菜单触发：编辑器为真相源，每次变更我们把 snapshot 缓存下来供 UI 使用。
@@ -8598,21 +8653,48 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (conversationIdRef.current !== id) return;
         const local = outbox.list(scope).map((record) => ({ id: record.id, thinking_strength: record.payload.thinking_strength, direct_input: record.payload._input_endpoint === 'chat_v2', content: record.payload.message,
             text: extractQueueText(record.payload.message), metadata: { flops_refs: record.payload.flops_refs }, local_pending: true }));
+        const normalizedRemote = decItems.map((m, idx) => ({
+          id: items[idx]?.id,
+          client_msg_id: items[idx]?.client_msg_id || items[idx]?.id,
+          arrival: items[idx]?.arrival || m.arrival || 'trigger',
+          state: m.state,
+          direct_input: m.metadata?.supersede_suspension,
+          message_id: m.message_id,
+          delivered_at: m.delivered_at,
+          // content 原样留着：穿插乐观钉 / 兜底续发 / 收回待发要按原样（含图片/附件）保留，不能只剩文本
+          content: normalizeQueueContent(m.content),
+          text: m.state === 'waiting_key' ? '等待密钥，解锁后继续投递' : extractQueueText(m.content),
+          waiting_key: m.state === 'waiting_key',
+          metadata: m.metadata,
+        })).filter(isPendingInput);
+        const remoteInjections = isGeneratingRef.current
+          ? normalizedRemote.filter((it) => it.arrival === 'injection' && !it.direct_input)
+          : [];
+        const remoteQueued = isGeneratingRef.current
+          ? normalizedRemote.filter((it) => it.arrival !== 'injection' || it.direct_input)
+          : normalizedRemote;
         setSendQueue(current => reconcilePendingPresentation(mergePendingInputs(
-          decItems.map((m, idx) => ({
-            id: items[idx]?.id,
-            state: m.state,
-            direct_input: m.metadata?.supersede_suspension,
-            message_id: m.message_id,
-            delivered_at: m.delivered_at,
-            // content 原样留着：穿插乐观钉 / 兜底续发要按原样（含图片段）重发，不能只剩文本
-            content: normalizeQueueContent(m.content),
-            text: m.state === 'waiting_key' ? '等待密钥，解锁后继续投递' : extractQueueText(m.content),
-            waiting_key: m.state === 'waiting_key',
-            metadata: m.metadata,
-          })).filter(isPendingInput),
+          remoteQueued,
           local,
         ), current));
+        if (isGeneratingRef.current) {
+          setLiveInjections((current) => {
+            const incomingIds = new Set(remoteInjections.map((it) => it.id));
+            const preserved = current.filter((it) => it.pending && !incomingIds.has(it.id));
+            return [
+              ...remoteInjections.map((it) => ({
+                id: it.id,
+                client_msg_id: it.client_msg_id || it.id,
+                content: it.content,
+                text: it.text,
+                metadata: it.metadata,
+                waiting_key: it.waiting_key,
+                pending: false,
+              })),
+              ...preserved,
+            ];
+          });
+        }
       } catch {
         try {
           const local = inputOutboxFor(id, Boolean(conversationRef.current?.encrypted))
@@ -8746,6 +8828,115 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   /* enqueueMessage 定义在图卡回注 effect 之后：那边只能经 ref 取最新闭包（入 deps 会踩 TDZ） */
   const enqueueMessageRef = useRef(enqueueMessage);
   enqueueMessageRef.current = enqueueMessage;
+  /** 生成回复期间直接「立即穿插」：先可靠入队（持久化 + 密文），再请求 /inject 转为穿插。 */
+  const enqueueAndInject = useCallback(async () => {
+    if (!composerAccessRef.current.canAct) return;
+    const id = conversationIdRef.current;
+    if (queueSubmitPendingRef.current) return;
+    if (!id) return;
+    const editorText = (composerRef.current?.getText() || '').trim();
+    if (composerRef.current?.hasPendingRefs?.()) return;
+    const editorRefKeys = composerRef.current?.getRefKeys() || [];
+    const refsSnapshot = editorRefKeys
+      .map((k) => refDataByKeyRef.current.get(k))
+      .filter((r) => r && typeof r === 'object');
+    const queueableRaw = pendingAttachments.filter(a => a.status === 'ready' && a.cosUrl);
+    const queueableImages = getReadyAttachmentsForSend(queueableRaw);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const outbound = buildChatOutboundMessage(editorText, queueableImages);
+    const queuedText = extractQueueText(outbound);
+    const optimisticMeta = {
+      flops_refs: refsSnapshot,
+      flops_attachments: queueableImages
+        .filter((a) => a && a.url)
+        .map((a) => ({ url: a.url, filename: a.filename || a.name, mime_type: a.mime_type || a.mimeType })),
+    };
+    queueSubmitPendingRef.current = true;
+    let durableRecord;
+    try {
+      durableRecord = retainInput(API_BASE, id, { message: outbound, flops_refs: refsSnapshot }, Boolean(conversationRef.current?.encrypted));
+    } catch (error) {
+      queueSubmitPendingRef.current = false;
+      window.alert(error.message);
+      return;
+    }
+    const tempId = durableRecord.id;
+    composerRef.current?.clear?.();
+    refDataByKeyRef.current = new Map();
+    removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
+    if (queuedText || refsSnapshot.length > 0 || extractInjectionAttachments(outbound, optimisticMeta).length > 0) {
+      setLiveInjections((p) => [
+        ...p,
+        { id: tempId, client_msg_id: tempId, content: outbound, text: queuedText, metadata: optimisticMeta, pending: true },
+      ]);
+    }
+    const body = {
+      client_msg_id: tempId,
+      message: outbound,
+      ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+    };
+    try {
+      const kc = getCachedKConv(id);
+      const _convSq = conversationRef.current;
+      const _aidSq = String(_convSq?.bound_agent_id || '').trim();
+      const ka = _aidSq ? _resolveKAgentForSend(_convSq, _aidSq) : null;
+      if (kc || ka) {
+        const pub = await getTransportPubkey();
+        if (kc) body.k_conv_wire = wrapKConvForWire(kc, pub);
+        if (ka) body.k_agent_wire = wrapKAgentForWire(ka, pub);
+      }
+    } catch (e) {
+      console.warn('[send_queue] wrap K_conv/K_agent failed:', e?.message || e);
+    }
+    try {
+      Object.assign(body, await conversationRefsApi.prepare(refsSnapshot, id));
+      await requireDurableProtocol(API_BASE, id, getAuthHeaders());
+      const res = await fetch(`${API_BASE}/conversations/${id}/send_queue`, {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const failure = await res.json().catch(() => ({}));
+        throw new Error(failure.detail?.message || failure.detail || `enqueue ${res.status}`);
+      }
+      const data = await res.json();
+      durableRecord.outbox.acknowledge(durableRecord.scope, tempId, data);
+      const newId = data.id || tempId;
+      const injRes = await fetch(`${API_BASE}/conversations/${id}/send_queue/${newId}/inject`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+      });
+      if (injRes.ok) {
+        setLiveInjections((p) =>
+          p.map((it) => (it.id === tempId || it.id === newId ? { ...it, id: newId, client_msg_id: newId, pending: false } : it)),
+        );
+      } else {
+        // Run 可能恰好结束或已被消费：撤乐观钉并以服务端真相刷新队列，绝不丢消息
+        setLiveInjections((p) => p.filter((it) => it.id !== tempId && it.id !== newId));
+        await fetchSendQueue(id);
+      }
+    } catch (e) {
+      setLiveInjections((p) => p.filter((it) => it.id !== tempId));
+      setSendQueue((q) => [
+        ...q.filter((it) => it.id !== tempId),
+        { id: tempId, content: outbound, text: queuedText, metadata: optimisticMeta, pending: false, local_pending: true },
+      ]);
+      window.alert(e?.message || '穿插发送失败，已保留在待发队列供重试');
+      console.warn('[send_queue] enqueueAndInject failed:', e?.message || e);
+    } finally {
+      queueSubmitPendingRef.current = false;
+    }
+  }, [
+    conversationRefsApi,
+    getAuthHeaders,
+    getTransportPubkey,
+    pendingAttachments,
+    removePendingAttachmentsByIds,
+    fetchSendQueue,
+  ]);
+  const enqueueAndInjectRef = useRef(enqueueAndInject);
+  enqueueAndInjectRef.current = enqueueAndInject;
   const retryPendingInput = useCallback(async (item) => {
     if (!composerAccessRef.current.canAct) return;
     const cid = conversationIdRef.current;
@@ -8812,6 +9003,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (!composerAccessRef.current.canAct) return;
       const id = conversationIdRef.current;
       if (!id || !itemId || String(itemId).startsWith('tmp-')) return;
+      if (injectingIdsRef.current.has(itemId)) return;
+      injectingIdsRef.current.add(itemId);
       // 同步从 ref 取内容（不能靠 setSendQueue updater 副作用，那是异步的，乐观钉会拿不到内容）
       const found = sendQueueRef.current.find((it) => it.id === itemId);
       const injContent = normalizeQueueContent(found?.content ?? found?.text ?? '');
@@ -8820,25 +9013,120 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       // 乐观钉在当前流式消息末尾（持久化版到达 messages 后由 effect 移除，避免重复）
       // 钉子带上完整 content（含图片段）：块渲染器自己抽 text 显示，text 字段留给去重比对
       if (injText || found?.metadata?.flops_refs?.length || extractInjectionAttachments(injContent, found?.metadata).length) {
-        setLiveInjections((p) => [...p, { id: itemId, content: injContent, text: injText, metadata: found?.metadata }]);
+        setLiveInjections((p) => [
+          ...p.filter((it) => it.id !== itemId),
+          { id: itemId, client_msg_id: itemId, content: injContent, text: injText, metadata: found?.metadata, pending: true },
+        ]);
       }
       try {
-        await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}/inject`, {
+        const res = await fetch(`${API_BASE}/conversations/${id}/send_queue/${itemId}/inject`, {
           method: 'POST',
           headers: getAuthHeaders(),
         });
+        if (!res.ok) {
+          const failure = await res.json().catch(() => ({}));
+          setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+          await fetchSendQueue(id);
+          if (failure?.detail) window.alert(failure.detail);
+          return;
+        }
+        setLiveInjections((p) => p.map((it) => (it.id === itemId ? { ...it, pending: false } : it)));
       } catch {
-        /* ignore */
+        setLiveInjections((p) => p.filter((it) => it.id !== itemId));
+        await fetchSendQueue(id);
+      } finally {
+        injectingIdsRef.current.delete(itemId);
       }
     },
-    [getAuthHeaders],
+    [getAuthHeaders, fetchSendQueue],
+  );
+  /** 「收回待发」：仅在服务端真实原子确认消息尚未被 agent 消化时，才移回待发队列（前端绝不凭显示状态判定）。 */
+  const recallInjection = useCallback(
+    async (itemId) => {
+      if (!composerAccessRef.current.canAct) return;
+      const cid = conversationIdRef.current;
+      if (!cid || !itemId || String(itemId).startsWith('tmp-')) return;
+      if (recallingInjectionIdsRef.current.has(itemId)) return;
+      recallingInjectionIdsRef.current.add(itemId);
+      setRecallingInjectionIds(new Set(recallingInjectionIdsRef.current));
+      const found = liveInjectionsRef.current.find((it) => it.id === itemId || it.client_msg_id === itemId);
+      try {
+        const res = await fetch(`${API_BASE}/conversations/${cid}/send_queue/${itemId}/uninject`, {
+          method: 'POST',
+          headers: getAuthHeaders(),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (conversationIdRef.current !== cid) return;
+        if (res.ok && data?.protocol === 2 && (data.recalled === true || data.already_pending === true)) {
+          setLiveInjections((p) => p.filter((it) => it.id !== itemId && it.client_msg_id !== itemId));
+          let restored = found ? { ...found, id: itemId, arrival: 'trigger', pending: false } : null;
+          if (data.item && typeof data.item === 'object') {
+            let dec = data.item;
+            try {
+              const fake = {
+                id: cid,
+                encrypted: Boolean(conversationRef.current?.encrypted),
+                k_conv_blob: conversationRef.current?.k_conv_blob,
+                messages: [{ ...data.item }],
+              };
+              decryptIncomingMessagesIfNeeded(fake);
+              dec = fake.messages?.[0] || data.item;
+            } catch {
+              /* fall back to found snapshot if local decryption fails */
+            }
+            const decContent = normalizeQueueContent(dec.content ?? found?.content ?? found?.text ?? '');
+            restored = {
+              id: data.item.id || itemId,
+              client_msg_id: data.item.client_msg_id || itemId,
+              arrival: 'trigger',
+              state: dec.state || 'pending',
+              content: decContent,
+              text: dec.state === 'waiting_key' ? '等待密钥，解锁后继续投递' : extractQueueText(decContent),
+              waiting_key: dec.state === 'waiting_key',
+              metadata: dec.metadata || found?.metadata,
+            };
+          }
+          if (restored) {
+            setSendQueue((q) => [
+              ...q.filter((it) => it.id !== restored.id),
+              restored,
+            ]);
+          }
+          await fetchSendQueue(cid);
+          return;
+        }
+        if (res.status === 409) {
+          if (data?.receipt?.state === 'delivered' || data?.receipt?.state === 'completed' || data?.reason === 'already_consumed') {
+            setLiveInjections((p) =>
+              p.map((it) => (it.id === itemId || it.client_msg_id === itemId ? { ...it, consumed: true } : it)),
+            );
+          } else {
+            setLiveInjections((p) => p.filter((it) => it.id !== itemId && it.client_msg_id !== itemId));
+          }
+          window.alert(data?.detail || '消息已被助手接收，无法收回待发');
+          await fetchSendQueue(cid);
+          return;
+        }
+        window.alert(data?.detail || '收回待发失败，请刷新后重试');
+        await fetchSendQueue(cid);
+      } catch (err) {
+        if (conversationIdRef.current === cid) {
+          window.alert(err?.message || '网络异常，收回待发未确认，请稍后重试');
+          await fetchSendQueue(cid);
+        }
+      } finally {
+        recallingInjectionIdsRef.current.delete(itemId);
+        setRecallingInjectionIds(new Set(recallingInjectionIdsRef.current));
+      }
+    },
+    [getAuthHeaders, fetchSendQueue],
   );
   // 打开对话 / 流式起止时同步待发队列（消费由服务端在回合收尾做，这里拉最新态）
   useEffect(() => {
     if (conversationId) fetchSendQueue(conversationId);
     else setSendQueue([]);
-    if (!streaming) setLiveInjections([]); // 流结束清掉乐观穿插（持久化版已在 messages 里）
-  }, [conversationId, streaming, fetchSendQueue]);
+    if (!streaming && !loading) setLiveInjections([]); // 流结束清掉乐观穿插（持久化版已在 messages 里）
+  }, [conversationId, streaming, loading, fetchSendQueue]);
   // 兜底续发：干净收尾的 done 报 send_queue_pending>0（即本 run 收尾窗口里又入队、没被服务端自动
   // 续发的条目）时，待 streaming 落定后认领队首、用 sendMessage override 起一条新 run 发出；其余条目
   // 由新 run 的回合边界 _try_continue_with_send_queue 依序续发。取消/挂起/报错路径不置位（队列保持）。
@@ -10133,6 +10421,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     currentAssistantBlocks={currentAssistantBlocks}
                     streamBlocks={streamBlocks}
                     liveInjections={liveInjections}
+                    onRecallInjection={recallInjection}
+                    recallingInjectionIds={recallingInjectionIds}
+                    composerCanAct={composerCanAct}
                     streamStatusLabel={streamStatusLabel}
                     trailingThinkingText={trailingThinkingText}
                     assistantBubbleName={assistantBubbleName}
@@ -10477,7 +10768,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               : loading || streaming
                                 ? composerSnapshot.isEmpty
                                   ? handleStopCurrentRun
-                                  : enqueueMessage
+                                  : midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                    ? enqueueAndInject
+                                    : enqueueMessage
                                 : sendMessage
                           }
                           disabled={
@@ -10504,7 +10797,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 : (loading || streaming) && composerSnapshot.isEmpty
                                   ? '停止'
                                   : loading || streaming
-                                    ? '加入待发队列'
+                                    ? midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                      ? '立即穿插'
+                                      : '加入待发队列'
                                     : '发送'
                           }
                           title={
@@ -10512,7 +10807,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               ? '结束语音输入'
                               : composerMicMode
                                 ? '语音输入'
-                                : undefined
+                                : (loading || streaming) && !composerSnapshot.isEmpty
+                                  ? midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                    ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 待发`
+                                    : `Enter 待发 / ${midGenerationModifierLabel()} 立即穿插`
+                                  : undefined
                           }
                         >
                           {dictationActive || composerMicMode ? (

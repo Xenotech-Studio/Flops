@@ -91,6 +91,13 @@ async def save_layout_preferences(
         rate = prefs["tts_speech_rate"]
         if type(rate) is not int or not -50 <= rate <= 100:
             raise HTTPException(status_code=422, detail="朗读语速必须是 -50 到 100 的整数")
+    if "mid_generation_send_mode" in prefs:
+        mode = prefs["mid_generation_send_mode"]
+        if not isinstance(mode, str) or mode not in ("enter_queue", "enter_interject"):
+            raise HTTPException(
+                status_code=422,
+                detail="mid_generation_send_mode 必须是 'enter_queue' 或 'enter_interject'",
+            )
     current = await asyncio.to_thread(_merge_layout_preferences, r, key, prefs)
     return {"message": "ok", "preferences": current}
 

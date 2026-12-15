@@ -28,6 +28,9 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.currentAssistantBlocks === next.currentAssistantBlocks &&
     prev.streamBlocks === next.streamBlocks &&
     prev.liveInjections === next.liveInjections &&
+    prev.onRecallInjection === next.onRecallInjection &&
+    prev.recallingInjectionIds === next.recallingInjectionIds &&
+    prev.composerCanAct === next.composerCanAct &&
     prev.streamStatusLabel === next.streamStatusLabel &&
     prev.trailingThinkingText === next.trailingThinkingText &&
     prev.assistantBubbleName === next.assistantBubbleName &&
@@ -82,6 +85,9 @@ function ChatMessagesThreadInner({
   currentAssistantBlocks,
   streamBlocks,
   liveInjections,
+  onRecallInjection,
+  recallingInjectionIds,
+  composerCanAct = true,
   streamStatusLabel,
   trailingThinkingText = null,
   assistantBubbleName,
@@ -217,6 +223,9 @@ function ChatMessagesThreadInner({
       const attachments = extractInjectionAttachments(block.content, block.metadata);
       if (!_uiText && !attachments.length) return null;
       const body = <UserInjectionContent content={block.content} metadata={block.metadata} fallback={_uiText} showImages={false} showAttachments={false} />;
+      const recallId = block._recallable ? String(block.client_msg_id || block.id || '') : '';
+      const canRecall = Boolean(recallId && !recallId.startsWith('tmp-') && typeof onRecallInjection === 'function');
+      const isRecalling = Boolean(recallId && recallingInjectionIds?.has?.(recallId));
       return (
         <div key={`${keyPrefix}-userinj-${blockIdx}`} className="user-injection-inline">
           <span className="user-injection-tag" role="img" aria-label="穿插" title="穿插">
@@ -224,6 +233,19 @@ function ChatMessagesThreadInner({
           </span>
           <InjectionAttachmentIndicators attachments={attachments} />
           <div className="user-injection-text">{body}</div>
+          {canRecall && (
+            <button
+              type="button"
+              className="user-injection-recall-btn"
+              disabled={isRecalling || Boolean(block.pending) || !composerCanAct}
+              onClick={() => onRecallInjection(recallId)}
+              title="收回待发：若助手尚未消化，移回待发队列"
+              aria-label="收回待发"
+              aria-busy={isRecalling || undefined}
+            >
+              {isRecalling ? '收回中…' : '收回待发'}
+            </button>
+          )}
           {attachments.length > 0 && <UserMessageImages images={attachments} compact />}
         </div>
       );

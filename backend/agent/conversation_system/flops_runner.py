@@ -1364,7 +1364,11 @@ class FlopsRunner(Runner):
             await self.emit(_ev.ProductEvent('history_revision', hr, ensure_ascii=False))
 
     def _deliver_durable_input(
-        self, client_msg_id: str | None = None, *, arrival: str | None = None
+        self,
+        client_msg_id: str | None = None,
+        *,
+        arrival: str | None = None,
+        expected_arrival: str | None = None,
     ) -> List[Dict[str, Any]]:
         """Move the oldest deliverable input (or the named one) into history.
 
@@ -1382,7 +1386,7 @@ class FlopsRunner(Runner):
                 return []
             messages = durable_input.deliver(item, session=self.session,
                 key=(self.keys or {}).get("k_conv"), redis=redis_clients.redis_client_user,
-                run_id=self.chat_run_id, arrival=arrival)
+                run_id=self.chat_run_id, arrival=arrival, expected_arrival=expected_arrival)
             notify = emitters.conversation_history_changed
             if notify is not None and any(m.get("role") == "user" and not m.get("isMeta") for m in messages):
                 # Delivery committed the input and its receipt in one transaction.
@@ -1438,7 +1442,7 @@ class FlopsRunner(Runner):
                 # Flush the preceding tool step before admitting input at its exact tail.
                 # The admission itself and its receipt share a single SQLite transaction.
                 _kernel_sync_session(self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] -- production runtime always has a database
-                delivered = self._deliver_durable_input(str(durable_id))
+                delivered = self._deliver_durable_input(str(durable_id), expected_arrival="injection")
                 out.extend(super().append_arrivals(delivered))
             else:
                 out.extend(super().append_arrivals([message]))

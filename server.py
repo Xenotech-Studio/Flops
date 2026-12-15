@@ -19720,6 +19720,21 @@ async def inject_send_queue_item_endpoint(
     return {"ok": True, "injected": item_id, "protocol": 2}
 
 
+@app.post("/api/conversations/{conversation_id}/send_queue/{item_id}/uninject")
+async def uninject_send_queue_item_endpoint(
+    conversation_id: str, item_id: str, user_id: str = Depends(get_current_user_id)
+):
+    """「收回待发」：仅在服务端 SQLite 事务中原子确认该穿插消息尚未被 agent 消费时，
+    将其从 arrival=injection 改回 arrival=trigger（待发队列），保留原文/密文/附件/引用。"""
+    if not redis_client_user:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    result = await asyncio.to_thread(_inbound.recall_injection, user_id, conversation_id, item_id)
+    status = int(result.get("status", 200))
+    body = {k: v for k, v in result.items() if k != "status"}
+    body["protocol"] = 2
+    return JSONResponse(status_code=status, content=body, headers={"Cache-Control": "no-store"})
+
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Kernel event → SSE wire mapping (product side).

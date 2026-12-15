@@ -44,7 +44,8 @@ def _expected_binding_tuple(raw: Any) -> tuple[str, str, str] | None:
 
 
 def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
-            run_id: str | None = None, arrival: str | None = None) -> list[dict[str,Any]]:
+            run_id: str | None = None, arrival: str | None = None,
+            expected_arrival: str | None = None) -> list[dict[str,Any]]:
     """Atomic SQLite append+receipt, followed by disposable cache repair before execution.
 
     Returns the appended messages; ``[]`` means nothing was appended (the input now
@@ -189,7 +190,7 @@ def deliver(item: dict[str,Any], *, session: Any, key: bytes | None, redis: Any,
         conn.execute('UPDATE conversations SET message_count=?,updated_at=? WHERE id=? AND user_id=?',
                      (new_count,time.time(),cid,uid))
     try:
-        delivered_mid = inbound.deliver(item,append,run_id=run_id)
+        delivered_mid = inbound.deliver(item, append, run_id=run_id, expected_arrival=expected_arrival)
     except _ExpectedBindingMismatch:
         inbound.cancel(item['user_id'], item['conversation_id'], item['client_msg_id'], clear_payload=True)
         return []

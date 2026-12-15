@@ -237,18 +237,25 @@ def next_input(user_id: str, conversation_id: str, *, client_msg_id: str | None 
 
 
 def deliver(item: dict[str, Any], append: Callable[[sqlite3.Connection,str],None], *,
-            run_id: str | None = None) -> str | None:
+            run_id: str | None = None, expected_arrival: str | None = None) -> str | None:
     """Append to history and mark delivered in ONE transaction.
 
-    Returns the history message id, or None when the input was already delivered
-    or cancelled by someone else (nothing is appended). Callback failure rolls
-    back both. After this commit the input is part of history; answering it is
-    the run's job (and hot-reload resume's), not the inbox's.
+    Returns the history message id, or None when the input was already delivered,
+    cancelled, or recalled to another arrival mode (nothing is appended). Callback
+    failure rolls back both. After this commit the input is part of history;
+    answering it is the run's job (and hot-reload resume's), not the inbox's.
     """
     with write() as conn:
-        row=conn.execute('SELECT state FROM conversation_inbound WHERE ordinal=?',(item['ordinal'],)).fetchone()
+        row=conn.execute('SELECT state, payload FROM conversation_inbound WHERE ordinal=?',(item['ordinal'],)).fetchone()
         if row is None or row['state'] not in ('pending','waiting_key'):
             return None
+        if expected_arrival is not None:
+            try:
+                current_payload_obj: Any = json.loads(row['payload'])
+            except Exception:
+                return None
+            if not isinstance(current_payload_obj, dict) or cast(dict[str, Any], current_payload_obj).get('arrival') != expected_arrival:
+                return None
         mid='in_'+uuid.uuid5(uuid.NAMESPACE_URL, item['user_id']+'\0'+item['conversation_id']+'\0'+item['client_msg_id']).hex
         append(conn,mid)
         conn.execute("""UPDATE conversation_inbound SET state='delivered',message_id=?,delivered_at=?,
@@ -309,6 +316,121 @@ def request_injection(user_id: str, conversation_id: str, client_msg_id: str) ->
                      (json.dumps(payload,ensure_ascii=False),user_id,conversation_id,client_msg_id))
     notify_injection(user_id, conversation_id)
     return True
+
+
+def recall_injection(user_id: str, conversation_id: str, client_msg_id: str) -> dict[str, Any]:
+    """Atomically recall an undelivered injection back to pending (arrival='trigger').
+
+    Serialized against ``deliver(..., expected_arrival='injection')`` via SQLite
+    ``BEGIN IMMEDIATE``. Preserves the exact durable payload (plaintext or
+    ciphertext, attachments, refs, metadata) without creating duplicate rows.
+    """
+    with write() as conn:
+        owner = conn.execute('SELECT user_id FROM conversations WHERE id=?', (conversation_id,)).fetchone()
+        if owner is None or owner['user_id'] != user_id:
+            return {
+                'status': 404,
+                'ok': False,
+                'recalled': False,
+                'already_pending': False,
+                'reason': 'conversation_not_found',
+                'detail': 'Conversation not found',
+                'receipt': None,
+                'item': None,
+            }
+        row = conn.execute(
+            'SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
+            (user_id, conversation_id, client_msg_id),
+        ).fetchone()
+        if row is None:
+            return {
+                'status': 404,
+                'ok': False,
+                'recalled': False,
+                'already_pending': False,
+                'reason': 'not_found',
+                'detail': '消息不存在',
+                'receipt': None,
+                'item': None,
+            }
+        rec = receipt(row)
+        state = str(row['state'])
+        if state not in ('pending', 'waiting_key'):
+            consumed = state in ('delivered', 'completed')
+            return {
+                'status': 409,
+                'ok': False,
+                'recalled': False,
+                'already_pending': False,
+                'reason': 'already_consumed' if consumed else state,
+                'detail': '消息已被助手接收，无法收回待发' if consumed else '消息状态已变更，无法收回待发',
+                'receipt': rec,
+                'item': None,
+            }
+        payload_obj: Any = json.loads(row['payload'])
+        if not isinstance(payload_obj, dict):
+            return {
+                'status': 409,
+                'ok': False,
+                'recalled': False,
+                'already_pending': False,
+                'reason': 'invalid_payload',
+                'detail': '消息载荷异常，无法收回待发',
+                'receipt': rec,
+                'item': None,
+            }
+        payload = cast(dict[str, Any], payload_obj)
+        if '_completion_ref' in payload:
+            return {
+                'status': 409,
+                'ok': False,
+                'recalled': False,
+                'already_pending': False,
+                'reason': 'not_recallable',
+                'detail': '系统通知消息不可收回待发',
+                'receipt': rec,
+                'item': None,
+            }
+        public_payload = {k: v for k, v in payload.items() if k != '_expected_agent_binding'}
+        if payload.get('arrival') != 'injection':
+            return {
+                'status': 200,
+                'ok': True,
+                'recalled': False,
+                'already_pending': True,
+                'reason': 'already_pending',
+                'detail': None,
+                'receipt': rec,
+                'item': {**public_payload, **rec, 'id': row['client_msg_id']},
+            }
+        payload['arrival'] = 'trigger'
+        result = conn.execute(
+            """UPDATE conversation_inbound SET payload=?
+               WHERE ordinal=? AND state IN ('pending','waiting_key')""",
+            (json.dumps(payload, ensure_ascii=False), row['ordinal']),
+        )
+        if result.rowcount != 1:
+            return {
+                'status': 409,
+                'ok': False,
+                'recalled': False,
+                'already_pending': False,
+                'reason': 'already_consumed',
+                'detail': '消息已被助手接收，无法收回待发',
+                'receipt': rec,
+                'item': None,
+            }
+        public_payload['arrival'] = 'trigger'
+        return {
+            'status': 200,
+            'ok': True,
+            'recalled': True,
+            'already_pending': False,
+            'reason': None,
+            'detail': None,
+            'receipt': rec,
+            'item': {**public_payload, **rec, 'id': row['client_msg_id']},
+        }
 
 
 def injection_channel(user_id: str, conversation_id: str) -> str:

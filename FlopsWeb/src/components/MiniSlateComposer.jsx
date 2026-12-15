@@ -738,19 +738,20 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
 
   const handleKeyDown = useCallback(
     (e) => {
-      if (typeof onKeyDownProp === 'function') {
+      const duringImeComposition = isEventDuringImeComposition(e, imeComposingRef);
+      if (!duringImeComposition && typeof onKeyDownProp === 'function') {
         onKeyDownProp(e);
         if (e.defaultPrevented) return;
       }
 
       if (e.key === 'Enter' && !e.shiftKey) {
-        if (isEventDuringImeComposition(e, imeComposingRef)) return;
+        if (duringImeComposition) return;
         e.preventDefault();
         if (typeof onSend === 'function') onSend();
         return;
       }
       if (e.key === 'Enter' && e.shiftKey) {
-        if (isEventDuringImeComposition(e, imeComposingRef)) return;
+        if (duringImeComposition) return;
         e.preventDefault();
         // 在当前位置插入一个新段落（块）；与 textarea 的 Shift+Enter 加换行等价
         Transforms.splitNodes(editor, { always: true });

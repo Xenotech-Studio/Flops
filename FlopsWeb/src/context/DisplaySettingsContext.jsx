@@ -18,6 +18,10 @@ import {
   subscribeLocalTtsEnabled,
   writeLocalTtsEnabled,
 } from '../utils/ttsDevicePreference.js';
+import {
+  MID_GEN_SEND_MODE_ENTER_QUEUE,
+  normalizeMidGenerationSendMode,
+} from '../flops-chat-ui';
 
 const DisplaySettingsContext = createContext(null);
 
@@ -42,6 +46,7 @@ export function DisplaySettingsProvider({ children }) {
   const { token, getAuthHeaders } = useAuthContext();
   const [showTokenUsageInChat, setShowTokenUsageInChatState] = useState(true);
   const [hideShortThinking, setHideShortThinkingState] = useState(true);
+  const [midGenerationSendMode, setMidGenerationSendModeState] = useState(MID_GEN_SEND_MODE_ENTER_QUEUE);
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [ttsAutoplay, setTtsAutoplayState] = useState(() => readLocalTtsEnabled());
@@ -62,6 +67,7 @@ export function DisplaySettingsProvider({ children }) {
     if (!token) {
       setShowTokenUsageInChatState(true);
       setHideShortThinkingState(true);
+      setMidGenerationSendModeState(MID_GEN_SEND_MODE_ENTER_QUEUE);
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
       setTtsAutoplayState(readLocalTtsEnabled());
@@ -90,6 +96,9 @@ export function DisplaySettingsProvider({ children }) {
         }
         if (typeof prefs.hide_short_thinking === 'boolean') {
           setHideShortThinkingState(prefs.hide_short_thinking);
+        }
+        if (prefs.mid_generation_send_mode != null) {
+          setMidGenerationSendModeState(normalizeMidGenerationSendMode(prefs.mid_generation_send_mode));
         }
         if (prefs.usage_currency_display != null) {
           setUsageCurrencyDisplayState(normalizeUsageCurrencyMode(prefs.usage_currency_display));
@@ -149,6 +158,24 @@ export function DisplaySettingsProvider({ children }) {
           method: 'POST',
           headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
           body: JSON.stringify({ hide_short_thinking: next }),
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    [token, getAuthHeaders],
+  );
+
+  const setMidGenerationSendMode = useCallback(
+    async (value) => {
+      const next = normalizeMidGenerationSendMode(value);
+      setMidGenerationSendModeState(next);
+      if (!token) return;
+      try {
+        await fetch(API_PREFS, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mid_generation_send_mode: next }),
         });
       } catch {
         /* ignore */
@@ -271,6 +298,8 @@ export function DisplaySettingsProvider({ children }) {
       setShowTokenUsageInChat,
       hideShortThinking,
       setHideShortThinking,
+      midGenerationSendMode,
+      setMidGenerationSendMode,
       usageCurrencyDisplay,
       setUsageCurrencyDisplay,
       colorThemeMode,
@@ -288,6 +317,8 @@ export function DisplaySettingsProvider({ children }) {
       setShowTokenUsageInChat,
       hideShortThinking,
       setHideShortThinking,
+      midGenerationSendMode,
+      setMidGenerationSendMode,
       usageCurrencyDisplay,
       setUsageCurrencyDisplay,
       colorThemeMode,
