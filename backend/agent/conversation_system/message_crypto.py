@@ -28,8 +28,11 @@ Ref 解密失败保留原密文，移除不可信明文，以独立错误字段�
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Any, Dict, cast
 
+from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from flops_agent.crypto.field_crypto import (
     FieldPair,
     decrypt_fields_for_use,
@@ -51,6 +54,41 @@ FLOPS_REFS = "flops_refs"
 FLOPS_REFS_CIPHERTEXT = "flops_refs_ciphertext"
 FLOPS_REFS_DECRYPTION_ERROR = "flops_refs_decryption_error"
 _REF_FIELDS: list[FieldPair] = [(FLOPS_REFS, FLOPS_REFS_CIPHERTEXT)]
+
+DIRECT_SUBAGENT = "direct_subagent"
+DIRECT_SUBAGENT_CIPHERTEXT = "direct_subagent_ciphertext"
+DIRECT_SUBAGENT_DECRYPTION_ERROR = "direct_subagent_decryption_error"
+_DIRECT_SUBAGENT_FIELDS: list[FieldPair] = [(DIRECT_SUBAGENT, DIRECT_SUBAGENT_CIPHERTEXT)]
+
+SUBAGENT_DONE_SENSITIVE_EVENT_FIELDS: tuple[str, ...] = (
+    "summary",
+    "title",
+    "title_source",
+    "terminal_error",
+    "pending_question",
+    "prompt_preview",
+    "log_tail",
+    "description",
+    "denied_actions",
+    "model_discovery",
+    "_encrypted_fields_ciphertext",
+)
+
+
+def encrypt_task_event_sensitive_fields(fields: Dict[str, Any], k_conv: bytes) -> str:
+    """Seal sensitive task-event fields with ``K_conv`` (AES-GCM base64) for ephemeral Redis transit."""
+    raw = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+    return base64.b64encode(aes_gcm_encrypt(raw, k_conv)).decode("ascii")
+
+
+def decrypt_task_event_sensitive_fields(ciphertext_b64: str, k_conv: bytes) -> Dict[str, Any] | None:
+    """Unseal ``_encrypted_fields_ciphertext`` in memory using ``K_conv``."""
+    try:
+        raw = aes_gcm_decrypt(base64.b64decode(ciphertext_b64), k_conv)
+        parsed = json.loads(raw.decode("utf-8"))
+        return cast(Dict[str, Any], parsed) if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 # 先部署所有读取端；后续独立发布再开启。已有密文的覆盖写/换钥不允许降级。
 FLOPS_REFS_ENCRYPTION_WRITES_ENABLED = True  # 2026-10-07 正式启用：refs 加密写入
@@ -114,6 +152,12 @@ def encrypt_message_for_storage(
             content = msg.get("content")
             if isinstance(content, str):
                 msg["content"] = content.partition(EXTERNAL_WAIT_SITE_DATA_PREFIX)[0]
+        elif receipt.get("kind") == "subagent_done":
+            # Encrypted conversations MUST NOT persist completion summary/title/errors in plaintext task_event_json.
+            # Sensitive text lives solely in encrypted `content_ciphertext` (aligned with cloud completion_delivery).
+            cleaned = {k: v for k, v in receipt.items() if k not in SUBAGENT_DONE_SENSITIVE_EVENT_FIELDS}
+            cleaned["encrypted_content_only"] = True
+            msg = {**msg, "task_event": cleaned}
     meta = _metadata(msg)
     enabled = FLOPS_REFS_ENCRYPTION_WRITES_ENABLED if encrypt_refs is None else encrypt_refs
     enabled = enabled or (existing is not None and has_encrypted_flops_refs(existing))
@@ -122,14 +166,37 @@ def encrypt_message_for_storage(
             raise ValueError("K_conv is required to encrypt metadata.flops_refs")
         if not isinstance(meta[FLOPS_REFS], list):
             raise ValueError("metadata.flops_refs must be a JSON array")
+    has_direct = any(
+        field in meta for field in (DIRECT_SUBAGENT, DIRECT_SUBAGENT_CIPHERTEXT, DIRECT_SUBAGENT_DECRYPTION_ERROR)
+    )
+    # Fail-closed (identical to flops_refs): encrypt_message_for_storage is only invoked on encrypted
+    # conversations, so plaintext direct_subagent without existing ciphertext MUST require k_conv.
+    direct_needs_encrypt = (
+        DIRECT_SUBAGENT in meta
+        and DIRECT_SUBAGENT_CIPHERTEXT not in meta
+    )
+    if direct_needs_encrypt:
+        if k_conv is None:
+            raise ValueError("K_conv is required to encrypt metadata.direct_subagent")
+        if not isinstance(meta[DIRECT_SUBAGENT], dict):
+            raise ValueError("metadata.direct_subagent must be a JSON object")
     # Ref 缺钥/格式检查先完成，避免调用方误以为明文会被框架的宽松路径保护。
     out = encrypt_fields_for_storage(msg, k_conv, ENCRYPTED_FIELDS)
-    if any(field in meta for field in (FLOPS_REFS, FLOPS_REFS_CIPHERTEXT, FLOPS_REFS_DECRYPTION_ERROR)):
-        stored_meta = (
-            encrypt_fields_for_storage(meta, k_conv, _REF_FIELDS)
-            if enabled or FLOPS_REFS_CIPHERTEXT in meta else dict(meta)
-        )
-        stored_meta.pop(FLOPS_REFS_DECRYPTION_ERROR, None)  # 仅为读取视图的错误状态
+    has_ref = any(field in meta for field in (FLOPS_REFS, FLOPS_REFS_CIPHERTEXT, FLOPS_REFS_DECRYPTION_ERROR))
+    if has_ref or has_direct:
+        stored_meta = dict(meta)
+        if has_ref:
+            stored_meta = (
+                encrypt_fields_for_storage(stored_meta, k_conv, _REF_FIELDS)
+                if enabled or FLOPS_REFS_CIPHERTEXT in stored_meta else stored_meta
+            )
+            stored_meta.pop(FLOPS_REFS_DECRYPTION_ERROR, None)  # 仅为读取视图的错误状态
+        if has_direct:
+            stored_meta = (
+                encrypt_fields_for_storage(stored_meta, k_conv, _DIRECT_SUBAGENT_FIELDS)
+                if direct_needs_encrypt or DIRECT_SUBAGENT_CIPHERTEXT in stored_meta else stored_meta
+            )
+            stored_meta.pop(DIRECT_SUBAGENT_DECRYPTION_ERROR, None)
         out["metadata"] = stored_meta
     return out
 
@@ -137,19 +204,30 @@ def encrypt_message_for_storage(
 def decrypt_message_for_use(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any]:
     out = decrypt_fields_for_use(msg, k_conv, ENCRYPTED_FIELDS)
     meta = _metadata(msg)
-    if FLOPS_REFS_CIPHERTEXT not in meta:
-        return out  # 旧明文格式 / 不含 Ref 的消息
-    plain_meta = decrypt_fields_for_use(meta, k_conv, _REF_FIELDS)
-    if isinstance(plain_meta.get(FLOPS_REFS), list):
-        plain_meta.pop(FLOPS_REFS_DECRYPTION_ERROR, None)
-        out["metadata"] = plain_meta
-    else:
-        # 框架在失败时会丢 ct 并写字符串 sentinel，数组字段不能沿用这个结果。
-        # 保留原字节以便重试/回环保存，也不信任与坏密文同时存在的旧明文。
-        failed_meta = dict(meta)
-        failed_meta.pop(FLOPS_REFS, None)
-        failed_meta[FLOPS_REFS_DECRYPTION_ERROR] = "decrypt_failed"
-        out["metadata"] = failed_meta
+    has_ref_ct = FLOPS_REFS_CIPHERTEXT in meta
+    has_direct_ct = DIRECT_SUBAGENT_CIPHERTEXT in meta
+    if not has_ref_ct and not has_direct_ct:
+        return out  # 旧明文格式 / 不含加密 metadata 字段的消息
+    cur_meta = dict(meta)
+    if has_ref_ct:
+        plain_meta = decrypt_fields_for_use(cur_meta, k_conv, _REF_FIELDS)
+        if isinstance(plain_meta.get(FLOPS_REFS), list):
+            plain_meta.pop(FLOPS_REFS_DECRYPTION_ERROR, None)
+            cur_meta = plain_meta
+        else:
+            # 框架在失败时会丢 ct 并写字符串 sentinel，数组字段不能沿用这个结果。
+            # 保留原字节以便重试/回环保存，也不信任与坏密文同时存在的旧明文。
+            cur_meta.pop(FLOPS_REFS, None)
+            cur_meta[FLOPS_REFS_DECRYPTION_ERROR] = "decrypt_failed"
+    if has_direct_ct:
+        plain_direct = decrypt_fields_for_use(cur_meta, k_conv, _DIRECT_SUBAGENT_FIELDS)
+        if isinstance(plain_direct.get(DIRECT_SUBAGENT), dict):
+            plain_direct.pop(DIRECT_SUBAGENT_DECRYPTION_ERROR, None)
+            cur_meta = plain_direct
+        else:
+            cur_meta.pop(DIRECT_SUBAGENT, None)
+            cur_meta[DIRECT_SUBAGENT_DECRYPTION_ERROR] = "decrypt_failed"
+    out["metadata"] = cur_meta
     return out
 
 
@@ -168,7 +246,14 @@ def merge_preexisting_ciphertext(stored: Dict[str, Any], existing: Dict[str, Any
         and FLOPS_REFS_CIPHERTEXT not in meta
         and FLOPS_REFS not in meta
     ):
-        out["metadata"] = {**meta, FLOPS_REFS_CIPHERTEXT: old_meta[FLOPS_REFS_CIPHERTEXT]}
+        meta = {**meta, FLOPS_REFS_CIPHERTEXT: old_meta[FLOPS_REFS_CIPHERTEXT]}
+        out["metadata"] = meta
+    if (
+        DIRECT_SUBAGENT_CIPHERTEXT in old_meta
+        and DIRECT_SUBAGENT_CIPHERTEXT not in meta
+        and DIRECT_SUBAGENT not in meta
+    ):
+        out["metadata"] = {**meta, DIRECT_SUBAGENT_CIPHERTEXT: old_meta[DIRECT_SUBAGENT_CIPHERTEXT]}
     # 新 Ref 密文一律保留（包括加密 []）；不能用密文长度猜测用户是否主动清空。
     return out
 
@@ -176,6 +261,9 @@ def merge_preexisting_ciphertext(stored: Dict[str, Any], existing: Dict[str, Any
 __all__ = [
     "FLOPS_REFS_DECRYPTION_ERROR",
     "FlopsRefsDecryptionError",
+    "SUBAGENT_DONE_SENSITIVE_EVENT_FIELDS",
+    "encrypt_task_event_sensitive_fields",
+    "decrypt_task_event_sensitive_fields",
     "has_encrypted_flops_refs",
     "require_decrypted_flops_refs",
     "replace_message_flops_refs",

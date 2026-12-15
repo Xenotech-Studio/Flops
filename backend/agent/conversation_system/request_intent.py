@@ -331,7 +331,10 @@ def parse_chat_request(
     except (TypeError, ValueError):
         replay_from = 0
     msg_nonempty = (
-        _client_chat_message_nonempty(message) or bool(attachments) or bool(refs)
+        _client_chat_message_nonempty(message)
+        or bool(attachments)
+        or bool(refs)
+        or (b.get("direct_subagent") is not None)
     )
     _raw_aui = b.get("after_user_index")
     try:

@@ -90,7 +90,12 @@ def validate_subagent_title(function_name: str, arguments: Any) -> Optional[str]
     if function_name == "subagent_start" and "update_title" in a:
         return "subagent_start 使用必填 title，不接受 update_title。"
     field = "title" if function_name == "subagent_start" else "update_title"
-    if field == "title" or field in a:
+    _allow_untitled_start = (
+        function_name == "subagent_start"
+        and a.get("__direct_subagent_allow_untitled") is True
+        and "title" not in a
+    )
+    if (field == "title" and not _allow_untitled_start) or field in a:
         value = a.get(field)
         if not isinstance(value, str) or not value.strip():
             return f"{field} 必须是非空白字符串。"
@@ -197,7 +202,8 @@ def _subagent_translate_to_executor(function_name: str, args: Dict[str, Any]) ->
         return "local_subagent_list_models", {k: a[k] for k in ("agent_type", "cwd", "refresh", "device_id") if k in a}
     if function_name == "subagent_start":
         ea = {k: a[k] for k in passthrough if a.get(k) is not None}
-        ea["_subagent_title_v1"] = True
+        if not (a.get("__direct_subagent_allow_untitled") is True and "title" not in a):
+            ea["_subagent_title_v1"] = True
         if _is_async:
             ea["background"] = True
             ea["_subagent_track"] = _subagent_track(a)

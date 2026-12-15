@@ -267,6 +267,21 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
 
     spawner 的 agent 看到后可决定：接续处理、把结果转述给用户、或再派下一步。
     要看子 agent 完整过程/结果用 subagent_get_session(agent_type=同类型, session_id=该 id)。"""
+    # If sensitive fields were sealed for encrypted Redis transit, unseal them in memory
+    # solely to construct `content` (which encrypt_message_for_storage encrypts into content_ciphertext
+    # while redacting sensitive fields from task_event_json).
+    enc_ct = event.get("_encrypted_fields_ciphertext")
+    if isinstance(enc_ct, str) and enc_ct:
+        try:
+            from agent.crypto_system.crypto_context import get_active_kconv
+            from .message_crypto import decrypt_task_event_sensitive_fields
+            kc = get_active_kconv()
+            if kc is not None:
+                unsealed = decrypt_task_event_sensitive_fields(enc_ct, kc)
+                if unsealed:
+                    event = {**event, **unsealed}
+        except Exception:
+            pass
     sid = str(event.get("session_id") or event.get("child_conversation_id") or "").strip()
     kind = str(event.get("subagent_kind") or "flops").strip() or "flops"
     title = (event.get("title") or "").strip()

@@ -239,6 +239,14 @@ from agent.tools.ref_auto_open import (
     extract_trailing_unanswered_user_flops_refs,
     resolve_ref_auto_open_packages,
 )
+from agent.tools.direct_subagent import (
+    DIRECT_SUBAGENT_CALL_ID_SUFFIX,
+    DIRECT_SUBAGENT_INTERNAL_ALLOW_UNTITLED_KEY,
+    DIRECT_SUBAGENT_INTERNAL_WAKE_ON_DONE_KEY,
+    build_direct_subagent_programmatic_meta,
+    build_direct_subagent_tool_call,
+    extract_trailing_unanswered_direct_subagent,
+)
 from agent.tools.executor_memory import _load_executor_memory
 from agent.tools.executor_routing import _list_online_local_executors
 from subsystems.resource_node_system.manager import list_online_resource_nodes as _list_online_resource_nodes
@@ -949,6 +957,10 @@ class FlopsRunner(Runner):
         self._ref_auto_open_step_active = False
         self._ref_auto_open_started_at: Optional[float] = None
         self._ref_auto_open_attempted_anchors: Set[Tuple[str, ...]] = set()
+        self._direct_subagent_step_active = False
+        self._direct_subagent_started_at: Optional[float] = None
+        self._direct_subagent_terminal_step = False
+        self._direct_subagent_attempted_anchors: Set[str] = set()
         # ── 收尾 ─────────────────────────────────────────────────────────
         self.final_conversation: Any = None
         self.final_messages: Any = None
@@ -1027,6 +1039,9 @@ class FlopsRunner(Runner):
                     dedup_ttl=120,
                 ))
         if status is not RunStatus.DONE:
+            return
+        if self._direct_subagent_terminal_step:
+            # Direct slash subagent runs MUST make 0 LLM calls, including Memory Steward.
             return
         if self.final_conversation is None or self.final_messages is None:
             return
@@ -1162,8 +1177,9 @@ class FlopsRunner(Runner):
                     f"[{request_id}] {_time_offset(request_start_time)} "
                     f"context_compress repair 写回 Redis 失败: {_cc_save_err}"
                 )
-        await self._await_compaction_pre_loop(conversation, main_model_for_compress)
-        await self._schedule_compaction_pre_loop(conversation, main_model_for_compress)
+        if not await asyncio.to_thread(self._is_direct_subagent_run_pending):
+            await self._await_compaction_pre_loop(conversation, main_model_for_compress)
+            await self._schedule_compaction_pre_loop(conversation, main_model_for_compress)
         self.chat_messages = conversation.get("messages", self.chat_messages)
         _prep_st = conversation.get("context_projection_state_v1")
         _prep_proj = str(cast(Dict[str, Any], _prep_st).get("projection_id") or "") if isinstance(_prep_st, dict) else ""
@@ -1402,7 +1418,12 @@ class FlopsRunner(Runner):
                         get_conversation_model(self.user_id, self.session.meta), fields,
                         input_id=item["client_msg_id"],
                     )
-                self._select_thinking(selection)
+                if not selection.model and durable_inbound.is_direct_subagent_payload(messages[0]):
+                    self._thinking_selection = selection
+                    self.thinking_strength_request = selection.requested
+                    self.model_for_user = selection.model
+                else:
+                    self._select_thinking(selection)
             if messages:
                 return messages
             if client_msg_id is not None:
@@ -1860,10 +1881,13 @@ class FlopsRunner(Runner):
         self.had_tools = bool(self.tool_calls)
         if not self.had_tools:
             return
-        if self._ref_auto_open_step_active:
+        if self._ref_auto_open_step_active or self._direct_subagent_step_active:
+            _was_direct = self._direct_subagent_step_active
             self._ref_auto_open_step_active = False
-            _started_at = self._ref_auto_open_started_at
+            self._direct_subagent_step_active = False
+            _started_at = self._direct_subagent_started_at if _was_direct else self._ref_auto_open_started_at
             self._ref_auto_open_started_at = None
+            self._direct_subagent_started_at = None
             _raw_prog_meta: Any = self.last_call_meta
             _prog_meta: Optional[Dict[str, Any]] = (
                 cast(Dict[str, Any], _raw_prog_meta) if isinstance(_raw_prog_meta, dict) else None
@@ -1965,8 +1989,10 @@ class FlopsRunner(Runner):
         if _save_ok and _hr:
             self._pending_history_revision = _hr
             await self.notify_history_changed()
-        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）
-        await self.emit(_ev.ReasoningDelta(phase="start"))
+        # step_complete 之前补一帧"思考中"（inline 16269：刷新后仍见思考态）；
+        # 直调 subagent 终结步不进 LLM，不补思考帧。
+        if not self._direct_subagent_terminal_step:
+            await self.emit(_ev.ReasoningDelta(phase="start"))
         # 真实进展 → 清零 resume_count，避免长会话被自动 resume 上限误杀（inline 17454）
         _run_store = self.runtime.run_store
         if self.chat_run_id and isinstance(_run_store, ChatV2RunStore):
@@ -2207,7 +2233,7 @@ class FlopsRunner(Runner):
         else:
             title_messages = []
             _should_title = False
-        if _should_title:
+        if _should_title and not self._direct_subagent_terminal_step:
             _messages_for_title = build_title_agent_input(title_messages)
             _cur_title = (final_conversation.get("title") or "").strip() or "新对话"
 
@@ -2248,36 +2274,37 @@ class FlopsRunner(Runner):
         # 智能概括与标题同为收尾后的旁路：从已持久化的根 meta 读取最新印象，
         # 不占用 SSE / 交互收尾；调用失败时保留上一版概括（从未生成时才显示 preview）。
         # smart_summary 只看最近 3 轮实质 user 及其末条 assistant，无需物化整段前缀。
-        _summary_tail = await collect_recent_suffix_async(
-            final_messages, is_substantive_user_message, count=3,
-        )
-        _summary_messages = [dict(m) for m in _summary_tail]
+        if not self._direct_subagent_terminal_step:
+            _summary_tail = await collect_recent_suffix_async(
+                final_messages, is_substantive_user_message, count=3,
+            )
+            _summary_messages = [dict(m) for m in _summary_tail]
 
-        async def _k_smart_summary_bg(_msgs: List[Dict[str, Any]]) -> None:
-            try:
-                async def _notify(_conv_key: str, _card: Dict[str, Any]) -> None:
-                    if _conversation_summary_notifier is not None:
-                        await _conversation_summary_notifier(self.user_id, self.conversation_id, _card)
+            async def _k_smart_summary_bg(_msgs: List[Dict[str, Any]]) -> None:
+                try:
+                    async def _notify(_conv_key: str, _card: Dict[str, Any]) -> None:
+                        if _conversation_summary_notifier is not None:
+                            await _conversation_summary_notifier(self.user_id, self.conversation_id, _card)
 
-                await refresh_conversation_summary_after_turn(
-                    redis_clients.redis_client_user,
-                    self.conv_key,
-                    _msgs,
-                    self.model_for_user or "",
-                    self.request_id,
-                    _notify,
-                    user_id=self.user_id,
-                    conversation_id=self.conversation_id,
-                    run_id=self.chat_run_id,
-                )
-            except Exception as _summary_error:
-                logger.warning(
-                    "[%s] 智能概括后台执行失败: %s", self.request_id,
-                    type(_summary_error).__name__ if protected is not None else _summary_error,
-                    exc_info=False,
-                )
+                    await refresh_conversation_summary_after_turn(
+                        redis_clients.redis_client_user,
+                        self.conv_key,
+                        _msgs,
+                        self.model_for_user or "",
+                        self.request_id,
+                        _notify,
+                        user_id=self.user_id,
+                        conversation_id=self.conversation_id,
+                        run_id=self.chat_run_id,
+                    )
+                except Exception as _summary_error:
+                    logger.warning(
+                        "[%s] 智能概括后台执行失败: %s", self.request_id,
+                        type(_summary_error).__name__ if protected is not None else _summary_error,
+                        exc_info=False,
+                    )
 
-        asyncio.create_task(_k_smart_summary_bg(_summary_messages))
+            asyncio.create_task(_k_smart_summary_bg(_summary_messages))
         # usage_runs（inline 16503-16554）
         try:
             _snap = self.usage_session.to_dict()
@@ -3024,6 +3051,8 @@ class FlopsRunner(Runner):
         self._thinking_selection = selection
         self.thinking_strength_request = selection.requested
         self.model_for_user = selection.model
+        if not selection.model and self._is_direct_subagent_run_pending():
+            return
         saver = getattr(self.runtime.run_store, "save_thinking_selection", None)
         if saver is not None:
             saver(self.chat_run_id, self.user_id, self.conversation_id, selection.dump())
@@ -3087,6 +3116,8 @@ class FlopsRunner(Runner):
         await self._teardown_run()
         request = self._recommendation_request
         self._recommendation_request = None
+        if self._direct_subagent_terminal_step:
+            return
         encrypted = bool(self.session.meta.get("encrypted"))
         keys = self.keys or {}
         if (
@@ -3263,6 +3294,8 @@ class FlopsRunner(Runner):
         self.resume_dispatch_only_this_step = False
         self._ref_auto_open_step_active = False
         self._ref_auto_open_started_at = None
+        self._direct_subagent_step_active = False
+        self._direct_subagent_started_at = None
 
         # 1) 重启续派（框架判定：尾条 assistant.tool_calls + RunStore 派发登记）。
         #    产品这边只需把尾条认领为本步的 assistant 轮、标记本步不调 LLM。
@@ -3272,6 +3305,15 @@ class FlopsRunner(Runner):
             self.assistant_msg = dict(_last_msg)
             self.tool_message_content = _last_msg.get('content') or ''
             self.resume_dispatch_only_this_step = True
+            if any(
+                str(
+                    getattr(_tc, "id", None)
+                    or (cast(Dict[str, Any], _tc).get("id") if isinstance(_tc, dict) else "")
+                    or ""
+                ).endswith(DIRECT_SUBAGENT_CALL_ID_SUFFIX)
+                for _tc in resumed.tool_calls
+            ):
+                self._direct_subagent_terminal_step = True
             logger.info(
                 f"[{request_id}] {_time_offset(request_start_time)} "
                 f"reload resume: skip LLM, dispatch existing {len(resumed.tool_calls)} tool_call(s); "
@@ -3342,12 +3384,112 @@ class FlopsRunner(Runner):
             )
             return StepPlan.dispatch([_cont_tc])
 
+        # 3.5) direct slash subagent (/codex, /cc, /cursor, /agy) zero-LLM terminal dispatch
+        direct_subagent_plan = self._plan_direct_subagent_step()
+        if direct_subagent_plan is not None:
+            return direct_subagent_plan
+
         # 4) structured flops_refs pre-LLM auto-open bridge
         auto_open_plan = self._plan_ref_auto_open_step()
         if auto_open_plan is not None:
             return auto_open_plan
 
         return StepPlan.call_llm()
+
+    def _is_direct_subagent_run_pending(self) -> bool:
+        """Return True when this run will terminate on a programmatic direct-subagent step (0 LLM calls).
+
+        Safe to call both BEFORE send_queue_trigger consumes the queue head (peeking durable inbound
+        metadata — works on encrypted conversations too via unencrypted `direct_subagent_kind`) and
+        AFTER the user turn is appended to `self.chat_messages`.
+        """
+        if self._direct_subagent_terminal_step:
+            return True
+        if self.resume_user_interaction or self.background_trigger:
+            return False
+        from agent.tools.direct_subagent import extract_trailing_unanswered_direct_subagent
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+        _messages = self.chat_messages
+        _window_lo = (
+            _messages.window_start
+            if isinstance(_messages, MessageList) and _is_on_running_event_loop()
+            else 0
+        )
+        _ds_spec, _, _ = extract_trailing_unanswered_direct_subagent(_messages, min_index=_window_lo)
+        if _ds_spec is not None:
+            return True
+        if self.send_queue_trigger and not getattr(self, "_send_queue_trigger_consumed", False):
+            try:
+                from .data import inbound as _inbound
+                nxt = _inbound.next_input(self.user_id, self.conversation_id)
+                if nxt is not None and _inbound.is_direct_subagent_payload(nxt.get("payload")):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _plan_direct_subagent_step(self) -> Optional[StepPlan]:
+        """Dispatch a user's direct /codex /cc /cursor /agy command to subagent_start or
+        subagent_continue with zero main-LLM calls (neither before nor after dispatch)."""
+        if self.resume_user_interaction:
+            return None
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+
+        messages = self.chat_messages
+        window_lo = (
+            messages.window_start
+            if isinstance(messages, MessageList) and _is_on_running_event_loop()
+            else 0
+        )
+        spec, anchor, client_msg_id = extract_trailing_unanswered_direct_subagent(
+            messages, min_index=window_lo,
+        )
+        if spec is None or anchor is None or anchor in self._direct_subagent_attempted_anchors:
+            return None
+
+        self._direct_subagent_attempted_anchors.add(anchor)
+        fn_name, fn_args = build_direct_subagent_tool_call(spec, client_msg_id=client_msg_id)
+        agent_type = str(spec.get("agent_type") or "")
+        mode = str(spec.get("mode") or "start")
+        run_id = self.chat_run_id or self.request_id
+        call_identity = new_call_identity(
+            run_id, self.step + 1, getattr(self, "llm_call_identity", None),
+        )
+        call_meta = build_direct_subagent_programmatic_meta(
+            identity=call_identity,
+            agent_type=agent_type,
+            mode=mode,
+        )
+        tc_id = f"call_{uuid.uuid4().hex[:12]}{DIRECT_SUBAGENT_CALL_ID_SUFFIX}"
+        tc: Dict[str, Any] = {
+            "id": tc_id,
+            "type": "function",
+            "function": {
+                "name": fn_name,
+                "arguments": json.dumps(fn_args, ensure_ascii=False),
+            },
+        }
+        asst_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [tc],
+            "run_id": self.chat_run_id or "",
+            "metadata": {"llm": call_meta},
+        }
+        messages.append(asst_msg)
+        self.assistant_msg = asst_msg
+        self.tool_message_content = ""
+        self.resume_dispatch_only_this_step = True
+        self.llm_call_identity = call_identity
+        self.last_call_meta = call_meta
+        self._direct_subagent_started_at = time.time()
+        self._direct_subagent_step_active = True
+        self._direct_subagent_terminal_step = True
+        logger.info(
+            f"[{self.request_id}] {_time_offset(self.request_start_time or 0.0)} "
+            f"直调 Coding Agent（0 模型推理终结步）→ {fn_name}(agent_type={agent_type}, mode={mode})"
+        )
+        return StepPlan.dispatch([tc])
 
     def _plan_ref_auto_open_step(self) -> Optional[StepPlan]:
         """Before the first LLM request for a user message carrying structured refs,
@@ -4362,23 +4504,29 @@ class FlopsRunner(Runner):
         self._usage_ctx_token = set_conversation_usage_tracker(usage_session)
         # 主对话与管理端能力测试共用 agent.llm_system.proxy_config.llm_proxy_env_for_model：
         # OpenRouter 等走代理避区域锁；MiniMax / DashScope / DeepSeek / BoundlessAI 直连。
-        self._llm_proxy_ctx = llm_proxy_env_for_model(model_for_user)
-        self._llm_proxy_ctx.__enter__()
+        self._llm_proxy_ctx = llm_proxy_env_for_model(model_for_user) if model_for_user else None
+        if self._llm_proxy_ctx is not None:
+            self._llm_proxy_ctx.__enter__()
         logger.info(f"[{request_id}] {_time_offset(request_start_time)} ========== 开始生成响应 ==========")
-        logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user}")
+        logger.info(f"[{request_id}] {_time_offset(request_start_time)} 使用模型: {model_for_user or '(direct-subagent: none)'}")
+
+        # Direct slash subagent runs execute the local CLI directly with 0 main-LLM calls,
+        # so users without any configured main-LLM API key / subscription MUST NOT be blocked.
+        _direct_no_llm_run = self._is_direct_subagent_run_pending()
 
         # ── 门槛（loop 外壳消融第 4 步：曾是发 Error 帧后 return DONE，现抛 PreflightError →
         #    框架 drive 记 FAILED、经 describe_error 原文发 Error 帧；store 里如实记 failed）──
         # 无可用模型：用户没在 allowlist 页配置任何供应商 key，也不在官方套餐订阅组
-        if not model_for_user or not str(model_for_user).strip():
-            logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
-            raise PreflightError("当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。")
-        # 检查当前模型对应供应商的凭据是否已就绪（BYOK：用户自配 key；官方套餐：后台订阅 key；
-        # SIWC：用户 OAuth 令牌，取用时可能触发同步刷新，故丢线程池别钉死事件循环）
-        _api_key = await asyncio.to_thread(get_litellm_api_key, model_for_user)
-        if not _api_key or not str(_api_key).strip():
-            logger.error(f"[{request_id}] {_time_offset(request_start_time)} 凭据未就绪（模型: {model_for_user}）")
-            raise PreflightError(missing_api_key_message(model_for_user))
+        if not _direct_no_llm_run:
+            if not model_for_user or not str(model_for_user).strip():
+                logger.error(f"[{request_id}] {_time_offset(request_start_time)} 无可用模型（用户未配 key 且非订阅）")
+                raise PreflightError("当前没有可用模型。请到「设置 → 模型」为某个供应商配置你自己的 API Key，或联系管理员加入股东订阅。")
+            # 检查当前模型对应供应商的凭据是否已就绪（BYOK：用户自配 key；官方套餐：后台订阅 key；
+            # SIWC：用户 OAuth 令牌，取用时可能触发同步刷新，故丢线程池别钉死事件循环）
+            _api_key = await asyncio.to_thread(get_litellm_api_key, model_for_user)
+            if not _api_key or not str(_api_key).strip():
+                logger.error(f"[{request_id}] {_time_offset(request_start_time)} 凭据未就绪（模型: {model_for_user}）")
+                raise PreflightError(missing_api_key_message(model_for_user))
 
         # ── 入场帧：标题 / 上下文投影 ──
         if self.stream_initial_title is not None:
@@ -5514,6 +5662,13 @@ class FlopsRunner(Runner):
         # Only identical calls at the current run's history tail count. Recovery
         # reconstructs chat_messages, so no in-memory counter or framework change.
         if self.had_tools:
+            if self._direct_subagent_terminal_step:
+                self._recommendation_request = None
+                self.assistant_text = ""
+                self.reasoning_text = ""
+                self.last_call_meta = None
+                self.llm_call_identity = None
+                return False
             repeated = repeated_tail_tool(self.chat_messages, self.chat_run_id)
             if repeated:
                 self._recommendation_request = None
@@ -5539,11 +5694,14 @@ class FlopsRunner(Runner):
     def tool_context(self, call: Any, stream_sink: Any = None) -> Any:
         """执行器上下文补产品维度：本步 tool_domains（步顶算好）与 client_ip。"""
         tcid = str(getattr(call, "id", "") or "") or None
+        domains = list(self.tool_domains_current or ["/tools"])
+        if tcid and tcid.endswith(DIRECT_SUBAGENT_CALL_ID_SUFFIX) and "/tools/subagent" not in domains:
+            domains.append("/tools/subagent")
         return ToolContext(
             user_id=self.user_id,
             conversation_id=self.conversation_id,
             function_name=call.function.name,
-            tool_domains=self.tool_domains_current or ["/tools"],
+            tool_domains=domains,
             client_ip=self.client_ip,
             stream_sink=stream_sink,
             registry=self.runtime.registry, session=self.session, runtime=self.runtime,
@@ -5602,8 +5760,31 @@ class FlopsRunner(Runner):
     async def execute_tool(self, call: Any, *, stream_sink: Any = None) -> Any:
         """经产品执行器（工具名兼容 / 域解析 / 执行端路由 / 敏感扫描）执行。"""
         await self._check_bound_agent_authorization()
+        dispatch_call = call
+        tcid = str(getattr(call, "id", "") or "")
+        fn = getattr(call, "function", None)
+        fn_name = str(getattr(fn, "name", "") or "")
+        if tcid.endswith(DIRECT_SUBAGENT_CALL_ID_SUFFIX) and fn_name in ("subagent_start", "subagent_continue"):
+            raw_args = getattr(fn, "arguments", "")
+            try:
+                parsed_args: Any = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except (ValueError, TypeError):
+                parsed_args = None
+            if isinstance(parsed_args, dict):
+                runtime_args: Dict[str, Any] = dict(cast(Dict[str, Any], parsed_args))
+                runtime_args[DIRECT_SUBAGENT_INTERNAL_WAKE_ON_DONE_KEY] = False
+                if fn_name == "subagent_start" and "title" not in runtime_args:
+                    runtime_args[DIRECT_SUBAGENT_INTERNAL_ALLOW_UNTITLED_KEY] = True
+                dispatch_call = SimpleNamespace(
+                    id=tcid,
+                    type=getattr(call, "type", "function"),
+                    function=SimpleNamespace(
+                        name=fn_name,
+                        arguments=json.dumps(runtime_args, ensure_ascii=False),
+                    ),
+                )
         try:
-            result = await _flops_tool_executor.execute(call, self.tool_context(call, stream_sink))
+            result = await _flops_tool_executor.execute(dispatch_call, self.tool_context(call, stream_sink))
         except Exception:
             if active_agent_run_crypto.get() is not None:
                 raise PreflightError("受保护的工具调用未完成。") from None

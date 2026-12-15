@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect } from 'react';
 import { ChevronDown, Cloud, ExternalLink, Maximize2 } from 'lucide-react';
-import { formatMessageTime, parseWechatSender } from '../flops-chat-ui';
+import { formatMessageTime, parseEncryptedSubagentDoneContent, parseWechatSender } from '../flops-chat-ui';
 import { aesGcmDecrypt, base64ToBytes, getCachedKConv } from '../flops-chat-ui/crypto/index.js';
 
 /** runtime_seconds → 紧凑文案（<60s 显示秒，否则分秒） */
@@ -391,18 +391,33 @@ export default function TaskEventCard({
   const saCloud = saKind === 'flops' || saKind === 'grok';
   const saSession = String(ev.session_id || ev.child_conversation_id || '').trim();
   // 结论摘要：flops 走 summary（末条 assistant），CLI 走 result_text（stream-json 文本块拼接）
-  const saConclusion = String(ev.summary || ev.result_text || '').trim();
-  const saSubject = String(ev.title || ev.prompt_preview || ev.description || '').trim();
+  // 加密对话（encrypted_content_only）：敏感字段仅存于已解密的 content 中，由此解析展示。
+  const rawContent = typeof content === 'string' ? content.trim() : '';
+  const encryptedSaParsed =
+    isSubagentDone && ev.encrypted_content_only
+      ? parseEncryptedSubagentDoneContent(rawContent, { locked: conversationLocked })
+      : null;
+  const saConclusion =
+    String(ev.summary || ev.result_text || '').trim() ||
+    (encryptedSaParsed?.conclusion || '');
+  const saSubject =
+    String(ev.title || ev.prompt_preview || ev.description || '').trim() ||
+    (encryptedSaParsed?.title || '');
   const isAgyReceiptUnknown =
     isSubagentDone &&
     saKind === 'agy' &&
     (ev.execution_status === 'unknown' || ev.result_state === 'receipt_unknown');
   const saErrorText =
-    ev.terminal_error && typeof ev.terminal_error === 'object'
+    (ev.terminal_error && typeof ev.terminal_error === 'object'
       ? String(ev.terminal_error.message || ev.terminal_error.code || '').trim()
       : typeof ev.terminal_error === 'string'
         ? ev.terminal_error.trim()
-        : '';
+        : '') ||
+    (encryptedSaParsed?.errorText || '');
+  const saEncryptedFallback =
+    encryptedSaParsed && !saConclusion
+      ? (encryptedSaParsed.fallbackBody || encryptedSaParsed.lockedNotice || '')
+      : '';
 
   // 标题不再写死。下载事件分三态，等待事件分三态，其余保持原文案。
   //
@@ -704,7 +719,6 @@ export default function TaskEventCard({
   /** 兜底：将来出现我们还没写字段组的新 kind 时，直接把正文原样显示出来，
    *  免得卡片展开是一片空白（正文本来就是给人读的）。已知的几类不走这条。 */
   const unknownKind = !!kind && !isDownload && !isWait && !isSubagentDone && !isWechat;
-  const rawContent = typeof content === 'string' ? content.trim() : '';
 
   const body = open ? (
     <div className={variant === 'trigger' ? 'task-event-body task-event-body--trigger' : 'task-event-body'}>
@@ -736,6 +750,12 @@ export default function TaskEventCard({
             <div className="task-event-tailwrap">
               <span className="task-event-key">它的结论</span>
               <div className="task-event-conclusion">{saConclusion}</div>
+            </div>
+          ) : null}
+          {isSubagentDone && !saConclusion && saEncryptedFallback ? (
+            <div className="task-event-tailwrap">
+              <span className="task-event-key">完成详情</span>
+              <div className="task-event-conclusion">{saEncryptedFallback}</div>
             </div>
           ) : null}
           {/* 子 agent 的 log 尾部是原始 stream-json，有结论时没必要再摆一遍；没结论

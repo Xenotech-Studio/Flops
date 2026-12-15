@@ -303,6 +303,27 @@ def cancel(user_id: str, conversation_id: str, client_msg_id: str, *, clear_payl
         return result.rowcount == 1
 
 
+class InjectionForbidden(Exception):
+    """Raised when a queued item (e.g. direct subagent slash command) cannot be mid-run injected."""
+
+
+def is_direct_subagent_payload(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    meta = cast(dict[str, Any], payload).get("metadata")
+    if not isinstance(meta, dict):
+        return False
+    m = cast(dict[str, Any], meta)
+    return bool(
+        m.get("direct_subagent_kind") == "direct_subagent_slash"
+        or "direct_subagent" in m
+        or "direct_subagent_ciphertext" in m
+    )
+
+
+_is_direct_subagent_payload = is_direct_subagent_payload
+
+
 def request_injection(user_id: str, conversation_id: str, client_msg_id: str) -> bool:
     """Change delivery preference without transferring/removing the durable payload."""
     with write() as conn:
@@ -311,6 +332,8 @@ def request_injection(user_id: str, conversation_id: str, client_msg_id: str) ->
         if row is None:
             return False
         payload = json.loads(row['payload'])
+        if _is_direct_subagent_payload(payload):
+            raise InjectionForbidden("直调 Coding Agent 指令不支持穿插到运行中的主模型对话，将等待本轮结束后自动直调执行。")
         payload['arrival'] = 'injection'
         conn.execute('UPDATE conversation_inbound SET payload=? WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
                      (json.dumps(payload,ensure_ascii=False),user_id,conversation_id,client_msg_id))

@@ -143,11 +143,13 @@ def wire_assistant_messages_for_model(
             and _tc_valid
             and any(
                 isinstance(cast(Dict[str, Any], _t).get("id"), str)
-                and str(cast(Dict[str, Any], _t).get("id")).endswith("_flops_ref_auto_open")
+                and str(cast(Dict[str, Any], _t).get("id")).endswith(
+                    ("_flops_ref_auto_open", "_flops_direct_subagent")
+                )
                 for _t in cast(List[Any], m.get("tool_calls") or [])
             )
         ):
-            # Programmatic pre-LLM auto-open turns intentionally store no synthetic
+            # Programmatic pre-LLM / direct-subagent turns intentionally store no synthetic
             # reasoning_content in canonical history/UI; DeepSeek thinking routes still
             # require the wire key to be present on assistant tool-call turns.
             m[wire_key] = ""

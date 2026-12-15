@@ -5,10 +5,13 @@ one native turn; only the notification is deduplicated per receiving conversatio
 """
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, cast
+from typing import Any, Optional, cast
+
+from flops_agent.crypto.aes import aes_gcm_encrypt
 
 
 _RECORD = """
@@ -33,6 +36,28 @@ local provisional = is_provisional(new)
 local verified_assoc = assoc.delivery and assoc.delivery.status == 'accepted' and not is_provisional(assoc)
 local stale_provisional = provisional and verified_assoc
 local incoming_finish = ARGV[2] == '1' and not stale_provisional
+if new.wake_on_done == nil and assoc.wake_on_done ~= nil then
+  new.wake_on_done = assoc.wake_on_done
+end
+if new.spawner_encrypted == nil and assoc.spawner_encrypted ~= nil then
+  new.spawner_encrypted = assoc.spawner_encrypted
+end
+local is_encrypted = assoc.spawner_encrypted == true or new.spawner_encrypted == true
+if is_encrypted then
+  new.spawner_encrypted = true
+  new.prompt_preview = nil
+  new.result_summary = nil
+  new.title = nil
+  new.title_source = nil
+  new.title_update = nil
+  new.pending_question = nil
+  new.terminal_error = nil
+  new.denied_actions = nil
+  new.model_discovery = nil
+  if not new.shared_dispatch then
+    new.cwd = nil
+  end
+end
 local terminal = incoming_finish or assoc.completed == true or same_finished_turn
 if same_finished_turn and not incoming_finish then
   new.status = current.status
@@ -87,6 +112,21 @@ if (not assoc.completed or assoc.turn_id == new.turn_id) and provisional_can_upd
     current.subscription_quota = nil
   end
   for k,v in pairs(source) do current[k] = v end
+  if is_encrypted then
+    current.spawner_encrypted = true
+    current.prompt_preview = nil
+    current.result_summary = nil
+    current.title = nil
+    current.title_source = nil
+    current.title_update = nil
+    current.pending_question = nil
+    current.terminal_error = nil
+    current.denied_actions = nil
+    current.model_discovery = nil
+    if not new.shared_dispatch then
+      current.cwd = nil
+    end
+  end
   current.session_id = new.session_id
   redis.call('SET', KEYS[1], cjson.encode(current), 'EX', 2592000)
 end
@@ -106,20 +146,54 @@ end
 local matches_finish = incoming_finish and not provisional and assoc.turn_id == new.turn_id
     and assoc.status == new.status and assoc.execution_status == new.execution_status
 local notify = matches_finish and new.track == 'notify'
+local wake_on_done = assoc.wake_on_done ~= false and new.wake_on_done ~= false
 local queued = 0
 if notify or (matches_finish and ARGV[5] == '1') then
   if redis.call('SET', KEYS[6], '1', 'NX', 'EX', 604800) then
-    redis.call('RPUSH', KEYS[7], ARGV[4])
+    local notif_raw = ARGV[4]
+    if (not wake_on_done) or is_encrypted then
+      local ok_dec, notif_obj = pcall(cjson.decode, notif_raw)
+      if ok_dec and type(notif_obj) == 'table' then
+        if not wake_on_done then
+          notif_obj.wake = false
+        end
+        if is_encrypted then
+          notif_obj.summary = nil
+          notif_obj.title = nil
+          notif_obj.title_source = nil
+          notif_obj.terminal_error = nil
+          notif_obj.pending_question = nil
+          notif_obj.model_discovery = nil
+          notif_obj.prompt_preview = nil
+          notif_obj.encrypted_content_only = true
+          if notif_obj._encrypted_fields_ciphertext == nil then
+            notif_obj.encrypted = true
+          end
+        end
+        notif_raw = cjson.encode(notif_obj)
+      end
+    end
+    redis.call('RPUSH', KEYS[7], notif_raw)
     redis.call('PERSIST', KEYS[7])
     queued = 1
   end
 end
-return {terminal and 1 or 0, queued, notify and 1 or 0}
+return {terminal and 1 or 0, queued, notify and 1 or 0, wake_on_done and 1 or 0}
 """
 
 
-def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: str,
-                         data: dict[str, Any], *, finished: bool = False) -> dict[str, bool]:
+def record_codex_receipt(
+    r: Any,
+    user_id: str,
+    device_id: str,
+    conversation_id: str,
+    data: dict[str, Any],
+    *,
+    finished: bool = False,
+    encrypted: bool = False,
+    k_conv: Optional[bytes] = None,
+    shared: bool = False,
+) -> dict[str, bool]:
     """Raise on storage failure: callers MUST NOT ACK before this commits.
 
     Also records Claude stream-writer receipts (``claude_control``): same turn
@@ -137,34 +211,72 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
     state = ("done" if ok else "failed") if finished else "running"
     now = datetime.now(timezone.utc).isoformat()
     quota = sanitize_codex_subscription_quota(data.get("subscription_quota")) if kind == "codex" else None
+    is_encrypted = bool(encrypted or data.get("spawner_encrypted"))
     record: dict[str, Any] = {k: data[k] for k in (
         "turn_sequence", "message_id", "message_ids", "delivery", "terminal_error", "model_discovery",
         "title", "title_source", "title_update", "prompt_preview", "model", "requested_model", "origin_device_id",
-        "pending_question", "exit_code",
+        "pending_question", "exit_code", "wake_on_done", "spawner_encrypted",
     ) if k in data}
+    if data.get("subagent_wake_on_done") is False:
+        record["wake_on_done"] = False
+    if is_encrypted:
+        record["spawner_encrypted"] = True
+        for _sk in ("prompt_preview", "result_summary", "title", "title_source", "title_update",
+                    "pending_question", "terminal_error", "denied_actions", "model_discovery"):
+            record.pop(_sk, None)
+    if shared:
+        record["shared_dispatch"] = True
     if quota is not None:
         record["subscription_quota"] = quota
     record.update({"kind": kind, f"{kind}_control": True}, session_id=sid, turn_id=tid, task_id=task,
         device_id=device_id, spawner_conversation_id=conversation_id,
         track=data.get("subagent_track") or data.get("track") or "sync",
         background=bool(data.get("background", data.get("subagent_track") in ("notify", "none"))),
-        status=state, execution_status=status, updated_at=now, cwd=data.get("agent_cwd") or data.get("cwd") or "")
-    if finished:
-        record["result_summary"] = str(data.get("result_text") or data.get("stdout") or data.get("log_tail") or "")[-4000:]
-    notification = {"kind": "subagent_done", "subagent_kind": kind, "session_id": sid,
+        status=state, execution_status=status, updated_at=now,
+        cwd="" if (is_encrypted and not shared) else (data.get("agent_cwd") or data.get("cwd") or ""))
+    raw_result_summary = str(data.get("result_text") or data.get("stdout") or data.get("log_tail") or "")[-4000:] if finished else ""
+    if finished and not is_encrypted:
+        record["result_summary"] = raw_result_summary
+    notification: dict[str, Any] = {
+        "kind": "subagent_done", "subagent_kind": kind, "session_id": sid,
         "task_id": task, "turn_id": tid, "message_ids": data.get("message_ids") or [data.get("message_id")],
-        "summary": str(record.get("result_summary") or "")[-400:], "title": str(data.get("title") or ""), "title_source": data.get("title_source"),
         "status": state, "agent_ok": ok, "exit_code": data.get("exit_code"), "observed_at": now,
         **({"subscription_quota": quota} if quota is not None else {}),
-        **{k: data[k] for k in ("terminal_error", "model_discovery", "origin_attribution", "pending_question", "delivery")
-           if k in data}}
+        **{k: data[k] for k in ("origin_attribution", "delivery") if k in data},
+    }
+    if is_encrypted:
+        notification["encrypted_content_only"] = True
+        sensitive: dict[str, Any] = {}
+        if raw_result_summary:
+            sensitive["summary"] = raw_result_summary[-4000:]
+        if data.get("title"):
+            sensitive["title"] = str(data.get("title") or "")
+        if data.get("title_source"):
+            sensitive["title_source"] = data.get("title_source")
+        for _k in ("terminal_error", "model_discovery", "pending_question"):
+            if data.get(_k):
+                sensitive[_k] = data[_k]
+        if k_conv is not None and len(k_conv) == 32 and sensitive:
+            sealed = base64.b64encode(
+                aes_gcm_encrypt(json.dumps(sensitive, ensure_ascii=False).encode("utf-8"), k_conv)
+            ).decode("ascii")
+            notification["_encrypted_fields_ciphertext"] = sealed
+        else:
+            notification["encrypted"] = True
+    else:
+        notification.update({
+            "summary": raw_result_summary[-400:],
+            "title": str(data.get("title") or ""),
+            "title_source": data.get("title_source"),
+            **{k: data[k] for k in ("terminal_error", "model_discovery", "pending_question") if k in data},
+        })
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()
     notification["notification_id"] = notice_id
     terminal_error = data.get("terminal_error")
     user_interrupted = (status == "interrupted" and data.get("agent_ok") is False
                         and data.get("exit_code") not in (None, 0) and isinstance(terminal_error, dict)
                         and cast(dict[str, Any], terminal_error).get("code") == "user_interrupted")
-    terminal, queued, notify = r.eval(_RECORD, 8,
+    terminal, queued, notify, wake_flag = r.eval(_RECORD, 8,
         f"subagent_session:{user_id}:{sid}", f"subagent_task:{user_id}:{task}", f"subagent_sessions:{user_id}",
         f"running_bg_tasks:{user_id}:{conversation_id}", f"running_bg_tasks_by_device:{user_id}:{device_id}",
         f"codex_done:{notice_id}",
@@ -172,4 +284,9 @@ def record_codex_receipt(r: Any, user_id: str, device_id: str, conversation_id: 
         json.dumps(record, ensure_ascii=False),
         "1" if finished else "0", f"{conversation_id}|{task}", json.dumps(notification, ensure_ascii=False),
         "1" if user_interrupted else "0", subagent_background_id(device_id, conversation_id, kind, sid))
-    return {"finished": bool(terminal), "notification_queued": bool(queued), "should_notify": bool(notify)}
+    return {
+        "finished": bool(terminal),
+        "notification_queued": bool(queued),
+        "should_notify": bool(notify),
+        "wake_on_done": bool(wake_flag),
+    }

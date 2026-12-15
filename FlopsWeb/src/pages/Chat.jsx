@@ -101,6 +101,11 @@ import {
   midGenerationModifierLabel,
   resolveMidGenerationEnterAction,
   resolveMidGenerationPrimaryAction,
+  DIRECT_SUBAGENT_SOURCE,
+  DirectSubagentComposerBar,
+  useDirectSubagentComposer,
+  detectDirectSubagentCommand,
+  isDirectSubagentQueueItem,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -6723,12 +6728,26 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             .map((k) => refDataByKeyRef.current.get(k))
             .filter((r) => r && typeof r === 'object');
     const hasRefs = refsSnapshot.length > 0;
+    const directSubagentCheck =
+      isContinueAgent || isOverride
+        ? { intercept: false }
+        : directSubagentRef.current?.prepareSubmission({
+            rawPrompt: editorText,
+            hasAttachments: filesSnapshot.length > 0,
+          }) || { intercept: false };
+    if (directSubagentCheck.intercept && !directSubagentCheck.ok) {
+      return;
+    }
+    const directSubagentPayload =
+      directSubagentCheck.intercept && directSubagentCheck.ok
+        ? directSubagentCheck.direct_subagent
+        : (opts?.directSubagent || null);
 
     if (isContinueAgent) {
       if (!conversationId || loading || streaming) return;
     } else {
-      if ((!textPart && !hasReadyAttachments && !hasRefs) || loading || streaming) return;
-      if (!isOverride && modelLandingState.needsSetup) {
+      if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload) || loading || streaming) return;
+      if (!isOverride && !directSubagentPayload && modelLandingState.needsSetup) {
         handleOpenModelSettings(modelLandingState.primaryAction || 'models');
         return;
       }
@@ -6754,9 +6773,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     // 认领续发：队列里存的 content 原样重发（含图片段），不经 buildChatOutboundMessage 重拼
     const userMessage = isContinueAgent
       ? null
-      : hasOverrideContentArray
-        ? overrideContent
-        : buildChatOutboundMessage(textPart, readyItems);
+      : directSubagentCheck.intercept && directSubagentCheck.ok
+        ? directSubagentCheck.displayMessage
+        : hasOverrideContentArray
+          ? overrideContent
+          : buildChatOutboundMessage(textPart, readyItems);
 
     const sendThinkingStrength = opts && Object.prototype.hasOwnProperty.call(opts, 'thinkingStrength')
       ? opts.thinkingStrength : thinkingStrength;
@@ -6765,8 +6786,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       conversationId, direct: true, thinkingStrength: sendThinkingStrength, historyLength: opts?.historyLength ?? messages.length,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear(); refDataByKeyRef.current = new Map(); clearPendingAttachments();
+        if (directSubagentPayload) directSubagentRef.current?.resetAll();
       } },
-      publish: snapshot => setDirectInputs(current => [...current.filter(item => item.id !== snapshot.id), snapshot]),
+      publish: snapshot => setDirectInputs(current => [
+        ...current.filter(item => item.id !== snapshot.id),
+        directSubagentPayload
+          ? {
+              ...snapshot,
+              metadata: {
+                ...(snapshot.metadata || {}),
+                direct_subagent: directSubagentPayload,
+                direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
+              },
+            }
+          : snapshot,
+      ]),
     });
     let currentConversationId = conversationId;
     // 首条消息走 POST /api/conversations 创建会话后，setConversation(newConv) 的 React state
@@ -6878,6 +6912,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       try {
         pendingInputRecord = retainInput(API_BASE, currentConversationId, {
           client_msg_id: clientMessageId, message: userMessage, ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+          ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
           ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
           _input_endpoint: 'chat_v2',
         }, Boolean((currentConversationObj || conversation)?.encrypted));
@@ -7466,6 +7501,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             : {
                 message: userMessage,
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
+                ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
                 ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
               };
         // 加密 conv：用缓存 K_conv 算 k_conv_wire 附在 body 里（每次重发 / 重连都重算 nonce）
@@ -7757,15 +7793,51 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
    * 由 MiniSlateComposer 转发上来的 keydown：仅处理「slash 菜单导航」与「menu 打开时的 Enter/Tab 选中」。
    * 其它情况返回不 preventDefault，让 Slate 走默认行为，再由 composer 自己的 onSend（Enter 无 shift）触发发送。
    */
+  const fetchDirectDevices = useCallback(async () => {
+    const r = await fetch(`${API_BASE}/local_executor/devices`, { headers: getAuthHeaders() });
+    if (!r.ok) throw new Error(`加载设备失败 (${r.status})`);
+    const d = await r.json();
+    return Array.isArray(d?.devices) ? d.devices : [];
+  }, [getAuthHeaders]);
+
+  const fetchDirectCodingSessions = useCallback(async ({ deviceId, agentType, conversationId: cid }) => {
+    const qs = new URLSearchParams({ agent_type: agentType, limit: '30' });
+    if (cid) qs.set('conversation_id', cid);
+    const r = await fetch(
+      `${API_BASE}/local_executor/${encodeURIComponent(deviceId)}/coding_sessions?${qs.toString()}`,
+      { headers: getAuthHeaders() },
+    );
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      throw new Error(err?.detail || `读取会话列表失败 (${r.status})`);
+    }
+    return r.json();
+  }, [getAuthHeaders]);
+
+  const directSubagent = useDirectSubagentComposer({
+    fetchDevices: fetchDirectDevices,
+    fetchCodingSessions: fetchDirectCodingSessions,
+    defaultExecutorId: conversation?.session_default_device_id || '',
+    conversationId: conversationId || '',
+    composerText: composerSnapshot.text || '',
+    clearComposerText: () => composerRef.current?.clear(),
+    focusComposer: () => composerRef.current?.focus(),
+    disabled: !composerCanAct,
+    hasMatchingSkills: Boolean(slashMenuOpen && slashMenuFiltered.length > 0),
+  });
+  const directSubagentRef = useRef(directSubagent);
+  directSubagentRef.current = directSubagent;
+
   const handleComposerKeyDown = useCallback(
     (e) => {
-      if (slashMenuOpen) {
+      if (directSubagentRef.current?.handleKeyDown(e)) return;
+      if (slashMenuOpen && !directSubagentRef.current?.menuOpen && !directSubagentRef.current?.hasSelection) {
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           setSlashMenuActiveIdx((i) => {
             const next = Math.min(i + 1, slashMenuFilteredRef.current.length - 1);
             scrollSlashMenuItemIntoView(next);
-            return next;
+            return next < 0 ? 0 : next;
           });
           return;
         }
@@ -7807,8 +7879,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           return;
         }
         const hasQueueableImages = getReadyAttachmentsForSend(pendingAttachments).length > 0;
-        if (composerSnapshot.isEmpty && !hasQueueableImages) return;
-        if (resolved.action === 'interject') {
+        const rawComposerText = composerRef.current?.getText() || '';
+        const isDirectCmd = Boolean(
+          directSubagentRef.current?.hasSelection || detectDirectSubagentCommand(rawComposerText),
+        );
+        if (composerSnapshot.isEmpty && !hasQueueableImages && !isDirectCmd) return;
+        if (resolved.action === 'interject' && !isDirectCmd) {
           void enqueueAndInjectRef.current?.();
         } else {
           void enqueueMessageRef.current?.();
@@ -7848,8 +7924,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         return;
       }
       const hasQueueableImages = getReadyAttachmentsForSend(pendingAttachments).length > 0;
-      if (!composerSnapshot.isEmpty || hasQueueableImages) {
-        if (resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject') {
+      const rawComposerText = composerRef.current?.getText() || '';
+      const isDirectCmd = Boolean(
+        directSubagentRef.current?.hasSelection || detectDirectSubagentCommand(rawComposerText),
+      );
+      if (!composerSnapshot.isEmpty || hasQueueableImages || isDirectCmd) {
+        if (!isDirectCmd && resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject') {
           void enqueueAndInjectRef.current?.();
         } else {
           void enqueueMessage();
@@ -7864,7 +7944,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     if (
       composerSnapshot.isEmpty &&
       !canSendAttachments &&
-      pendingAttachments.length === 0
+      pendingAttachments.length === 0 &&
+      !directSubagentRef.current?.hasSelection
     ) {
       return;
     }
@@ -8750,7 +8831,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const overrideText =
       opts && typeof opts.overrideText === 'string' ? opts.overrideText.trim() : '';
     const isOverride = Boolean(overrideText);
-    const editorText = isOverride ? overrideText : (composerRef.current?.getText() || '').trim();
+    const rawEditorText = isOverride ? overrideText : (composerRef.current?.getText() || '');
+    const editorText = rawEditorText.trim();
     if (!isOverride && composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = isOverride ? [] : composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
@@ -8758,33 +8840,61 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       .filter((r) => r && typeof r === 'object');
     const queueableRaw = isOverride ? [] : pendingAttachments.filter(a => a.status === 'ready' && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const dsQueueCheck = isOverride
+      ? { intercept: false }
+      : directSubagentRef.current?.prepareSubmission({
+          rawPrompt: rawEditorText,
+          hasAttachments: !isOverride && pendingAttachments.length > 0,
+        }) || { intercept: false };
+    if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
+    const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
     // 保持「条目上看到的」与「真正发出去的」一致。
-    const outbound = buildChatOutboundMessage(editorText, queueableImages);
+    const outbound = directSubagentPayload
+      ? dsQueueCheck.displayMessage
+      : buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
     queueSubmitPendingRef.current = true;
     let durableRecord;
     try {
-      durableRecord = retainInput(API_BASE, id, { message: outbound, flops_refs: refsSnapshot }, Boolean(conversationRef.current?.encrypted));
+      durableRecord = retainInput(
+        API_BASE,
+        id,
+        {
+          message: outbound,
+          flops_refs: refsSnapshot,
+          ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+        },
+        Boolean(conversationRef.current?.encrypted),
+      );
     } catch (error) {
       queueSubmitPendingRef.current = false;
       window.alert(error.message);
       return;
     }
     const tempId = durableRecord.id;
+    const optimisticMeta = directSubagentPayload
+      ? {
+          flops_refs: refsSnapshot,
+          direct_subagent: directSubagentPayload,
+          direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
+        }
+      : { flops_refs: refsSnapshot };
     startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
       clearComposer: () => { if (!isOverride) {
         composerRef.current?.clear?.(); refDataByKeyRef.current = new Map();
         removePendingAttachmentsByIds(queueableRaw.map(a => a.id));
+        if (directSubagentPayload) directSubagentRef.current?.resetAll();
       } },
-      publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText }]),
+      publish: snapshot => setSendQueue(q => [...q, { ...snapshot, text: queuedText, metadata: optimisticMeta }]),
     });
 
     const body = {
       client_msg_id: tempId,
       message: outbound,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+      ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
     };
     try {
       const kc = getCachedKConv(id);
@@ -8813,7 +8923,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       const data = await res.json();
       durableRecord.outbox.acknowledge(durableRecord.scope, tempId, data);
       setSendQueue((q) =>
-        q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText, metadata: { flops_refs: refsSnapshot } } : it)),
+        q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText, metadata: optimisticMeta } : it)),
       );
     } catch (e) {
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
@@ -8836,7 +8946,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const id = conversationIdRef.current;
     if (queueSubmitPendingRef.current) return;
     if (!id) return;
-    const editorText = (composerRef.current?.getText() || '').trim();
+    const rawComposerText = composerRef.current?.getText() || '';
+    if (directSubagentRef.current?.hasSelection || detectDirectSubagentCommand(rawComposerText)) {
+      await enqueueMessageRef.current?.();
+      return;
+    }
+    const editorText = rawComposerText.trim();
     if (composerRef.current?.hasPendingRefs?.()) return;
     const editorRefKeys = composerRef.current?.getRefKeys() || [];
     const refsSnapshot = editorRefKeys
@@ -9156,6 +9271,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             overrideContent: head.content,
             overrideText: head.text || '',
             overrideRefs: head.refs,
+            directSubagent: head.metadata?.direct_subagent || null,
           });
         }
       } finally {
@@ -10560,8 +10676,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                        * 资源引用 chip 不再单独占行：所有引用以 inline pill 形式直接出现在
                        * MiniSlateComposer 的输入文字里（Backspace 即可整体删除）。
                        */}
-                      {/* slash 技能选择菜单 */}
-                      {slashMenuOpen && (
+                      {/* slash 技能选择菜单（直调模式/菜单打开时让位给 DirectSubagentComposerBar） */}
+                      {slashMenuOpen && !directSubagent.menuOpen && !directSubagent.hasSelection && (
                         <div className="slash-skill-menu" role="listbox" aria-label="选择技能" ref={slashMenuRef}>
                           {slashMenuLoading && slashMenuSkills.length === 0 ? (
                             <div className="slash-skill-menu__loading">加载中…</div>
@@ -10596,7 +10712,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       )}
 
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
+                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, historyLength: item.history_length })}>
                   发送未确认，重试</button>)}
                       {inputPresentation.queue.length > 0 ? (
                         <div className="send-queue" aria-label="待发消息队列">
@@ -10610,7 +10726,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 {it.local_pending ? <button type="button" disabled={!composerCanAct} onClick={() => retryPendingInput(it)}>未确认，重试</button> : null}
                                 {it.state === 'processing' ? <span role="status">正在接收</span> : null}
                                 {it.waiting_key ? <button type="button" disabled={!composerCanAct} onClick={() => claimSendQueueHead(conversationId)}>供钥并继续</button> : null}
-                                {streaming ? (
+                                {streaming && !isDirectSubagentQueueItem(it) ? (
                                   <button
                                     type="button"
                                     className="send-queue-btn"
@@ -10636,6 +10752,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         </div>
                       ) : null}
 
+                      <DirectSubagentComposerBar controller={directSubagent} />
                       <ComposerAutoOpenPackagesHint packages={pendingAutoOpenPackages} />
                       <div
                         className={`composer-pill${composerStacked ? ' composer-pill--stacked' : ''}`}

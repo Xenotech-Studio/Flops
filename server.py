@@ -1182,6 +1182,12 @@ async def _subagent_cli_task_finished_with_models(
     # Keep the per-task result until the existing association TTL expires. Session
     # records alone are insufficient when a later continue overwrites that session.
     current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+    spawner = str(assoc.get("spawner_conversation_id") or "")
+    _spawner_enc = (
+        bool(current.get("spawner_encrypted"))
+        or bool(assoc.get("spawner_encrypted"))
+        or (bool(spawner) and _is_conversation_encrypted(user_id, spawner))
+    )
     partial = enriched.get("partial") is True
     failed = not partial and (enriched.get("agent_ok") is False or enriched.get("exit_code") not in (None, 0)
                               or enriched.get("status") not in (None, "exited", "success", "done"))
@@ -1191,12 +1197,17 @@ async def _subagent_cli_task_finished_with_models(
         if isinstance(done_model, str) and done_model.strip() and done_model.strip().lower() not in ("auto", "default")
         else {}
     )
-    saved = {**current, **{k: v for k, v in assoc.items() if v is not None}, **failure_fields(enriched),
+    _redis_failure: Dict[str, Any] = {} if _spawner_enc else failure_fields(enriched)
+    saved = {**current, **{k: v for k, v in assoc.items() if v is not None}, **_redis_failure,
              **model_field, "completed": True, "exit_code": enriched.get("exit_code"),
              "completion_status": "partial" if partial else "failed" if failed else "done"}
+    if _spawner_enc:
+        saved["spawner_encrypted"] = True
+        for _sk in ("terminal_error", "denied_actions", "model_discovery", "prompt_preview",
+                    "result_summary", "title", "title_source", "pending_question"):
+            saved.pop(_sk, None)
     _subagent_cli_task_finished_push(user_id, task_id, saved, enriched)
     set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
-    spawner = str(assoc.get("spawner_conversation_id") or "")
     if (assoc.get("track") == "notify" and spawner
             and (can_wake is None or can_wake())):
         await _wake_spawner_for_subagent(
@@ -1226,7 +1237,12 @@ async def _subagent_task_result_with_models(user_id: str, task_id: str, result: 
         result, {"agent_type": assoc.get("kind"), "cwd": assoc.get("cwd"), "model": assoc.get("requested_model")},
         user_id, str(assoc.get("spawner_conversation_id") or ""), assoc.get("device_id"),
     )
-    set_subagent_task_assoc(redis_client_user, user_id, task_id, {**assoc, **failure_fields(result)})
+    _spawner_enc = (
+        bool(assoc.get("spawner_encrypted"))
+        or _is_conversation_encrypted(user_id, str(assoc.get("spawner_conversation_id") or ""))
+    )
+    if not _spawner_enc:
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, {**assoc, **failure_fields(result)})
     return result
 
 
@@ -2120,10 +2136,57 @@ async def _execute_via_executor_inner(
                 agent_type=_subagent_agent_type(args),
                 supported_types=list(SUBAGENT_TYPES.keys()),
             )
-        if (function_name == "subagent_start" or (function_name == "subagent_continue" and "update_title" in args)) and "executor.subagent.title.v1" not in executor_caps:
+        _needs_title_cap = (
+            (function_name == "subagent_start" and not (args.get("__direct_subagent_allow_untitled") is True and "title" not in args))
+            or (function_name == "subagent_continue" and "update_title" in args)
+        )
+        if _needs_title_cap and "executor.subagent.title.v1" not in executor_caps:
             return {"ok": False, "success": False, "error_code": "executor_upgrade_required",
                     "required_capability": "executor.subagent.title.v1", "delivery": {"status": "not_delivered"},
                     "title_update": {"status": "unsupported"}, "error": "执行端不支持显式标题持久化，请升级 Core。"}
+        # Defense-in-depth for shared devices on direct subagent invocations:
+        # never let a grantee continue an unowned native session, switch agent_type, or escape workspace_root.
+        if _xshare.is_shared_id(active_device_id) and args.get("__wake_on_done") is False:
+            _shared_dev_rec = _load_accessible_device_record(user_id, active_device_id)
+            _shared_ws = str((_shared_dev_rec or {}).get("workspace_root") or "").strip()
+            if function_name == "subagent_continue":
+                _chk_sid = str(args.get("session_id") or "").strip()
+                _chk_rec = get_subagent_session(redis_client_user, user_id, _chk_sid) if _chk_sid else None
+                if not _chk_rec or str(_chk_rec.get("device_id") or "").strip() != active_device_id:
+                    return {
+                        "ok": False, "success": False,
+                        "error_code": "shared_session_forbidden",
+                        "delivery": {"status": "not_delivered"},
+                        "error": "共享设备仅允许续接你在该设备上创建的会话。",
+                    }
+                _chk_kind = str(_chk_rec.get("kind") or "").strip().lower()
+                if _chk_kind and _chk_kind != _subagent_agent_type(args):
+                    return {
+                        "ok": False, "success": False,
+                        "error_code": "shared_session_kind_mismatch",
+                        "delivery": {"status": "not_delivered"},
+                        "error": "共享设备会话类型不匹配，拒绝跨类型续接。",
+                    }
+                _chk_cwd = str(args.get("cwd") or _chk_rec.get("cwd") or "").strip()
+                if _chk_cwd:
+                    if not _path_within_workspace_root(_chk_cwd, _shared_ws):
+                        return {
+                            "ok": False, "success": False,
+                            "error_code": "shared_cwd_outside_workspace",
+                            "delivery": {"status": "not_delivered"},
+                            "error": "共享设备续接会话不允许超出该设备的工作区目录（workspace_root）。",
+                        }
+                    exec_args["cwd"] = _chk_cwd
+                elif _shared_ws:
+                    exec_args["cwd"] = _shared_ws
+            elif function_name == "subagent_start" and args.get("cwd"):
+                if not _path_within_workspace_root(str(args.get("cwd") or ""), _shared_ws):
+                    return {
+                        "ok": False, "success": False,
+                        "error_code": "shared_cwd_outside_workspace",
+                        "delivery": {"status": "not_delivered"},
+                        "error": "共享设备新建会话不允许超出该设备的工作区目录（workspace_root）。",
+                    }
         exec_args = _apply_llm_default_timeouts_for_local_tools(exec_tool, exec_args)
         from agent.tools.subagent.steering import (CAPABILITY as _CODEX_STEER_CAP, AGY_CAPABILITY as _AGY_STEER_CAP,
                                                     CLAUDE_CAPABILITY as _CLAUDE_STEER_CAP, prepare_claude_dispatch,
@@ -2194,6 +2257,48 @@ async def _execute_via_executor_inner(
             exec_args = prepare_claude_dispatch(exec_args, args,
                 message_id=(ctx.tool_call_id if ctx and ctx.tool_call_id else task_id), legacy_busy=_claude_legacy_busy)
         shared_subagent = _xshare.is_shared_id(active_device_id)
+        _spawner_encrypted = _is_conversation_encrypted(user_id, conversation_id)
+        _direct_quiet_dispatch = args.get("__wake_on_done") is False
+        if shared_subagent and function_name in ("subagent_start", "subagent_continue"):
+            exec_args = {**exec_args, "_shared_dispatch": True}
+        if _direct_quiet_dispatch and function_name in ("subagent_start", "subagent_continue"):
+            exec_args = {**exec_args, "_subagent_wake_on_done": False}
+            if function_name == "subagent_continue" and not str(exec_args.get("cwd") or "").strip():
+                # Never allow silent fallback to workspace_root when resuming a session whose real cwd is unknown.
+                exec_args["_require_known_cwd"] = True
+            # Persist pre-dispatch task association BEFORE network dispatch so fast-finish /
+            # dispatch-timeout / early WS task_finished events ALWAYS inherit wake_on_done=False
+            # and spawner_encrypted=True (eliminating async race that could wake main LLM).
+            try:
+                set_subagent_task_assoc(
+                    redis_client_user,
+                    user_id,
+                    task_id,
+                    {
+                        "task_id": task_id,
+                        "session_id": str(args.get("session_id") or "").strip(),
+                        "kind": _subagent_agent_type(args),
+                        "track": _subagent_track(args),
+                        "wake_on_done": False,
+                        "spawner_encrypted": _spawner_encrypted,
+                        "spawner_conversation_id": conversation_id,
+                        "device_id": active_device_id,
+                        "cwd": "" if (_spawner_encrypted and not shared_subagent) else str(exec_args.get("cwd") or args.get("cwd") or ""),
+                        "origin_device_id": current_origin_device_id(),
+                        "run_id": ctx.run_id if ctx else None,
+                    },
+                )
+            except Exception:
+                pass
+        if (
+            _spawner_encrypted
+            and not shared_subagent
+            and function_name in ("subagent_start", "subagent_continue")
+        ):
+            # Stash K_conv BEFORE network dispatch so ultra-fast task_finished callbacks
+            # arriving before the dispatch RPC returns can still seal encrypted summaries
+            # even when k_conv_wire is absent.
+            _stash_spawner_keys_for_subagent(task_id, spawner_conversation_id=conversation_id)
         subagent_escrow = (
             _shared_conv_key_escrow(conversation_id, executor_caps)
             if shared_subagent and function_name in ("subagent_start", "subagent_continue")
@@ -2264,8 +2369,19 @@ async def _execute_via_executor_inner(
                     (result.get("claude_control") and _receipt_status in ("queued", "accepted"))):
                 from agent.tools.subagent.data import record_codex_receipt
                 try:
-                    record_codex_receipt(redis_client_user, user_id, active_device_id, conversation_id,
-                        {**result, "track": _subagent_track(args), "prompt_preview": str(args.get("prompt") or "")[:120]})
+                    _codex_wake_on_done = args.get("__wake_on_done") is not False
+                    _codex_payload = {
+                        **result,
+                        "track": _subagent_track(args),
+                        "wake_on_done": _codex_wake_on_done,
+                        "spawner_encrypted": _spawner_encrypted,
+                    }
+                    if not _spawner_encrypted:
+                        _codex_payload["prompt_preview"] = str(args.get("prompt") or "")[:120]
+                    record_codex_receipt(
+                        redis_client_user, user_id, active_device_id, conversation_id,
+                        _codex_payload, encrypted=_spawner_encrypted, shared=shared_subagent,
+                    )
                 except Exception:
                     # Preserve actual delivery evidence even if bookkeeping is
                     # temporarily unavailable. Async task events retry via outbox.
@@ -2278,6 +2394,9 @@ async def _execute_via_executor_inner(
                 result.update(message_id=exec_args["message_id"], delivery={"status": "unknown"})
                 if _claude_dispatch:
                     result.setdefault("task_id", task_id)
+                if _direct_quiet_dispatch and not shared_subagent:
+                    _stash_spawner_keys_for_subagent(str(result.get("task_id") or task_id),
+                                                    spawner_conversation_id=conversation_id)
             return result
         # S2 旁写统一会话注册表（CLI 型）：start/continue 成功且拿到 session_id 时登记，
         # 供 subagent_find_sessions/get_session 与后续异步完成信号定向复用。旧 subagent_session_device
@@ -2325,29 +2444,35 @@ async def _execute_via_executor_inner(
                 return result
             if _sa_sid:
                 try:
+                    _sa_session_fields: Dict[str, Any] = {
+                        "kind": _sa_kind,
+                        # 空 track 不回写（None 被 upsert 过滤）：避免同步续接把 start 存的 notify 清成 ""，
+                        # 否则后续续接的 track 继承会读到空、退回同步——历史躺尸对话正是这样被连锁清空的。
+                        "track": (_sa_track or None),
+                        "spawner_conversation_id": conversation_id,
+                        "spawner_encrypted": _spawner_encrypted,
+                        "device_id": active_device_id,
+                        "cwd": None if (_spawner_encrypted and not shared_subagent) else (str(result.get("cwd") or exec_args.get("cwd") or args.get("cwd") or "") or None),
+                        # 异步在飞=running；否则（同步/旧执行端同步返回）到这里已结束=done
+                        "terminal_error": {}, "model_discovery": {},
+                        **({} if _spawner_encrypted else _subagent_saved_failure(user_id, task_id=_sa_tid)),
+                        "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
+                        **({"background_tools_pending": bool(result.get("background_tools_pending"))}
+                           if _sa_kind == "agy" and not _sa_finished.get("completed")
+                           else {}),
+                        **{k: result[k] for k in ("model", "agy_control", "turn_sequence") if k in result},
+                        **({"subscription_quota": result["subscription_quota"]}
+                           if _sa_kind == "codex" and isinstance(result.get("subscription_quota"), dict)
+                           else {}),
+                        "task_id": _sa_tid or None,
+                    }
+                    if not _spawner_encrypted:
+                        _sa_session_fields["prompt_preview"] = str(args.get("prompt") or "")[:120]
+                        for _tk in ("title", "title_source"):
+                            if _tk in result:
+                                _sa_session_fields[_tk] = result[_tk]
                     upsert_subagent_session(
-                        redis_client_user, user_id, _sa_sid,
-                        {
-                            "kind": _sa_kind,
-                            # 空 track 不回写（None 被 upsert 过滤）：避免同步续接把 start 存的 notify 清成 ""，
-                            # 否则后续续接的 track 继承会读到空、退回同步——历史躺尸对话正是这样被连锁清空的。
-                            "track": (_sa_track or None),
-                            "spawner_conversation_id": conversation_id,
-                            "device_id": active_device_id,
-                            # 异步在飞=running；否则（同步/旧执行端同步返回）到这里已结束=done
-                            "terminal_error": {}, "model_discovery": {},
-                            **_subagent_saved_failure(user_id, task_id=_sa_tid),
-                            "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
-                            "prompt_preview": str(args.get("prompt") or "")[:120],
-                            **({"background_tools_pending": bool(result.get("background_tools_pending"))}
-                               if _sa_kind == "agy" and not _sa_finished.get("completed")
-                               else {}),
-                            **{k: result[k] for k in ("title", "title_source", "model", "agy_control", "turn_sequence") if k in result},
-                            **({"subscription_quota": result["subscription_quota"]}
-                               if _sa_kind == "codex" and isinstance(result.get("subscription_quota"), dict)
-                               else {}),
-                            "task_id": _sa_tid or None,
-                        },
+                        redis_client_user, user_id, _sa_sid, _sa_session_fields,
                     )
                 except Exception:
                     pass
@@ -2361,12 +2486,14 @@ async def _execute_via_executor_inner(
                             "session_id": _sa_sid,
                             "kind": _subagent_agent_type(args),
                             "track": _sa_track,
+                            "wake_on_done": args.get("__wake_on_done") is not False,
+                            "spawner_encrypted": _spawner_encrypted,
                             "spawner_conversation_id": conversation_id,
                             "device_id": active_device_id,
                             "requested_model": args.get("model"),
-                            "cwd": result.get("cwd") or args.get("cwd"),
+                            "cwd": "" if (_spawner_encrypted and not shared_subagent) else (result.get("cwd") or args.get("cwd")),
                             **{k: result[k] for k in ("agy_control", "turn_sequence") if k in result},
-                            **_subagent_saved_failure(user_id, task_id=_sa_tid),
+                            **({} if _spawner_encrypted else _subagent_saved_failure(user_id, task_id=_sa_tid)),
                             "origin_device_id": current_origin_device_id(),
                             "run_id": ctx.run_id if ctx else None,
                         },
@@ -2379,7 +2506,9 @@ async def _execute_via_executor_inner(
                     )
                     if identity:
                         await _inbox_sse_notify_executor_task(user_id, conversation_id, _sa_tid, "running",
-                                                               active_device_id, result.get("title") or "", None,
+                                                               active_device_id,
+                                                               "" if _spawner_encrypted else (result.get("title") or ""),
+                                                               None,
                                                                clear_legacy_id=True)
                 except Exception:
                     logger.warning("Unable to publish subagent background identity task=%s", _sa_tid, exc_info=True)
@@ -4156,20 +4285,41 @@ async def _bg_reap_zombie_active_run(
     _BG_RUN_PROGRESS.pop(run_id, None)
     return True
 
-def _persist_pending_task_events_now(user_id: str, conversation_id: str) -> int:
+def _persist_pending_task_events_now(
+    user_id: str, conversation_id: str, *, ack_quiet_only: bool = False,
+) -> int:
     """Publish cards atomically; retain receipts until a run consumes the wake.
 
-    A crash after publication or a busy/missing-key wake remains recoverable by
-    replay or reconnect. Stable ids make immediate publication idempotent.
+    When ``ack_quiet_only=True`` (only ``wake=False`` events such as direct-subagent
+    completions), acknowledge those exact quiet receipts immediately after persisting
+    the cards so they do not accumulate in Redis when no background LLM run follows.
     """
     from agent.conversation_system.task_events import poll_task_events
-    from agent.conversation_system.store import append_conversation_messages
+    from agent.conversation_system.store import (
+        ack_pending_task_event_receipts,
+        append_conversation_messages,
+        drain_pending_task_events,
+    )
+    quiet_receipts: List[str] = []
+    if ack_quiet_only:
+        raw_events = drain_pending_task_events(
+            redis_client_user, user_id, conversation_id, consume=False,
+        ) or []
+        quiet_receipts = [
+            str(ev.get("_queue_receipt") or "")
+            for ev in raw_events
+            if ev.get("wake") is False and ev.get("_queue_receipt")
+        ]
     messages = poll_task_events(user_id, conversation_id, arrival="trigger")
     if not messages:
         return 0
     append_conversation_messages(
         redis_client_user, f"conversation:{user_id}:{conversation_id}", messages,
     )
+    if ack_quiet_only and quiet_receipts:
+        ack_pending_task_event_receipts(
+            redis_client_user, user_id, conversation_id, quiet_receipts,
+        )
     return len(messages)
 
 
@@ -4271,13 +4421,20 @@ async def _maybe_spawn_background_run_for_task(
             _bg_trigger_log.info("SKIP(对话挂起待用户确认中，后台任务延后到续起) conv=%s", conversation_id)
             return
         # 队列已空（被别的路径抢先 drain）→ 别空跑。best-effort，drain 本身是原子的。
-        # 只剩 wake=False 的事件（外部等待登记回执 / 租约过期等）同样不起 run：它们只登记不唤醒。
+        # 只剩 wake=False 的事件（直调 subagent 完成 / 外部等待租约过期等）时，仍走下方
+        # Path A 把卡片即时加密落库并推 history_changed 给前端，但跳过 Path B 不起 LLM run。
+        _has_wakeable_events = True
         try:
-            if not has_wakeable_pending_task_events(redis_client_user, user_id, conversation_id):
-                _bg_trigger_log.info("SKIP(pending 队列无可唤醒事件) conv=%s", conversation_id)
+            from agent.conversation_system.store import drain_pending_task_events as _drain_pte
+            _pending_ev_snapshot = _drain_pte(
+                redis_client_user, user_id, conversation_id, consume=False,
+            ) or []
+            if not _pending_ev_snapshot:
+                _bg_trigger_log.info("SKIP(pending 队列空) conv=%s", conversation_id)
                 return
+            _has_wakeable_events = any(ev.get("wake") is not False for ev in _pending_ev_snapshot)
         except Exception:
-            pass
+            _has_wakeable_events = True
         # 加密对话但既没带 k_conv_wire、也没有 ambient 复用 → 试 keystash 兜底：
         # pre-mint 加密子对话挂 watch 时（其自身 run 内，ambient=child_K_conv）已把自身 K_conv
         # 寄存进 keystash（键 kconv:watch:{conv}）。这里 peek 回来 set 进 contextvar、以
@@ -4367,26 +4524,64 @@ async def _maybe_spawn_background_run_for_task(
     # 无钥则跳过即时写、留给随后 run 的 drain（同非加密效果，只是可见性稍晚）。
     _enc = bool(conv.get("encrypted"))
     _kconv_in_ctx = False
+    _wire_kconv_token = None
     if _enc:
         try:
-            from agent.crypto_system.crypto_context import get_active_kconv
+            from agent.crypto_system.crypto_context import get_active_kconv, set_active_kconv
             _kconv_in_ctx = get_active_kconv() is not None
+            if not _kconv_in_ctx and k_conv_wire and k_conv_wire.strip():
+                _unwrapped_kc = decrypt_with_transport_priv(
+                    TRANSPORT_KEY, base64.b64decode(k_conv_wire.strip()),
+                )
+                if _unwrapped_kc and len(_unwrapped_kc) == 32:
+                    _wire_kconv_token = set_active_kconv(_unwrapped_kc)
+                    _kconv_in_ctx = True
         except Exception:
             _kconv_in_ctx = False
-    if (not _enc) or _kconv_in_ctx:
-        try:
-            _pre_n = await asyncio.to_thread(
-                _persist_pending_task_events_now, user_id, conversation_id
-            )
-            if _pre_n:
-                await _inbox_sse_notify_conversation_history_changed(user_id, conversation_id)
-                _bg_trigger_log.info(
-                    "WRITE(入队即写%s) conv=%s events=%s（消息已落库；随后仍 SPAWN 驱动 agent）",
-                    "·加密 keystash-K_conv" if _enc else "·非加密", conversation_id, _pre_n,
+    try:
+        if (not _enc) or _kconv_in_ctx:
+            try:
+                _pre_n = await asyncio.to_thread(
+                    _persist_pending_task_events_now, user_id, conversation_id,
+                    ack_quiet_only=(not _has_wakeable_events),
                 )
-        except Exception:
-            log.exception("入队即写失败 conv=%s", conversation_id)
-            _bg_trigger_log.exception("WRITE-FAIL(入队即写) conv=%s", conversation_id)
+                if _pre_n:
+                    await _inbox_sse_notify_conversation_history_changed(user_id, conversation_id)
+                    _bg_trigger_log.info(
+                        "WRITE(入队即写%s%s) conv=%s events=%s",
+                        "·加密" if _enc else "·非加密",
+                        "·静默不唤醒" if not _has_wakeable_events else "·随后SPAWN",
+                        conversation_id, _pre_n,
+                    )
+            except Exception:
+                log.exception("入队即写失败 conv=%s", conversation_id)
+                _bg_trigger_log.exception("WRITE-FAIL(入队即写) conv=%s", conversation_id)
+    finally:
+        if _wire_kconv_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_wire_kconv_token)
+            except Exception:
+                pass
+
+    if not _has_wakeable_events:
+        _bg_trigger_log.info(
+            "SKIP-SPAWN(仅 wake=False 静默完成事件，已即时落卡，不发起主模型推理) conv=%s",
+            conversation_id,
+        )
+        if _watch_kconv_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kconv
+                clear_active_kconv(_watch_kconv_token)
+            except Exception:
+                pass
+        if _watch_kagent_token is not None:
+            try:
+                from agent.crypto_system.crypto_context import clear_active_kagent
+                clear_active_kagent(_watch_kagent_token)
+            except Exception:
+                pass
+        return
 
     # 加密 agent 但 K_agent 三路（wire/ambient/keystash）全缺：SPAWN 必 400（run 起不来）。path A 的
     # 入队即写已保住可见性（非加密 conv），这里跳过注定失败的自调用，避免刷 400 噪音；事件留队列，待
@@ -6094,11 +6289,20 @@ async def _wake_spawner_for_subagent(
         except Exception:
             pass
     # 只校验**需要**的钥：加密 conv 缺 K_conv 或 加密 agent 缺 K_agent → 降级不唤醒（有钥时下方即时写保可见）。
-    # 非加密 conv 不要求 K_conv（本就没寄存）；非加密 agent 不要求 K_agent。
-    if (spawner_encrypted and not _kc) or (agent_encrypted and not _ka):
+    # 例外：当待处理事件全为 wake=False（直调静默完成卡）时，不需要起主模型 run，故不要求 K_agent，
+    # 仅需 K_conv（若 spawner 加密）即可加密落卡。
+    _only_quiet_events = False
+    try:
+        from agent.conversation_system.store import drain_pending_task_events as _drain_pte_wake
+        _pend_wake = _drain_pte_wake(redis_client_user, user_id, spawner_conversation_id, consume=False) or []
+        if _pend_wake and all(ev.get("wake") is False for ev in _pend_wake):
+            _only_quiet_events = True
+    except Exception:
+        _only_quiet_events = False
+    if (spawner_encrypted and not _kc) or (agent_encrypted and not _ka and not _only_quiet_events):
         _bg_trigger_log.warning(
-            "SKIP(唤醒缺钥 conv_enc=%s kc=%s agent_enc=%s ka=%s，可能超 TTL/keystash 不可用) spawner=%s handle=%s",
-            spawner_encrypted, bool(_kc), agent_encrypted, bool(_ka),
+            "SKIP(唤醒缺钥 conv_enc=%s kc=%s agent_enc=%s ka=%s quiet_only=%s，可能超 TTL/keystash 不可用) spawner=%s handle=%s",
+            spawner_encrypted, bool(_kc), agent_encrypted, bool(_ka), _only_quiet_events,
             spawner_conversation_id, stash_handle,
         )
         return
@@ -6135,7 +6339,66 @@ async def _wake_spawner_for_subagent(
             pass
 
 
-async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str, data: Dict[str, Any]) -> None:
+def _is_conversation_encrypted(user_id: str, conversation_id: str) -> bool:
+    """Fast Redis/SQLite meta check for whether a conversation is end-to-end encrypted."""
+    if not user_id or not conversation_id:
+        return False
+    try:
+        if redis_client_user is not None:
+            raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+            if raw:
+                return bool(json.loads(raw).get("encrypted"))
+        meta = hybrid_store.load_conversation_meta(redis_client_user, user_id, conversation_id)
+        return bool(meta and meta.get("encrypted"))
+    except Exception:
+        return False
+
+
+def _resolve_ephemeral_kconv_for_event(
+    user_id: str,
+    conversation_id: str,
+    task_id: str = "",
+    k_conv_wire: Optional[str] = None,
+) -> Optional[bytes]:
+    """Best-effort in-memory K_conv resolution for sealing encrypted pending_task_events."""
+    try:
+        from agent.crypto_system.crypto_context import get_active_kconv
+        active = get_active_kconv()
+        if active is not None and len(active) == 32:
+            return active
+    except Exception:
+        pass
+    if isinstance(k_conv_wire, str) and k_conv_wire.strip():
+        try:
+            unwrapped = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(k_conv_wire.strip()))
+            if unwrapped and len(unwrapped) == 32:
+                return unwrapped
+        except Exception:
+            pass
+    for handle in (task_id,):
+        if not handle:
+            continue
+        try:
+            nk, _ = _subagent_spawner_keystash_names(handle)
+            kc = _keystash.peek(nk)
+            if kc and len(kc) == 32:
+                return kc
+        except Exception:
+            pass
+    if conversation_id:
+        try:
+            ckn, _ = _subagent_spawner_keystash_names_conv(conversation_id)
+            kc = _keystash.peek(ckn)
+            if kc and len(kc) == 32:
+                return kc
+        except Exception:
+            pass
+    return None
+
+
+async def _receive_codex_task_event(
+    websocket: Any, user_id: str, device_id: str, data: Dict[str, Any], *, shared: bool = False,
+) -> None:
     """Commit turn-scoped completion and inbox entry before ACK; replay retries wake."""
     from agent.tools.subagent.data import record_codex_receipt
     task_id = str(data.get("task_id") or "")
@@ -6164,11 +6427,20 @@ async def _receive_codex_task_event(websocket: Any, user_id: str, device_id: str
             else:
                 data.pop("subscription_quota", None)
         data["origin_attribution"] = task_origin(user_id, spawner, task_id, data.get("origin_device_id"))
-        saved = record_codex_receipt(redis_client_user, user_id, device_id, spawner, data, finished=finished)
+        _ev_encrypted = _is_conversation_encrypted(user_id, spawner)
+        _ev_kc = (
+            _resolve_ephemeral_kconv_for_event(user_id, spawner, task_id=task_id, k_conv_wire=data.get("k_conv_wire"))
+            if _ev_encrypted and finished
+            else None
+        )
+        saved = record_codex_receipt(
+            redis_client_user, user_id, device_id, spawner, data,
+            finished=finished, encrypted=_ev_encrypted, k_conv=_ev_kc, shared=shared,
+        )
         if data.get("background", data.get("subagent_track", data.get("track")) in ("notify", "none")):
             await _inbox_sse_notify_executor_task(user_id, spawner, task_id,
                 "exited" if saved["finished"] else "running", device_id,
-                _executor_task_event_label(data), data.get("exit_code"),
+                "" if _ev_encrypted else _executor_task_event_label(data), data.get("exit_code"),
                 clear_legacy_id=True)
         if finished and saved["should_notify"] and _executor_event_can_wake(user_id, device_id, task_id):
             # Even a duplicate must retry the wake: the earlier delivery could
@@ -6263,27 +6535,39 @@ def _subagent_cli_task_finished_push(
         if isinstance(raw_model, str) and raw_model.strip() and raw_model.strip().lower() not in ("auto", "default")
         else ""
     )
+    _spawner_enc = bool(assoc.get("spawner_encrypted")) or _is_conversation_encrypted(user_id, spawner)
     if session_id and (not user_interrupted or not rec or rec.get("task_id") in (None, "", task_id)):
         try:
-            if isinstance(rec, dict):
+            if isinstance(rec, dict) and not _spawner_enc:
                 title = str(data.get("title") or rec.get("title") or "")
                 title_source = str(data.get("title_source") or rec.get("title_source") or "")
-                if not model and isinstance(rec.get("model"), str):
-                    rec_model = str(rec.get("model") or "").strip()
-                    if rec_model and rec_model.lower() not in ("auto", "default"):
-                        model = rec_model
+            if isinstance(rec, dict) and not model and isinstance(rec.get("model"), str):
+                rec_model = str(rec.get("model") or "").strip()
+                if rec_model and rec_model.lower() not in ("auto", "default"):
+                    model = rec_model
+            _sess_update: Dict[str, Any] = {
+                "status": new_status,
+                "exit_code": exit_code,
+                **({"terminal_error": {}, "model_discovery": {}} if ok or _spawner_enc else {}),
+                **({"background_tools_pending": bool(data.get("background_tools_pending")),
+                    "result_text_truncated": bool(data.get("result_text_truncated"))}
+                   if subagent_kind == "agy" else {}),
+                **({} if _spawner_enc else rich_failure),
+                **agy_meta,
+                **codex_quota_meta,
+                **({"task_id": task_id} if task_id else {}),
+                **({"turn_sequence": data["turn_sequence"]} if isinstance(data.get("turn_sequence"), int) and not isinstance(data.get("turn_sequence"), bool) and data["turn_sequence"] > 0 else {}),
+                **({"model": model} if model else {}),
+            }
+            if not _spawner_enc:
+                _sess_update["result_summary"] = summary
+                for _tk in ("title", "title_source"):
+                    if _tk in data:
+                        _sess_update[_tk] = data[_tk]
+            else:
+                _sess_update["spawner_encrypted"] = True
             upsert_subagent_session(
-                redis_client_user, user_id, session_id,
-                {"status": new_status, "result_summary": summary, "exit_code": exit_code,
-                 **({"terminal_error": {}, "model_discovery": {}} if ok else {}),
-                 **({"background_tools_pending": bool(data.get("background_tools_pending")),
-                     "result_text_truncated": bool(data.get("result_text_truncated"))}
-                    if subagent_kind == "agy" else {}),
-                 **rich_failure, **agy_meta, **codex_quota_meta,
-                 **({"task_id": task_id} if task_id else {}),
-                 **({"turn_sequence": data["turn_sequence"]} if isinstance(data.get("turn_sequence"), int) and not isinstance(data.get("turn_sequence"), bool) and data["turn_sequence"] > 0 else {}),
-                 **({"model": model} if model else {}),
-                 **{k: data[k] for k in ("title", "title_source") if k in data}},
+                redis_client_user, user_id, session_id, _sess_update,
                 terminal_task_id=task_id,
             )
         except Exception:
@@ -6291,17 +6575,16 @@ def _subagent_cli_task_finished_push(
     if not spawner or (track != "notify" and not user_interrupted):
         log.info("[subagent-cli] task=%s track=%s（不通知 spawner）", task_id, track)
         return
+    _quiet_wake = assoc.get("wake_on_done") is False or data.get("subagent_wake_on_done") is False
     payload: Dict[str, Any] = {
         "kind": "subagent_done",
         "subagent_kind": subagent_kind,
         "session_id": session_id,
         "task_id": task_id,
+        **({"wake": False} if _quiet_wake else {}),
         "origin_attribution": task_origin(user_id, spawner, task_id,
                                           assoc.get("origin_device_id", data.get("origin_device_id"))),
-        "title": title, "title_source": title_source,
         **({"model": model} if model else {}),
-        "summary": summary,
-        **rich_failure,
         **agy_meta,
         **codex_quota_meta,
         "status": new_status,
@@ -6312,6 +6595,31 @@ def _subagent_cli_task_finished_push(
         "agent_ok": bool(ok),
         "observed_at": datetime.now(timezone.utc).isoformat(),
     }
+    if _spawner_enc:
+        payload["encrypted_content_only"] = True
+        _sensitive_ev: Dict[str, Any] = {}
+        if summary:
+            _sensitive_ev["summary"] = summary
+        if title:
+            _sensitive_ev["title"] = title
+        if title_source:
+            _sensitive_ev["title_source"] = title_source
+        for _fk, _fv in rich_failure.items():
+            if _fv:
+                _sensitive_ev[_fk] = _fv
+        _ev_kconv = _resolve_ephemeral_kconv_for_event(
+            user_id, spawner, task_id=task_id, k_conv_wire=data.get("k_conv_wire"),
+        )
+        if _ev_kconv is not None and _sensitive_ev:
+            from agent.conversation_system.message_crypto import encrypt_task_event_sensitive_fields
+            payload["_encrypted_fields_ciphertext"] = encrypt_task_event_sensitive_fields(_sensitive_ev, _ev_kconv)
+        else:
+            payload["encrypted"] = True
+    else:
+        payload["title"] = title
+        payload["title_source"] = title_source
+        payload["summary"] = summary
+        payload.update(rich_failure)
     try:
         push_pending_task_event(redis_client_user, user_id, spawner, payload)
         log.info("[subagent-cli] task=%s → notify spawner=%s status=%s", task_id, spawner, new_status)
@@ -13595,6 +13903,102 @@ def _receive_executor_protocol_message(
     return _executor_link.receive(data)
 
 
+def _executor_inbox_description(
+    user_id: str,
+    conversation_id: str,
+    label: str,
+    sa_assoc: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Suppress plaintext task descriptions on unencrypted Inbox SSE for encrypted conversations."""
+    if (sa_assoc and sa_assoc.get("spawner_encrypted")) or _is_conversation_encrypted(user_id, conversation_id):
+        return ""
+    return label
+
+
+def _resolve_fast_finish_subagent_assoc(
+    user_id: str,
+    device_id: str,
+    conv_id: str,
+    data: Dict[str, Any],
+    existing_assoc: Optional[Dict[str, Any]],
+    *,
+    shared: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if existing_assoc is not None:
+        return existing_assoc
+    if data.get("kind") != "subagent" or data.get("subagent_track") not in ("notify", "none"):
+        return None
+    enc = _is_conversation_encrypted(user_id, conv_id)
+    return {
+        "kind": data.get("subagent_kind"),
+        "track": data["subagent_track"],
+        "session_id": data.get("session_id"),
+        "spawner_conversation_id": conv_id,
+        "device_id": device_id,
+        "cwd": "" if (enc and not shared) else data.get("agent_cwd"),
+        "requested_model": data.get("requested_model"),
+        **({"wake_on_done": False} if data.get("subagent_wake_on_done") is False else {}),
+        "spawner_encrypted": enc,
+    }
+
+
+async def _handle_ws_executor_task_started(
+    websocket: WebSocket,
+    ev_uid: str,
+    ev_did: str,
+    data: Dict[str, Any],
+) -> None:
+    """Handle `task_started` push from local executor WebSocket."""
+    bg_tid = (data.get("task_id") or "").strip()
+    conv_id_from_event = (data.get("conversation_id") or "").strip()
+    if not bg_tid or not conv_id_from_event or not redis_client_user:
+        return
+    if data.get("kind") == "subagent":
+        try:
+            remember_subagent_background(
+                redis_client_user, ev_uid, bg_tid, ev_did, conv_id_from_event,
+                data.get("subagent_kind"), data.get("session_id"),
+            )
+            if redis_client_user.exists(f"task_finished_dedup:{bg_tid}"):
+                await websocket.send_json({"type": "task_event_ack", "task_id": bg_tid, "event": "started"})
+                return
+        except Exception:
+            logger.warning("Unable to reconcile subagent start task=%s", bg_tid, exc_info=True)
+    try:
+        add_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
+    except Exception as _e:
+        logger.warning(f"add_running_bg_task failed task={bg_tid}: {_e}")
+    try:
+        add_running_bg_task_device_index(
+            redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
+        )
+    except Exception as _e:
+        logger.warning(f"add device index failed task={bg_tid}: {_e}")
+    try:
+        asyncio.create_task(
+            _inbox_sse_notify_executor_task(
+                ev_uid,
+                conversation_id=conv_id_from_event,
+                task_id=bg_tid,
+                status="running",
+                device_id=ev_did,
+                description=_executor_inbox_description(
+                    ev_uid, conv_id_from_event, _executor_task_event_label(data),
+                ),
+                exit_code=None,
+                clear_legacy_id=True,
+            )
+        )
+    except Exception as _e:
+        logger.warning(f"notify task_status(running) failed task={bg_tid}: {_e}")
+    try:
+        await websocket.send_json(
+            {"type": "task_event_ack", "task_id": bg_tid, "event": "started"}
+        )
+    except Exception:
+        pass
+
+
 @app.websocket("/api/ws/executor")
 async def ws_executor(websocket: WebSocket):
     """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
@@ -13702,60 +14106,15 @@ async def ws_executor(websocket: WebSocket):
                     ev_uid, ev_did = ev_route.user_id, ev_route.device_id
                     data = _shared_executor_event_keys(data, ev_route)
             if (data.get("codex_control") or data.get("claude_control")) and data.get("type") in ("task_started", "task_finished"):
-                asyncio.create_task(_receive_codex_task_event(websocket, ev_uid, ev_did, dict(data)))
+                asyncio.create_task(_receive_codex_task_event(
+                    websocket, ev_uid, ev_did, dict(data), shared=bool(ev_route is not None and ev_route.shared),
+                ))
                 continue
             if data.get("type") == "task_started":
                 # 执行端后台任务*启动*的异步推送：维护会话级「运行中后台任务」集合 + 实时广播 task_status。
                 # 覆盖「agent 未跑但后台任务在跑」——tab ⏳ / pill 脉冲的数据源。SADD 幂等；执行端重连时
                 # 对全部 running 任务重发本事件，服务端重启后借此重建集合。
-                bg_tid = (data.get("task_id") or "").strip()
-                conv_id_from_event = (data.get("conversation_id") or "").strip()
-                if not bg_tid or not conv_id_from_event or not redis_client_user:
-                    continue
-                if data.get("kind") == "subagent":
-                    try:
-                        remember_subagent_background(
-                            redis_client_user, ev_uid, bg_tid, ev_did, conv_id_from_event,
-                            data.get("subagent_kind"), data.get("session_id"),
-                        )
-                        if redis_client_user.exists(f"task_finished_dedup:{bg_tid}"):
-                            await websocket.send_json({"type": "task_event_ack", "task_id": bg_tid, "event": "started"})
-                            continue
-                    except Exception:
-                        logger.warning("Unable to reconcile subagent start task=%s", bg_tid, exc_info=True)
-                try:
-                    add_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
-                except Exception as _e:
-                    logger.warning(f"add_running_bg_task failed task={bg_tid}: {_e}")
-                # 设备反向索引双写：掉线对账 / 快照差集据此反查该设备名下运行任务。
-                try:
-                    add_running_bg_task_device_index(
-                        redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
-                    )
-                except Exception as _e:
-                    logger.warning(f"add device index failed task={bg_tid}: {_e}")
-                try:
-                    asyncio.create_task(
-                        _inbox_sse_notify_executor_task(
-                            ev_uid,
-                            conversation_id=conv_id_from_event,
-                            task_id=bg_tid,
-                            status="running",
-                            device_id=ev_did,
-                            description=_executor_task_event_label(data),
-                            exit_code=None,
-                            clear_legacy_id=True,
-                        )
-                    )
-                except Exception as _e:
-                    logger.warning(f"notify task_status(running) failed task={bg_tid}: {_e}")
-                # 可靠投递 ack：让执行端 outbox 删掉 {task_id}|started 条目、停止重放（SADD 已幂等）。
-                try:
-                    await websocket.send_json(
-                        {"type": "task_event_ack", "task_id": bg_tid, "event": "started"}
-                    )
-                except Exception:
-                    pass
+                await _handle_ws_executor_task_started(websocket, ev_uid, ev_did, data)
                 continue
             if data.get("type") == "task_finished":
                 # 执行端后台任务完成的异步推送：脱离当前 run_tool，不经投递中枢（link）。
@@ -13811,12 +14170,10 @@ async def ws_executor(websocket: WebSocket):
                     _sa_assoc = get_subagent_task_assoc(redis_client_user, ev_uid, bg_tid)
                 except Exception:
                     _sa_assoc = None
-                if not _sa_assoc and data.get("kind") == "subagent" and data.get("subagent_track") in ("notify", "none"):
-                    # A fast terminal error may precede the launch reply/association.
-                    _sa_assoc = {"kind": data.get("subagent_kind"), "track": data["subagent_track"],
-                                 "session_id": data.get("session_id"), "spawner_conversation_id": conv_id_from_event,
-                                 "device_id": ev_did, "cwd": data.get("agent_cwd"),
-                                 "requested_model": data.get("requested_model")}
+                _sa_assoc = _resolve_fast_finish_subagent_assoc(
+                    ev_uid, ev_did, conv_id_from_event, data, _sa_assoc,
+                    shared=bool(ev_route is not None and ev_route.shared),
+                )
                 if not _sa_assoc:
                     try:
                         push_pending_task_event(
@@ -13874,7 +14231,9 @@ async def ws_executor(websocket: WebSocket):
                         task_id=bg_tid,
                         status=(data.get("status") or "exited"),
                         device_id=ev_did,
-                        description=data.get("description") or "",
+                        description=_executor_inbox_description(
+                            ev_uid, conv_id_from_event, str(data.get("description") or ""), _sa_assoc,
+                        ),
                         exit_code=data.get("exit_code"),
                         clear_legacy_id=True,
                     )
@@ -15563,6 +15922,444 @@ def _list_accessible_devices_sync(user_id: str) -> List[Dict[str, Any]]:
     shared = _xshare.list_shared_devices(redis_client_user, user_id, _executor_online_state)
     from agent.tools.executor_directory import sort_devices
     return owned + sort_devices(shared)
+
+
+def _load_accessible_device_record(user_id: str, device_id: str) -> Optional[Dict[str, Any]]:
+    """Load an accessible (owned or validly shared) executor device record for ``user_id``."""
+    did = str(device_id or "").strip()
+    if not did or not redis_client_user:
+        return None
+    for dev in _list_accessible_devices_sync(user_id):
+        if str(dev.get("device_id") or "").strip() == did:
+            return dev
+    return None
+
+
+def _path_within_workspace_root(raw_cwd: str, workspace_root: str) -> bool:
+    """Platform-aware workspace containment check (POSIX & Windows paths) for shared devices."""
+    import ntpath
+    import posixpath
+
+    cwd = str(raw_cwd or "").strip()
+    ws = str(workspace_root or "").strip()
+    if not cwd:
+        return True
+    if not ws:
+        return False
+    is_win = (len(ws) >= 2 and ws[1] == ":") or ws.startswith("\\\\") or "\\" in ws
+    if is_win:
+        norm_ws = ntpath.normpath(ws.replace("/", "\\"))
+        if ntpath.isabs(cwd.replace("/", "\\")):
+            norm_cwd = ntpath.normpath(cwd.replace("/", "\\"))
+        else:
+            norm_cwd = ntpath.normpath(ntpath.join(norm_ws, cwd.replace("/", "\\")))
+        ws_l = norm_ws.rstrip("\\").lower()
+        cwd_l = norm_cwd.rstrip("\\").lower()
+        return cwd_l == ws_l or cwd_l.startswith(ws_l + "\\")
+    norm_ws = posixpath.normpath(ws)
+    if posixpath.isabs(cwd):
+        norm_cwd = posixpath.normpath(cwd)
+    else:
+        norm_cwd = posixpath.normpath(posixpath.join(norm_ws, cwd))
+    ws_p = norm_ws.rstrip("/") or "/"
+    cwd_p = norm_cwd.rstrip("/") or "/"
+    if ws_p == "/":
+        return cwd_p.startswith("/")
+    return cwd_p == ws_p or cwd_p.startswith(ws_p + "/")
+
+
+def _default_cwd_for_device(
+    user_id: str,
+    device: Dict[str, Any],
+    *,
+    conversation_id: Optional[str] = None,
+) -> str:
+    """Resolve safe default working directory for ``@new`` on ``device``.
+
+    Owned devices prefer the conversation's active Cocoder root on that device, falling
+    back to ``device.workspace_root``. Shared devices strictly use ``workspace_root``.
+    """
+    ws_root = str(device.get("workspace_root") or "").strip()
+    did = str(device.get("device_id") or "").strip()
+    if not device.get("shared") and conversation_id and redis_client_user:
+        try:
+            raw_conv = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+            conv_meta: Dict[str, Any] = json.loads(raw_conv) if raw_conv else {}
+            layout = conv_meta.get("cowriter_layout")
+            if isinstance(layout, dict):
+                cocoder = cast(Dict[str, Any], layout).get("cocoder")
+                if isinstance(cocoder, dict):
+                    roots = cast(Dict[str, Any], cocoder).get("roots")
+                    if isinstance(roots, list):
+                        active_match = ""
+                        first_match = ""
+                        for entry in cast(List[Any], roots):
+                            if not isinstance(entry, dict):
+                                continue
+                            ed = cast(Dict[str, Any], entry)
+                            if str(ed.get("device_id") or "").strip() != did:
+                                continue
+                            p = str(ed.get("path") or "").strip()
+                            if not p:
+                                continue
+                            if not first_match:
+                                first_match = p
+                            if ed.get("active"):
+                                active_match = p
+                                break
+                        if active_match or first_match:
+                            return active_match or first_match
+        except Exception:
+            pass
+    return ws_root
+
+
+def _resolve_direct_subagent_at_admission(
+    request: Dict[str, Any],
+    raw_message: Any,
+    attachments: List[Dict[str, Any]],
+    user_id: str,
+    conversation_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Validate and resolve direct slash subagent routing (/codex, /cc, /cursor, /agy).
+
+    Returns normalized ``direct_subagent`` spec dict when this message is a direct
+    subagent command, or ``None`` for ordinary chat messages. Raises ``HTTPException``
+    (400/403) on incomplete/invalid commands or unauthorized devices/sessions so an
+    incomplete command NEVER silently falls back to the main LLM.
+    """
+    from agent.tools.direct_subagent import (
+        parse_plain_text_direct_subagent,
+        raw_message_has_media_or_attachments,
+        validate_direct_subagent_payload,
+    )
+    from agent.tools.executor_routing import _resolve_executor_id
+
+    has_media = raw_message_has_media_or_attachments(raw_message, attachments)
+    raw_structured = request.get("direct_subagent")
+
+    if raw_structured is not None:
+        spec, err = validate_direct_subagent_payload(raw_structured, has_attachments=has_media)
+        if err or spec is None:
+            raise HTTPException(status_code=400, detail=err or "invalid direct_subagent payload")
+    else:
+        draft, err = parse_plain_text_direct_subagent(raw_message, has_attachments=has_media)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        if draft is None:
+            return None
+        selector = str(draft.pop("device_selector", "") or "").strip()
+        resolved = _resolve_executor_id(user_id, selector)
+        resolved_id = str(resolved.get("device_id") or "").strip() if resolved.get("ok") else ""
+        if not resolved_id:
+            reason = str(resolved.get("reason") or "")
+            if reason == "ambiguous":
+                cand_raw = resolved.get("candidates")
+                cand_list: List[Any] = cast(List[Any], cand_raw) if isinstance(cand_raw, list) else []
+                names = "、".join(
+                    (
+                        f"{cast(Dict[str, Any], c).get('device_name') or cast(Dict[str, Any], c).get('device_id')}"
+                        f"({str(cast(Dict[str, Any], c).get('device_id') or '')[:10]})"
+                    )
+                    if isinstance(c, dict)
+                    else str(c)
+                    for c in cand_list[:5]
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"设备名 @{selector} 匹配到多台设备（{names}），请按 Tab 补全明确选择。",
+                )
+            raise HTTPException(
+                status_code=400,
+                detail=f"未找到可访问的设备 @{selector}，请按 Tab 补全选择在线设备。",
+            )
+        draft["device_id"] = resolved_id
+        spec, err2 = validate_direct_subagent_payload(draft, has_attachments=has_media)
+        if err2 or spec is None:
+            raise HTTPException(status_code=400, detail=err2 or "invalid direct_subagent payload")
+
+    device_id = str(spec["device_id"])
+    ref = _xref(user_id, device_id)
+    if _xshare.is_shared_id(device_id) and not ref.shared:
+        raise HTTPException(status_code=403, detail="无权访问该共享设备或授权已撤销。")
+    device = _load_accessible_device_record(user_id, device_id)
+    if device is None:
+        raise HTTPException(status_code=403, detail="设备不存在或无权访问。")
+
+    if not spec.get("device_name_snapshot"):
+        dn = str(device.get("device_name") or "").strip()
+        if dn:
+            spec["device_name_snapshot"] = dn[:256]
+
+    # Strict shared-device policy: never allow grantees to continue owner-private native
+    # sessions, switch agent_type, or operate outside the shared device's workspace_root.
+    if ref.shared:
+        ws_root = str(device.get("workspace_root") or "").strip()
+        if spec["mode"] == "continue":
+            sid = str(spec.get("session_id") or "").strip()
+            rec = get_subagent_session(redis_client_user, user_id, sid) if sid else None
+            if not rec or str(rec.get("device_id") or "").strip() != device_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="共享设备仅允许续接你在该设备上创建的会话。",
+                )
+            rec_kind = str(rec.get("kind") or "").strip().lower()
+            if rec_kind and rec_kind != str(spec.get("agent_type") or "").strip().lower():
+                raise HTTPException(
+                    status_code=403,
+                    detail="共享设备会话类型不匹配，不允许跨 Coding Agent 续接。",
+                )
+            if spec.get("cwd"):
+                if not _path_within_workspace_root(str(spec["cwd"]), ws_root):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="共享设备续接会话不允许超出该设备的工作区目录（workspace_root）。",
+                    )
+            elif rec.get("cwd") and _path_within_workspace_root(str(rec["cwd"]), ws_root):
+                spec["cwd"] = str(rec["cwd"])
+            elif ws_root:
+                spec["cwd"] = ws_root
+            else:
+                raise HTTPException(
+                    status_code=403,
+                    detail="共享设备未配置工作区目录（workspace_root），拒绝续接。",
+                )
+        elif spec["mode"] == "start":
+            if spec.get("cwd"):
+                if not _path_within_workspace_root(str(spec["cwd"]), ws_root):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="共享设备新建会话不允许超出该设备的工作区目录（workspace_root）。",
+                    )
+            elif ws_root:
+                spec["cwd"] = ws_root
+    else:
+        if spec["mode"] == "start" and not spec.get("cwd"):
+            default_cwd = _default_cwd_for_device(user_id, device, conversation_id=conversation_id)
+            if default_cwd:
+                spec["cwd"] = default_cwd
+        elif spec["mode"] == "continue" and not spec.get("cwd"):
+            rec = get_subagent_session(redis_client_user, user_id, str(spec.get("session_id") or ""))
+            if rec and str(rec.get("device_id") or "").strip() == device_id and rec.get("cwd"):
+                spec["cwd"] = str(rec["cwd"])
+
+    return spec
+
+
+@app.get("/api/local_executor/{device_id}/coding_sessions")
+async def list_local_executor_coding_sessions(
+    device_id: str,
+    agent_type: str,
+    cwd: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 30,
+    conversation_id: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id),
+):
+    """List selectable coding-agent sessions on ``device_id`` for direct slash completion.
+
+    - Owned devices query the online executor via ``local_{agent}_agent_list_sessions``
+      (ephemeral WS RPC) and merge with Flops session registry metadata without ever
+      fabricating titles.
+    - Shared devices strictly return ONLY the caller's own Flops-tracked sessions on that
+      shared device and NEVER enumerate the device owner's native disk sessions.
+    """
+    from agent.tools.direct_subagent import DIRECT_SUBAGENT_COMMANDS, DIRECT_SUBAGENT_SUPPORTED_AGENTS
+
+    raw_kind = str(agent_type or "").strip().lower()
+    if raw_kind in ("cc", "/cc"):
+        kind = "claude"
+    elif raw_kind.startswith("/") and raw_kind in DIRECT_SUBAGENT_COMMANDS:
+        kind = DIRECT_SUBAGENT_COMMANDS[raw_kind]
+    else:
+        kind = raw_kind
+    if kind not in DIRECT_SUBAGENT_SUPPORTED_AGENTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported agent_type: {agent_type}")
+
+    bounded_limit = max(1, min(int(limit or 30), 50))
+    kw = str(query or "").strip().lower()
+
+    ref = _xref(user_id, device_id)
+    if _xshare.is_shared_id(device_id) and not ref.shared:
+        raise HTTPException(status_code=403, detail="Shared executor access denied or revoked")
+    device = await asyncio.to_thread(_load_accessible_device_record, user_id, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    spec = SUBAGENT_TYPES.get(kind) or {}
+    required_cap = str(spec.get("capability") or "")
+    raw_caps = device.get("capabilities")
+    caps_list: List[Any] = cast(List[Any], raw_caps) if isinstance(raw_caps, list) else []
+    caps = {str(c) for c in caps_list if c}
+    online = bool(device.get("online"))
+    agent_installed = (not required_cap) or (required_cap in caps)
+    ws_root = str(device.get("workspace_root") or "").strip()
+    default_cwd = await asyncio.to_thread(
+        _default_cwd_for_device, user_id, device, conversation_id=conversation_id,
+    )
+
+    # Load caller's Flops-indexed sessions on this device/kind (always safe & actor-scoped).
+    flops_records = await asyncio.to_thread(
+        list_subagent_sessions, redis_client_user, user_id, kind=kind, limit=100, prune_stale=False,
+    )
+    flops_by_sid: Dict[str, Dict[str, Any]] = {}
+    for rec in flops_records:
+        if str(rec.get("device_id") or "").strip() != device_id:
+            continue
+        sid = str(rec.get("session_id") or "").strip()
+        if sid:
+            flops_by_sid[sid] = rec
+
+    def _entry_from_flops(rec: Dict[str, Any]) -> Dict[str, Any]:
+        sid = str(rec.get("session_id") or "").strip()
+        title_val = rec.get("title")
+        title_str = title_val.strip() if isinstance(title_val, str) and title_val.strip() else None
+        return {
+            "session_id": sid,
+            "title": title_str,
+            "title_source": rec.get("title_source") if title_str else None,
+            "prompt_preview": str(rec.get("prompt_preview") or "")[:200],
+            "cwd": str(rec.get("cwd") or ""),
+            "updated_at": str(rec.get("updated_at") or rec.get("created_at") or ""),
+            "running": str(rec.get("status") or "") in ("spawned", "running", "awaiting_input"),
+            "status": str(rec.get("status") or ""),
+            "model": str(rec.get("model") or "") or None,
+            "source": "flops",
+        }
+
+    # Shared devices MUST NOT enumerate the owner's native local sessions on disk.
+    if ref.shared:
+        sessions_out: List[Dict[str, Any]] = []
+        for rec in flops_by_sid.values():
+            item = _entry_from_flops(rec)
+            if cwd and item["cwd"] and item["cwd"] != cwd:
+                continue
+            if kw:
+                hay = " ".join(
+                    str(item.get(f) or "") for f in ("session_id", "title", "prompt_preview", "cwd")
+                ).lower()
+                if kw not in hay:
+                    continue
+            sessions_out.append(item)
+        sessions_out.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return {
+            "ok": True,
+            "device_id": device_id,
+            "device_name": str(device.get("device_name") or ""),
+            "shared": True,
+            "online": online,
+            "agent_type": kind,
+            "agent_installed": agent_installed,
+            "default_cwd": ws_root,
+            "workspace_root": ws_root,
+            "scope": "shared_owned_only",
+            "native_discovery": "restricted_shared",
+            "sessions": sessions_out[:bounded_limit],
+            "note": "共享设备仅展示你在该设备上创建的会话，不读取设备主人的本机私有会话。",
+        }
+
+    # Owned device: query live executor when online & capable.
+    merged: Dict[str, Dict[str, Any]] = {}
+    native_discovery = "offline_cached"
+    note: Optional[str] = None
+    rpc_error: Optional[str] = None
+
+    if online and agent_installed:
+        exec_list_tool = str(spec.get("executor_list_tool") or "")
+        rpc_args: Dict[str, Any] = {"limit": bounded_limit}
+        if cwd and str(cwd).strip():
+            rpc_args["cwd"] = str(cwd).strip()
+        if kw:
+            rpc_args["keyword"] = kw
+        if exec_list_tool:
+            res = await _send_run_tool_and_wait_stream(
+                user_id=user_id,
+                device_id=device_id,
+                task_id=f"list_coding_sessions_{uuid.uuid4().hex[:12]}",
+                tool_name=exec_list_tool,
+                arguments=rpc_args,
+                stream_sink=None,
+                timeout_seconds=10.0,
+                ephemeral=True,
+            )
+            if res.get("ok") is not False and res.get("success") is not False and isinstance(res.get("sessions"), list):
+                raw_native_mode = str(res.get("native_discovery") or "").strip()
+                if raw_native_mode:
+                    native_discovery = raw_native_mode
+                elif kind == "claude" or "executor.subagent.native_list.v1" in caps:
+                    native_discovery = "native"
+                else:
+                    native_discovery = "flops_only_fallback"
+                if isinstance(res.get("note"), str) and res["note"].strip():
+                    note = res["note"].strip()
+                for raw_entry in cast(List[Any], res.get("sessions") or []):
+                    if not isinstance(raw_entry, dict):
+                        continue
+                    e = cast(Dict[str, Any], raw_entry)
+                    sid = str(e.get("session_id") or "").strip()
+                    if not sid:
+                        continue
+                    rec = flops_by_sid.get(sid)
+                    raw_title = e.get("title") or (rec.get("title") if rec else None)
+                    title_str = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+                    title_src = e.get("title_source") or (rec.get("title_source") if rec else None)
+                    item_cwd = str(e.get("cwd") or (rec.get("cwd") if rec else "") or "")
+                    merged[sid] = {
+                        "session_id": sid,
+                        "title": title_str,
+                        "title_source": title_src if title_str else None,
+                        "prompt_preview": str(e.get("prompt_preview") or (rec.get("prompt_preview") if rec else "") or "")[:200],
+                        "cwd": item_cwd,
+                        "cwd_unknown": bool(e.get("cwd_unknown")) or (not bool(item_cwd)),
+                        "updated_at": str(e.get("updated_at") or e.get("created_at") or (rec.get("updated_at") if rec else "") or ""),
+                        "running": bool(e.get("running")) or bool(rec and str(rec.get("status") or "") in ("spawned", "running", "awaiting_input")),
+                        "status": str((rec or {}).get("status") or ("running" if e.get("running") else "")),
+                        "model": str(e.get("model") or (rec.get("model") if rec else "") or "") or None,
+                        "source": "flops" if rec else str(e.get("source") or "native"),
+                    }
+            else:
+                native_discovery = "rpc_fallback"
+                rpc_error = str((res or {}).get("error") or "无法从执行端获取原生会话列表")
+    elif not agent_installed:
+        native_discovery = "agent_not_installed"
+        note = f"该设备未检测到 {spec.get('label') or kind} CLI。"
+
+    # Merge any Flops-tracked sessions on this device not already returned by executor.
+    for sid, rec in flops_by_sid.items():
+        if sid in merged:
+            continue
+        item = _entry_from_flops(rec)
+        if cwd and item["cwd"] and item["cwd"] != cwd:
+            continue
+        if kw:
+            hay = " ".join(
+                str(item.get(f) or "") for f in ("session_id", "title", "prompt_preview", "cwd")
+            ).lower()
+            if kw not in hay:
+                continue
+        merged[sid] = item
+
+    sessions_list = sorted(
+        merged.values(),
+        key=lambda x: (1 if x.get("running") else 0, str(x.get("updated_at") or "")),
+        reverse=True,
+    )[:bounded_limit]
+    return {
+        "ok": True,
+        "device_id": device_id,
+        "device_name": str(device.get("device_name") or ""),
+        "shared": False,
+        "online": online,
+        "agent_type": kind,
+        "agent_installed": agent_installed,
+        "default_cwd": default_cwd,
+        "workspace_root": ws_root,
+        "scope": "owned",
+        "native_discovery": native_discovery,
+        "sessions": sessions_list,
+        **({"note": note} if note else {}),
+        **({"rpc_error": rpc_error} if rpc_error else {}),
+    }
 
 
 def _share_write_rate_limit(user_id: str) -> None:
@@ -19486,11 +20283,25 @@ async def _enqueue_send_message_internal(
         return {"ok": True, "protocol": 2}
     ref_credentials = request.pop(_conversation_refs.CREDENTIALS_FIELD, None)
     from agent.conversation_system.message_normalize import _extract_flops_attachments_from_raw_message  # pyright: ignore[reportPrivateUsage]
-    attachments = _extract_flops_attachments_from_raw_message(request.get("message"))
-    message = _normalize_client_chat_message(request.get("message"))
+    raw_request_message = request.get("message")
+    attachments = _extract_flops_attachments_from_raw_message(raw_request_message)
+    message = _normalize_client_chat_message(raw_request_message)
     flops_refs = _extract_flops_refs_from_request_body(request)
-    if not _client_chat_message_nonempty(message) and not flops_refs:
+    if not _client_chat_message_nonempty(message) and not flops_refs and request.get("direct_subagent") is None:
         raise HTTPException(status_code=400, detail="message is required")
+    direct_subagent_spec = await asyncio.to_thread(
+        _resolve_direct_subagent_at_admission,
+        request, raw_request_message, attachments, user_id, conversation_id,
+    )
+    if direct_subagent_spec is not None and not _client_chat_message_nonempty(message):
+        # Construct readable fallback display message only if caller sent structured-only body.
+        _ds_dev = direct_subagent_spec.get("device_name_snapshot") or direct_subagent_spec["device_id"]
+        _ds_sess = (
+            "new"
+            if direct_subagent_spec["mode"] == "start"
+            else (direct_subagent_spec.get("session_title_snapshot") or direct_subagent_spec.get("session_id") or "")
+        )
+        message = f"{direct_subagent_spec['command']} @{_ds_dev} @{_ds_sess}\n{direct_subagent_spec['prompt']}"
     kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
     flops_refs, _ = await asyncio.to_thread(
         _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
@@ -19510,6 +20321,10 @@ async def _enqueue_send_message_internal(
         meta["flops_refs"] = flops_refs
     if attachments:
         meta["flops_attachments"] = attachments
+    if direct_subagent_spec is not None:
+        from agent.tools.direct_subagent import DIRECT_SUBAGENT_KIND_KEY, DIRECT_SUBAGENT_METADATA_KEY, DIRECT_SUBAGENT_SOURCE
+        meta[DIRECT_SUBAGENT_METADATA_KEY] = direct_subagent_spec
+        meta[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
     item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
     # Freeze the model and translated effort at acceptance, before queue delay
     # or a later UI/model change. Only non-secret thinking fields are retained.
@@ -19811,7 +20626,11 @@ async def inject_send_queue_item_endpoint(
         conv = {}
     if not str(conv.get("active_chat_v2_run_id") or "").strip():
         raise HTTPException(status_code=409, detail="no active run to inject into")
-    if not await asyncio.to_thread(_inbound.request_injection, user_id, conversation_id, item_id):
+    try:
+        injected = await asyncio.to_thread(_inbound.request_injection, user_id, conversation_id, item_id)
+    except _inbound.InjectionForbidden as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not injected:
         raise HTTPException(status_code=409, detail="消息已被消费或已取消，请刷新状态")
     return {"ok": True, "injected": item_id, "protocol": 2}
 
@@ -20676,6 +21495,19 @@ async def _chat_stream(
         _run_start_exclusive_end = len(session.messages)
         _query = None   # 六种写行为里只有新消息产生框架 Query
         if _req.regenerate:
+            # Validate direct slash subagent commands BEFORE rewinding history so incomplete/unauthorized
+            # edits fail fast with 400/403 and NEVER fall back to the main LLM or mutate history.
+            _regen_direct_spec: Optional[Dict[str, Any]] = None
+            _regen_edited_text = _req.raw_client_message is not None or _req.body.get("direct_subagent") is not None
+            if _regen_edited_text:
+                _regen_direct_spec = await asyncio.to_thread(
+                    _resolve_direct_subagent_at_admission,
+                    _req.body,
+                    _req.raw_client_message,
+                    list(_req.attachments or []),
+                    user_id,
+                    conversation_id,
+                )
             # 重答 = 会话实体操作直写：回复 ID 从完整历史解析回合；user 精确 ID 优先，兼容旧框架序号（rewind_to_user_turn，
             # 越界回退最后一轮），事件精确锚保留本条、删除其后全部（含相邻元消息）。
             # 老 task_id 只接受唯一匹配。「越过其他用户发言须确认」
@@ -20744,6 +21576,39 @@ async def _chat_stream(
                     redis_client=redis_client_user,
                 )
             )
+            if _regen_edited_text and session.messages:
+                from agent.tools.direct_subagent import (
+                    DIRECT_SUBAGENT_CIPHERTEXT_KEY,
+                    DIRECT_SUBAGENT_KIND_KEY,
+                    DIRECT_SUBAGENT_METADATA_KEY,
+                    DIRECT_SUBAGENT_SOURCE,
+                )
+                _anchor_idx: Optional[int] = None
+                for _i in range(len(session.messages) - 1, -1, -1):
+                    _m = session.messages[_i]
+                    if str(_m.get("_msg_id") or "") == str(rewind_anchor_id):
+                        _anchor_idx = _i
+                        break
+                if _anchor_idx is None:
+                    for _i in range(len(session.messages) - 1, -1, -1):
+                        _m = session.messages[_i]
+                        if _m.get("role") == "user" and not _m.get("isMeta"):
+                            _anchor_idx = _i
+                            break
+                if _anchor_idx is not None:
+                    _edited_anchor = session.messages[_anchor_idx]
+                    _em = dict(cast(Dict[str, Any], _edited_anchor.get("metadata"))) if isinstance(_edited_anchor.get("metadata"), dict) else {}
+                    if _regen_direct_spec is not None:
+                        _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                        _em[DIRECT_SUBAGENT_METADATA_KEY] = _regen_direct_spec
+                        _em[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
+                    else:
+                        _em.pop(DIRECT_SUBAGENT_METADATA_KEY, None)
+                        _em.pop(DIRECT_SUBAGENT_KIND_KEY, None)
+                        _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                    _edited_anchor["metadata"] = _em
+                    if _prefix_len is not None:
+                        _prefix_len = min(_prefix_len, _anchor_idx)
             await asyncio.to_thread(
                 lambda: persist_rewound_history(
                     session, session.meta, store=_conversation_store,

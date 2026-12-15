@@ -1477,11 +1477,29 @@ def drain_pending_task_events(r: Any, user_id: str, conversation_id: str,
 def has_wakeable_pending_task_events(r: Any, user_id: str, conversation_id: str) -> bool:
     """队列里是否有**可以单独唤醒** agent 的事件。
 
-    事件带 ``wake: False`` 表示只投递、不唤醒（如外部网站等待租约过期）：它们照样被
+    事件带 ``wake: False`` 表示只投递、不唤醒（如外部网站等待租约过期、直调 subagent 完成）：它们照样被
     活跃 run 的 Inbox / 下一次 run 的入口 drain 消费，但不能成为自主起 run 的理由。缺省（所有既有事件）
     视为可唤醒，行为不变。"""
     return any(ev.get("wake") is not False
                for ev in drain_pending_task_events(r, user_id, conversation_id, consume=False))
+
+
+def ack_pending_task_event_receipts(
+    r: Any, user_id: str, conversation_id: str, receipts: Iterable[str],
+) -> int:
+    """Remove specific already-persisted raw receipts from ``pending_task_events`` without touching newer items."""
+    if r is None or not user_id or not conversation_id:
+        return 0
+    key = pending_task_events_key(user_id, conversation_id)
+    removed = 0
+    for raw in receipts:
+        if not raw:
+            continue
+        try:
+            removed += int(r.lrem(key, 1, raw) or 0)
+        except Exception:
+            pass
+    return removed
 
 
 _PUSH_ONCE_LUA = """

@@ -1,0 +1,1570 @@
+"""Comprehensive unit + real-entrypoint E2E tests for direct slash-command subagent
+invocation (/codex, /cc, /cursor, /agy).
+
+Verifies:
+1. Zero main-LLM calls (neither main run, nor reply_recommendations, title_agent,
+   smart_summary, nor async task_finished wakeup).
+2. Exact byte-for-byte raw prompt preservation (leading spaces, tabs, newlines,
+   code blocks, Markdown, embedded @ and /, CJK, quotes).
+3. No fabricated titles on @new starts (`title` & `_subagent_title_v1` omitted).
+4. Incomplete commands & empty prompts rejected (HTTP 400), NEVER silently falling
+   back to the main LLM.
+5. Encrypted conversations (K_conv) keep zero plaintext at rest in SQLite messages,
+   conversation_inbound, and metadata.llm, while decrypting cleanly and persisting
+   quiet completion cards without waking the main LLM.
+6. Shared device strict isolation: coding_sessions never enumerates owner native
+   disk sessions; grantee cannot continue owner-private sessions (403) or start
+   outside workspace_root (403).
+7. Running-state queueing & forbid mid-run injection (HTTP 409) for both plaintext
+   and encrypted conversations.
+8. Honest failure receipts (offline executor, busy session) without looping or
+   falling back to LLM, plus idempotency on duplicate client_msg_id.
+9. 3-way parity across Python backend, shared flops-chat-ui JS, and Mobile TS.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import httpx
+import pytest
+
+from agent.conversation_system import message_crypto
+from agent.conversation_system.store import upsert_subagent_session
+from agent.tools import executor_sharing as _xshare
+from agent.tools.direct_subagent import (
+    DIRECT_SUBAGENT_CALL_ID_SUFFIX,
+    DIRECT_SUBAGENT_CIPHERTEXT_KEY,
+    DIRECT_SUBAGENT_COMMANDS,
+    DIRECT_SUBAGENT_KIND_KEY,
+    DIRECT_SUBAGENT_METADATA_KEY,
+    DIRECT_SUBAGENT_SOURCE,
+    build_direct_subagent_programmatic_meta,
+    build_direct_subagent_tool_call,
+    parse_plain_text_direct_subagent,
+    validate_direct_subagent_payload,
+)
+from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
+from infra import redis_clients
+from infra.sqlite import get_conn
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure Unit Tests (verbatim prompt, incomplete rejection, crypto, parity)
+# ---------------------------------------------------------------------------
+
+def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -> None:
+    raw_prompt = "  leading spaces\n\tindented line\n```python\nprint('@stay /stay')\n```\n  "
+    spec, err = validate_direct_subagent_payload(
+        {
+            "command": "/codex",
+            "agent_type": "codex",
+            "device_id": "dev_mac_1",
+            "device_name_snapshot": "My MacBook Pro",
+            "mode": "start",
+            "cwd": "/Users/me/Flops",
+            "prompt": raw_prompt,
+        }
+    )
+    assert err is None and spec is not None
+    assert spec["prompt"] == raw_prompt  # exact byte-for-byte preservation!
+    assert spec["agent_type"] == "codex"
+    assert spec["mode"] == "start"
+
+    fn, args = build_direct_subagent_tool_call(spec, client_msg_id="cmid-1")
+    assert fn == "subagent_start"
+    assert args["prompt"] == raw_prompt
+    assert args["track"] == "notify"
+    assert "title" not in args  # never fabricate a fake title!
+    assert "__direct_subagent_allow_untitled" not in args  # canonical history stays clean
+    assert "__wake_on_done" not in args
+
+    # Empty / whitespace-only prompt rejected
+    _, err_empty = validate_direct_subagent_payload(
+        {"command": "/cc", "device_id": "dev_1", "mode": "start", "prompt": "  \n\t  "}
+    )
+    assert err_empty and "正文不能为空" in err_empty
+
+    # Attachments rejected
+    _, err_att = validate_direct_subagent_payload(
+        {"command": "/agy", "device_id": "dev_1", "mode": "start", "prompt": "hi"},
+        has_attachments=True,
+    )
+    assert err_att and "附件" in err_att
+
+    # Plain-text incomplete commands NEVER return (None, None) (never fall back to LLM)
+    for incomplete in (
+        "/codex",
+        "/cc   ",
+        "/cursor @my-mac",
+        "/agy @my-mac @new",
+        "/codex @my-mac @new   \n\t ",
+        "/cc hello without at-mentions",
+    ):
+        draft, perr = parse_plain_text_direct_subagent(incomplete)
+        assert draft is None
+        assert perr is not None, f"incomplete command must error, not fall back: {incomplete!r}"
+
+    # Plain-text complete command preserves indentation after single separator
+    draft_ok, perr_ok = parse_plain_text_direct_subagent("/cc @Mac1 @new\n  keep indent\nline2")
+    assert perr_ok is None and draft_ok is not None
+    assert draft_ok["agent_type"] == "claude"
+    assert draft_ok["device_selector"] == "Mac1"
+    assert draft_ok["mode"] == "start"
+    assert draft_ok["prompt"] == "  keep indent\nline2"
+
+    # Ordinary messages still pass through untouched
+    assert parse_plain_text_direct_subagent("hello /codex world") == (None, None)
+    assert parse_plain_text_direct_subagent("/other-skill hi") == (None, None)
+
+
+def test_direct_subagent_metadata_encryption_roundtrip_and_zero_plaintext() -> None:
+    k_conv = os.urandom(32)
+    secret_prompt = "TOP_SECRET_DIRECT_PROMPT_9911\n  with indent"
+    msg = {
+        "role": "user",
+        "content": f"/agy @SecretMac @new\n{secret_prompt}",
+        "metadata": {
+            DIRECT_SUBAGENT_METADATA_KEY: {
+                "version": 1,
+                "command": "/agy",
+                "agent_type": "agy",
+                "device_id": "dev_secret_1",
+                "device_name_snapshot": "SecretMac",
+                "mode": "start",
+                "cwd": "/Users/alice/secret-repo",
+                "prompt": secret_prompt,
+            },
+            DIRECT_SUBAGENT_KIND_KEY: DIRECT_SUBAGENT_SOURCE,
+        },
+    }
+    stored = message_crypto.encrypt_message_for_storage(msg, k_conv)
+    stored_blob = json.dumps(stored, ensure_ascii=False)
+    assert "TOP_SECRET_DIRECT_PROMPT_9911" not in stored_blob
+    assert "SecretMac" not in stored_blob
+    assert "/Users/alice/secret-repo" not in stored_blob
+    assert DIRECT_SUBAGENT_METADATA_KEY not in stored["metadata"]
+    assert DIRECT_SUBAGENT_CIPHERTEXT_KEY in stored["metadata"]
+    assert stored["metadata"][DIRECT_SUBAGENT_KIND_KEY] == DIRECT_SUBAGENT_SOURCE
+
+    # B1 fail-closed: plaintext direct_subagent without k_conv MUST raise ValueError
+    with pytest.raises(ValueError, match="K_conv is required"):
+        message_crypto.encrypt_message_for_storage(msg, None)
+    # Already-encrypted loopback resave without k_conv succeeds and preserves ciphertext
+    resaved = message_crypto.encrypt_message_for_storage(stored, None)
+    assert resaved["metadata"][DIRECT_SUBAGENT_CIPHERTEXT_KEY] == stored["metadata"][DIRECT_SUBAGENT_CIPHERTEXT_KEY]
+
+    decrypted = message_crypto.decrypt_message_for_use(stored, k_conv)
+    assert decrypted["metadata"][DIRECT_SUBAGENT_METADATA_KEY]["prompt"] == secret_prompt
+    assert DIRECT_SUBAGENT_CIPHERTEXT_KEY not in decrypted["metadata"]
+
+    # Programmatic LLM metadata contains zero user plaintext
+    pmeta = build_direct_subagent_programmatic_meta(
+        identity={"request_id": "r1", "run_id": "run1", "step": 1, "attempt": 1},
+        agent_type="agy",
+        mode="start",
+    )
+    assert pmeta["programmatic"] is True
+    assert pmeta["source"] == DIRECT_SUBAGENT_SOURCE
+    assert pmeta["model"] is None
+    assert secret_prompt not in json.dumps(pmeta)
+    assert "text" not in pmeta.get("direct_subagent", {})
+
+
+def test_cross_layer_direct_subagent_command_parity() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    web_js = repo_root / "FlopsWeb" / "src" / "flops-chat-ui" / "directSubagent.js"
+    mobile_ts = repo_root / "FlopsMobile" / "src" / "chat" / "directSubagent.ts"
+    assert web_js.is_file()
+    assert mobile_ts.is_file()
+
+    script = (
+        f"import {{ DIRECT_SUBAGENT_COMMANDS, detectDirectSubagentCommand }} from {json.dumps(web_js.as_uri())};"
+        "console.log(JSON.stringify({"
+        "  map: Object.fromEntries(DIRECT_SUBAGENT_COMMANDS.map(c => [c.command, c.agent_type])),"
+        "  detected: ['/codex hi', '/cc @a', '/cursor', '/agy', '/other'].map(s => detectDirectSubagentCommand(s)?.agent_type || null)"
+        "}));"
+    )
+    out = subprocess.check_output(["node", "--input-type=module", "-e", script], text=True)
+    parsed = json.loads(out)
+    assert parsed["map"] == DIRECT_SUBAGENT_COMMANDS
+    assert parsed["detected"] == ["codex", "claude", "cursor", "agy", None]
+
+    # Verify Mobile TS mirror declares identical command mappings
+    ts_src = mobile_ts.read_text(encoding="utf-8")
+    for cmd, agent in DIRECT_SUBAGENT_COMMANDS.items():
+        assert f"command: '{cmd}'" in ts_src
+        assert f"agent_type: '{agent}'" in ts_src
+
+
+# ---------------------------------------------------------------------------
+# 2. Real-Entrypoint E2E Harness (reuses real FastAPI server + SQLite + Redis)
+# ---------------------------------------------------------------------------
+
+class _RecordingFailOnCallLLM:
+    """Fake LLM that records every acompletion request and fails if called during direct subagent runs."""
+
+    def __init__(self) -> None:
+        self.requests: List[Dict[str, Any]] = []
+        self.allow_calls: bool = False
+
+    async def acompletion(self, **kwargs: Any) -> Any:
+        from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk
+
+        self.requests.append(dict(kwargs))
+        if not self.allow_calls:
+            raise AssertionError(f"Main LLM MUST NOT be called in direct-subagent path! kwargs keys={list(kwargs.keys())}")
+
+        async def _gen():
+            yield TextStreamChunk(text="Main LLM saw the direct subagent history.")
+            yield FinishStreamChunk(
+                reason="stop",
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
+
+        return _gen()
+
+
+def _register_fake_device(
+    server_mod: Any,
+    owner_uid: str,
+    device_id: str,
+    device_name: str,
+    *,
+    online: bool = True,
+    workspace_root: str = "/Users/dev/Projects",
+    capabilities: List[str] | None = None,
+) -> None:
+    r = redis_clients.redis_client_user
+    assert r is not None
+    caps = capabilities if capabilities is not None else [
+        "executor.codex.agent",
+        "executor.codex.steer.v1",
+        "executor.claude.agent",
+        "executor.claude.steer.v1",
+        "executor.cursor.agent",
+        "executor.agy.agent",
+        "executor.agy.steer_at_safe_boundary.v1",
+        "executor.subagent.title.v1",
+        "executor.subagent.native_list.v1",
+        "executor.keys.conv_escrow.v1",
+        "executor.keys.subagent_escrow.v1",
+    ]
+    rec = {
+        "user_id": owner_uid,
+        "device_id": device_id,
+        "device_name": device_name,
+        "workspace_root": workspace_root,
+        "capabilities": caps,
+        "status": "online" if online else "offline",
+        "ws_connected": online,
+        "online": online,
+        "last_heartbeat_at": "2026-12-14T22:00:00Z",
+        "updated_at": "2026-12-14T22:00:00Z",
+        "registered_at": "2026-12-14T22:00:00Z",
+    }
+    r.sadd(f"local_executors:{owner_uid}", device_id)
+    r.set(f"local_executor:{owner_uid}:{device_id}", json.dumps(rec, ensure_ascii=False))
+
+
+@pytest.fixture()
+def direct_e2e(monkeypatch: pytest.MonkeyPatch) -> Any:
+    import os
+    import redis as _redis
+    import server
+    from agent.conversation_system import flops_runner as _flops_runner_mod
+    from agent.llm_system import user_provider_keys as _upk
+    from agent.tools import chat_dispatch as _chat_dispatch
+    from subsystems.user_system import user_apis as _uapis
+
+    r_bytes = _redis.Redis(
+        host=os.getenv("FLOWSYS_REDIS_HOST", _uapis.REDIS_HOST),
+        port=int(os.getenv("FLOWSYS_REDIS_PORT", _uapis.REDIS_PORT)),
+        db=int(os.getenv("FLOWSYS_REDIS_DB", _uapis.REDIS_USER_DB)),
+        decode_responses=False,
+    )
+    server.app.state.redis_user = r_bytes
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD", "0")
+    monkeypatch.setattr(server, "_chatv2_shutdown_event", None)
+    monkeypatch.setattr(server, "_video_preview_recover_pending_on_boot", lambda _r: None)
+    server.startup_event()
+
+    uid_owner = f"u_direct_owner_{uuid.uuid4().hex[:8]}"
+    uid_grantee = f"u_direct_grantee_{uuid.uuid4().hex[:8]}"
+    active_uid = [uid_owner]
+
+    for uid in (uid_owner, uid_grantee):
+        _upk.set_user_provider_key(uid, "deepseek", f"sk-test-fake-{uid}")
+
+    async def _override_user() -> str:
+        return active_uid[0]
+
+    server.app.dependency_overrides[server.get_current_user_id] = _override_user
+
+    fake_llm = _RecordingFailOnCallLLM()
+    prev_client = _chat_dispatch._llm_stream_client
+    _chat_dispatch.set_llm_stream_client(fake_llm)
+
+    # Intercept auxiliary LLM side-paths too so we PROVE zero auxiliary LLM calls!
+    aux_calls: List[str] = []
+
+    def _fail_title(*args: Any, **kwargs: Any) -> Any:
+        aux_calls.append("title_agent")
+        raise AssertionError("title_agent LLM MUST NOT run on direct-subagent path")
+
+    async def _fail_summary(*args: Any, **kwargs: Any) -> Any:
+        aux_calls.append("smart_summary")
+        raise AssertionError("smart_summary LLM MUST NOT run on direct-subagent path")
+
+    def _fail_reply_recs(*args: Any, **kwargs: Any) -> Any:
+        aux_calls.append("reply_recommendations")
+        raise AssertionError("reply_recommendations LLM MUST NOT run on direct-subagent path")
+
+    monkeypatch.setattr(_flops_runner_mod, "_suggest_conversation_title_sync", _fail_title)
+    monkeypatch.setattr(_flops_runner_mod, "refresh_conversation_summary_after_turn", _fail_summary)
+    monkeypatch.setattr("agent.conversation_system.reply_recommendations.schedule", _fail_reply_recs)
+    monkeypatch.setattr("agent.conversation_system.flops_memory._steward_enabled", lambda: False)
+
+    dispatched_exec_calls: List[Dict[str, Any]] = []
+    exec_handler: List[Any] = [None]
+
+    async def _fake_send_run_tool(
+        user_id: str,
+        device_id: str,
+        task_id: str,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        stream_sink: Any,
+        timeout_seconds: float,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        entry = {
+            "user_id": user_id,
+            "device_id": device_id,
+            "task_id": task_id,
+            "tool_name": tool_name,
+            "arguments": dict(arguments),
+            "kwargs": dict(kwargs),
+        }
+        dispatched_exec_calls.append(entry)
+        if exec_handler[0] is not None:
+            return await exec_handler[0](entry)
+        if tool_name.endswith("_list_sessions"):
+            return {
+                "ok": True,
+                "native_discovery": "native",
+                "sessions": [
+                    {
+                        "session_id": "native-owner-sess-1",
+                        "title": "Owner Private Native Session",
+                        "title_source": "claude.ai-title",
+                        "prompt_preview": "Owner private work",
+                        "cwd": "/Users/dev/Projects/secret",
+                        "updated_at": "2026-12-14T21:00:00Z",
+                        "running": False,
+                        "source": "native",
+                    }
+                ],
+            }
+        # Default async launch result for local_*_agent
+        is_codex = tool_name == "local_codex_agent"
+        is_claude = tool_name == "local_claude_agent"
+        is_agy = tool_name == "local_agy_agent"
+        sid = str(arguments.get("resume_session_id") or f"sess-{uuid.uuid4().hex[:10]}")
+        res: Dict[str, Any] = {
+            "ok": True,
+            "success": True,
+            "task_id": task_id,
+            "session_id": sid,
+            "background": bool(arguments.get("background")),
+            "cwd": arguments.get("cwd") or "/Users/dev/Projects",
+        }
+        if is_codex:
+            res.update({"codex_control": True, "turn_id": f"turn-{task_id[:8]}", "delivery": {"status": "accepted"}})
+        elif is_claude:
+            res.update({"claude_control": True, "turn_id": f"claude-turn-{task_id[:8]}", "delivery": {"status": "accepted"}})
+        elif is_agy:
+            res.update({"agy_control": True, "turn_sequence": 1, "delivery": {"status": "accepted"}})
+        return res
+
+    orig_send_run_tool = server._send_run_tool_and_wait_stream
+    monkeypatch.setattr(server, "_send_run_tool_and_wait_stream", _fake_send_run_tool)
+
+    try:
+        yield SimpleNamespace(
+            server=server,
+            llm=fake_llm,
+            aux_calls=aux_calls,
+            dispatched=dispatched_exec_calls,
+            exec_handler=exec_handler,
+            orig_send_run_tool=orig_send_run_tool,
+            uid_owner=uid_owner,
+            uid_grantee=uid_grantee,
+            active_uid=active_uid,
+        )
+    finally:
+        _chat_dispatch.set_llm_stream_client(prev_client)
+        server.app.dependency_overrides.pop(server.get_current_user_id, None)
+
+
+async def _post_chat_v2_stream(
+    client: httpx.AsyncClient,
+    cid: str,
+    payload: Dict[str, Any],
+) -> tuple[int, List[Dict[str, Any]], bytes]:
+    events: List[Dict[str, Any]] = []
+    async with client.stream(
+        "POST",
+        f"/api/conversations/{cid}/chat_v2",
+        json=payload,
+        headers={"X-Flops-Device-Id": "test-direct-client"},
+    ) as resp:
+        if resp.status_code != 200:
+            return resp.status_code, [], await resp.aread()
+        async for line in resp.aiter_lines():
+            if line.startswith("data: "):
+                try:
+                    events.append(json.loads(line[len("data: "):]))
+                except Exception:
+                    pass
+    return 200, events, b""
+
+
+def test_e2e_zero_llm_direct_start_continue_verbatim_and_quiet_completion(direct_e2e: Any) -> None:
+    async def _run() -> None:
+        server = direct_e2e.server
+        dev_id = f"dev_mac_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, direct_e2e.uid_owner, dev_id, "我的 MacBook", workspace_root="/Users/me/Work")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "Direct Test"})).json()["id"]
+
+            # 1) Direct @new start for all 4 commands (/codex, /cc, /cursor, /agy) with exact verbatim prompt
+            exact_prompt = "  Keep leading spaces!\n\tTab indent\n```js\nconst x = '@not_a_mention /not_cmd';\n```\n中文保留  "
+            for cmd, expected_tool, expected_agent in (
+                ("/codex", "local_codex_agent", "codex"),
+                ("/cc", "local_claude_agent", "claude"),
+                ("/cursor", "local_cursor_agent", "cursor"),
+                ("/agy", "local_agy_agent", "agy"),
+            ):
+                direct_e2e.dispatched.clear()
+                status, events, raw_err = await _post_chat_v2_stream(
+                    client,
+                    cid,
+                    {
+                        "message": f"{cmd} @我的 MacBook @new\n{exact_prompt}",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": cmd,
+                            "agent_type": expected_agent,
+                            "device_id": dev_id,
+                            "device_name_snapshot": "我的 MacBook",
+                            "mode": "start",
+                            "prompt": exact_prompt,
+                        },
+                    },
+                )
+                assert status == 200, raw_err
+                assert len(direct_e2e.llm.requests) == 0
+                assert len(direct_e2e.aux_calls) == 0
+                assert len(direct_e2e.dispatched) == 1
+                call = direct_e2e.dispatched[0]
+                assert call["tool_name"] == expected_tool
+                assert call["arguments"]["prompt"] == exact_prompt  # verbatim!
+                assert call["arguments"]["background"] is True
+                assert "title" not in call["arguments"]  # never fabricate fake title!
+                assert "_subagent_title_v1" not in call["arguments"]
+                assert any(e.get("type") == "tool_call_ready" for e in events)
+                assert any(e.get("type") == "tool_result" for e in events)
+
+            # 2) Direct continue on an existing AGY session + simulate async completion -> card persisted, ZERO LLM wakeup!
+            direct_e2e.dispatched.clear()
+            cont_prompt = "Continue AGY task verbatim\n  second line"
+            status, _, raw_err = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": f"/agy @我的 MacBook @agy-existing-1\n{cont_prompt}",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/agy",
+                        "agent_type": "agy",
+                        "device_id": dev_id,
+                        "device_name_snapshot": "我的 MacBook",
+                        "mode": "continue",
+                        "session_id": "agy-existing-1",
+                        "cwd": "/Users/me/Work/subproj",
+                        "prompt": cont_prompt,
+                    },
+                },
+            )
+            assert status == 200, raw_err
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 1
+            agy_call = direct_e2e.dispatched[0]
+            assert agy_call["tool_name"] == "local_agy_agent"
+            assert agy_call["arguments"]["resume_session_id"] == "agy-existing-1"
+            assert agy_call["arguments"]["cwd"] == "/Users/me/Work/subproj"
+            assert agy_call["arguments"]["prompt"] == cont_prompt
+
+            # Simulate async completion of that AGY task -> must persist subagent_done card with ZERO LLM call!
+            agy_task_id = agy_call["task_id"]
+            assoc = server.get_subagent_task_assoc(redis_clients.redis_client_user, direct_e2e.uid_owner, agy_task_id)
+            assert assoc is not None and assoc.get("wake_on_done") is False
+            await server._subagent_cli_task_finished_with_models(
+                direct_e2e.uid_owner,
+                agy_task_id,
+                assoc,
+                {
+                    "task_id": agy_task_id,
+                    "session_id": "agy-existing-1",
+                    "status": "exited",
+                    "exit_code": 0,
+                    "agent_ok": True,
+                    "result_text": "AGY finished cleanly!",
+                },
+            )
+            assert len(direct_e2e.llm.requests) == 0  # NO main-LLM wakeup on completion!
+
+            # Verify persisted conversation history has the user message, programmatic assistant+tool, AND subagent_done card!
+            conv = (await client.get(f"/api/conversations/{cid}")).json()
+            msgs = conv["messages"]
+            done_cards = [m for m in msgs if m.get("kind") == "task_event" and (m.get("task_event") or {}).get("kind") == "subagent_done"]
+            assert len(done_cards) == 1
+            assert "AGY finished cleanly!" in str(done_cards[0].get("content") or "")
+
+            prog_assts = [
+                m for m in msgs
+                if m.get("role") == "assistant"
+                and (m.get("metadata") or {}).get("llm", {}).get("source") == DIRECT_SUBAGENT_SOURCE
+            ]
+            assert len(prog_assts) == 5
+            assert all(str(m["tool_calls"][0]["id"]).endswith(DIRECT_SUBAGENT_CALL_ID_SUFFIX) for m in prog_assts)
+
+            # 3) Next normal user turn DOES invoke main LLM and sees the direct subagent history + completion card!
+            direct_e2e.llm.allow_calls = True
+            status, _, raw_err = await _post_chat_v2_stream(client, cid, {"message": "总结一下刚才 AGY 做的事情"})
+            assert status == 200, raw_err
+            assert len(direct_e2e.llm.requests) == 1
+            wire_blob = json.dumps(direct_e2e.llm.requests[0]["messages"], ensure_ascii=False)
+            assert "AGY finished cleanly!" in wire_blob
+            assert "agy-existing-1" in wire_blob
+
+    asyncio.run(_run())
+
+
+def test_e2e_incomplete_command_rejected_never_calls_llm(direct_e2e: Any) -> None:
+    async def _run() -> None:
+        server = direct_e2e.server
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "Incomplete Test"})).json()["id"]
+            for bad_body in (
+                {"message": "/codex"},
+                {"message": "/cc @MyMac"},
+                {"message": "/cursor @MyMac @new   "},
+                {
+                    "message": "/agy @MyMac @new",
+                    "direct_subagent": {
+                        "command": "/agy",
+                        "device_id": "dev_1",
+                        "mode": "start",
+                        "prompt": "   \n ",
+                    },
+                },
+            ):
+                status, _, body_bytes = await _post_chat_v2_stream(client, cid, bad_body)
+                assert status == 400, f"expected 400 for {bad_body}, got {status}: {body_bytes!r}"
+            assert len(direct_e2e.llm.requests) == 0
+            conv = (await client.get(f"/api/conversations/{cid}")).json()
+            assert conv["messages"] == []
+
+    asyncio.run(_run())
+
+
+def test_e2e_encrypted_conversation_zero_plaintext_and_forbid_inject(direct_e2e: Any) -> None:
+    async def _run() -> None:
+        server = direct_e2e.server
+        dev_id = f"dev_enc_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, direct_e2e.uid_owner, dev_id, "EncMac", workspace_root="/Users/enc/ws")
+
+        # Generate a 32-byte K_conv and wrap for wire with server TRANSPORT_KEY
+        k_conv = os.urandom(32)
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+        k_conv_wire = base64.b64encode(
+            pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        ).decode("ascii")
+        k_conv_blob = base64.b64encode(aes_gcm_encrypt(k_conv, os.urandom(32))).decode("ascii")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (
+                await client.post("/api/conversations", json={"title": "Enc Direct", "encrypted": True, "k_conv_blob": k_conv_blob})
+            ).json()["id"]
+
+            secret_text = "ULTRA_SECRET_PROMPT_XYZ_7788"
+            status, events, raw_err = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": f"/codex @EncMac @new\n{secret_text}",
+                    "k_conv_wire": k_conv_wire,
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_id,
+                        "device_name_snapshot": "EncMac",
+                        "mode": "start",
+                        "prompt": secret_text,
+                    },
+                },
+            )
+            assert status == 200, raw_err
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 1
+            assert direct_e2e.dispatched[0]["arguments"]["prompt"] == secret_text
+            # SSE response must be encrypted chunks
+            assert any(e.get("type") == "encrypted_chunk" for e in events)
+
+            # Inspect raw SQLite storage across EVERY column: ZERO plaintext prompt/cwd/device_name anywhere at rest!
+            conn = get_conn()
+            msg_rows = conn.execute(
+                "SELECT * FROM messages WHERE conversation_id=?",
+                (cid,),
+            ).fetchall()
+            assert len(msg_rows) >= 3
+            for row in msg_rows:
+                blob = json.dumps(dict(row), ensure_ascii=False, default=str)
+                assert secret_text not in blob
+                assert "EncMac" not in blob
+                assert "/Users/enc/ws" not in blob
+
+            inb_rows = conn.execute(
+                "SELECT * FROM conversation_inbound WHERE conversation_id=?",
+                (cid,),
+            ).fetchall()
+            for row in inb_rows:
+                blob = json.dumps(dict(row), ensure_ascii=False, default=str)
+                assert secret_text not in blob
+                assert "EncMac" not in blob
+
+            # Also simulate quiet task completion on encrypted conversation with k_conv_wire:
+            # must persist encrypted subagent_done card with ZERO plaintext at rest and ZERO LLM calls!
+            task_id = direct_e2e.dispatched[0]["task_id"]
+            assoc = server.get_subagent_task_assoc(redis_clients.redis_client_user, direct_e2e.uid_owner, task_id)
+            assert assoc is not None and assoc.get("wake_on_done") is False
+            await server._subagent_cli_task_finished_with_models(
+                direct_e2e.uid_owner,
+                task_id,
+                assoc,
+                {
+                    "task_id": task_id,
+                    "session_id": "enc-sess-001",
+                    "status": "exited",
+                    "exit_code": 0,
+                    "agent_ok": True,
+                    "result_text": "ENC_SECRET_OUTPUT_9911",
+                    "k_conv_wire": k_conv_wire,
+                },
+            )
+            assert len(direct_e2e.llm.requests) == 0
+            conn = get_conn()
+            msg_rows2 = conn.execute(
+                "SELECT * FROM messages WHERE conversation_id=?",
+                (cid,),
+            ).fetchall()
+            assert len(msg_rows2) > len(msg_rows)
+            done_rows = [dict(r) for r in msg_rows2 if r["kind"] == "task_event"]
+            assert len(done_rows) == 1
+            # B1 strict check: content encrypted AND ZERO plaintext anywhere in EVERY SQLite column (incl. task_event_json)!
+            assert done_rows[0]["content"] is None
+            assert bool(done_rows[0]["content_ciphertext"])
+            for row in msg_rows2:
+                blob = json.dumps(dict(row), ensure_ascii=False, default=str)
+                assert secret_text not in blob
+                assert "ENC_SECRET_OUTPUT_9911" not in blob
+                assert "EncMac" not in blob
+            # B1 strict check on Redis: ZERO plaintext prompt_preview / result_summary in subagent_session / subagent_task / pending_task_events!
+            r_chk = redis_clients.redis_client_user
+            assert r_chk is not None
+            for rkey in r_chk.keys(f"*{direct_e2e.uid_owner}*"):
+                rk_str = rkey.decode("utf-8", errors="replace") if isinstance(rkey, bytes) else str(rkey)
+                if not any(p in rk_str for p in ("subagent_session:", "subagent_task:", "pending_task_events:")):
+                    continue
+                ktype = r_chk.type(rkey)
+                kt_str = ktype.decode("ascii") if isinstance(ktype, bytes) else str(ktype)
+                if kt_str == "string":
+                    raw_val = r_chk.get(rkey)
+                    s_val = raw_val.decode("utf-8", errors="replace") if isinstance(raw_val, bytes) else str(raw_val or "")
+                    assert secret_text not in s_val, f"Plaintext prompt leaked into Redis key {rk_str}"
+                    assert "ENC_SECRET_OUTPUT_9911" not in s_val, f"Plaintext result leaked into Redis key {rk_str}"
+                elif kt_str == "list":
+                    for item in r_chk.lrange(rkey, 0, -1):
+                        s_val = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item or "")
+                        assert secret_text not in s_val, f"Plaintext prompt leaked into Redis list {rk_str}"
+                        assert "ENC_SECRET_OUTPUT_9911" not in s_val, f"Plaintext result leaked into Redis list {rk_str}"
+            # And client decrypting with k_conv recovers the completion result cleanly!
+            conv_enc = (await client.get(f"/api/conversations/{cid}")).json()
+            dec_msgs = [message_crypto.decrypt_message_for_use(m, k_conv) for m in conv_enc["messages"]]
+            assert any("ENC_SECRET_OUTPUT_9911" in str(m.get("content") or "") for m in dec_msgs)
+
+            # Running-state queue + forbid-inject (409) even on encrypted conversation!
+            r = redis_clients.redis_client_user
+            assert r is not None
+            conv_key = f"conversation:{direct_e2e.uid_owner}:{cid}"
+            conv_raw = json.loads(r.get(conv_key))
+            conv_raw["active_chat_v2_run_id"] = "fake-active-run-1"
+            r.set(conv_key, json.dumps(conv_raw))
+
+            q_resp = await client.post(
+                f"/api/conversations/{cid}/send_queue",
+                json={
+                    "client_msg_id": f"queued-direct-{uuid.uuid4().hex[:8]}",
+                    "message": f"/cc @EncMac @new\n{secret_text}_queued",
+                    "k_conv_wire": k_conv_wire,
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/cc",
+                        "agent_type": "claude",
+                        "device_id": dev_id,
+                        "mode": "start",
+                        "prompt": f"{secret_text}_queued",
+                    },
+                },
+            )
+            assert q_resp.status_code == 200, q_resp.text
+            item_id = q_resp.json()["id"]
+
+            inj_resp = await client.post(f"/api/conversations/{cid}/send_queue/{item_id}/inject")
+            assert inj_resp.status_code == 409
+            assert "不支持穿插" in inj_resp.text
+
+    asyncio.run(_run())
+
+
+def test_e2e_shared_device_strict_isolation_and_permissions(direct_e2e: Any) -> None:
+    async def _run() -> None:
+        server = direct_e2e.server
+        r = redis_clients.redis_client_user
+        assert r is not None
+
+        raw_dev_id = f"dev_shared_host_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(
+            server,
+            direct_e2e.uid_owner,
+            raw_dev_id,
+            "OwnerWorkstation",
+            workspace_root="/Users/owner/SharedWS",
+        )
+        _xshare.grant(r, direct_e2e.uid_owner, raw_dev_id, direct_e2e.uid_grantee)
+        shared_public_id = _xshare.compose_shared_id(direct_e2e.uid_owner, raw_dev_id)
+
+        # Register one Flops session belonging to grantee on this shared device
+        upsert_subagent_session(
+            r,
+            direct_e2e.uid_grantee,
+            "grantee-own-sess-1",
+            {
+                "kind": "claude",
+                "device_id": shared_public_id,
+                "status": "done",
+                "cwd": "/Users/owner/SharedWS/projA",
+                "prompt_preview": "Grantee own task",
+            },
+        )
+
+        # Switch active user to grantee
+        direct_e2e.active_uid[0] = direct_e2e.uid_grantee
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) coding_sessions on shared device MUST NOT call executor native disk list RPC and MUST ONLY return grantee's own session
+            direct_e2e.dispatched.clear()
+            list_resp = await client.get(
+                f"/api/local_executor/{shared_public_id}/coding_sessions",
+                params={"agent_type": "claude"},
+            )
+            assert list_resp.status_code == 200, list_resp.text
+            data = list_resp.json()
+            assert data["shared"] is True
+            assert data["scope"] == "shared_owned_only"
+            assert data["native_discovery"] == "restricted_shared"
+            assert len(direct_e2e.dispatched) == 0  # NEVER touched owner's native disk!
+            assert [s["session_id"] for s in data["sessions"]] == ["grantee-own-sess-1"]
+
+            cid = (await client.post("/api/conversations", json={"title": "Shared Perm Test"})).json()["id"]
+
+            # 2) Grantee trying to continue owner's private native session_id -> 403!
+            s_priv, _, b_priv = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/cc @OwnerWorkstation @native-owner-sess-1\nsteal",
+                    "direct_subagent": {
+                        "command": "/cc",
+                        "agent_type": "claude",
+                        "device_id": shared_public_id,
+                        "mode": "continue",
+                        "session_id": "native-owner-sess-1",
+                        "prompt": "steal",
+                    },
+                },
+            )
+            assert s_priv == 403, b_priv
+
+            # 2b) B3: Grantee trying mode="continue" on OWN session with escaped cwd="/etc" -> 403!
+            s_cont_esc, _, b_cont_esc = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/cc @OwnerWorkstation @grantee-own-sess-1\nescape continue",
+                    "direct_subagent": {
+                        "command": "/cc",
+                        "agent_type": "claude",
+                        "device_id": shared_public_id,
+                        "mode": "continue",
+                        "session_id": "grantee-own-sess-1",
+                        "cwd": "/etc",
+                        "prompt": "escape continue",
+                    },
+                },
+            )
+            assert s_cont_esc == 403, b_cont_esc
+
+            # 2c) B3: Grantee trying mode="continue" on OWN claude session with mismatched agent_type="cursor" -> 403!
+            s_kind_mis, _, b_kind_mis = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/cursor @OwnerWorkstation @grantee-own-sess-1\ncross kind",
+                    "direct_subagent": {
+                        "command": "/cursor",
+                        "agent_type": "cursor",
+                        "device_id": shared_public_id,
+                        "mode": "continue",
+                        "session_id": "grantee-own-sess-1",
+                        "cwd": "/Users/owner/SharedWS/projA",
+                        "prompt": "cross kind",
+                    },
+                },
+            )
+            assert s_kind_mis == 403, b_kind_mis
+
+            # 3) Grantee trying @new outside shared device workspace_root -> 403!
+            s_esc, _, b_esc = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/cc @OwnerWorkstation @new\nescape",
+                    "direct_subagent": {
+                        "command": "/cc",
+                        "agent_type": "claude",
+                        "device_id": shared_public_id,
+                        "mode": "start",
+                        "cwd": "/etc",
+                        "prompt": "escape",
+                    },
+                },
+            )
+            assert s_esc == 403, b_esc
+
+            # 4) Grantee @new inside workspace_root succeeds with 0 LLM calls!
+            direct_e2e.dispatched.clear()
+            s_ok, _, b_ok = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/cc @OwnerWorkstation @new\nlegit work",
+                    "direct_subagent": {
+                        "command": "/cc",
+                        "agent_type": "claude",
+                        "device_id": shared_public_id,
+                        "mode": "start",
+                        "cwd": "/Users/owner/SharedWS/projA",
+                        "prompt": "legit work",
+                    },
+                },
+            )
+            assert s_ok == 200, b_ok
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 1
+            assert direct_e2e.dispatched[0]["arguments"]["cwd"] == "/Users/owner/SharedWS/projA"
+
+    asyncio.run(_run())
+
+
+def test_e2e_offline_failure_receipt_and_no_llm_fallback(direct_e2e: Any) -> None:
+    async def _run() -> None:
+        server = direct_e2e.server
+        dev_id = f"dev_off_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, direct_e2e.uid_owner, dev_id, "OfflineMac", online=False)
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "Offline Test"})).json()["id"]
+            status, events, raw_err = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/codex @OfflineMac @new\nrun tests",
+                    "direct_subagent": {
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_id,
+                        "mode": "start",
+                        "prompt": "run tests",
+                    },
+                },
+            )
+            assert status == 200, raw_err
+            assert len(direct_e2e.llm.requests) == 0  # Even on failure, NEVER invokes main LLM!
+            conv = (await client.get(f"/api/conversations/{cid}")).json()
+            tool_msgs = [m for m in conv["messages"] if m.get("role") == "tool"]
+            assert len(tool_msgs) == 1
+            parsed = json.loads(tool_msgs[0]["content"])
+            assert parsed.get("success") is False or parsed.get("ok") is False
+
+    asyncio.run(_run())
+
+
+def test_e2e_client_msg_id_idempotency_and_queued_direct_drain(direct_e2e: Any) -> None:
+    """Duplicate client_msg_id deduplicates cleanly; queued direct command preserves metadata & forbids inject."""
+    async def _run() -> None:
+        server = direct_e2e.server
+        dev_id = f"dev_idem_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, direct_e2e.uid_owner, dev_id, "IdemMac", workspace_root="/Users/idem/ws")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "Idem Test"})).json()["id"]
+
+            # Simulate an active run so send_queue keeps the item queued
+            r = redis_clients.redis_client_user
+            assert r is not None
+            conv_key = f"conversation:{direct_e2e.uid_owner}:{cid}"
+            conv_raw = json.loads(r.get(conv_key))
+            conv_raw["active_chat_v2_run_id"] = "fake-active-run-idem"
+            r.set(conv_key, json.dumps(conv_raw))
+
+            cmid = f"direct-idem-{uuid.uuid4().hex[:10]}"
+            body = {
+                "client_msg_id": cmid,
+                "message": "/cursor @IdemMac @new\n  exact queued prompt\nline 2  ",
+                "direct_subagent": {
+                    "version": 1,
+                    "command": "/cursor",
+                    "agent_type": "cursor",
+                    "device_id": dev_id,
+                    "device_name_snapshot": "IdemMac",
+                    "mode": "start",
+                    "prompt": "  exact queued prompt\nline 2  ",
+                },
+            }
+            r1 = await client.post(f"/api/conversations/{cid}/send_queue", json=body)
+            r2 = await client.post(f"/api/conversations/{cid}/send_queue", json=body)
+            assert r1.status_code == 200, r1.text
+            assert r2.status_code == 200, r2.text
+            assert r1.json()["id"] == r2.json()["id"]  # Idempotent dedup!
+
+            q_list = (await client.get(f"/api/conversations/{cid}/send_queue")).json()
+            items = q_list.get("items") or []
+            assert len(items) == 1
+            assert (items[0].get("metadata") or {}).get("direct_subagent", {}).get("prompt") == "  exact queued prompt\nline 2  "
+
+            # Injecting a queued direct-subagent item MUST return 409
+            inj = await client.post(f"/api/conversations/{cid}/send_queue/{items[0]['id']}/inject")
+            assert inj.status_code == 409
+            assert len(direct_e2e.llm.requests) == 0
+
+    asyncio.run(_run())
+
+
+def test_e2e_strict_zero_llm_with_steward_on_no_api_key_compaction_race_and_regenerate(
+    direct_e2e: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2 regression with production switches ON:
+    1) Memory Steward enabled (not turned off) -> schedule_remember MUST NOT be called.
+    2) User with ZERO main-LLM API keys configured -> direct subagent STILL succeeds (no PreflightError).
+    3) Pre-loop compaction hooks -> MUST NOT run on direct-subagent turn.
+    4) Real _receive_codex_task_event + Lua record_codex_receipt after dispatch timeout -> preserves wake_on_done=False.
+    5) Regenerate editing message into incomplete /codex -> 400 (no LLM); complete /agy -> direct 0-LLM dispatch.
+    """
+    from agent.conversation_system import flops_runner as _flops_runner_mod
+
+    async def _run() -> None:
+        server = direct_e2e.server
+        # Brand new user with NO LLM provider API keys whatsoever!
+        uid_nokey = f"u_direct_nokey_{uuid.uuid4().hex[:8]}"
+        direct_e2e.active_uid[0] = uid_nokey
+
+        dev_id = f"dev_b2_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, uid_nokey, dev_id, "NoKeyMac", workspace_root="/Users/nokey/ws")
+
+        # Keep Memory Steward ENABLED and assert schedule_remember is NEVER triggered!
+        monkeypatch.setenv("FLOPS_MEMORY_STEWARD", "1")
+        monkeypatch.setattr("agent.conversation_system.flops_memory._steward_enabled", lambda: True)
+        steward_calls: List[str] = []
+
+        def _fail_remember(self_agent: Any, session: Any) -> None:
+            steward_calls.append("schedule_remember")
+            raise AssertionError("Memory Steward schedule_remember MUST NOT run on direct subagent turn!")
+
+        from flops_agent.entities.agent import Agent as _FrameworkAgent
+        monkeypatch.setattr(_FrameworkAgent, "schedule_remember", _fail_remember)
+
+        compaction_calls: List[str] = []
+
+        async def _fail_await_compact(self_r: Any, *a: Any, **k: Any) -> None:
+            compaction_calls.append("await_compaction")
+            raise AssertionError("_await_compaction_pre_loop MUST NOT run on direct subagent turn!")
+
+        async def _fail_sched_compact(self_r: Any, *a: Any, **k: Any) -> None:
+            compaction_calls.append("schedule_compaction")
+            raise AssertionError("_schedule_compaction_pre_loop MUST NOT run on direct subagent turn!")
+
+        monkeypatch.setattr(_flops_runner_mod.FlopsRunner, "_await_compaction_pre_loop", _fail_await_compact)
+        monkeypatch.setattr(_flops_runner_mod.FlopsRunner, "_schedule_compaction_pre_loop", _fail_sched_compact)
+
+        # Simulate a Codex dispatch that times out (delivery.status="unknown"), then real WS task_finished arrives!
+        async def _timeout_codex(entry: Dict[str, Any]) -> Dict[str, Any]:
+            if entry["tool_name"] == "local_codex_agent":
+                return {
+                    "ok": True,
+                    "codex_control": True,
+                    "background": True,
+                    "task_id": entry["task_id"],
+                    "session_id": "codex-race-sess-1",
+                    "turn_id": "turn-race-1",
+                    # Omit delivery -> server records delivery={"status": "unknown"} and skips post-dispatch receipt!
+                }
+            return {
+                "ok": True,
+                "success": True,
+                "agent_type": "agy",
+                "session_id": "agy-regen-sess-1",
+                "task_id": entry["task_id"],
+                "background": True,
+                "cwd": "/Users/nokey/ws",
+            }
+
+        direct_e2e.exec_handler[0] = _timeout_codex
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "B2 Strict Zero LLM"})).json()["id"]
+
+            # 1) Direct /codex with ZERO API keys, Steward ON, Compaction spy ON -> 200 & 0 LLM calls!
+            status, events, raw_err = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/codex @NoKeyMac @new\nfix race condition",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_id,
+                        "device_name_snapshot": "NoKeyMac",
+                        "mode": "start",
+                        "prompt": "fix race condition",
+                    },
+                },
+            )
+            assert status == 200, raw_err
+            assert len(direct_e2e.llm.requests) == 0
+            assert steward_calls == []
+            assert compaction_calls == []
+            assert len(direct_e2e.dispatched) == 1
+            codex_tid = direct_e2e.dispatched[0]["task_id"]
+            assert direct_e2e.dispatched[0]["arguments"].get("_subagent_wake_on_done") is False
+
+            # 2) Real WS callback `_receive_codex_task_event` -> real Lua `record_codex_receipt`
+            # EVEN THOUGH dispatch timed out (delivery="unknown"), pre-dispatch assoc + subagent_wake_on_done=False
+            # MUST keep wake=False and persist subagent_done card with ZERO LLM wakeup!
+            ws_acks: List[Dict[str, Any]] = []
+
+            class _FakeWS:
+                async def send_json(self, msg: Dict[str, Any]) -> None:
+                    ws_acks.append(msg)
+
+            await server._receive_codex_task_event(
+                _FakeWS(),
+                uid_nokey,
+                dev_id,
+                {
+                    "type": "task_finished",
+                    "task_id": codex_tid,
+                    "session_id": "codex-race-sess-1",
+                    "turn_id": "turn-race-1",
+                    "conversation_id": cid,
+                    "subagent_track": "notify",
+                    "subagent_wake_on_done": False,
+                    "background": True,
+                    "execution_status": "completed",
+                    "agent_ok": True,
+                    "ok": True,
+                    "exit_code": 0,
+                    "result_text": "Race fixed cleanly via real Lua receipt",
+                    "message_id": "msg-race-1",
+                    "delivery": {"status": "accepted"},
+                },
+            )
+            assert len(ws_acks) == 1 and ws_acks[0]["type"] == "task_event_ack"
+            assert len(direct_e2e.llm.requests) == 0
+            conv = (await client.get(f"/api/conversations/{cid}")).json()
+            done_cards = [
+                m for m in conv["messages"]
+                if m.get("kind") == "task_event" and (m.get("task_event") or {}).get("kind") == "subagent_done"
+            ]
+            assert len(done_cards) == 1
+            assert "Race fixed cleanly" in str(done_cards[0].get("content") or "")
+
+            # 3) Regenerate editing first user turn into incomplete `/codex @NoKeyMac` -> 400 & 0 LLM!
+            user_msgs = [m for m in conv["messages"] if m.get("role") == "user" and not m.get("isMeta")]
+            first_uid_msg = user_msgs[0]["_msg_id"]
+            s_inc, _, b_inc = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "regenerate": True,
+                    "regenerate_user_message_id": first_uid_msg,
+                    "confirm_truncate": True,
+                    "message": "/codex @NoKeyMac",
+                },
+            )
+            assert s_inc == 400, b_inc
+            assert len(direct_e2e.llm.requests) == 0
+
+            # 4) Regenerate editing first user turn into complete `/agy` -> 200 direct dispatch & 0 LLM!
+            direct_e2e.dispatched.clear()
+            s_reg, _, b_reg = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "regenerate": True,
+                    "regenerate_user_message_id": first_uid_msg,
+                    "confirm_truncate": True,
+                    "message": "/agy @NoKeyMac @new\nrerun with agy",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/agy",
+                        "agent_type": "agy",
+                        "device_id": dev_id,
+                        "device_name_snapshot": "NoKeyMac",
+                        "mode": "start",
+                        "prompt": "rerun with agy",
+                    },
+                },
+            )
+            assert s_reg == 200, b_reg
+            assert len(direct_e2e.llm.requests) == 0
+            assert steward_calls == []
+            assert compaction_calls == []
+            assert len(direct_e2e.dispatched) == 1
+            assert direct_e2e.dispatched[0]["tool_name"] == "local_agy_agent"
+            assert direct_e2e.dispatched[0]["arguments"]["prompt"] == "rerun with agy"
+
+    asyncio.run(_run())
+
+
+def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quiet_wake(
+    direct_e2e: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """UNMOCKED critical-boundary E2E regression covering R1 (backend payload), R2, R3, keystash order & 0 LLM:
+    - Real BgTaskRegistry serialization (imported directly from FlopsDesktop/python_core)
+    - Real /api/ws/executor WebSocket + real server._send_run_tool_and_wait_stream (NO dispatch stub)
+    - Real FastAPI HTTP + real SQLite + real Redis + real Inbox SSE capture
+    - Production FLOPS_MEMORY_STEWARD="1" ON + ZERO main-LLM API keys
+    - Encrypted conversation: BOTH failing Cursor task (before RPC return!) and quiet Codex task (without
+      pre-dispatch Redis assoc!) produce ZERO plaintext across SQLite, ALL Redis keys, and ALL Inbox SSE lines,
+      while decrypting cleanly with K_conv and invoking 0 main-LLM / 0 steward calls.
+    """
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from starlette.testclient import TestClient
+
+    from agent.conversation_system.message_crypto import decrypt_message_for_use
+    import agent.conversation_system.store as conv_store
+    from flops_agent.entities.agent import Agent as _FrameworkAgent
+
+    server = direct_e2e.server
+
+    # Load REAL BgTaskRegistry + REAL SQLite ResultOutbox directly from FlopsDesktop/python_core
+    desktop_root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
+    assert (desktop_root / "python_core" / "executor" / "bg_task_registry.py").is_file()
+    monkeypatch.syspath_prepend(str(desktop_root))
+    from python_core.executor import result_outbox as _result_outbox
+    from python_core.executor.bg_task_registry import BgTaskRegistry
+
+    _real_outbox = _result_outbox.ResultOutbox(db_path=tmp_path / "executor_outbox.db")
+    monkeypatch.setattr(_result_outbox, "_singleton", _real_outbox)
+
+    # Restore REAL _send_run_tool_and_wait_stream so dispatch goes over the real WebSocket!
+    monkeypatch.setattr(server, "_send_run_tool_and_wait_stream", direct_e2e.orig_send_run_tool)
+
+    # Enable production Memory Steward + use brand-new user with ZERO main-LLM API keys
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD", "1")
+    monkeypatch.setattr("agent.conversation_system.flops_memory._steward_enabled", lambda: True)
+    steward_calls: list[Any] = []
+    monkeypatch.setattr(_FrameworkAgent, "schedule_remember", lambda *a, **kw: steward_calls.append((a, kw)))
+
+    uid = f"u_realws_{uuid.uuid4().hex[:8]}"
+    direct_e2e.active_uid[0] = uid
+    dev_id = f"dev_realws_{uuid.uuid4().hex[:8]}"
+    ws_token = f"tok_realws_{uuid.uuid4().hex[:12]}"
+    monkeypatch.setattr(server, "get_user_id_from_token", lambda tok, _r=None: uid if tok == ws_token else None)
+    monkeypatch.setattr(
+        "subsystems.releasing_system.executor_compat.is_core_version_supported",
+        lambda v: (True, v or "0.1.76", None),
+    )
+
+    # Transparently capture EVERY Inbox SSE line without altering real delivery
+    captured_sse_lines: list[str] = []
+    orig_broadcast = server._inbox_sse_broadcast_line
+
+    async def _spy_broadcast(target_uid: str, line: str) -> None:
+        if target_uid == uid:
+            captured_sse_lines.append(line)
+        await orig_broadcast(target_uid, line)
+
+    monkeypatch.setattr(server, "_inbox_sse_broadcast_line", _spy_broadcast)
+
+    secret_prompt = "  SECRET_PROMPT_WS_R2_ALPHA\n  keep_indent  "
+    secret_term_err = "SECRET_TERM_ERR_R2_BETA"
+    secret_denied = "SECRET_DENIED_ACTION_R2_GAMMA"
+    secret_err_out = "SECRET_CURSOR_FAILURE_OUT_R2_DELTA"
+    secret_cwd = "/Users/secret/private_repo_r2_eps"
+    secret_codex_out = "SECRET_CODEX_QUIET_RESULT_R3_ZETA"
+    secret_codex_prompt = "SECRET_CODEX_PROMPT_R3_ETA"
+
+    k_conv = os.urandom(32)
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+    k_conv_wire = base64.b64encode(
+        pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+    ).decode("ascii")
+    k_conv_blob = base64.b64encode(aes_gcm_encrypt(k_conv, os.urandom(32))).decode("ascii")
+
+    async def _asgi_app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            await receive()
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+            await send({"type": "lifespan.shutdown.complete"})
+        else:
+            await server.app(scope, receive, send)
+
+    with TestClient(_asgi_app) as client, client.websocket_connect("/api/ws/executor") as executor_ws:
+        executor_ws.send_json({
+            "type": "auth",
+            "access_token": ws_token,
+            "device_id": dev_id,
+            "device_name": "RealWSMac",
+            "workspace_root": "/Users/real/ws",
+            "core_version": "0.1.76",
+            "capabilities": [
+                "executor.codex.agent",
+                "executor.codex.steer.v1",
+                "executor.claude.agent",
+                "executor.claude.steer.v1",
+                "executor.cursor.agent",
+                "executor.agy.agent",
+                "executor.agy.steer_at_safe_boundary.v1",
+                "executor.subagent.title.v1",
+                "executor.subagent.native_list.v1",
+                "executor.keys.conv_escrow.v1",
+                "executor.keys.subagent_escrow.v1",
+            ],
+        })
+        auth_reply = executor_ws.receive_json()
+        assert auth_reply["type"] == "auth_ok"
+
+        # Create encrypted conversation
+        c_resp = client.post(
+            "/api/conversations",
+            json={"title": "[encrypted]", "encrypted": True, "k_conv_blob": k_conv_blob},
+        )
+        assert c_resp.status_code == 200, c_resp.text
+        cid = c_resp.json()["id"]
+        enc_headers = {"X-Flops-Device-Id": "test-real-ws-client"}
+
+        def _ws_recv(ws: Any, *, timeout: float = 8.0, pending_fut: Any = None, label: str = "") -> Dict[str, Any]:
+            import threading
+            box: Dict[str, Any] = {}
+            done_ev = threading.Event()
+
+            def _reader() -> None:
+                try:
+                    box["msg"] = ws.receive_json()
+                except BaseException as exc:
+                    box["err"] = exc
+                finally:
+                    done_ev.set()
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+            deadline_r = time.time() + timeout
+            while time.time() < deadline_r:
+                if done_ev.wait(timeout=0.05):
+                    if "err" in box:
+                        raise box["err"]
+                    return box["msg"]
+                if pending_fut is not None and pending_fut.done():
+                    resp_early = pending_fut.result()
+                    if done_ev.is_set() and "msg" in box:
+                        return box["msg"]
+                    raise AssertionError(
+                        f"[{label}] HTTP request ended before WS message arrived: "
+                        f"status={resp_early.status_code} body={resp_early.text[:600]}"
+                    )
+            extra_info = f" pending_fut.done={pending_fut.done()}" if pending_fut is not None else ""
+            raise TimeoutError(f"[{label}] Timed out after {timeout}s waiting for WebSocket message.{extra_info}")
+
+        # Initialize REAL BgTaskRegistry (no mock registry!)
+        registry = BgTaskRegistry()
+        try:
+            # 1) Send encrypted direct /cursor command in background thread so main thread drives real WS
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(
+                    client.post,
+                    f"/api/conversations/{cid}/chat_v2",
+                    json={
+                        "message": f"/cursor @RealWSMac @new\n{secret_prompt}",
+                        "k_conv_wire": k_conv_wire,
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": "/cursor",
+                            "agent_type": "cursor",
+                            "device_id": dev_id,
+                            "device_name_snapshot": "RealWSMac",
+                            "mode": "start",
+                            "cwd": secret_cwd,
+                            "prompt": secret_prompt,
+                        },
+                    },
+                    headers=enc_headers,
+                )
+
+                # Receive REAL run_tool over /api/ws/executor
+                run_tool_msg = _ws_recv(executor_ws, pending_fut=fut)
+                assert run_tool_msg["type"] == "run_tool"
+                assert run_tool_msg["tool_name"] == "local_cursor_agent"
+                assert run_tool_msg["arguments"]["prompt"] == secret_prompt
+                assert run_tool_msg["arguments"].get("_subagent_wake_on_done") is False
+                cursor_tid = str(run_tool_msg["task_id"])
+                cursor_sid = f"cursor-ws-fail-{uuid.uuid4().hex[:8]}"
+
+                # Use REAL BgTaskRegistry to serialize task_started AND failing task_finished!
+                registry.register_managed(
+                    task_id=cursor_tid,
+                    pid=4242,
+                    cancel=lambda: True,
+                    cwd=secret_cwd,
+                    conversation_id=cid,
+                    user_id=uid,
+                    device_id=dev_id,
+                    description=f"cursor 子 agent：{secret_prompt[:60]}",
+                    extra={
+                        "subagent_kind": "cursor",
+                        "subagent_track": "notify",
+                        "subagent_wake_on_done": False,
+                        "session_id": cursor_sid,
+                        "agent_cwd": secret_cwd,
+                        "prompt_preview": secret_prompt[:120],
+                    },
+                )
+                started_payload = registry._build_started_payload(cursor_tid)
+                assert started_payload is not None
+                assert started_payload.get("subagent_wake_on_done") is False
+                executor_ws.send_json(started_payload)
+                ack1 = _ws_recv(executor_ws)
+                assert ack1 == {"type": "task_event_ack", "task_id": cursor_tid, "event": "started"}
+
+                # Complete as FAILED BEFORE returning run_tool result -> tests fast-finish + pre-dispatch keystash!
+                registry.complete_managed(
+                    cursor_tid,
+                    {
+                        "agent_ok": False,
+                        "ok": False,
+                        "result_text": secret_err_out,
+                        "terminal_error": {"code": "cursor_crash", "message": secret_term_err},
+                        "denied_actions": [{"action": secret_denied}],
+                    },
+                    1,
+                )
+                finished_payload = registry._build_finished_payload(cursor_tid)
+                assert finished_payload is not None
+                assert finished_payload.get("subagent_wake_on_done") is False
+                executor_ws.send_json(finished_payload)
+                ack2 = _ws_recv(executor_ws)
+                assert ack2 == {"type": "task_event_ack", "task_id": cursor_tid, "event": "finished"}
+
+                # Now return the launch RPC reply to unblock /chat_v2
+                executor_ws.send_json({
+                    "type": "result",
+                    "task_id": cursor_tid,
+                    "result": {
+                        "ok": True,
+                        "success": True,
+                        "task_id": cursor_tid,
+                        "session_id": cursor_sid,
+                        "background": True,
+                        "cwd": secret_cwd,
+                    },
+                })
+                res_ack = _ws_recv(executor_ws, label="tool_result_ack")
+                assert res_ack == {"type": "tool_result_ack", "task_id": cursor_tid}
+                http_resp = fut.result(timeout=15)
+                assert http_resp.status_code == 200, http_resp.text
+
+            # 2) R3 real WS chain: Codex control task WITHOUT any pre-written Redis subagent_task assoc!
+            #    ONLY the real BgTaskRegistry-serialized `subagent_wake_on_done: False` prevents waking main LLM!
+            codex_tid = f"codex-realws-{uuid.uuid4().hex[:10]}"
+            codex_sid = f"codex-ws-sess-{uuid.uuid4().hex[:8]}"
+            r = redis_clients.redis_client_user
+            assert r is not None
+            r.delete(f"subagent_task:{uid}:{codex_tid}")
+            registry.register_managed(
+                task_id=codex_tid,
+                pid=4343,
+                cancel=lambda: True,
+                cwd=secret_cwd,
+                conversation_id=cid,
+                user_id=uid,
+                device_id=dev_id,
+                description=f"codex 子 agent：{secret_codex_prompt}",
+                extra={
+                    "subagent_kind": "codex",
+                    "subagent_track": "notify",
+                    "subagent_wake_on_done": False,
+                    "codex_control": True,
+                    "session_id": codex_sid,
+                    "turn_id": f"turn-{codex_tid[:8]}",
+                    "message_id": f"msg-{codex_tid[:8]}",
+                    "agent_cwd": secret_cwd,
+                    "prompt_preview": secret_codex_prompt,
+                },
+            )
+            registry.complete_managed(
+                codex_tid,
+                {
+                    "execution_status": "completed",
+                    "agent_ok": True,
+                    "ok": True,
+                    "result_text": secret_codex_out,
+                    "delivery": {"status": "accepted"},
+                },
+                0,
+            )
+            codex_finished = registry._build_finished_payload(codex_tid)
+            assert codex_finished is not None
+            assert codex_finished.get("subagent_wake_on_done") is False
+            executor_ws.send_json(codex_finished)
+            ack3 = _ws_recv(executor_ws)
+            assert ack3 == {"type": "task_event_ack", "task_id": codex_tid, "event": "finished"}
+
+            # Wait briefly for detached completion handlers to persist both subagent_done cards to SQLite
+            deadline = time.time() + 5.0
+            done_rows: list[dict[str, Any]] = []
+            while time.time() < deadline:
+                conv_data = client.get(f"/api/conversations/{cid}").json()
+                raw_msgs = conv_data.get("messages") or []
+                done_rows = [
+                    m for m in raw_msgs
+                    if m.get("kind") == "task_event" and (m.get("task_event") or {}).get("kind") == "subagent_done"
+                ]
+                if len(done_rows) >= 2:
+                    break
+                time.sleep(0.05)
+        finally:
+            registry.shutdown()
+            _real_outbox.close()
+
+    assert len(done_rows) >= 2, f"Expected 2 persisted encrypted subagent_done cards, got {len(done_rows)}"
+    # Zero main-LLM calls and zero Memory Steward invocations even with FLOPS_MEMORY_STEWARD="1" and 0 API keys!
+    assert len(direct_e2e.llm.requests) == 0
+    assert steward_calls == []
+    assert direct_e2e.aux_calls == []
+
+    all_secrets = [
+        "SECRET_PROMPT_WS_R2_ALPHA",
+        secret_term_err,
+        secret_denied,
+        secret_err_out,
+        "private_repo_r2_eps",
+        secret_codex_out,
+        secret_codex_prompt,
+    ]
+
+    # A) Inbox SSE MUST have fired for task events AND contain ZERO plaintext secrets!
+    assert len(captured_sse_lines) > 0, "Expected real Inbox SSE task_status notifications"
+    sse_blob = "\n".join(captured_sse_lines)
+    for sec in all_secrets:
+        assert sec not in sse_blob, f"Inbox SSE leaked plaintext secret {sec!r}: {sse_blob}"
+
+    # A2) HTTP /chat_v2 SSE egress MUST be encrypted_chunk with ZERO plaintext secrets!
+    assert "encrypted_chunk" in http_resp.text
+    for sec in all_secrets:
+        assert sec not in http_resp.text, f"Encrypted /chat_v2 HTTP SSE leaked plaintext secret {sec!r}"
+
+    # B) ALL persistent/subagent/conversation Redis keys MUST exist where expected AND contain ZERO plaintext secrets!
+    #    (Exclude only the pre-existing ephemeral `chatv2:run:*:buffer` replay buffer, which is encrypted at HTTP egress.)
+    r = redis_clients.redis_client_user
+    assert r is not None
+    assert r.get(f"subagent_task:{uid}:{cursor_tid}") is not None
+    assert r.get(f"subagent_session:{uid}:{cursor_sid}") is not None
+    assert r.get(f"subagent_task:{uid}:{codex_tid}") is not None
+    assert r.get(f"subagent_session:{uid}:{codex_sid}") is not None
+    redis_dump: list[str] = []
+    for rk in r.keys("*"):
+        kname = rk.decode() if isinstance(rk, bytes) else str(rk)
+        if kname.startswith("chatv2:run:") and kname.endswith(":buffer"):
+            continue
+        ktype = r.type(rk)
+        if isinstance(ktype, bytes):
+            ktype = ktype.decode()
+        if ktype == "string":
+            val = r.get(rk)
+            redis_dump.append(f"{kname}={val}")
+        elif ktype == "list":
+            redis_dump.append(f"{kname}={r.lrange(rk, 0, -1)}")
+        elif ktype == "hash":
+            redis_dump.append(f"{kname}={r.hgetall(rk)}")
+    redis_blob = "\n".join(redis_dump)
+    for sec in all_secrets:
+        assert sec not in redis_blob, f"Redis leaked plaintext secret {sec!r} in:\n{redis_blob}"
+
+    # C) ALL raw SQLite message rows (EVERY column) MUST contain ZERO plaintext secrets!
+    conn = get_conn()
+    raw_rows = conn.execute("SELECT * FROM messages WHERE conversation_id=?", (cid,)).fetchall()
+    raw_sqlite_blob = json.dumps([dict(row) for row in raw_rows], ensure_ascii=False)
+    for sec in all_secrets:
+        assert sec not in raw_sqlite_blob, f"SQLite leaked plaintext secret {sec!r}"
+
+    # D) Decrypt persisted subagent_done cards with K_conv: verify client gets real error & conclusion!
+    decrypted_done = [decrypt_message_for_use(row, k_conv) for row in done_rows]
+    cursor_cards = [m for m in decrypted_done if (m.get("task_event") or {}).get("subagent_kind") == "cursor"]
+    codex_cards = [m for m in decrypted_done if (m.get("task_event") or {}).get("subagent_kind") == "codex"]
+    assert len(cursor_cards) == 1 and len(codex_cards) == 1
+    assert (cursor_cards[0].get("task_event") or {}).get("encrypted_content_only") is True
+    assert (codex_cards[0].get("task_event") or {}).get("encrypted_content_only") is True
+    assert secret_term_err in str(cursor_cards[0].get("content") or "")
+    assert secret_err_out in str(cursor_cards[0].get("content") or "")
+    assert secret_codex_out in str(codex_cards[0].get("content") or "")
+
+
+
