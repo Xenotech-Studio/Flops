@@ -1201,6 +1201,23 @@ def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quie
 
     server = direct_e2e.server
 
+    # Linux production uses kernel keyring (libkeyutils). On macOS/dev hosts without libkeyutils,
+    # substitute a faithful in-memory keystash so this E2E still verifies real keystash ordering,
+    # encrypted persistence, and zero-plaintext invariants instead of failing on missing libkeyutils.
+    if not server._keystash.available():
+        _mem_stash: dict[str, bytes] = {}
+        monkeypatch.setattr(
+            server,
+            "_keystash",
+            SimpleNamespace(
+                available=lambda: True,
+                put=lambda name, payload, ttl_seconds=3600: (_mem_stash.__setitem__(name, bytes(payload)), True)[1],
+                peek=lambda name: _mem_stash.get(name),
+                take=lambda name: _mem_stash.pop(name, None),
+                evict=lambda name: _mem_stash.pop(name, None) is not None,
+            ),
+        )
+
     # Load REAL BgTaskRegistry + REAL SQLite ResultOutbox directly from FlopsDesktop/python_core
     desktop_root = Path(__file__).resolve().parents[2] / "FlopsDesktop"
     assert (desktop_root / "python_core" / "executor" / "bg_task_registry.py").is_file()
