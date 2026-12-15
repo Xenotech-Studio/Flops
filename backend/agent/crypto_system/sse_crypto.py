@@ -91,13 +91,32 @@ def _wrap_sse_chunk_with_kconv(
     return f"{_DATA_PREFIX}{wrapper}{_DATA_SUFFIX}"
 
 
+def is_encrypted_sse_frame(chunk: str) -> bool:
+    """Return True iff ``chunk`` is a valid JSON SSE frame whose outer type is ``encrypted_chunk``."""
+    parsed_pair = _parse_sse_json(chunk)
+    if parsed_pair is None:
+        return False
+    _, parsed = parsed_pair
+    return isinstance(parsed, dict) and cast(dict[str, Any], parsed).get("type") == "encrypted_chunk"
+
+
 def protect_kconv_buffer_frame(chunk: str, kconv: bytes) -> str:
     """Protect a coalesced SSE frame with K_conv before it enters Run._log / Redis buffer.
 
-    Non-sensitive SSE keepalive comments (``: ...``) pass through unchanged; every JSON
-    frame is sealed into an ``encrypted_chunk`` (preserving ``_terminal`` only on
-    ``done``/``cancelled`` frames so reload resume can still trim trailing terminal frames).
+    Non-sensitive SSE keepalive comments (``: ...``) and empty strings pass through unchanged;
+    already-sealed ``encrypted_chunk`` frames pass through unchanged; every JSON frame is sealed
+    into an ``encrypted_chunk`` (preserving ``_terminal`` only on ``done``/``cancelled`` frames so
+    reload resume can still trim trailing terminal frames). Any non-comment, non-JSON frame fails
+    closed by raising ``ValueError`` rather than writing plaintext to Redis.
     """
+    if not isinstance(chunk, str):  # pyright: ignore[reportUnnecessaryIsInstance] -- defensive runtime guard
+        raise ValueError("Encrypted run buffer frame must be a string")
+    stripped = chunk.strip()
+    if not stripped or stripped.startswith(":"):
+        return chunk
+    parsed_pair = _parse_sse_json(chunk)
+    if parsed_pair is None:
+        raise ValueError("Refusing to persist non-JSON SSE frame into encrypted run buffer")
     return _wrap_sse_chunk_with_kconv(chunk, kconv, mark_terminal=True)
 
 
@@ -179,6 +198,7 @@ async def maybe_encrypt_sse_stream(
 __all__ = [
     "compute_run_kconv_tag",
     "encrypt_sse_frame",
+    "is_encrypted_sse_frame",
     "maybe_encrypt_sse_stream",
     "protect_kconv_buffer_frame",
     "verify_aes_gcm_b64_key",

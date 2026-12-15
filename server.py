@@ -4164,22 +4164,23 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
         log.warning("chatv2 self-call resume HTTP %s run_id=%s detail=%s", he.status_code, rid, he.detail)
         if _chatv2_store is not None:
             try:
-                _chatv2_store.append_chunks(
-                    rid,
-                    [
-                        "data: "
-                        + json.dumps(
-                            {
-                                "type": "v2_resume_failed",
-                                "run_id": rid,
-                                "error": f"http_{he.status_code}: {he.detail}",
-                                "done": True,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n\n"
-                    ],
+                _fail_frame = (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "type": "v2_resume_failed",
+                            "run_id": rid,
+                            "error": f"http_{he.status_code}: {he.detail}",
+                            "done": True,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
                 )
+                if _kconv_recovered is not None:
+                    from agent.crypto_system.sse_crypto import protect_kconv_buffer_frame
+                    _fail_frame = protect_kconv_buffer_frame(_fail_frame, _kconv_recovered)
+                _chatv2_store.append_chunks(rid, [_fail_frame])
                 _chatv2_store.mark_finished(rid, status="failed")  # 框架终态词表只认 done/stopped/failed：写 resume_failed 会被 active_run 当活 run，挡死待发队列
                 runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
@@ -4195,17 +4196,18 @@ async def _chatv2_self_call_resume(meta: ChatV2RunMeta) -> None:
         log.exception("chatv2 self-call resume failed run_id=%s", rid)
         if _chatv2_store is not None:
             try:
-                _chatv2_store.append_chunks(
-                    rid,
-                    [
-                        "data: "
-                        + json.dumps(
-                            {"type": "v2_resume_failed", "run_id": rid, "done": True},
-                            ensure_ascii=False,
-                        )
-                        + "\n\n"
-                    ],
+                _fail_frame = (
+                    "data: "
+                    + json.dumps(
+                        {"type": "v2_resume_failed", "run_id": rid, "done": True},
+                        ensure_ascii=False,
+                    )
+                    + "\n\n"
                 )
+                if _kconv_recovered is not None:
+                    from agent.crypto_system.sse_crypto import protect_kconv_buffer_frame
+                    _fail_frame = protect_kconv_buffer_frame(_fail_frame, _kconv_recovered)
+                _chatv2_store.append_chunks(rid, [_fail_frame])
                 _chatv2_store.mark_finished(rid, status="failed")  # 框架终态词表只认 done/stopped/failed：写 resume_failed 会被 active_run 当活 run，挡死待发队列
                 runtime.clear_session_active_run(meta.conversation_id, owner_id=meta.user_id, run_id=rid)
                 # 续起判死：清掉内存登记 + keystash 里这把已没用的 key，别给后续 reload flush 一个死 run 的 key
@@ -5966,15 +5968,23 @@ async def _flops_subagent_finalize(  # pyright: ignore[reportUnusedFunction] -- 
     from agent.tools.subagent.api import failure_fields, run_failure_from_chunks
     _model_failure: Dict[str, Any] = {}
     if _chatv2_store is not None:
-        _count = _chatv2_store.buffer_len(run_id)
-        _terminal = run_failure_from_chunks(_chatv2_store.buffer_range(run_id, max(0, _count - 32)))
-        if _terminal:
-            _flops_ok = False
-            _flops_status = "failed"
-            _model_failure = failure_fields(await _enrich_subagent_model_failure(
-                {"agent_ok": False, "terminal_error": _terminal},
-                {"agent_type": kind, "model": cmeta.get("model")}, user_id, spawner,
-            ))
+        if _child_is_encrypted:
+            # 加密 child 的 run buffer 已按 K_conv 封密且不得将 child 明文错误写入
+            # 非加密父记录/注册表；仅依据非敏感 run meta 终态补充失败判定。
+            _child_run_meta = _chatv2_store.get_meta(run_id)
+            if _child_run_meta is not None and _child_run_meta.status in ("failed", "stopped"):
+                _flops_ok = False
+                _flops_status = "failed"
+        else:
+            _count = _chatv2_store.buffer_len(run_id)
+            _terminal = run_failure_from_chunks(_chatv2_store.buffer_range(run_id, max(0, _count - 32)))
+            if _terminal:
+                _flops_ok = False
+                _flops_status = "failed"
+                _model_failure = failure_fields(await _enrich_subagent_model_failure(
+                    {"agent_ok": False, "terminal_error": _terminal},
+                    {"agent_type": kind, "model": cmeta.get("model")}, user_id, spawner,
+                ))
 
     if _wait_revision != (get_subagent_session(redis_client_user, user_id, child_conversation_id) or {}).get("notification_revision"):
         return
@@ -12628,28 +12638,60 @@ async def _chat_v2_get_run(user_id: str, conversation_id: str, run_id: str) -> O
     )
 
 
-async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> AsyncIterator[str]:
+async def _chat_v2_subscribe_stream(
+    run: _ChatV2Run,
+    replay_from: int = 0,
+    *,
+    verified_kconv: Optional[bytes] = None,
+) -> AsyncIterator[str]:
     """订阅一个框架 Run 的 SSE 流（Run 统一第 6 步起走 ``run.subscribe(from_cursor)``）。
 
     对客户端字节不变的四条约定：
-    - 回放段（Delivery.replayed=True，来自合并后 log）原样吐，不注入游标（加密 run 在
-      入 log/Redis 前已由 coalescer 用本 run 的 K_conv 封成 encrypted_chunk）；
+    - 回放段（Delivery.replayed=True，来自合并后 log）不注入游标；新版本加密 run 在入
+      log/Redis 前已由 coalescer 封成 encrypted_chunk（零开销透传）；滚动升级期间的旧
+      明文 buffer 在通过 ``_verify_encrypted_conv_kconv`` 验真 ``verified_kconv`` 后兜底
+      封密，不降级明文下发；
     - 实时段先注入 ``_replay_from``（值 = Delivery.cursor），加密 run 再用本 run 的
       ``run.encrypt_kconv`` 封装为 encrypted_chunk（保持 ``_replay_from`` 在内层 JSON，
       兼容 Web/Mobile/Desktop）；
-    - SIGTERM 时抢在 ASGI cancel 之前吐 reload_pending（加密 run 同样以本 run 的 K_conv 封装）；
-    - 绝不用订阅方传入的 k_conv_wire 重加密已有 buffer。
+    - SIGTERM 时若 run 仍未结束则抢在 ASGI cancel 之前吐 reload_pending（加密 run 同样
+      封装，已结束 run 直接完成回放不误吐 reload_pending 也不因 teardown 清钥抛错）；
+    - 绝不用未经密码学验真的订阅方 k_conv_wire 重加密已有 buffer。
     """
     run_kconv: Optional[bytes] = getattr(run, "encrypt_kconv", None)
+    effective_kconv: Optional[bytes] = run_kconv if run_kconv is not None else verified_kconv
     kconv_protected: bool = bool(getattr(run, "kconv_protected", False))
 
     def _seal_live(chunk: str) -> str:
-        if run_kconv is not None:
+        if effective_kconv is not None:
             from agent.crypto_system.sse_crypto import encrypt_sse_frame
-            return encrypt_sse_frame(chunk, run_kconv)
+            return encrypt_sse_frame(chunk, effective_kconv)
         if kconv_protected:
             raise RuntimeError("Encrypted chat_v2 run missing K_conv for live frame")
         return chunk
+
+    def _seal_replay_if_needed(chunk: str) -> str:
+        if effective_kconv is None:
+            return chunk
+        if not isinstance(chunk, str):  # pyright: ignore[reportUnnecessaryIsInstance] -- defensive guard
+            return chunk
+        stripped = chunk.strip()
+        if not stripped or stripped.startswith(":"):
+            return chunk
+        from agent.crypto_system.sse_crypto import encrypt_sse_frame, is_encrypted_sse_frame
+        if is_encrypted_sse_frame(chunk):
+            return chunk
+        return encrypt_sse_frame(chunk, effective_kconv)
+
+    def _reload_pending_frame() -> Optional[str]:
+        if effective_kconv is not None:
+            from agent.crypto_system.sse_crypto import encrypt_sse_frame
+            return encrypt_sse_frame(_CHATV2_RELOAD_PENDING_CHUNK, effective_kconv)
+        if kconv_protected:
+            # Active encrypted run with no key available at shutdown: close stream cleanly
+            # instead of crashing or emitting an unencrypted frame; client reconnects on EOF.
+            return None
+        return _CHATV2_RELOAD_PENDING_CHUNK
 
     # subscribe 按协议标 AsyncIterator，实现是 async generator（下方要 __anext__ 进 create_task / aclose）
     agen = cast("AsyncGenerator[Delivery, None]", run.subscribe(from_cursor=max(0, int(replay_from or 0))))
@@ -12657,12 +12699,15 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
     try:
         while True:
             shutdown_evt = _chatv2_shutdown_event
-            if shutdown_evt is not None and shutdown_evt.is_set():
-                # SIGTERM 已经触发：主动 yield reload_pending（在 ASGI cancel 之前）让 nginx 转发到 client。
-                yield _seal_live(_CHATV2_RELOAD_PENDING_CHUNK)
+            if shutdown_evt is not None and shutdown_evt.is_set() and not run.done:
+                # SIGTERM 已经触发且 run 仍在运行：主动 yield reload_pending（在 ASGI cancel 之前）
+                # 让 nginx 转发到 client；已结束的 run 直接完成回放，不发 reload_pending。
+                rp = _reload_pending_frame()
+                if rp is not None:
+                    yield rp
                 return
-            if shutdown_evt is None:
-                # 启动阶段 event 还没建：退化为直取
+            if shutdown_evt is None or run.done:
+                # 启动阶段 event 还没建，或 run 已完结仅做内存回放：直接取下一帧
                 try:
                     delivery = await agen.__anext__()
                 except StopAsyncIteration:
@@ -12680,7 +12725,10 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
                 if shutdown_task in done_set and not get_task.done():
                     # 真关机：先取消挂着的 __anext__ 再吐 reload_pending（finally 会 aclose 生成器）
                     get_task.cancel()
-                    yield _seal_live(_CHATV2_RELOAD_PENDING_CHUNK)
+                    if not run.done:
+                        rp = _reload_pending_frame()
+                        if rp is not None:
+                            yield rp
                     return
                 try:
                     delivery = get_task.result()
@@ -12711,7 +12759,7 @@ async def _chat_v2_subscribe_stream(run: _ChatV2Run, replay_from: int = 0) -> As
                     ):
                         return
             if delivery.replayed:
-                yield delivery.event
+                yield _seal_replay_if_needed(delivery.event)
             else:
                 yield _seal_live(sse_inject_replay_cursor(delivery.event, delivery.cursor))
     finally:
@@ -20963,6 +21011,69 @@ async def _verify_encrypted_conv_kconv(
     )
 
 
+def _seal_legacy_run_buffer_sync(
+    store: Optional[ChatV2RunStore],
+    run_id: str,
+    k_conv: bytes,
+    user_id: str,
+    conversation_id: str,
+    *,
+    run: Optional[_ChatV2Run] = None,
+) -> int:
+    """In-place seal pre-upgrade plaintext JSON frames in Redis ``chatv2:run:{run_id}:buffer``
+    (and ``run._log`` when provided) using an already-verified ``k_conv``.
+
+    Uses Redis ``LSET`` (``replace_chunk``) so list length, ``replay_from`` indices, and
+    existing TTLs are preserved with zero dropped data. Persists ``kconv_tag`` when absent.
+    """
+    from agent.crypto_system.sse_crypto import (
+        compute_run_kconv_tag,
+        is_encrypted_sse_frame,
+        protect_kconv_buffer_frame,
+    )
+
+    migrated = 0
+    if store is not None and run_id:
+        raw_frames = store.buffer_range(run_id, 0)
+        for idx, frame in enumerate(raw_frames):
+            stripped = frame.strip()
+            if not stripped or stripped.startswith(":") or is_encrypted_sse_frame(frame):
+                continue
+            try:
+                sealed = protect_kconv_buffer_frame(frame, k_conv)
+            except ValueError:
+                continue
+            if store.replace_chunk(run_id, idx, sealed):
+                migrated += 1
+            if run is not None:
+                log_list = getattr(run, "_log", None)
+                if isinstance(log_list, list):
+                    typed_run_log = cast(List[Any], log_list)
+                    if idx < len(typed_run_log):
+                        typed_run_log[idx] = sealed
+        if raw_frames and not store.get_kconv_tag(run_id):
+            store.save_kconv_tag(
+                run_id, compute_run_kconv_tag(k_conv, user_id, conversation_id, run_id),
+            )
+
+    if run is not None:
+        log_list = getattr(run, "_log", None)
+        if isinstance(log_list, list):
+            typed_log = cast(List[Any], log_list)
+            for idx, frame in enumerate(typed_log):
+                if not isinstance(frame, str):
+                    continue
+                stripped = frame.strip()
+                if not stripped or stripped.startswith(":") or is_encrypted_sse_frame(frame):
+                    continue
+                try:
+                    typed_log[idx] = protect_kconv_buffer_frame(frame, k_conv)
+                    migrated += 1
+                except ValueError:
+                    continue
+    return migrated
+
+
 def _sse_response(
     stream: AsyncIterator[str],
     *,
@@ -21345,24 +21456,43 @@ async def _chat_stream(
                 await _verify_encrypted_conv_kconv(
                     user_id, conversation_id, _kconv_bytes, run=run, require_proof=True,
                 )
+                if not getattr(run, "kconv_protected", False):
+                    # 滚动升级兼容：验真合法 K_conv 后将升级前遗留明文 buffer 原地封密并补写 kconv_tag，
+                    # 保留原有下标与数据不丢帧，也不退化为明文下发。
+                    await asyncio.to_thread(
+                        _seal_legacy_run_buffer_sync,
+                        _chatv2_store,
+                        run.run_id,
+                        _kconv_bytes,
+                        user_id,
+                        conversation_id,
+                        run=run,
+                    )
             return _sse_response(
-                _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
+                _chat_v2_subscribe_stream(
+                    run,
+                    replay_from=max(0, _req.replay_from),
+                    verified_kconv=_kconv_bytes,
+                ),
                 encrypt_egress=False,
             )
 
         if _kconv_bytes is not None:
             _existing_active_id = runtime.active_run(conversation_id, owner_id=user_id)
+            _verify_target_run_id = _existing_active_id or (
+                _req.internal_resume_run_id if _req.internal_resume else ""
+            )
             _existing_active_run = (
-                await _chat_v2_get_run(user_id, conversation_id, _existing_active_id)
-                if _existing_active_id and not _protected_wait.is_protected_run(_existing_active_id)
+                await _chat_v2_get_run(user_id, conversation_id, _verify_target_run_id)
+                if _verify_target_run_id and not _protected_wait.is_protected_run(_verify_target_run_id)
                 else None
             )
             _require_exec_proof = bool(
-                _existing_active_run is not None
+                _existing_active_id is not None
                 or _req.regenerate
                 or _req.continue_agent
                 or _req.resume_user_interaction
-                or _req.internal_resume
+                or (_req.internal_resume and http_request is not None)  # pyright: ignore[reportUnnecessaryComparison] —— 内部自调用传 None（见 _chat_stream docstring）
             )
             await _verify_encrypted_conv_kconv(
                 user_id,
@@ -21508,7 +21638,7 @@ async def _chat_stream(
                             )
                         except HTTPException:
                             return
-                    async for frame in _chat_v2_subscribe_stream(active):
+                    async for frame in _chat_v2_subscribe_stream(active, verified_kconv=_kconv_bytes):
                         yield frame
                 else:
                     yield _maybe_seal_accept_frame('data: {"done":true,"accepted_only":true}\n\n')
@@ -21940,6 +22070,24 @@ async def _chat_stream(
         # keys：明文对话与加密对话走同一条路——加密与否只在上面 unwrap_request_keys 里判断
         # 一次，未加密的位就是 None（两位独立：对话加密而 agent 未加密时 k_agent 为 None）。
         # 框架原样透传给 Database 读写，看到 None 即按明文处理；后面各层不再问"加没加密"。
+        # 滚动升级兼容：internal_resume 续跑旧版本中断的加密 run 前，先将 Redis 中遗留的非
+        # encrypted_chunk 帧原地 LSET 封密并补写 kconv_tag，再由 runtime.start / initialize_store
+        # 预热进 run._log（保持与下方 _resume_still_wanted + runtime.start 的同步段隔离）。
+        if (
+            _req.internal_resume
+            and _kconv_bytes is not None
+            and agent_run_crypto is None
+            and _chatv2_store is not None
+        ):
+            await asyncio.to_thread(
+                _seal_legacy_run_buffer_sync,
+                _chatv2_store,
+                run_id,
+                _kconv_bytes,
+                user_id,
+                conversation_id,
+            )
+
         # 续跑复查放在紧贴 runtime.start 的同步段里（与 /cancel 的 _stop_stored_run 互斥）：
         # 前奏期间被点停的 run 在此放弃；此后点停则已有句柄，走进程内 stop。
         if _req.internal_resume and not _resume_still_wanted(run_id):
@@ -21984,7 +22132,11 @@ async def _chat_stream(
         # （unread/inbox 广播经 on_session_run_marked 钩子）；端点不再自写。
 
         return _sse_response(
-            _chat_v2_subscribe_stream(run, replay_from=max(0, _req.replay_from)),
+            _chat_v2_subscribe_stream(
+                run,
+                replay_from=max(0, _req.replay_from),
+                verified_kconv=_kconv_bytes,
+            ),
             encrypt_egress=False,
         )
 

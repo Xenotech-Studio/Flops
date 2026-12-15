@@ -947,3 +947,471 @@ def test_protected_agent_run_crypto_intact_and_revocation_enforced(env: Any) -> 
             )
 
     asyncio.run(_run())
+
+
+def test_legacy_plaintext_buffer_subscribe_only_migrates_in_place_without_downgrade(env: Any) -> None:
+    """B-MIG-01 (subscribe_only):
+    - Pre-upgrade legacy plaintext Redis buffer (no kconv_tag) still blocks wrong keys (403, 0 leak).
+    - Legitimate user with verified K_conv receives 100% encrypted_chunk frames on HTTP wire (no plaintext
+      downgrade), preserves all legacy frames & indices, seals Redis buffer in-place via LSET (preserving TTL),
+      writes kconv_tag, and subsequent replay_from=1 works cleanly without double encryption.
+    """
+    server, r, uid, _llm = env
+    from agent.conversation_system.store import patch_conversation_root_meta
+
+    k_conv = os.urandom(32)
+    k_conv_wire = _wrap_wire(server, k_conv)
+    wrong_wire = _wrap_wire(server, os.urandom(32))
+    legacy_secret = "LEGACY_PLAINTEXT_BUFFER_SECRET_777"
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            cid = await _create_conv_async(ac, encrypted=True, k_conv=k_conv)
+            title_ct = base64.b64encode(
+                aes_gcm_encrypt(json.dumps("Legacy Encrypted Title").encode("utf-8"), k_conv)
+            ).decode("ascii")
+            assert patch_conversation_root_meta(
+                r, f"conversation:{uid}:{cid}", {"title_ciphertext": title_ct},
+            )
+
+            legacy_rid = f"run-legacy-sub-{uuid.uuid4().hex[:8]}"
+            store = server._chatv2_store
+            assert store is not None
+            store.create_run(legacy_rid, uid, cid)
+            store.append_chunks(
+                legacy_rid,
+                [
+                    f'data: {{"type":"v2_run","run_id":"{legacy_rid}","done":false}}\n\n',
+                    f'data: {{"type":"content_delta","content":"{legacy_secret}"}}\n\n',
+                    'data: {"content":"","done":true}\n\n',
+                ],
+            )
+            store.mark_finished(legacy_rid, status="done")
+            r.expire(f"chatv2:run:{legacy_rid}:buffer", 1200)
+            assert store.get_kconv_tag(legacy_rid) is None
+
+            # 1) Wrong key (explicit run_id and empty run_id) MUST be rejected with 403 and 0 leak!
+            for bad_body in (
+                {"subscribe_only": True, "run_id": legacy_rid, "k_conv_wire": wrong_wire, "replay_from": 0},
+                {"subscribe_only": True, "k_conv_wire": wrong_wire, "replay_from": 0},
+            ):
+                bad = await ac.post(f"/api/conversations/{cid}/chat_v2", json=bad_body)
+                assert bad.status_code == 403, f"Expected 403, got {bad.status_code}: {bad.text}"
+                assert legacy_secret not in bad.text
+            # Attacker must NOT have mutated kconv_tag
+            assert store.get_kconv_tag(legacy_rid) is None
+
+            # 2) Legitimate user reconnects: HTTP wire is 100% encrypted_chunk, zero plaintext downgrade, zero data loss!
+            ok = await ac.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"subscribe_only": True, "run_id": legacy_rid, "k_conv_wire": k_conv_wire, "replay_from": 0},
+            )
+            assert ok.status_code == 200, ok.text
+            assert legacy_secret not in ok.text
+            assert "encrypted_chunk" in ok.text
+            decoded = _decrypt_sse_frames(ok.text, k_conv)
+            assert len(decoded) == 3
+            assert decoded[0].get("type") == "v2_run"
+            assert decoded[1].get("content") == legacy_secret
+            assert decoded[2].get("done") is True
+
+            # 3) Redis buffer was migrated in-place (zero plaintext left, exact length 3, TTL preserved, kconv_tag written)!
+            raw_buf = r.lrange(f"chatv2:run:{legacy_rid}:buffer", 0, -1)
+            assert len(raw_buf) == 3
+            ttl_after = r.ttl(f"chatv2:run:{legacy_rid}:buffer")
+            assert 0 < ttl_after <= 1200
+            for item in raw_buf:
+                s = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
+                assert legacy_secret not in s
+                outer = json.loads(s[len("data: "):].strip())
+                assert outer.get("type") == "encrypted_chunk"
+            assert json.loads(
+                (raw_buf[-1].decode() if isinstance(raw_buf[-1], bytes) else str(raw_buf[-1]))[len("data: "):].strip()
+            ).get("_terminal") is True
+            assert store.get_kconv_tag(legacy_rid) is not None
+
+            # 4) Subsequent replay_from=1 returns exact indices [1, 2] without double encryption!
+            ok2 = await ac.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"subscribe_only": True, "run_id": legacy_rid, "k_conv_wire": k_conv_wire, "replay_from": 1},
+            )
+            assert ok2.status_code == 200, ok2.text
+            assert legacy_secret not in ok2.text
+            decoded2 = _decrypt_sse_frames(ok2.text, k_conv)
+            assert len(decoded2) == 2
+            assert decoded2[0].get("content") == legacy_secret
+            assert decoded2[1].get("done") is True
+
+            # 5) Post-migration wrong key still 403!
+            bad_after = await ac.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"subscribe_only": True, "run_id": legacy_rid, "k_conv_wire": wrong_wire, "replay_from": 0},
+            )
+            assert bad_after.status_code == 403
+
+    asyncio.run(_run())
+
+
+def test_legacy_interrupted_buffer_internal_resume_migrates_redis_and_wire(env: Any) -> None:
+    """B-MIG-01 (internal_resume):
+    Resuming a pre-upgrade interrupted encrypted run migrates legacy plaintext frames in Redis in-place
+    BEFORE runtime.start seeds run._log, emits 100% encrypted_chunk frames on both resume stream and
+    subscribe_only, leaves ZERO plaintext in Redis, and preserves both old and newly resumed output.
+    """
+    server, r, uid, llm = env
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage
+    from agent.conversation_system.store import append_conversation_messages, patch_conversation_root_meta
+    from agent.crypto_system.crypto_context import clear_active_kconv, set_active_kconv
+
+    k_conv = os.urandom(32)
+    k_conv_wire = _wrap_wire(server, k_conv)
+    wrong_wire = _wrap_wire(server, os.urandom(32))
+    legacy_secret = "LEGACY_INTERRUPTED_SECRET_888"
+    resumed_secret = "RESUMED_NEW_SECRET_999"
+
+    async def _resumed_stream(_req: Any) -> AsyncIterator[Any]:
+        yield TextStreamChunk(text=resumed_secret)
+        yield FinishStreamChunk(reason="stop")
+
+    llm.set_handler(_resumed_stream)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            cid = await _create_conv_async(ac, encrypted=True, k_conv=k_conv)
+            title_ct = base64.b64encode(
+                aes_gcm_encrypt(json.dumps("Resumed Legacy Conv").encode("utf-8"), k_conv)
+            ).decode("ascii")
+            assert patch_conversation_root_meta(
+                r, f"conversation:{uid}:{cid}", {"title_ciphertext": title_ct},
+            )
+            append_conversation_messages(
+                r,
+                f"conversation:{uid}:{cid}",
+                [encrypt_message_for_storage({"role": "user", "content": "resume my work"}, k_conv)],
+            )
+
+            legacy_rid = f"run-legacy-resume-{uuid.uuid4().hex[:8]}"
+            store = server._chatv2_store
+            assert store is not None
+            store.create_run(legacy_rid, uid, cid)
+            store.append_chunks(
+                legacy_rid,
+                [
+                    f'data: {{"type":"v2_run","run_id":"{legacy_rid}","done":false}}\n\n',
+                    f'data: {{"content":"{legacy_secret}","done":false}}\n\n',
+                    'data: {"type":"cancelled","done":true}\n\n',
+                ],
+            )
+            store.mark_interrupted(legacy_rid)
+            assert store.mark_resuming(legacy_rid) >= 1
+            assert store.get_kconv_tag(legacy_rid) is None
+
+            # External HTTP internal_resume with wrong key MUST fail with 403!
+            bad_ext = await ac.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"internal_resume_run_id": legacy_rid, "k_conv_wire": wrong_wire},
+            )
+            assert bad_ext.status_code == 403, f"Expected 403, got {bad_ext.status_code}: {bad_ext.text}"
+
+            # Real in-process internal_resume (as _chatv2_self_call_resume calls chat_stream(http_request=None))
+            tok = set_active_kconv(k_conv)
+            try:
+                stream_resp = await server.chat_stream(
+                    conversation_id=cid,
+                    request={"internal_resume_run_id": legacy_rid},
+                    http_request=None,  # type: ignore[arg-type]
+                    user_id=uid,
+                    x_flops_device_id=None,  # type: ignore[arg-type]
+                )
+                chunks: List[str] = []
+                async for part in stream_resp.body_iterator:
+                    chunks.append(part.decode("utf-8") if isinstance(part, bytes) else str(part))
+            finally:
+                clear_active_kconv(tok)
+
+            resume_wire = "".join(chunks)
+            assert legacy_secret not in resume_wire, "Legacy plaintext leaked onto internal_resume HTTP wire!"
+            assert resumed_secret not in resume_wire, "Resumed plaintext leaked onto internal_resume HTTP wire!"
+            resume_inner = _decrypt_sse_frames(resume_wire, k_conv)
+            combined_text = "".join(
+                str(f.get("content") or "")
+                for f in resume_inner
+                if f.get("type") is None and isinstance(f.get("content"), str)
+            )
+            assert legacy_secret in combined_text, f"Lost legacy frame after resume: {resume_inner}"
+            assert resumed_secret in combined_text, f"Missing resumed output: {resume_inner}"
+
+            # Redis buffer & ALL Redis keys MUST contain ZERO plaintext, 100% encrypted_chunk, kconv_tag saved!
+            await asyncio.sleep(0.05)
+            raw_buf = r.lrange(f"chatv2:run:{legacy_rid}:buffer", 0, -1)
+            assert len(raw_buf) >= 3
+            for item in raw_buf:
+                s = item.decode("utf-8", errors="replace") if isinstance(item, bytes) else str(item)
+                assert legacy_secret not in s
+                assert resumed_secret not in s
+                if s.startswith("data: "):
+                    assert json.loads(s[len("data: "):].strip()).get("type") == "encrypted_chunk"
+            assert store.get_kconv_tag(legacy_rid) is not None
+            redis_blob = _dump_all_redis(r)
+            assert legacy_secret not in redis_blob
+            assert resumed_secret not in redis_blob
+
+            # Legitimate subscribe_only replays BOTH migrated legacy and resumed frames encrypted!
+            sub_ok = await ac.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"subscribe_only": True, "run_id": legacy_rid, "k_conv_wire": k_conv_wire, "replay_from": 0},
+            )
+            assert sub_ok.status_code == 200, sub_ok.text
+            assert legacy_secret not in sub_ok.text
+            assert resumed_secret not in sub_ok.text
+            sub_inner = _decrypt_sse_frames(sub_ok.text, k_conv)
+            sub_text = "".join(
+                str(f.get("content") or "")
+                for f in sub_inner
+                if f.get("type") is None and isinstance(f.get("content"), str)
+            )
+            assert legacy_secret in sub_text and resumed_secret in sub_text
+
+    asyncio.run(_run())
+
+
+def test_sigterm_post_teardown_and_inflight_encrypted_runs_no_crash(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B-SIGTERM-02:
+    1. Post-teardown finished in-memory encrypted run (encrypt_kconv=None, kconv_protected=True) with
+       _chatv2_shutdown_event set: _chat_v2_subscribe_stream (with or without verified_kconv) replays
+       encrypted frames and exits cleanly without raising RuntimeError.
+    2. Real HTTP subscribe_only on finished encrypted run while SIGTERM event is set -> 200, zero crash.
+    3. In-flight live encrypted run when SIGTERM fires -> emits encrypted v2_reload_pending cleanly.
+    4. Active kconv_protected run with no key available at SIGTERM -> closes cleanly without RuntimeError
+       or unencrypted reload_pending leak.
+    """
+    server, r, uid, llm = env
+    from agent.conversation_system.kernel_chatv2 import KernelChatV2Run
+    from agent.llm_system.stream_coalescer_impl import ChatV2StreamCoalescer
+
+    k_conv = os.urandom(32)
+    k_conv_wire = _wrap_wire(server, k_conv)
+
+    async def _run() -> None:
+        # 1) Direct reviewer repro: install_kconv_protection -> emit -> finish -> clear_kconv_protection + SIGTERM!
+        run = KernelChatV2Run(
+            f"run-sigterm-done-{uuid.uuid4().hex[:8]}",
+            session_id="conv-sigterm",
+            owner_id=uid,
+            coalescer=ChatV2StreamCoalescer(),
+            store=None,
+        )
+        run.install_kconv_protection(k_conv)
+        await run.emit('data: {"content":"SIGTERM_SECRET_AFTER_TEARDOWN","done":false}\n\n')
+        await run.emit('data: {"content":"","done":true}\n\n')
+        await run.finish()
+        run.clear_kconv_protection()
+        assert run.encrypt_kconv is None
+        assert run.kconv_protected is True
+        assert run.done is True
+
+        shutdown_ev = asyncio.Event()
+        shutdown_ev.set()
+        monkeypatch.setattr(server, "_chatv2_shutdown_event", shutdown_ev)
+
+        collected = [frame async for frame in server._chat_v2_subscribe_stream(run, replay_from=0)]
+        joined = "".join(collected)
+        assert "SIGTERM_SECRET_AFTER_TEARDOWN" not in joined
+        decoded = _decrypt_sse_frames(joined, k_conv)
+        assert any(f.get("content") == "SIGTERM_SECRET_AFTER_TEARDOWN" for f in decoded)
+        assert not any(f.get("type") == "v2_reload_pending" for f in decoded)
+
+        # 2) Active kconv_protected run with NO key at SIGTERM -> exits cleanly (no crash, no plaintext)
+        active_nokey = KernelChatV2Run(
+            f"run-sigterm-nokey-{uuid.uuid4().hex[:8]}",
+            session_id="conv-sigterm-2",
+            owner_id=uid,
+            coalescer=ChatV2StreamCoalescer(),
+            store=None,
+        )
+        active_nokey.install_kconv_protection(k_conv)
+        active_nokey.clear_kconv_protection()  # simulate missing key while still active
+        assert not active_nokey.done
+        nokey_frames = [frame async for frame in server._chat_v2_subscribe_stream(active_nokey, replay_from=0)]
+        assert nokey_frames == []
+
+        # 3) Real HTTP subscribe_only to finished encrypted run while SIGTERM is set -> 200, no crash!
+        monkeypatch.setattr(server, "_chatv2_shutdown_event", None)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _gated(_req: Any) -> AsyncIterator[Any]:
+            yield TextStreamChunk(text="SIGTERM_LIVE_SECRET_CHUNK")
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=10.0)
+            yield FinishStreamChunk(reason="stop")
+
+        llm.set_handler(_gated)
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            cid = await _create_conv_async(ac, encrypted=True, k_conv=k_conv)
+            live_shutdown = asyncio.Event()
+            monkeypatch.setattr(server, "_chatv2_shutdown_event", live_shutdown)
+
+            got_first = asyncio.Event()
+            live_wire_parts: List[str] = []
+
+            async def _consume_live() -> None:
+                async for st, chunk in _asgi_stream_sse(
+                    server.app,
+                    f"/api/conversations/{cid}/chat_v2",
+                    {"message": "trigger live sigterm", "k_conv_wire": k_conv_wire},
+                    headers={"X-Flops-Device-Id": "test-sigterm-live"},
+                ):
+                    assert st == 200
+                    assert "SIGTERM_LIVE_SECRET_CHUNK" not in chunk
+                    assert "v2_reload_pending" not in chunk
+                    live_wire_parts.append(chunk)
+                    for inner in _decrypt_sse_frames(chunk, k_conv):
+                        if inner.get("content") == "SIGTERM_LIVE_SECRET_CHUNK":
+                            got_first.set()
+
+            consumer = asyncio.create_task(_consume_live())
+            await asyncio.wait_for(got_first.wait(), timeout=10.0)
+            # Trigger SIGTERM while encrypted run is in-flight!
+            live_shutdown.set()
+            await asyncio.wait_for(consumer, timeout=5.0)
+            live_decoded = _decrypt_sse_frames("".join(live_wire_parts), k_conv)
+            assert any(f.get("type") == "v2_reload_pending" for f in live_decoded), (
+                f"Expected encrypted v2_reload_pending on SIGTERM, got: {live_decoded}"
+            )
+
+            # Let the background run finish, then call HTTP subscribe_only while SIGTERM event is STILL set!
+            release.set()
+            await asyncio.sleep(0.1)
+            sub_resp = await ac.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"subscribe_only": True, "k_conv_wire": k_conv_wire, "replay_from": 0},
+            )
+            assert sub_resp.status_code == 200, sub_resp.text
+            assert "SIGTERM_LIVE_SECRET_CHUNK" not in sub_resp.text
+            sub_decoded = _decrypt_sse_frames(sub_resp.text, k_conv)
+            assert any("SIGTERM_LIVE_SECRET_CHUNK" in str(f.get("content") or "") for f in sub_decoded)
+
+    asyncio.run(_run())
+
+
+def test_protect_kconv_buffer_frame_fail_closed_on_malformed_data_frame() -> None:
+    """Non-blocking hardening: protect_kconv_buffer_frame passes SSE comments and already-sealed
+    encrypted_chunk frames, seals valid JSON frames (with _terminal on done/cancelled), and
+    fails closed (ValueError) on malformed non-JSON data: frames or raw plaintext."""
+    from agent.crypto_system.sse_crypto import is_encrypted_sse_frame, protect_kconv_buffer_frame
+
+    k_conv = os.urandom(32)
+    assert protect_kconv_buffer_frame(": ask-keepalive\n\n", k_conv) == ": ask-keepalive\n\n"
+    assert protect_kconv_buffer_frame("", k_conv) == ""
+
+    sealed = protect_kconv_buffer_frame('data: {"type":"cancelled","done":true}\n\n', k_conv)
+    assert is_encrypted_sse_frame(sealed) is True
+    assert json.loads(sealed[len("data: "):].strip()).get("_terminal") is True
+    # Idempotent: already-sealed frame passes through unchanged (no double encryption)
+    assert protect_kconv_buffer_frame(sealed, k_conv) == sealed
+
+    with pytest.raises(ValueError):
+        protect_kconv_buffer_frame("data: {MALFORMED_SECRET_JSON\n\n", k_conv)
+    with pytest.raises(ValueError):
+        protect_kconv_buffer_frame("RAW_PLAINTEXT_WITHOUT_DATA_PREFIX\n\n", k_conv)
+
+
+def test_a6_encrypted_flops_subagent_finalize_detects_failure_without_plaintext_leak(env: Any) -> None:
+    """A6 verification:
+    - Encrypted Flops child conversation: _flops_subagent_finalize detects failure via non-sensitive
+      chatv2:run:{rid}:meta status='failed' WITHOUT reading/leaking encrypted buffer plaintext into
+      subagent_session Redis or spawner pending task events.
+    - Plaintext Flops child conversation: retains structured terminal_error extraction via run_failure_from_chunks.
+    """
+    server, r, uid, _llm = env
+    from agent.conversation_system.store import patch_conversation_root_meta
+    from agent.conversation_system.task_events import peek_pending_task_events
+    from agent.crypto_system.sse_crypto import protect_kconv_buffer_frame
+
+    k_conv = os.urandom(32)
+    secret_err = "SECRET_ENC_CHILD_MODEL_ERR_4419"
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            spawner_cid = await _create_conv_async(ac, encrypted=False)
+            enc_child_cid = await _create_conv_async(ac, encrypted=True, k_conv=k_conv)
+            plain_child_cid = await _create_conv_async(ac, encrypted=False)
+
+            store = server._chatv2_store
+            assert store is not None
+
+            # 1) Encrypted child with encrypted error buffer + failed meta status
+            assert patch_conversation_root_meta(
+                r,
+                f"conversation:{uid}:{enc_child_cid}",
+                {
+                    "subagent_spawner_conversation_id": spawner_cid,
+                    "subagent_kind": "flops",
+                    "subagent_track": "notify",
+                },
+            )
+            enc_rid = f"run-a6-enc-{uuid.uuid4().hex[:8]}"
+            store.create_run(enc_rid, uid, enc_child_cid)
+            store.append_chunks(
+                enc_rid,
+                [
+                    protect_kconv_buffer_frame(
+                        f'data: {{"content":"","error":"{secret_err}","terminal_error":{{"code":"rate_limit","message":"{secret_err}"}},"done":true}}\n\n',
+                        k_conv,
+                    )
+                ],
+            )
+            store.mark_finished(enc_rid, status="failed")
+
+            await server._flops_subagent_finalize(uid, enc_child_cid, enc_rid, "stop")
+            await asyncio.sleep(0.1)
+            enc_rec = server.get_subagent_session(r, uid, enc_child_cid) or {}
+            assert enc_rec.get("status") == "failed", f"Expected encrypted child failure detected: {enc_rec}"
+            assert secret_err not in json.dumps(enc_rec, ensure_ascii=False)
+            spawner_events = [
+                e for e in peek_pending_task_events(uid, spawner_cid)
+                if e.get("child_conversation_id") == enc_child_cid
+            ] + [
+                m.get("task_event") or {}
+                for m in get_conv_messages(spawner_cid)
+                if (m.get("task_event") or {}).get("child_conversation_id") == enc_child_cid
+            ]
+            assert len(spawner_events) >= 1, f"Expected subagent_done event routed to spawner, got msgs={get_conv_messages(spawner_cid)}"
+            assert spawner_events[0].get("agent_ok") is False
+            assert spawner_events[0].get("status") == "failed"
+            assert secret_err not in json.dumps(spawner_events, ensure_ascii=False)
+            assert secret_err not in _dump_all_redis(r)
+
+            # 2) Plaintext child still extracts structured terminal_error from buffer!
+            assert patch_conversation_root_meta(
+                r,
+                f"conversation:{uid}:{plain_child_cid}",
+                {
+                    "subagent_spawner_conversation_id": spawner_cid,
+                    "subagent_kind": "flops",
+                    "subagent_track": "notify",
+                },
+            )
+            plain_rid = f"run-a6-plain-{uuid.uuid4().hex[:8]}"
+            store.create_run(plain_rid, uid, plain_child_cid)
+            store.append_chunks(
+                plain_rid,
+                [
+                    'data: {"content":"","error":"upstream timeout","terminal_error":{"code":"timeout","message":"upstream timeout"},"done":true}\n\n'
+                ],
+            )
+            store.mark_finished(plain_rid, status="done")
+
+            await server._flops_subagent_finalize(uid, plain_child_cid, plain_rid, "stop")
+            plain_rec = server.get_subagent_session(r, uid, plain_child_cid) or {}
+            assert plain_rec.get("status") == "failed"
+            assert (plain_rec.get("terminal_error") or {}).get("code") == "timeout"
+
+    asyncio.run(_run())
