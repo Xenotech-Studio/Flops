@@ -21,37 +21,47 @@ const key = (extra = {}) => ({
   ...extra,
 });
 
-test("Web, Desktop, and Mobile agree on default (no saved preference) and both explicit preferences", () => {
+test("Web, Desktop, and Mobile agree on default (no saved preference) and all three explicit preferences", () => {
   // Web & Desktop constants and normalization parity
   assert.equal(webChatUi.DEFAULT_MID_GEN_SEND_MODE, "enter_interject");
   assert.equal(desktopShortcut.DEFAULT_MID_GEN_SEND_MODE, "enter_interject");
 
-  for (const raw of [undefined, null, "", "unknown", "enter_queue", "enter_interject"]) {
+  for (const raw of [undefined, null, "", "unknown", "enter_queue", "enter_interject", "both_interject"]) {
     assert.equal(
       webChatUi.normalizeMidGenerationSendMode(raw),
       desktopShortcut.normalizeMidGenerationSendMode(raw),
       `mismatch for raw=${String(raw)}`,
     );
+    assert.equal(
+      webChatUi.resolveMidGenerationPrimaryAction(raw),
+      desktopShortcut.resolveMidGenerationPrimaryAction(raw),
+      `primary action mismatch for raw=${String(raw)}`,
+    );
   }
   assert.equal(webChatUi.normalizeMidGenerationSendMode(undefined), "enter_interject");
   assert.equal(webChatUi.normalizeMidGenerationSendMode("enter_queue"), "enter_queue");
   assert.equal(webChatUi.normalizeMidGenerationSendMode("enter_interject"), "enter_interject");
+  assert.equal(webChatUi.normalizeMidGenerationSendMode("both_interject"), "both_interject");
+  assert.equal(webChatUi.resolveMidGenerationPrimaryAction("both_interject"), "interject");
+  assert.equal(webChatUi.resolveMidGenerationPrimaryAction("enter_interject"), "interject");
+  assert.equal(webChatUi.resolveMidGenerationPrimaryAction("enter_queue"), "queue");
 
   // Mobile helper defines the exact same constants and default
   const mobileSrc = readFileSync(resolve(repoRoot, "FlopsMobile/src/utils/midGenerationSendMode.ts"), "utf8");
   assert.match(mobileSrc, /DEFAULT_MID_GEN_SEND_MODE\s*:\s*MidGenerationSendMode\s*=\s*MID_GEN_SEND_MODE_ENTER_INTERJECT/);
   assert.match(mobileSrc, /if\s*\(\s*value\s*===\s*MID_GEN_SEND_MODE_ENTER_QUEUE\s*\)\s*return\s*MID_GEN_SEND_MODE_ENTER_QUEUE/);
   assert.match(mobileSrc, /if\s*\(\s*value\s*===\s*MID_GEN_SEND_MODE_ENTER_INTERJECT\s*\)\s*return\s*MID_GEN_SEND_MODE_ENTER_INTERJECT/);
+  assert.match(mobileSrc, /if\s*\(\s*value\s*===\s*MID_GEN_SEND_MODE_BOTH_INTERJECT\s*\)\s*return\s*MID_GEN_SEND_MODE_BOTH_INTERJECT/);
 
-  // Backend validator allows both explicit values without coercing unset users
+  // Backend validator allows all three explicit values without coercing unset users
   const backendSrc = readFileSync(resolve(repoRoot, "backend/subsystems/user_prefs_system/api.py"), "utf8");
   assert.match(backendSrc, /mid_generation_send_mode/);
-  assert.match(backendSrc, /\("enter_queue",\s*"enter_interject"\)/);
+  assert.match(backendSrc, /\("enter_queue",\s*"enter_interject",\s*"both_interject"\)/);
 });
 
-test("Web and Desktop resolve identical actions across Mac/Windows/Linux, both modes, unset default, and IME", () => {
+test("Web and Desktop resolve identical actions across Mac/Windows/Linux, all three modes, unset default, and IME", () => {
   const platforms = ["darwin", "win32", "linux"];
-  const modes = [undefined, null, "enter_interject", "enter_queue"];
+  const modes = [undefined, null, "enter_interject", "enter_queue", "both_interject"];
   const events = [
     key(),
     key({ metaKey: true }),

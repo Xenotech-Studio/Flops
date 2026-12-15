@@ -547,6 +547,22 @@ def test_mid_generation_send_mode_preference_roundtrip_and_validation(monkeypatc
             assert r2.status_code == 200
             assert r2.json()["mid_generation_send_mode"] == "enter_interject"
 
+            # Explicit both_interject choice is persisted and survives unrelated preference updates
+            r_both = await client.post(
+                "/api/user/layout-preferences",
+                json={"mid_generation_send_mode": "both_interject"},
+            )
+            assert r_both.status_code == 200
+            assert r_both.json()["preferences"]["mid_generation_send_mode"] == "both_interject"
+
+            r_other2 = await client.post(
+                "/api/user/layout-preferences",
+                json={"show_token_usage_in_chat": False},
+            )
+            assert r_other2.status_code == 200
+            assert r_other2.json()["preferences"]["mid_generation_send_mode"] == "both_interject"
+            assert (await client.get("/api/user/layout-preferences")).json()["mid_generation_send_mode"] == "both_interject"
+
             # Switch back to enter_queue
             r3 = await client.post(
                 "/api/user/layout-preferences",
@@ -556,7 +572,7 @@ def test_mid_generation_send_mode_preference_roundtrip_and_validation(monkeypatc
             assert r3.json()["preferences"]["mid_generation_send_mode"] == "enter_queue"
 
             # Reject invalid values without clobbering existing choice
-            for bad in ("", "invalid", True, 123, None):
+            for bad in ("", "invalid", "both_queue", True, 123, None):
                 rb = await client.post(
                     "/api/user/layout-preferences",
                     json={"mid_generation_send_mode": bad},

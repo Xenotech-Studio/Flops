@@ -97,8 +97,10 @@ import {
   resolvePendingAutoOpenPackages,
   applyToolPackageNavResultToOpened,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  MID_GEN_SEND_MODE_BOTH_INTERJECT,
   midGenerationModifierLabel,
   resolveMidGenerationEnterAction,
+  resolveMidGenerationPrimaryAction,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -7847,7 +7849,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       }
       const hasQueueableImages = getReadyAttachmentsForSend(pendingAttachments).length > 0;
       if (!composerSnapshot.isEmpty || hasQueueableImages) {
-        if (midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT) {
+        if (resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject') {
           void enqueueAndInjectRef.current?.();
         } else {
           void enqueueMessage();
@@ -10768,7 +10770,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               : loading || streaming
                                 ? composerSnapshot.isEmpty
                                   ? handleStopCurrentRun
-                                  : midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                  : resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject'
                                     ? enqueueAndInject
                                     : enqueueMessage
                                 : sendMessage
@@ -10797,7 +10799,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 : (loading || streaming) && composerSnapshot.isEmpty
                                   ? '停止'
                                   : loading || streaming
-                                    ? midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                    ? resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject'
                                       ? '立即穿插'
                                       : '加入待发队列'
                                     : '发送'
@@ -10808,9 +10810,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               : composerMicMode
                                 ? '语音输入'
                                 : (loading || streaming) && !composerSnapshot.isEmpty
-                                  ? midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
-                                    ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 加入待发`
-                                    : `Enter 加入待发 / ${midGenerationModifierLabel()} 立即穿插`
+                                  ? midGenerationSendMode === MID_GEN_SEND_MODE_BOTH_INTERJECT
+                                    ? `Enter / ${midGenerationModifierLabel()} 均立即穿插`
+                                    : midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                      ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 加入待发`
+                                      : `Enter 加入待发 / ${midGenerationModifierLabel()} 立即穿插`
                                   : undefined
                           }
                         >

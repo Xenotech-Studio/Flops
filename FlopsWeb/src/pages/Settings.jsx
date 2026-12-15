@@ -57,6 +57,7 @@ import { getTransportPubkey } from '../userSystem/index.js';
 import {
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
+  MID_GEN_SEND_MODE_BOTH_INTERJECT,
   midGenerationModifierLabel,
   base64ToBytes,
   deriveKAgentFromBlob,
@@ -2149,7 +2150,7 @@ export default function Settings({ onClose }) {
               <section className="settings-card">
                 <h2 className="settings-card-title">回复生成中的发送快捷键</h2>
                 <p className="settings-card-desc">
-                  默认在助手生成回复时按 Enter 立即穿插、按 {midGenerationModifierLabel()} 加入待发队列，也可切换为相反分工（非生成中的普通 Enter 发送、Shift + Enter 换行与输入法选字不受影响）。已穿插但尚未被助手消化的消息可点击「收回待发」退回待发队列，待发消息也可随时转为立即穿插。
+                  控制助手生成回复时按 Enter 与 {midGenerationModifierLabel()} 的发送方式（非生成中的普通 Enter 发送、Shift + Enter 换行与输入法选字不受影响）。也可选择两种按键都立即穿插，不通过快捷键送入待发区；已有的待发队列、历史待发消息以及「收回待发」功能仍会保留。
                 </p>
                 <fieldset className="settings-currency-fieldset" disabled={!prefsLoaded}>
                   <legend className="settings-currency-legend">回复生成中的按键分工</legend>
@@ -2170,6 +2171,15 @@ export default function Settings({ onClose }) {
                       onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_ENTER_QUEUE)}
                     />
                     <span>Enter 加入待发 / {midGenerationModifierLabel()} 立即穿插</span>
+                  </label>
+                  <label className="settings-currency-option">
+                    <input
+                      type="radio"
+                      name="mid-generation-send-mode"
+                      checked={midGenerationSendMode === MID_GEN_SEND_MODE_BOTH_INTERJECT}
+                      onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_BOTH_INTERJECT)}
+                    />
+                    <span>Enter 与 {midGenerationModifierLabel()} 都立即穿插（不使用快捷键送入待发区）</span>
                   </label>
                 </fieldset>
               </section>
