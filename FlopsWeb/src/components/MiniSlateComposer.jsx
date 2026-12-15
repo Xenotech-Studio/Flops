@@ -5,12 +5,13 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import { createEditor, Editor, Element, Node, Range, Text, Transforms } from 'slate';
-import { Editable, ReactEditor, Slate, withReact } from 'slate-react';
+import { Editable, ReactEditor, Slate, useSlate, withReact } from 'slate-react';
 import { withHistory } from 'slate-history';
 import { buildSlateDocumentFromUserMessageContent } from '../flops-chat-ui/composerHydrateFromUserMessage.js';
 import { TAB_DRAG_MIMES, tabDragSession } from '../flops-chat-ui/tabDragSession.js';
@@ -358,16 +359,72 @@ function replaceEditorChildren(editor, paragraphNodes) {
   Transforms.select(editor, Editor.end(editor, []));
 }
 
-/** 衡量 Editable 容器是否多行（首段以外或首段折行高度大于 1.5 倍行高） */
-function measureIsMultiline(domEl) {
-  if (!domEl) return false;
-  const cs = getComputedStyle(domEl);
+const MULTILINE_INNER_TO_LINE_RATIO = 1.48;
+
+function hasMultipleParagraphs(children) {
+  return Array.isArray(children) && children.length > 1;
+}
+
+function getEditableDomNode(editor, containerEl) {
+  try {
+    return ReactEditor.toDOMNode(editor, editor);
+  } catch {
+    return containerEl?.querySelector?.('[data-slate-editor="true"]') || null;
+  }
+}
+
+/** 衡量 Editable 真实排版是否多行；容器不可见/未排版（宽或高为 0）时返回 null 避免误判。 */
+function measureIsMultilineFromDom(containerEl, editableEl = null, observerEntry = null) {
+  const targetEl = editableEl || containerEl;
+  if (!targetEl || typeof getComputedStyle !== 'function') return null;
+
+  let inlineSize = 0;
+  let blockSize = 0;
+  const entryMatchesTarget = Boolean(observerEntry && observerEntry.target === targetEl);
+
+  if (entryMatchesTarget) {
+    const rawBox = observerEntry.contentBoxSize;
+    const box = rawBox ? (Array.isArray(rawBox) ? rawBox[0] : rawBox) : null;
+    if (box && typeof box.inlineSize === 'number' && typeof box.blockSize === 'number') {
+      inlineSize = box.inlineSize;
+      blockSize = box.blockSize;
+    } else if (observerEntry.contentRect) {
+      inlineSize = observerEntry.contentRect.width;
+      blockSize = observerEntry.contentRect.height;
+    }
+  } else if (typeof targetEl.getBoundingClientRect === 'function') {
+    const rect = targetEl.getBoundingClientRect();
+    inlineSize = rect.width;
+    blockSize = rect.height;
+  }
+
+  if (!(inlineSize > 0) || !(blockSize > 0)) return null;
+
+  const cs = getComputedStyle(targetEl);
   const lh = parseFloat(cs.lineHeight);
-  const linePx = Number.isFinite(lh) && lh > 0 ? lh : 22;
+  const fs = parseFloat(cs.fontSize);
+  const linePx = Number.isFinite(lh) && lh > 0 ? lh : (Number.isFinite(fs) && fs > 0 ? fs * 1.45 : 22);
   const pt = parseFloat(cs.paddingTop) || 0;
   const pb = parseFloat(cs.paddingBottom) || 0;
-  const inner = Math.max(0, domEl.scrollHeight - pt - pb);
-  return inner > linePx * 1.48;
+  const pl = parseFloat(cs.paddingLeft) || 0;
+  const pr = parseFloat(cs.paddingRight) || 0;
+  const contentInlineSize = entryMatchesTarget ? inlineSize : Math.max(0, inlineSize - pl - pr);
+  const contentBlockSize = entryMatchesTarget ? blockSize : Math.max(0, blockSize - pt - pb);
+  if (!(contentInlineSize > 0) || !(contentBlockSize > 0)) return null;
+
+  const scrollInner = Math.max(0, (Number(targetEl.scrollHeight) || 0) - pt - pb);
+  const inner = Math.max(contentBlockSize, scrollInner);
+  return inner > linePx * MULTILINE_INNER_TO_LINE_RATIO;
+}
+
+function SlateMultilineSync({ pendingMeasureRef, onSyncMeasure }) {
+  useSlate();
+  useLayoutEffect(() => {
+    if (!pendingMeasureRef.current) return;
+    pendingMeasureRef.current = false;
+    onSyncMeasure();
+  });
+  return null;
 }
 
 const DefaultElement = (props) => {
@@ -456,6 +513,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     disabled = false,
     placeholder = '',
     onChange,
+    onMultilineChange,
     onSend,
     onKeyDown: onKeyDownProp,
     /**
@@ -590,11 +648,24 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
   const [initialValue] = useState(() => EMPTY_VALUE);
 
   /** 同步上报 onChange 快照，避免每次 keystroke 都让 parent re-derive */
+  const isMultilineRef = useRef(null);
+  const lastReportedMultilineRef = useRef(false);
+  const pendingLayoutMeasureRef = useRef(false);
+  const onMultilineChangeRef = useRef(onMultilineChange);
+  onMultilineChangeRef.current = onMultilineChange;
+
   const changeRef = useRef(() => {});
+  const syncMultilineRef = useRef(() => null);
   const [refNotice, setRefNotice] = useState('');
   const refLifecycle = useMemo(() => createComposerRefLifecycle(editor, {
-    insert: (ref) => insertRefPillAtSelection(editor, ref),
-    changed: () => changeRef.current(),
+    insert: (ref) => {
+      pendingLayoutMeasureRef.current = true;
+      insertRefPillAtSelection(editor, ref);
+    },
+    changed: () => {
+      pendingLayoutMeasureRef.current = true;
+      changeRef.current();
+    },
     notify: setRefNotice,
   }), [editor]);
   useEffect(() => () => refLifecycle.cancelAll(), [refLifecycle]);
@@ -604,14 +675,123 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     return () => clearTimeout(timer);
   }, [refNotice]);
 
+  const emitLayoutMultiline = useCallback(
+    (nextIsMultiline) => {
+      const normalized = Boolean(nextIsMultiline);
+      if (lastReportedMultilineRef.current === normalized) return;
+      lastReportedMultilineRef.current = normalized;
+      if (typeof onMultilineChangeRef.current === 'function') {
+        onMultilineChangeRef.current(normalized);
+        return;
+      }
+      if (typeof onChange !== 'function') return;
+      const empty = isEditorEmpty(editor);
+      const text = extractTextFromValue(editor.children);
+      const skillSlug = extractSkillSlug(editor);
+      const refKeys = extractRefKeys(editor);
+      onChange({
+        text,
+        skillSlug,
+        refKeys,
+        pendingRefCount: pendingRefCount(editor),
+        isMultiline: empty ? false : normalized,
+        isEmpty: empty,
+      });
+    },
+    [editor, onChange],
+  );
+
+  const syncMultilineFromDom = useCallback(
+    (observerEntry = null) => {
+      const empty = isEditorEmpty(editor);
+      if (empty) {
+        isMultilineRef.current = false;
+        emitLayoutMultiline(false);
+        return false;
+      }
+      if (hasMultipleParagraphs(editor.children)) {
+        isMultilineRef.current = true;
+        emitLayoutMultiline(true);
+        return true;
+      }
+      const containerEl = editableContainerRef.current;
+      const editableEl = getEditableDomNode(editor, containerEl);
+      const measured = measureIsMultilineFromDom(containerEl, editableEl, observerEntry);
+      if (measured === null) return null;
+      isMultilineRef.current = measured;
+      emitLayoutMultiline(measured);
+      return measured;
+    },
+    [editor, emitLayoutMultiline],
+  );
+  syncMultilineRef.current = syncMultilineFromDom;
+
+  useEffect(() => {
+    const containerEl = editableContainerRef.current;
+    if (!containerEl || typeof ResizeObserver === 'undefined') return undefined;
+    const editableEl = getEditableDomNode(editor, containerEl);
+    const ro = new ResizeObserver((entries) => {
+      if (!entries || entries.length === 0) return;
+      const currentEditable = getEditableDomNode(editor, containerEl);
+      const preferredEntry =
+        (currentEditable && entries.find((entry) => entry.target === currentEditable)) ||
+        entries[entries.length - 1];
+      syncMultilineRef.current(preferredEntry);
+    });
+    ro.observe(containerEl);
+    if (editableEl && editableEl !== containerEl) {
+      ro.observe(editableEl);
+    }
+    return () => ro.disconnect();
+  }, [editor]);
+
+  useEffect(() => {
+    const fontSet = typeof document !== 'undefined' ? document.fonts : null;
+    if (!fontSet) return undefined;
+    let cancelled = false;
+    const handleFontsSettled = () => {
+      if (cancelled) return;
+      syncMultilineRef.current(null);
+    };
+    if (typeof fontSet.addEventListener === 'function') {
+      fontSet.addEventListener('loadingdone', handleFontsSettled);
+    }
+    if (fontSet.ready && typeof fontSet.ready.then === 'function') {
+      fontSet.ready.then(handleFontsSettled).catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      if (typeof fontSet.removeEventListener === 'function') {
+        fontSet.removeEventListener('loadingdone', handleFontsSettled);
+      }
+    };
+  }, []);
+
   const reportChange = useCallback(() => {
     refLifecycle.reconcile();
+    const empty = isEditorEmpty(editor);
+    if (empty) isMultilineRef.current = false;
     if (typeof onChange !== 'function') return;
     const text = extractTextFromValue(editor.children);
     const skillSlug = extractSkillSlug(editor);
     const refKeys = extractRefKeys(editor);
-    const empty = isEditorEmpty(editor);
-    const isMultiline = measureIsMultiline(editableContainerRef.current);
+    let isMultiline;
+    if (empty) {
+      isMultiline = false;
+    } else if (hasMultipleParagraphs(editor.children)) {
+      isMultiline = true;
+      isMultilineRef.current = true;
+    } else if (isMultilineRef.current !== null) {
+      isMultiline = isMultilineRef.current;
+    } else if (pendingLayoutMeasureRef.current) {
+      isMultiline = false;
+    } else {
+      const containerEl = editableContainerRef.current;
+      const measured = measureIsMultilineFromDom(containerEl, getEditableDomNode(editor, containerEl));
+      if (measured !== null) isMultilineRef.current = measured;
+      isMultiline = Boolean(measured);
+    }
+    lastReportedMultilineRef.current = isMultiline;
     onChange({ text, skillSlug, refKeys, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
   }, [editor, onChange, refLifecycle]);
   changeRef.current = reportChange;
@@ -641,22 +821,29 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       cancelPendingRefs: () => { refLifecycle.cancelAll(); reportChange(); },
       clear: () => {
         refLifecycle.cancelAll();
+        pendingLayoutMeasureRef.current = false;
+        isMultilineRef.current = false;
         clearEditor(editor);
         // clear() 不会触发 Slate 的 onChange；我们手动同步快照
         reportChange();
       },
+      syncMultilineLayout: () => syncMultilineFromDom(null),
       insertRefPill: (refData) => {
+        pendingLayoutMeasureRef.current = true;
         refLifecycle.begin(refData)?.resolve(refData);
       },
       removeRefByKey: (key) => {
+        pendingLayoutMeasureRef.current = true;
         removeRefByKey(editor, key);
         reportChange();
       },
       insertSkillPillFromSlash: (slug) => {
+        pendingLayoutMeasureRef.current = true;
         insertSkillPillFromSlash(editor, slug);
         reportChange();
       },
       clearSkillPill: () => {
+        pendingLayoutMeasureRef.current = true;
         clearSkillPill(editor);
         reportChange();
       },
@@ -682,11 +869,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       /** 听写增量:用最新全量文本替换锚点区间(灰显待定态) */
       dictationUpdate: (text) => {
         if (!dictationAnchorRef.current) return;
+        pendingLayoutMeasureRef.current = true;
         replaceDictationRange(editor, dictationAnchorRef.current, String(text || ''), true);
       },
       /** 听写定稿:落普通文本并释放锚点 */
       dictationCommit: (text) => {
         if (!dictationAnchorRef.current) return;
+        pendingLayoutMeasureRef.current = true;
         replaceDictationRange(editor, dictationAnchorRef.current, String(text || ''), false);
         releaseDictationAnchor(dictationAnchorRef);
         reportChange();
@@ -694,6 +883,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       /** 听写取消:清掉待定文本并释放锚点 */
       dictationCancel: () => {
         if (!dictationAnchorRef.current) return;
+        pendingLayoutMeasureRef.current = true;
         replaceDictationRange(editor, dictationAnchorRef.current, '', false);
         releaseDictationAnchor(dictationAnchorRef);
         reportChange();
@@ -705,6 +895,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           /* ignore */
         }
         const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs);
+        isMultilineRef.current = null;
+        pendingLayoutMeasureRef.current = true;
         replaceEditorChildren(editor, doc);
         reportChange();
       },
@@ -712,7 +904,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       handleTabDragLeave,
       handleTabDrop,
     }),
-    [editor, reportChange, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop],
+    [editor, reportChange, syncMultilineFromDom, refLifecycle, handleTabDragOver, handleTabDragLeave, handleTabDrop],
   );
 
   const onSlateChange = useCallback(() => {
@@ -730,6 +922,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       if (files && files.length > 0) return;
       const text = cd.getData?.('text/plain') || '';
       if (!text) return;
+      pendingLayoutMeasureRef.current = true;
       const consumed = onPasteText(text, e);
       if (consumed) e.preventDefault();
     },
@@ -793,6 +986,10 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           // 禁掉浏览器原生的拖拽 placeholder，避免 Slate 报警
           suppressContentEditableWarning
           style={{ outline: 'none', minHeight: 24, lineHeight: '22px' }}
+        />
+        <SlateMultilineSync
+          pendingMeasureRef={pendingLayoutMeasureRef}
+          onSyncMeasure={syncMultilineFromDom}
         />
         {dropCaretRect ? (
           <span
