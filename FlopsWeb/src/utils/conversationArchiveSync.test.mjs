@@ -774,3 +774,110 @@ test('R4 Finding 2: unarchive PUT e2/2 [] -> authoritative GET e2/3 [target] kee
   assert.deepEqual(cUnknown.last().archiveIds, []);
   assert.equal(cUnknown.last().unconfirmedIds.size, 0);
 });
+
+test('R5 Blocker: e1/5 [target] -> unarchive PUT e2/2 [] -> confirm GET returns different empty epoch e3/0 [] -> MUST keep target hidden in archiveIds & unconfirmedIds, and handle queued opposite ops + non-speculative copy', async () => {
+  // 5A. Exact sequence: e1/5 [target] -> unarchive PUT e2/2 [] -> confirm GET e3/0 []
+  let mode = 'e3-empty';
+  let reads = 0;
+  const c = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        if (mode === 'e3-empty') return Promise.resolve(frame([], 0, 'e3'));
+        return Promise.resolve(frame([], 2, 'e2'));
+      }
+      if (mode === 'retry-on-e3') return Promise.resolve(frame([], 1, 'e3'));
+      return Promise.resolve(frame([], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+
+  await c.sync.start();
+  assert.deepEqual(c.last().archiveIds, ['target']);
+
+  await assert.rejects(
+    () => c.sync.setArchived('target', false),
+    (err) => err.confirmationPending === true && !err.authoritativeConflict,
+  );
+  // Even though serverFrame switched to empty e3/0, target MUST stay hidden in archiveIds!
+  assert.equal(c.last().epoch, 'e3');
+  assert.equal(c.last().seq, 0);
+  assert.deepEqual(c.last().archiveIds, ['target'], 'pre-op hidden state MUST be preserved across e3/0 switch');
+  assert.ok(c.last().unconfirmedIds.has('target'));
+
+  // Reconcile while server still returns e3/0 -> still hidden & unconfirmed
+  await c.sync.refresh({ silentOnError: true });
+  assert.deepEqual(c.last().archiveIds, ['target']);
+  assert.ok(c.last().unconfirmedIds.has('target'));
+
+  // Explicit user retry on current epoch e3 -> adopts e3/1 [] cleanly and clears unconfirmedIds!
+  mode = 'retry-on-e3';
+  await c.sync.setArchived('target', false);
+  assert.deepEqual(c.last().archiveIds, []);
+  assert.equal(c.last().unconfirmedIds.size, 0);
+
+  // 5B. Opposite direction: e1/5 [] -> archive PUT e2/2 [target] -> confirm GET e3/0 []
+  let rB = 0;
+  const cArch = makeClient(
+    (change) => {
+      if (!change) {
+        rB += 1;
+        if (rB === 1) return Promise.resolve(frame([], 5, 'e1'));
+        return Promise.resolve(frame([], 0, 'e3'));
+      }
+      return Promise.resolve(frame(['target'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cArch.sync.start();
+  await assert.rejects(() => cArch.sync.setArchived('target', true), (err) => err.confirmationPending === true);
+  assert.deepEqual(cArch.last().archiveIds, ['target']);
+  assert.ok(cArch.last().unconfirmedIds.has('target'));
+
+  // 5C. Queued opposite ops: op1(unarchive -> e2/2, confirm GET e3/0) + op2(archive -> e3/1 [target])
+  let rQ = 0;
+  let wQ = 0;
+  const cQ = makeClient(
+    (change) => {
+      if (!change) {
+        rQ += 1;
+        if (rQ === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        return Promise.resolve(frame([], 0, 'e3'));
+      }
+      wQ += 1;
+      if (wQ === 1) return Promise.resolve(frame([], 2, 'e2'));
+      return Promise.resolve(frame(['target'], 1, 'e3'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cQ.sync.start();
+  const qp1 = cQ.sync.setArchived('target', false);
+  const qp2 = cQ.sync.setArchived('target', true);
+  await assert.rejects(() => qp1, (err) => err.confirmationPending === true);
+  await qp2;
+  assert.deepEqual(cQ.last().archiveIds, ['target']);
+  assert.equal(cQ.last().unconfirmedIds.size, 0);
+
+  // 5D. Conflict copy states server current state only (never speculates "其他设备")
+  let rC = 0;
+  const cCopy = makeClient(
+    (change) => {
+      if (!change) {
+        rC += 1;
+        if (rC === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        return Promise.resolve(frame(['target'], 3, 'e2'));
+      }
+      return Promise.resolve(frame([], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cCopy.sync.start();
+  await assert.rejects(
+    () => cCopy.sync.setArchived('target', false),
+    (err) =>
+      err.authoritativeConflict === true &&
+      err.message.includes('服务端') &&
+      !err.message.includes('其他设备'),
+  );
+});

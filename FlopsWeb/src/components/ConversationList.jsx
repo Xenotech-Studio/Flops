@@ -128,6 +128,7 @@ export default function ConversationList({
   archivedIds = EMPTY_ARCHIVED_IDS,
   syncedArchivedIds,
   legacyPendingIds = EMPTY_ARCHIVED_IDS,
+  unconfirmedArchiveIds = EMPTY_ARCHIVED_IDS,
   archiveSupported = false,
   canArchive: canArchiveProp,
   canOpenArchivedView: canOpenArchivedViewProp,
@@ -1998,6 +1999,7 @@ export default function ConversationList({
       }${indented ? ' conversation-item--indented' : ''}${
         depth === 2 ? ' conversation-item--indented-2' : ''
       }`}
+      data-archive-unconfirmed={unconfirmedArchiveIds.has(String(conv.id)) ? 'true' : undefined}
       aria-busy={archivingOut ? true : undefined}
       draggable={!archivingOut && !unarchiveIn}
       onDragStart={(ev) => handleConversationDragStart(ev, conv.id)}
@@ -2160,6 +2162,24 @@ export default function ConversationList({
           hour: '2-digit',
           minute: '2-digit',
         })}
+        {unconfirmedArchiveIds.has(String(conv.id)) ? (
+          <span className="conversation-archive-unconfirmed" data-archive-unconfirmed-badge="true">
+            <span>待确认</span>
+            {onRefreshArchives ? (
+              <button
+                type="button"
+                className="conversation-archive-reconcile-btn"
+                aria-label="重新对账归档状态"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  void onRefreshArchivesRef.current?.();
+                }}
+              >
+                对账
+              </button>
+            ) : null}
+          </span>
+        ) : null}
       </div>
       {archived ? (
         onSetConversationArchived ? (

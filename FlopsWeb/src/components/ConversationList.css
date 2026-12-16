@@ -1347,3 +1347,26 @@ html[data-theme='dark'] .inbox-bg-task {
   line-height: 1.4;
   color: var(--color-text-body);
 }
+
+.conversation-archive-unconfirmed {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--color-warning, #b45309);
+  background: color-mix(in srgb, var(--color-warning, #b45309) 12%, transparent);
+}
+
+.conversation-archive-reconcile-btn {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 10px;
+  color: var(--color-accent, #2563eb);
+  cursor: pointer;
+  text-decoration: underline;
+}

@@ -185,6 +185,7 @@ export function useConversationArchives({
           archiveIds: next.archiveIds,
           archivedIds: next.archivedIds,
           serverArchiveIds: nextServerIdSet,
+          unconfirmedIds: next.unconfirmedIds || EMPTY_SET,
           supported: next.supported,
           unsupported: next.unsupported,
         });
@@ -424,6 +425,7 @@ export function useConversationArchives({
     archivedIds: effectiveArchivedIds,
     syncedArchivedIds,
     legacyPendingIds,
+    unconfirmedArchiveIds: activeServerSnapshot?.unconfirmedIds || EMPTY_SET,
     serverArchivedIds: activeServerSnapshot ? activeServerSnapshot.archivedIds : EMPTY_SET,
     archiveSupported,
     archiveUnsupported,

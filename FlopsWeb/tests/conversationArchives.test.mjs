@@ -1912,6 +1912,160 @@ test('R4 Findings 1 & 3: Real ConversationList blocks navigation on same-epoch S
 
     sync.dispose();
     harness.unmount();
+
+    // R5 UI test: e1/5 ['c1'] -> unarchive PUT e2/2 [] -> confirm GET e3/0 [] ->
+    // Real ConversationList keeps c1 hidden in archived view with item-level "待确认" badge + "对账" button,
+    // and clicking "对账" when server returns authoritative e2/2 [] clears badge & restores c1!
+    let r5Reads = 0;
+    let r5ReconcileReady = false;
+    let r5State = { archiveIds: [], archivedIds: new Set(), unconfirmedIds: new Set(), supported: false };
+    const r5Sync = createConversationArchiveSync({
+      request: async (change) => {
+        if (!change) {
+          r5Reads += 1;
+          if (r5Reads === 1) return { conversation_ids: ['c1'], epoch: 'e1', seq: 5 };
+          if (!r5ReconcileReady) return { conversation_ids: [], epoch: 'e3', seq: 0 };
+          return { conversation_ids: [], epoch: 'e2', seq: 2 };
+        }
+        return { conversation_ids: [], epoch: 'e2', seq: 2 };
+      },
+      onChange: (st) => { r5State = st; },
+      onError: () => {},
+      confirmRetryDelaysMs: [2],
+    });
+    await r5Sync.start();
+    await assert.rejects(() => r5Sync.setArchived('c1', false), (err) => err.confirmationPending === true);
+    assert.ok(r5State.archivedIds.has('c1'), 'R5: c1 stays hidden in archiveIds despite e3/0');
+    assert.ok(r5State.unconfirmedIds.has('c1'));
+
+    currentUser = { id: 'u1' };
+    const h5 = createHookHarness();
+    const m5 = { exports: {} };
+    new Function('require', 'module', 'exports', 'React', built.outputFiles[0].text)(
+      (spec) => {
+        if (spec === 'react') return { __esModule: true, default: h5.ReactMock, ...h5.ReactMock };
+        if (spec === 'react-dom') return { createPortal: (n) => n };
+        if (spec === 'react-router-dom') return { useNavigate: () => () => {} };
+        if (spec === '@tanstack/react-virtual') {
+          return {
+            useVirtualizer: ({ count }) => ({
+              getTotalSize: () => count * 44,
+              getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+              measureElement: () => {},
+            }),
+          };
+        }
+        if (spec === 'lucide-react') return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+        if (spec === '../userSystem/app/index.js') return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: `Bearer ${currentUser.id}` }), user: currentUser }) };
+        if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+        if (spec === '../utils/sidebarSnapshotCache.js') {
+          return {
+            readSidebarSnapshot: () => ({
+              conversations: [
+                { id: 'c1', title: 'Hidden Target', updated_at: '2026-12-15T10:00:00Z' },
+                { id: 'c2', title: 'Visible Active', updated_at: '2026-12-15T09:00:00Z' },
+              ],
+              projects: [],
+              foldersByProject: {},
+            }),
+            writeSidebarConversations: () => {},
+            writeSidebarProjects: () => {},
+            writeSidebarFoldersByProject: () => {},
+            conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+            projectListFingerprint: () => 'p',
+            foldersByProjectFingerprint: () => 'f',
+          };
+        }
+        if (spec === '../utils/flowtaskSidebarStorage.js') {
+          return {
+            getExpandedFlowtaskProjectIds: () => new Set(),
+            setExpandedFlowtaskProjectIds: () => {},
+            getProjectArchivedExpandedIds: () => new Set(),
+            setProjectArchivedExpandedIds: () => {},
+            getGlobalArchivedSectionExpanded: () => false,
+            setGlobalArchivedSectionExpanded: () => {},
+            getExpandedFlowtaskFolderIds: () => new Set(),
+            setExpandedFlowtaskFolderIds: () => {},
+          };
+        }
+        if (spec === '../utils/convTitleDecrypt.js') return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+        if (spec === '../utils/subagentAccessEvents.js') return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+        if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+        if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+        if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+        if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+        if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+        if (spec === '../utils/conversationTimeSort.js') {
+          return { filterAndSortArchivedByUpdatedAtDesc: (list, ids) => (list || []).filter((c) => ids.has(String(c.id))) };
+        }
+        if (spec === './sidebarRowsModel.js') {
+          return {
+            buildSidebarRows: ({ conversations, archivedIds }) =>
+              (conversations || []).filter((c) => !archivedIds.has(String(c.id))).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+          };
+        }
+        return { __esModule: true, default: Dummy };
+      },
+      m5,
+      m5.exports,
+      h5.ReactMock,
+    );
+    const List5 = m5.exports.default;
+
+    // Normal view: c1 MUST NOT be exposed in active list!
+    let t5 = h5.render(List5, {
+      activeConversationId: 'c2',
+      archivedIds: r5State.archivedIds,
+      syncedArchivedIds: r5State.archivedIds,
+      unconfirmedArchiveIds: r5State.unconfirmedIds,
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      onRefreshArchives: () => r5Sync.refresh({ silentOnError: true }),
+      onSetConversationArchived: (id, archived) => r5Sync.setArchived(id, archived),
+    });
+    assert.equal(textOf(t5).includes('Hidden Target'), false, 'R5: c1 must stay hidden in normal sidebar');
+
+    // Open archived view -> c1 shows item-level "待确认" badge + clickable "对账" button!
+    h5.render(List5, {
+      activeConversationId: 'c2',
+      archivedIds: r5State.archivedIds,
+      syncedArchivedIds: r5State.archivedIds,
+      unconfirmedArchiveIds: r5State.unconfirmedIds,
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: { id: 99, accountKey: u1Key },
+      onConsumeExpandArchivedRequest: () => {},
+      onRefreshArchives: () => r5Sync.refresh({ silentOnError: true }),
+      onSetConversationArchived: (id, archived) => r5Sync.setArchived(id, archived),
+    });
+    t5 = h5.render(List5, {
+      activeConversationId: 'c2',
+      archivedIds: r5State.archivedIds,
+      syncedArchivedIds: r5State.archivedIds,
+      unconfirmedArchiveIds: r5State.unconfirmedIds,
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      onRefreshArchives: () => r5Sync.refresh({ silentOnError: true }),
+      onSetConversationArchived: (id, archived) => r5Sync.setArchived(id, archived),
+    });
+    const unconfBadge = collectElements(t5, (el) => el.props?.['data-archive-unconfirmed-badge'] === 'true')[0];
+    assert.ok(unconfBadge, 'R5: item-level 待确认 badge rendered');
+    assert.ok(textOf(unconfBadge).includes('待确认'));
+    const reconcileBtn = collectElements(unconfBadge, (el) => el.type === 'button' && el.props['aria-label'] === '重新对账归档状态')[0];
+    assert.ok(reconcileBtn, 'R5: item-level 对账 button rendered');
+
+    // Clicking "对账" once server returns authoritative e2/2 [] clears unconfirmed & restores c1!
+    r5ReconcileReady = true;
+    await reconcileBtn.props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+    assert.equal(r5State.unconfirmedIds.size, 0);
+    assert.equal(r5State.archivedIds.has('c1'), false);
+
+    r5Sync.dispose();
+    h5.unmount();
   } finally {
     globalThis.window = origWindow;
     globalThis.document = origDoc;

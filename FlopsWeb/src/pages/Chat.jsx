@@ -2245,6 +2245,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     archivedIds: archivedConversationIds,
     syncedArchivedIds: syncedArchivedConversationIds,
     legacyPendingIds: legacyPendingArchiveIds,
+    unconfirmedArchiveIds,
     archiveSupported,
     canArchive,
     canOpenArchivedView,
@@ -9964,6 +9965,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           archivedIds={archivedConversationIds}
           syncedArchivedIds={syncedArchivedConversationIds}
           legacyPendingIds={legacyPendingArchiveIds}
+          unconfirmedArchiveIds={unconfirmedArchiveIds}
           archiveSupported={archiveSupported}
           canArchive={canArchive}
           canOpenArchivedView={canOpenArchivedView}
