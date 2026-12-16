@@ -545,7 +545,7 @@ class _SuppressNoisyUvicornAccessLog(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
-            if "/api/local_executor/" in msg or "/api/ws/executor" in msg:
+            if "/api/local_executor/" in msg or "/api/ws/executor" in msg or "/api/ws/realtime/" in msg:
                 return False
             # Resource Node OpenAI 兼容网关：LiteLLM 会高频打 /api/llm/v1/*，详见 logs/resource_node.log
             if "/api/llm/v1/" in msg:
@@ -3815,7 +3815,40 @@ _audio_persist.configure(
     attach_message_audio=hybrid_store.attach_message_audio,
 )
 _resource_node_api.configure(runtime_params_lookup=_get_model_runtime_params)
+from agent.realtime_system import (
+    RealtimeCallError as _RealtimeCallError,
+    realtime_call_manager as _realtime_call_manager,
+    router as _r_realtime,
+)
+
+
+async def _require_no_active_realtime_call(
+    user_id: str,
+    conversation_id: str,
+    *,
+    action: str = "modify this conversation",
+) -> None:
+    try:
+        active = await _realtime_call_manager.has_active_call_async(
+            user_id, conversation_id, fail_closed=True
+        )
+    except _RealtimeCallError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "realtime_call_active",
+                "message": f"A realtime call is active on this conversation; end the call before trying to {action}.",
+            },
+        )
+
+
 app.include_router(_r_github.router)  # GitHub 集成：/api/integrations/github/*（独立凭证仓库）
+app.include_router(_r_realtime)  # 实时模型语音/多模态通话：/api/conversations/{id}/realtime/* + /api/ws/realtime/{id}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4013,6 +4046,31 @@ def startup_event() -> None:
     # unread 语义与 inbox 广播是产品 wire，挂在变更钩子上。
     runtime.on_session_run_marked = _on_session_run_marked
     runtime.on_session_run_cleared = _on_session_run_cleared
+    # 实时通话接入产品层：复用同一 Runtime/Database/AdmissionGate/TransportKey/工具执行器
+    from agent.tools.chat_dispatch import _flops_tool_executor as _rt_tool_executor  # pyright: ignore[reportPrivateUsage]
+
+    def _rt_notify_history_changed(uid: str, cid: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(_inbox_sse_notify_conversation_history_changed(uid, cid))
+        except RuntimeError:
+            pass
+
+    from flops_agent.tools import DEFAULT_REGISTRY as _rt_tool_registry
+    _realtime_call_manager.configure(
+        runtime=runtime,
+        database=_kernel_database,
+        admission_gate=_admission_gate,
+        transport_key=TRANSPORT_KEY,
+        verify_kconv=lambda uid, cid, kc: _verify_encrypted_conv_kconv_sync(
+            uid, cid, kc, require_proof=False,
+        ),
+        notify_history_changed=_rt_notify_history_changed,
+        tool_executor=_rt_tool_executor,
+        tool_registry=_rt_tool_registry,
+        get_online_executors=_list_online_local_executors,
+        get_online_resource_nodes=lambda uid: resource_node_hub.list_online_nodes_for_user(uid),
+    )
     # 屏蔽部分路径的 Uvicorn 访问日志（local_executor 心跳、/api/llm/v1 LiteLLM 网关等）
     uvicorn_access = logging.getLogger("uvicorn.access")
     uvicorn_access.addFilter(_SuppressNoisyUvicornAccessLog())
@@ -4026,6 +4084,11 @@ def startup_event() -> None:
         logger.info("startup: native_skills loaded count=%d", n)
     except Exception as _e:
         logger.warning("startup: native_skills load failed: %s", _e)
+
+
+@app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— 与启动事件配对，关闭活跃实时通话
+async def _shutdown_realtime_calls() -> None:  # pyright: ignore[reportUnusedFunction]
+    await _realtime_call_manager.shutdown_all()
 
 
 @app.on_event("startup")  # pyright: ignore[reportDeprecated] —— FastAPI on_event 沿用（lifespan 迁移另议）
@@ -18686,6 +18749,7 @@ async def continue_conversation(
     src_key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(src_key):
         raise HTTPException(status_code=404, detail="Source conversation not found")
+    await _require_no_active_realtime_call(user_id, conversation_id, action="continue this conversation")
 
     raw_src = redis_client_user.get(src_key)
     src_meta: Dict[str, Any] = {}
@@ -20411,6 +20475,7 @@ async def upgrade_conversation_to_encrypted(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="对话不存在")
+    await _require_no_active_realtime_call(user_id, conversation_id, action="upgrade encryption")
     raise HTTPException(
         status_code=409,
         detail="现有对话暂不支持原地升级为加密。请新建加密对话。",
@@ -20707,6 +20772,7 @@ async def post_conversation_agent(
     await _chat_v2_sanitize_conversation_payload(conv, user_id, conversation_id)
     if conv.get("active_chat_v2_run_id"):
         raise HTTPException(status_code=409, detail="请先停止当前生成，再切换 agent")
+    await _require_no_active_realtime_call(user_id, conversation_id, action="switch bound agent")
     profile = get_agent_profile(redis_client_user, user_id, aid)
     if conv.get("bound_agent_id") != aid:
         if _chat_has_shared_run_store():
@@ -20897,6 +20963,7 @@ async def compact_conversation(
         await asyncio.to_thread(_durable_input.restore_conversation_cache, redis_client_user, user_id, conversation_id)
     if not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
+    await _require_no_active_realtime_call(user_id, conversation_id, action="compact this conversation")
 
     req_body: Dict[str, Any] = dict(body) if isinstance(body, dict) else {}
     mode_raw = req_body.get("mode", "standard")
@@ -21029,6 +21096,15 @@ async def cancel_conversation(
     device_id = (request.get("device_id") or "").strip() or (x_flops_device_id or "").strip()
 
     executor_cancel_tools_sent = await _executor_cancel_inflight_for_conversation(user_id, conversation_id)
+    try:
+        rt_end = await _realtime_call_manager.end_active_call_for_conversation(
+            user_id, conversation_id, reason="cancelled"
+        )
+    except _RealtimeCallError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     abort_result = await _chat_v2_abort_active_run(user_id, conversation_id, set_cancel_signal=True)
     if abort_result.get("error") == "worker_did_not_finish_in_time":
         raise HTTPException(
@@ -21081,11 +21157,32 @@ async def cancel_conversation(
                     user_id, conversation_id, False, reason="cancelled",
                 )
 
-    stopped = bool(abort_result.get("stopped"))
+    if rt_end is not None and rt_end.still_stopping:
+        return JSONResponse(
+            status_code=202,
+            content={
+                "ok": False,
+                "conversation_id": conversation_id,
+                "stopped": False,
+                "realtime_call_stopped": False,
+                "realtime_call_still_stopping": True,
+                "realtime_call_id": rt_end.summary.call_id,
+                "run_id": abort_result.get("run_id"),
+                "had_in_process_run": bool(abort_result.get("had_in_process_run")),
+                "executor_cancel_tools_sent": int(executor_cancel_tools_sent),
+                "message": "已发送实时通话停止信号，远端进程尚未释放会话锁，请稍后重试",
+                "note": abort_result.get("note"),
+            },
+        )
+
+    realtime_stopped = bool(rt_end is not None and rt_end.stopped)
+    stopped = bool(abort_result.get("stopped")) or realtime_stopped
     return {
         "ok": True,
         "conversation_id": conversation_id,
         "stopped": stopped,
+        "realtime_call_stopped": realtime_stopped,
+        "realtime_call_still_stopping": False,
         "run_id": abort_result.get("run_id"),
         "had_in_process_run": bool(abort_result.get("had_in_process_run")),
         "executor_cancel_tools_sent": int(executor_cancel_tools_sent),
@@ -21449,6 +21546,7 @@ async def _enqueue_send_message_internal(
 
     if not redis_client_user:
         raise HTTPException(status_code=503, detail="storage unavailable")
+    await _require_no_active_realtime_call(user_id, conversation_id, action="send normal text messages")
     try:
         _research_raw: Any = json.loads(redis_client_user.get(f"conversation:{user_id}:{conversation_id}") or "{}")
         if not isinstance(_research_raw, dict):
@@ -21832,6 +21930,7 @@ async def cancel_durable_input(conversation_id: str, item_id: str,
 async def drain_durable_input(conversation_id: str, request: Dict[str, Any],
                               user_id: str = Depends(get_current_user_id)):
     # This endpoint never claims/deletes a message. Keys are transient execution capabilities.
+    await _require_no_active_realtime_call(user_id, conversation_id, action="drain send queue")
     await _spawn_send_queue_drain_run(user_id, conversation_id,
         str(request.get("k_conv_wire") or "") or None,
         str(request.get("k_agent_wire") or "") or None)
@@ -22579,6 +22678,8 @@ async def _chat_stream(
         if not redis_client_user.exists(key):  # pyright: ignore[reportOptionalMemberAccess] -- request storage is initialized
             logger.error(f"[{request_id}] {get_time_offset(request_start_time)} 对话不存在: {conversation_id}")
             raise HTTPException(status_code=404, detail="Conversation not found")
+        if _req.intent.starts_execution:
+            await _require_no_active_realtime_call(user_id, conversation_id, action="start a normal text turn")
 
         # 每请求密钥解包（conversation_system/request_keys）：零知识 —— 服务端不持钥，
         # K_conv / K_agent 由客户端用传输公钥包好带上来，当场解开放进 contextvar，
@@ -24031,6 +24132,7 @@ async def upgrade_encrypted_child_kconv(
     key = f"conversation:{user_id}:{conversation_id}"
     if not redis_client_user or not redis_client_user.exists(key):
         raise HTTPException(status_code=404, detail="Conversation not found")
+    await _require_no_active_realtime_call(user_id, conversation_id, action="upgrade conversation key")
     try:
         body = await request.json()
     except Exception:
@@ -24075,6 +24177,34 @@ async def delete_conversation(
     """删除对话"""
     key = f"conversation:{user_id}:{conversation_id}"
     _cascade = str(request.query_params.get("cascade") or "").strip().lower() in ("1", "true", "yes")
+    try:
+        has_rt = await _realtime_call_manager.has_active_call_async(
+            user_id, conversation_id, fail_closed=True
+        )
+    except _RealtimeCallError as exc:
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    if has_rt:
+        try:
+            rt_end = await _realtime_call_manager.end_active_call_for_conversation(
+                user_id, conversation_id, reason="cancelled"
+            )
+        except _RealtimeCallError as exc:
+            raise HTTPException(
+                status_code=exc.http_status,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
+        if rt_end is not None and rt_end.still_stopping:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "realtime_call_active",
+                    "still_stopping": True,
+                    "message": "A realtime call is still stopping on another worker; retry deletion shortly.",
+                },
+            )
 
     def _delete_conversation_sync() -> Tuple[str, Any]:
         assert redis_client_user is not None
