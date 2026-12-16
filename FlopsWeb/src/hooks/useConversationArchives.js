@@ -130,11 +130,14 @@ export function useConversationArchives({
     activeOverlayRef.current = initialPersistedOverlay;
 
     const sync = createConversationArchiveSync({
-      request: async (change, { signal, opId } = {}) => {
+      request: async (change, { signal, opId, includeItemRevs } = {}) => {
         const headers = { ...(getAuthHeadersRef.current?.() || {}) };
         if (change) headers['Content-Type'] = 'application/json';
         const suffix = change ? `/${encodeURIComponent(change.id)}` : '';
-        const query = !change && opId ? `?op_id=${encodeURIComponent(opId)}` : '';
+        const params = [];
+        if (!change && includeItemRevs) params.push('include_item_revs=1');
+        if (!change && opId) params.push(`op_id=${encodeURIComponent(opId)}`);
+        const query = params.length > 0 ? `?${params.join('&')}` : '';
         const { signal: reqSignal, cleanup } = makeComposedSignal(signal, 12000);
         try {
           const res = await fetch(`${API_BASE}/user/conversation-archives${suffix}${query}`, {
@@ -146,21 +149,39 @@ export function useConversationArchives({
                   body: JSON.stringify({
                     archived: change.archived,
                     ...(change.op_id ? { op_id: change.op_id } : {}),
+                    ...(change.expected_item_rev !== undefined
+                      ? { expected_item_rev: change.expected_item_rev }
+                      : {}),
                   }),
                 }
               : {}),
           });
           if (!res.ok) {
             let detail = '';
+            let conflictSnapshot = null;
+            let conflictMessage = '';
             try {
               const body = await res.json();
-              if (body && typeof body.detail === 'string') detail = body.detail;
+              if (body && typeof body.detail === 'string') {
+                detail = body.detail;
+              } else if (body && body.detail && typeof body.detail === 'object') {
+                if (typeof body.detail.message === 'string') {
+                  detail = body.detail.message;
+                  conflictMessage = body.detail.message;
+                }
+                if (body.detail.snapshot && typeof body.detail.snapshot === 'object') {
+                  conflictSnapshot = body.detail.snapshot;
+                }
+              }
             } catch {
               /* ignore non-JSON error body */
             }
             throw createArchiveHttpError(
               res.status,
               detail ? `归档同步失败（${res.status}）：${detail}` : `归档同步失败（${res.status}）`,
+              conflictSnapshot || conflictMessage
+                ? { conflictSnapshot, conflictMessage }
+                : null,
             );
           }
           return res.json();
@@ -442,16 +463,6 @@ export function useConversationArchives({
     [accountKey],
   );
 
-  const retryUnknownArchiveOp = useCallback(
-    async (id) => {
-      const entry = syncEntryRef.current;
-      if (!entry || entry.accountKey !== accountKey) return null;
-      setErrorState(null);
-      return entry.sync.retryUnknownOp(id);
-    },
-    [accountKey],
-  );
-
   const dismissUnknownArchiveOp = useCallback(
     (id) => {
       const entry = syncEntryRef.current;
@@ -513,7 +524,6 @@ export function useConversationArchives({
     refreshArchives,
     applyArchiveFrame,
     checkUnknownArchiveOp,
-    retryUnknownArchiveOp,
     dismissUnknownArchiveOp,
     clearDeletedConversationArchive,
   };

@@ -123,7 +123,12 @@ def test_conversation_archive_atomic_snapshot_and_idempotent_op_id(archive_api):
         assert missing.status_code == 200
         missing_body = missing.json()
         assert missing_body["conversation_ids"] == [c1]
-        assert missing_body["op_status"] == {"op_id": "op-delayed-1", "status": "not_found"}
+        assert missing_body["op_status"] == {
+            "op_id": "op-delayed-1",
+            "status": "not_found",
+            "retention_seconds": 86400,
+            "retention_max_ops": 200,
+        }
 
         # 3. Unarchive with op_id commits atomically and records op_status=applied (replayed=False).
         unarch = client.put(
@@ -175,12 +180,19 @@ def test_conversation_archive_atomic_snapshot_and_idempotent_op_id(archive_api):
             "archived": False,
             "epoch": unarch_body["epoch"],
             "seq": unarch_body["seq"],
+            "retention_seconds": 86400,
+            "retention_max_ops": 200,
         }
 
         # 7. Cross-account isolation: another user querying owner's op_id sees not_found.
         other_check = client.get(f"{route}?op_id=op-delayed-1", headers=other_auth).json()
         assert other_check["conversation_ids"] == []
-        assert other_check["op_status"] == {"op_id": "op-delayed-1", "status": "not_found"}
+        assert other_check["op_status"] == {
+            "op_id": "op-delayed-1",
+            "status": "not_found",
+            "retention_seconds": 86400,
+            "retention_max_ops": 200,
+        }
 
         # 8. Validation: reusing op_id with mismatched target or action -> 422; blank/oversized op_id -> 422.
         assert client.put(
@@ -226,5 +238,167 @@ def test_conversation_archive_atomic_snapshot_and_idempotent_op_id(archive_api):
             f"{route}/{c2}", headers=owner_auth, json={"archived": True, "op_id": "op-after-del"},
         ).status_code == 404
         assert client.get(f"{route}?op_id=op-after-del", headers=owner_auth).json()["op_status"]["status"] == "not_found"
+    finally:
+        client.close()
+
+
+def test_conversation_archive_delayed_first_put_eviction_and_zero_epoch_race(archive_api):
+    """Real FastAPI isolated SQLite transaction proofs for reviewer exact sequences:
+    1.先 not_found -> 别端两次操作(含旧客户端及同状态写入) -> 迟到首次 PUT: blocked by expected_item_rev (409).
+    2. 201+ receipts eviction -> op_id pruned (not_found) -> replay STILL blocked by expected_item_rev (409).
+    3. Fresh 0/0 concurrent GET + successful first-archive PUT -> new_epoch/1 atomic convergence.
+    """
+    server, backing = archive_api
+
+    def login():
+        user_id, token = str(uuid4()), uuid4().hex
+        backing.setex(f"access_token_lookup:{token}", 120, user_id)
+        backing.setex(f"access_token:{user_id}:{token}", 120, "synthetic")
+        return user_id, {"Authorization": f"Bearer {token}"}
+
+    owner, owner_auth = login()
+    fresh_owner, fresh_auth = login()
+    c1, c2, c3, c_fresh = str(uuid4()), str(uuid4()), str(uuid4()), str(uuid4())
+    for cid in (c1, c2, c3):
+        server.hybrid_store.save_conversation({
+            "id": cid, "user_id": owner, "title": "Fixture",
+            "meta": {"flowtask_project_id": "proj-1"},
+        })
+    server.hybrid_store.save_conversation({
+        "id": c_fresh, "user_id": fresh_owner, "title": "Fresh 0/0",
+        "meta": {},
+    })
+
+    route = "/api/user/conversation-archives"
+    client = TestClient(server.app)
+    try:
+        # --- Sequence 1: not_found -> 2 ops on Device 2 (old client + same-state write) -> delayed FIRST PUT ---
+        # Initial archive c1 (item_rev -> 1)
+        r0 = client.put(f"{route}/{c1}", headers=owner_auth, json={"archived": True, "op_id": "op-init-c1", "expected_item_rev": 0})
+        assert r0.status_code == 200
+        assert r0.json()["item_rev"] == 1
+        assert r0.json()["item_revs"][c1] == 1
+
+        # Client 1 intends PUT(c1, archived=False, op_id="op-late-first", expected_item_rev=1) which is delayed!
+        # First query returns not_found:
+        chk_missing = client.get(f"{route}?op_id=op-late-first", headers=owner_auth)
+        assert chk_missing.status_code == 200
+        assert chk_missing.json()["op_status"]["status"] == "not_found"
+        assert chk_missing.json()["item_revs"][c1] == 1
+
+        # Device 2 (old client omitting op_id & expected_item_rev) performs TWO ops on c1: unarchive then re-archive!
+        d2_unarch = client.put(f"{route}/{c1}", headers=owner_auth, json={"archived": False})
+        assert d2_unarch.status_code == 200
+        assert set(d2_unarch.json().keys()) == {"conversation_ids", "epoch", "seq"}  # old-client compat intact!
+        d2_rearch = client.put(f"{route}/{c1}", headers=owner_auth, json={"archived": True})
+        assert d2_rearch.status_code == 200
+
+        # Verify same-state write ALSO increments item_rev (rev 3 -> 4)!
+        before_same_state = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert before_same_state["item_revs"][c1] == 3
+        d2_same_state = client.put(f"{route}/{c1}", headers=owner_auth, json={"archived": True})
+        assert d2_same_state.status_code == 200
+        after_same_state = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert after_same_state["item_revs"][c1] == 4, "same-state write MUST increment per-conversation item_rev"
+
+        # Unrelated op on c2 MUST NOT affect c1's item_rev!
+        r_c2 = client.put(f"{route}/{c2}", headers=owner_auth, json={"archived": True, "op_id": "op-c2-init", "expected_item_rev": 0})
+        assert r_c2.status_code == 200
+        assert r_c2.json()["item_revs"][c1] == 4
+        assert r_c2.json()["item_revs"][c2] == 1
+
+        # Now Client 1's DELAYED FIRST PUT (expected_item_rev=1) finally arrives -> MUST be rejected with 409!
+        late_first = client.put(
+            f"{route}/{c1}",
+            headers=owner_auth,
+            json={"archived": False, "op_id": "op-late-first", "expected_item_rev": 1},
+        )
+        assert late_first.status_code == 409
+        detail = late_first.json()["detail"]
+        assert detail["code"] == "archive_item_rev_conflict"
+        assert detail["expected_item_rev"] == 1
+        assert detail["current_item_rev"] == 4
+        assert c1 in detail["snapshot"]["conversation_ids"], "delayed first PUT MUST NOT overwrite Device 2"
+        # And op-late-first was NOT recorded as applied!
+        assert client.get(f"{route}?op_id=op-late-first", headers=owner_auth).json()["op_status"]["status"] == "not_found"
+
+        # Same-state write alone (without flip) ALSO blocks a delayed PUT with older expected_item_rev!
+        # c2 is currently archived at item_rev=1; Device 2 writes same-state archived=True (item_rev -> 2):
+        assert client.put(f"{route}/{c2}", headers=owner_auth, json={"archived": True}).status_code == 200
+        late_after_same_state = client.put(
+            f"{route}/{c2}",
+            headers=owner_auth,
+            json={"archived": False, "op_id": "op-late-same-state", "expected_item_rev": 1},
+        )
+        assert late_after_same_state.status_code == 409
+        assert c2 in late_after_same_state.json()["detail"]["snapshot"]["conversation_ids"]
+
+        # --- Sequence 2: 201+ receipts eviction -> op_id pruned -> replay STILL blocked by expected_item_rev (409)! ---
+        # Unarchive c2 at current rev=2 with op_id="op-will-evict" (rev -> 3)
+        r_ev1 = client.put(
+            f"{route}/{c2}",
+            headers=owner_auth,
+            json={"archived": False, "op_id": "op-will-evict", "expected_item_rev": 2},
+        )
+        assert r_ev1.status_code == 200
+        assert r_ev1.json()["item_rev"] == 3
+        # Device 2 re-archives c2 (rev -> 4)
+        assert client.put(f"{route}/{c2}", headers=owner_auth, json={"archived": True}).status_code == 200
+        # Perform 201 ops on c3 to evict "op-will-evict" past MAX_OPS_PER_USER=200!
+        for i in range(201):
+            resp = client.put(
+                f"{route}/{c3}",
+                headers=owner_auth,
+                json={"archived": (i % 2 == 0), "op_id": f"op-fill-{i}"},
+            )
+            assert resp.status_code == 200
+        # Confirm "op-will-evict" is genuinely evicted from conversation_archive_ops!
+        ev_check = client.get(f"{route}?op_id=op-will-evict", headers=owner_auth).json()
+        assert ev_check["op_status"]["status"] == "not_found"
+        # Replay the evicted PUT (expected_item_rev=2) -> STILL rejected 409, c2 stays archived!
+        ev_replay = client.put(
+            f"{route}/{c2}",
+            headers=owner_auth,
+            json={"archived": False, "op_id": "op-will-evict", "expected_item_rev": 2},
+        )
+        assert ev_replay.status_code == 409
+        assert c2 in ev_replay.json()["detail"]["snapshot"]["conversation_ids"]
+
+        # Invalid expected_item_rev validation -> 422
+        assert client.put(
+            f"{route}/{c1}", headers=owner_auth, json={"archived": True, "expected_item_rev": -1},
+        ).status_code == 422
+        assert client.put(
+            f"{route}/{c1}", headers=owner_auth, json={"archived": True, "expected_item_rev": True},
+        ).status_code == 422
+
+        # --- Sequence 3: Fresh 0/0 concurrent GET + successful first-archive PUT -> new_epoch/1 ---
+        init_fresh = client.get(f"{route}?include_item_revs=1", headers=fresh_auth).json()
+        assert init_fresh == {"conversation_ids": [], "epoch": "0", "seq": 0, "item_revs": {}}
+
+        def do_get():
+            return client.get(f"{route}?include_item_revs=1", headers=fresh_auth)
+
+        def do_put():
+            return client.put(
+                f"{route}/{c_fresh}",
+                headers=fresh_auth,
+                json={"archived": True, "op_id": "op-fresh-1", "expected_item_rev": 0},
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_get = pool.submit(do_get)
+            f_put = pool.submit(do_put)
+            r_get = f_get.result()
+            r_put = f_put.result()
+        assert r_get.status_code == 200
+        assert r_put.status_code == 200
+        put_body = r_put.json()
+        assert put_body["epoch"] != "0" and put_body["seq"] == 1
+        assert put_body["conversation_ids"] == [c_fresh]
+        assert put_body["item_rev"] == 1
+        final_fresh = client.get(f"{route}?op_id=op-fresh-1", headers=fresh_auth).json()
+        assert final_fresh["epoch"] == put_body["epoch"] and final_fresh["seq"] == 1
+        assert final_fresh["op_status"]["status"] == "applied"
     finally:
         client.close()

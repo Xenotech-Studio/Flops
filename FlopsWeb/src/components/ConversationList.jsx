@@ -142,7 +142,6 @@ export default function ConversationList({
   onArchiveFrame,
   onRefreshArchives,
   onCheckUnknownArchiveOp,
-  onRetryUnknownArchiveOp,
   onDismissUnknownArchiveOp,
   onConversationDeleted,
   onOwnedConversationIdsChange,
@@ -170,8 +169,6 @@ export default function ConversationList({
   onRefreshArchivesRef.current = onRefreshArchives;
   const onCheckUnknownArchiveOpRef = useRef(onCheckUnknownArchiveOp);
   onCheckUnknownArchiveOpRef.current = onCheckUnknownArchiveOp;
-  const onRetryUnknownArchiveOpRef = useRef(onRetryUnknownArchiveOp);
-  onRetryUnknownArchiveOpRef.current = onRetryUnknownArchiveOp;
   const onDismissUnknownArchiveOpRef = useRef(onDismissUnknownArchiveOp);
   onDismissUnknownArchiveOpRef.current = onDismissUnknownArchiveOp;
   const onConversationDeletedRef = useRef(onConversationDeleted);
@@ -2180,19 +2177,6 @@ export default function ConversationList({
                 查询状态
               </button>
             ) : null}
-            {onRetryUnknownArchiveOp ? (
-              <button
-                type="button"
-                className="conversation-archive-reconcile-btn"
-                aria-label="重试归档操作"
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  void Promise.resolve(onRetryUnknownArchiveOpRef.current?.(conv.id)).catch(() => {});
-                }}
-              >
-                重试
-              </button>
-            ) : null}
             {onDismissUnknownArchiveOp ? (
               <button
                 type="button"
@@ -2210,7 +2194,7 @@ export default function ConversationList({
         ) : null}
       </div>
       {archived ? (
-        onSetConversationArchived ? (
+        onSetConversationArchived && !unconfirmedArchiveIds.has(String(conv.id)) ? (
           <span className="conversation-item-action-slot conversation-item-action-slot--unarchive">
             <UsageHoverTooltip
               content="取消归档"
@@ -2259,7 +2243,7 @@ export default function ConversationList({
               </UsageHoverTooltip>
             </span>
           ) : null}
-          {canArchive && onSetConversationArchived ? (
+          {canArchive && onSetConversationArchived && !unconfirmedArchiveIds.has(String(conv.id)) ? (
             <span className="conversation-item-action-slot conversation-item-action-slot--archive">
               <UsageHoverTooltip
                 content="归档"
@@ -3083,7 +3067,7 @@ export default function ConversationList({
                 ) : null
               ) : (
                 <>
-                  {canArchive && onSetConversationArchived ? (
+                  {canArchive && onSetConversationArchived && !unconfirmedArchiveIds.has(String(conv.id)) ? (
                     <button
                       type="button"
                       role="menuitem"

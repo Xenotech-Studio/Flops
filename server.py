@@ -13227,13 +13227,27 @@ def _validate_archive_op_id(raw: Any) -> Optional[str]:
     return trimmed
 
 
+def _validate_expected_item_rev(raw: Any) -> Optional[int]:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise HTTPException(status_code=422, detail="Invalid expected_item_rev")
+    return raw
+
+
 @app.get("/api/user/conversation-archives")
 async def get_conversation_archives(
     op_id: Optional[str] = None,
+    include_item_revs: Optional[bool] = False,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
     normalized_op_id = _validate_archive_op_id(op_id)
-    return await asyncio.to_thread(conversation_archives.snapshot, user_id, normalized_op_id)
+    return await asyncio.to_thread(
+        conversation_archives.snapshot,
+        user_id,
+        normalized_op_id,
+        bool(include_item_revs),
+    )
 
 
 @app.put("/api/user/conversation-archives/{conversation_id}")
@@ -13246,6 +13260,7 @@ async def put_conversation_archive(
     if not isinstance(archived, bool) or not conversation_id.strip() or len(conversation_id) > 200:
         raise HTTPException(status_code=422, detail="Invalid archive operation")
     normalized_op_id = _validate_archive_op_id(body.get("op_id"))
+    expected_item_rev = _validate_expected_item_rev(body.get("expected_item_rev"))
     try:
         result = await asyncio.to_thread(
             conversation_archives.set_archived_with_snapshot,
@@ -13253,7 +13268,20 @@ async def put_conversation_archive(
             conversation_id,
             archived,
             normalized_op_id,
+            expected_item_rev,
         )
+    except conversation_archives.ArchiveItemRevisionConflict as conflict:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "archive_item_rev_conflict",
+                "message": "该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作",
+                "conversation_id": conflict.conversation_id,
+                "expected_item_rev": conflict.expected_item_rev,
+                "current_item_rev": conflict.current_item_rev,
+                "snapshot": conflict.snapshot,
+            },
+        ) from conflict
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if result is None:

@@ -2259,7 +2259,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     refreshArchives,
     applyArchiveFrame,
     checkUnknownArchiveOp,
-    retryUnknownArchiveOp,
     dismissUnknownArchiveOp,
     clearDeletedConversationArchive,
   } = useConversationArchives({
@@ -9983,7 +9982,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onArchiveFrame={applyArchiveFrame}
           onRefreshArchives={refreshArchives}
           onCheckUnknownArchiveOp={checkUnknownArchiveOp}
-          onRetryUnknownArchiveOp={retryUnknownArchiveOp}
           onDismissUnknownArchiveOp={dismissUnknownArchiveOp}
           onConversationDeleted={clearDeletedConversationArchive}
           onOwnedConversationIdsChange={handleOwnedConversationIdsChange}

@@ -1234,7 +1234,7 @@ test('R2 Finding 4: Real Web ConversationList fences stale-account delete (no cr
   }
 });
 
-test('Option A Non-optimistic Nav Guard: Real ConversationList blocks navigation on 503/timeout unknown outcome, does NOT auto-retry, renders 结果未知/查询状态/重试/忽略, and navigates ONLY on authoritative PUT 200', async () => {
+test('Option A Non-optimistic Nav Guard: Real ConversationList blocks navigation on 503/timeout unknown outcome, does NOT auto-retry, renders 结果未知/查询状态/忽略 with NO retry or inline archive while unknown, and navigates ONLY after dismiss + authoritative PUT 200', async () => {
   const { createArchiveHttpError, createConversationArchiveSync } = await import(
     path.resolve(process.cwd(), 'src/utils/conversationArchiveSync.js')
   );
@@ -1409,7 +1409,6 @@ test('Option A Non-optimistic Nav Guard: Real ConversationList blocks navigation
         canArchive: true,
         onSetConversationArchived: (id, archived) => sync.setArchived(id, archived),
         onCheckUnknownArchiveOp: (id) => sync.checkUnknownOp(id),
-        onRetryUnknownArchiveOp: (id) => sync.retryUnknownOp(id),
         onDismissUnknownArchiveOp: (id) => sync.dismissUnknownOp(id),
       });
 
@@ -1427,12 +1426,25 @@ test('Option A Non-optimistic Nav Guard: Real ConversationList blocks navigation
     const badge = collectElements(tree, (el) => el.props?.['data-archive-unconfirmed-badge'] === 'true')[0];
     assert.ok(badge && textOf(badge).includes('结果未知'));
     assert.ok(collectElements(badge, (el) => el.type === 'button' && el.props['aria-label'] === '查询归档操作状态')[0]);
-    assert.ok(collectElements(badge, (el) => el.type === 'button' && el.props['aria-label'] === '重试归档操作')[0]);
-    assert.ok(collectElements(badge, (el) => el.type === 'button' && el.props['aria-label'] === '忽略未知状态提示')[0]);
+    assert.equal(
+      collectElements(badge, (el) => el.type === 'button' && el.props['aria-label'] === '重试归档操作').length,
+      0,
+      'unsafe same-ID retry button MUST be removed',
+    );
+    const dismissBtn = collectElements(badge, (el) => el.type === 'button' && el.props['aria-label'] === '忽略未知状态提示')[0];
+    assert.ok(dismissBtn);
+    // Inline 归档 button on c1 is disabled/hidden while c1 is unknown (only c2 has one)
+    const archiveBtnsWhileUnknown = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档');
+    assert.equal(archiveBtnsWhileUnknown.length, 1, 'c1 inline 归档 button hidden while unknown');
 
-    // Explicit click once server recovers -> navigates cleanly & clears unknown!
+    // User clicks 忽略 -> unlocks c1 -> then explicit click once server recovers -> navigates cleanly!
+    dismissBtn.props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+    assert.equal(latestSyncState.unconfirmedIds.size, 0);
+    tree = renderList();
     putMode = 'ok';
     const archiveBtns2 = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档');
+    assert.equal(archiveBtns2.length, 2, 'c1 inline 归档 restored after dismiss');
     archiveBtns2[0].props.onClick({ stopPropagation() {} });
     await flushMicrotasks();
     assert.deepEqual(navigatedTo, ['/c/c2']);
@@ -1805,7 +1817,7 @@ test('R4 Findings 1 & 3: Real ConversationList blocks navigation on same-epoch S
   }
 });
 
-test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-retry & ZERO localStorage guards, GET ?op_id not_found stays honest, delayed SSE commit auto-resolves, manual retry reuses SAME op_id without overwriting Device 2, and dismiss unlocks cleanly', async () => {
+test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO retry API & ZERO localStorage guards, blocks writes while unknown, verifies 3-field receipt strictly, adopts 409 item_rev conflict snapshot, and dismiss unlocks cleanly', async () => {
   const hookBuilt = await esbuild.build({
     entryPoints: [path.resolve(process.cwd(), 'src/hooks/useConversationArchives.js')],
     bundle: true,
@@ -1837,6 +1849,7 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
 
   let serverIds = ['c1'];
   let serverSeq = 5;
+  const itemRevs = { c1: 1 };
   const appliedOps = new Map();
   let nextPutMode = 'timeout';
   const putRequests = [];
@@ -1848,20 +1861,22 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
     if (u.includes('/api/user/conversation-archives') && method === 'GET') {
       const parsed = new URL(u, 'https://flops.example.test');
       const qOpId = parsed.searchParams.get('op_id');
+      const includeRevs = parsed.searchParams.get('include_item_revs') === '1';
       if (qOpId) getOpIdQueries.push(qOpId);
       const snap = { conversation_ids: [...serverIds], epoch: 'e1', seq: serverSeq };
+      if (includeRevs || qOpId) snap.item_revs = { ...itemRevs };
       if (qOpId) {
         const rec = appliedOps.get(qOpId);
         snap.op_status = rec
-          ? { op_id: qOpId, status: 'applied', ...rec }
-          : { op_id: qOpId, status: 'not_found' };
+          ? { op_id: qOpId, status: 'applied', ...rec, retention_seconds: 86400, retention_max_ops: 200 }
+          : { op_id: qOpId, status: 'not_found', retention_seconds: 86400, retention_max_ops: 200 };
       }
       return { ok: true, status: 200, json: async () => snap };
     }
     if (u.includes('/api/user/conversation-archives/') && method === 'PUT') {
       const id = decodeURIComponent(u.split('/').pop());
       const body = JSON.parse(init.body || '{}');
-      putRequests.push({ id, archived: body.archived, op_id: body.op_id });
+      putRequests.push({ id, archived: body.archived, op_id: body.op_id, expected_item_rev: body.expected_item_rev });
       if (nextPutMode === 'timeout') {
         const err = new Error('Timeout');
         err.name = 'TimeoutError';
@@ -1876,7 +1891,24 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
             conversation_ids: [...serverIds],
             epoch: 'e1',
             seq: serverSeq,
+            item_revs: { ...itemRevs },
             op_status: { op_id: body.op_id, status: 'applied', ...rec, replayed: true },
+          }),
+        };
+      }
+      const curRev = itemRevs[id] || 0;
+      if (body.expected_item_rev !== undefined && body.expected_item_rev !== curRev) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: {
+              code: 'archive_item_rev_conflict',
+              conversation_id: id,
+              expected_item_rev: body.expected_item_rev,
+              current_item_rev: curRev,
+              snapshot: { conversation_ids: [...serverIds], epoch: 'e1', seq: serverSeq, item_revs: { ...itemRevs } },
+            },
           }),
         };
       }
@@ -1885,7 +1917,8 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
       } else if (serverIds.includes(id)) {
         serverIds = serverIds.filter((x) => x !== id); serverSeq += 1;
       }
-      const rec = { conversation_id: id, archived: Boolean(body.archived), epoch: 'e1', seq: serverSeq };
+      itemRevs[id] = curRev + 1;
+      const rec = { conversation_id: id, archived: Boolean(body.archived), epoch: 'e1', seq: serverSeq, item_rev: itemRevs[id] };
       if (body.op_id) appliedOps.set(body.op_id, rec);
       return {
         ok: true,
@@ -1894,6 +1927,7 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
           conversation_ids: [...serverIds],
           epoch: 'e1',
           seq: serverSeq,
+          item_revs: { ...itemRevs },
           op_status: { op_id: body.op_id, status: 'applied', ...rec, replayed: false },
         }),
       };
@@ -1921,12 +1955,14 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
     await flushMicrotasks();
     api = h.render(useConversationArchives, u1Props);
     assert.ok(api.archivedIds.has('c1'));
+    assert.equal(typeof api.retryUnknownArchiveOp, 'undefined', 'unsafe retry API MUST NOT exist on Web hook');
 
     // 1. Unarchive times out -> stays hidden, marks unconfirmedArchiveIds, ZERO auto-retry, ZERO localStorage guard keys!
     let tErr = null;
     await api.setConversationArchived('c1', false).catch((e) => { tErr = e; });
     assert.ok(tErr && tErr.resultUnknown === true && tErr.opId);
     const op1 = tErr.opId;
+    assert.equal(putRequests[0].expected_item_rev, 1, 'PUT sends expected_item_rev from GET include_item_revs=1');
     api = h.render(useConversationArchives, u1Props);
     assert.ok(api.archivedIds.has('c1'), 'c1 stays hidden on timeout');
     assert.ok(api.unconfirmedArchiveIds.has('c1'));
@@ -1937,7 +1973,11 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
       assert.equal(k.startsWith('flops_archive_tombstone'), false, 'Option A writes ZERO tombstone keys');
     }
 
-    // 2. Read-only 查询状态 while delayed PUT still executing -> not_found -> stays honestly unknown!
+    // 2. Writes while unknown are BLOCKED with retryBlocked=true (zero extra PUTs!)
+    await assert.rejects(() => api.setConversationArchived('c1', false), (e) => e.retryBlocked === true);
+    assert.equal(putRequests.length, 1, 'blocked write sends ZERO PUTs');
+
+    // 3. Read-only 查询状态 while delayed PUT still executing -> not_found -> stays honestly unknown!
     const chk = await api.checkUnknownArchiveOp('c1');
     assert.equal(chk.status, 'not_found');
     assert.equal(getOpIdQueries[getOpIdQueries.length - 1], op1);
@@ -1945,20 +1985,37 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO auto-ret
     assert.ok(api.unconfirmedArchiveIds.has('c1'));
     assert.equal(putRequests.length, 1);
 
-    // 3. Delayed PUT commits on server AND Device 2 re-archives -> manual retry uses SAME op1 without overwriting Device 2!
-    appliedOps.set(op1, { conversation_id: 'c1', archived: false, epoch: 'e1', seq: 6 });
+    // 4. Receipt with mismatched archived direction is REJECTED (stays unknown)!
+    appliedOps.set(op1, { conversation_id: 'c1', archived: true, epoch: 'e1', seq: 6, item_rev: 2 });
+    const chkBad = await api.checkUnknownArchiveOp('c1');
+    assert.equal(chkBad.status, 'mismatch');
+    api = h.render(useConversationArchives, u1Props);
+    assert.ok(api.unconfirmedArchiveIds.has('c1'), 'mismatched receipt MUST NOT clear unknown');
+
+    // 5. Verified 3-field receipt clears unknown cleanly (while preserving Device 2 re-archive)!
+    appliedOps.set(op1, { conversation_id: 'c1', archived: false, epoch: 'e1', seq: 6, item_rev: 2 });
     serverIds = ['c1'];
     serverSeq = 7;
-    nextPutMode = 'ok';
-    await assert.rejects(() => api.retryUnknownArchiveOp('c1'), (e) => e.authoritativeConflict === true);
-    assert.equal(putRequests[putRequests.length - 1].op_id, op1, 'manual retry reuses SAME op_id');
+    itemRevs.c1 = 3;
+    const chkOk = await api.checkUnknownArchiveOp('c1');
+    assert.equal(chkOk.status, 'applied');
     api = h.render(useConversationArchives, u1Props);
     assert.ok(api.archivedIds.has('c1'), 'Device 2 archive preserved');
     assert.equal(api.unconfirmedArchiveIds.size, 0);
 
-    // 4. Manual dismiss escape hatch works cleanly!
+    // 6. Server-side 409 item_rev conflict adopts authoritative snapshot without marking unknown!
+    itemRevs.c1 = 4;
+    serverIds = [];
+    serverSeq = 8;
+    nextPutMode = 'ok';
+    await assert.rejects(() => api.setConversationArchived('c1', false), (e) => e.authoritativeConflict === true);
+    api = h.render(useConversationArchives, u1Props);
+    assert.equal(api.archivedIds.has('c1'), false, '409 snapshot adopted into hook state');
+    assert.equal(api.unconfirmedArchiveIds.size, 0);
+
+    // 7. Manual dismiss escape hatch works cleanly!
     nextPutMode = 'timeout';
-    await assert.rejects(() => api.setConversationArchived('c1', false), (e) => e.resultUnknown === true);
+    await assert.rejects(() => api.setConversationArchived('c1', true), (e) => e.resultUnknown === true);
     api = h.render(useConversationArchives, u1Props);
     assert.ok(api.unconfirmedArchiveIds.has('c1'));
     api.dismissUnknownArchiveOp('c1');

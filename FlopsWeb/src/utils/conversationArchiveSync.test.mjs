@@ -91,24 +91,104 @@ test('Option A Non-optimistic invariant: archive and unarchive NEVER change arch
   assert.equal(reads, 1, 'single-tx PUT 200 adopts directly with ZERO extra confirm GET');
 });
 
-test('First archive transitions epoch 0 -> uuid directly from atomic PUT 200 OK without extra GET', async () => {
+test('First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concurrent GET race without false conflict, distinguishing success / conflict / unknown', async () => {
+  // 1. Direct 0/0 -> uuid-epoch-1 without concurrent GET
   let getCalls = 0;
   const c = makeClient((change) => {
     if (!change) {
       getCalls += 1;
-      return Promise.resolve(frame([], 0, '0'));
+      return Promise.resolve(frame([], 0, '0', { item_revs: {} }));
     }
-    return Promise.resolve(frame(['c1'], 1, 'uuid-epoch-1'));
+    return Promise.resolve(frame(['c1'], 1, 'uuid-epoch-1', { item_rev: 1, item_revs: { c1: 1 } }));
   });
   await c.sync.start();
-  assert.equal(c.last().epoch, '0');
-  assert.deepEqual(c.last().archiveIds, []);
-
   await c.sync.setArchived('c1', true);
   assert.equal(c.last().epoch, 'uuid-epoch-1');
   assert.equal(c.last().seq, 1);
   assert.deepEqual(c.last().archiveIds, ['c1']);
-  assert.equal(getCalls, 1, 'no secondary confirm GET needed for atomic PUT epoch transition');
+  assert.equal(getCalls, 1);
+
+  // 2. Concurrent GET returning stale 0/0 while first-archive PUT returns new_epoch/1 -> MUST SUCCEED (NOT false conflict!)
+  const putDef = deferred();
+  const concGetDef = deferred();
+  let r2 = 0;
+  const cRace = makeClient((change) => {
+    if (!change) {
+      r2 += 1;
+      if (r2 === 1) return Promise.resolve(frame([], 0, '0', { item_revs: {} }));
+      return concGetDef.promise;
+    }
+    return putDef.promise;
+  });
+  await cRace.sync.start();
+  assert.equal(cRace.last().epoch, '0');
+
+  const pFirst = cRace.sync.setArchived('c1', true);
+  // Start concurrent GET while PUT is in flight -> returns stale 0/0!
+  const pConcGet = cRace.sync.refresh({ silentOnError: true });
+  concGetDef.resolve(frame([], 0, '0', { item_revs: {} }));
+  putDef.resolve(frame(['c1'], 1, 'uuid-epoch-2', { item_rev: 1, item_revs: { c1: 1 } }));
+  await pConcGet;
+  await pFirst;
+  assert.equal(cRace.last().epoch, 'uuid-epoch-2', '0/0 concurrent GET MUST NOT cause false conflict on successful PUT');
+  assert.equal(cRace.last().seq, 1);
+  assert.deepEqual(cRace.last().archiveIds, ['c1']);
+  assert.equal(cRace.last().unconfirmedIds.size, 0);
+
+  // 3. Genuine non-0/0 epoch race: follow-up GET distinguishes Success vs Conflict vs Unknown!
+  for (const scenario of ['success', 'conflict', 'unknown-503', 'unknown-foreign']) {
+    const pD = deferred();
+    const gD = deferred();
+    let reads = 0;
+    let lastOpId = null;
+    const cs = makeClient((change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame([], 5, 'e1', { item_revs: {} }));
+        if (reads === 2) return gD.promise;
+        if (scenario === 'success') {
+          return Promise.resolve(frame(['c1'], 2, 'e2', {
+            item_revs: { c1: 1 },
+            op_status: { op_id: lastOpId, status: 'applied', conversation_id: 'c1', archived: true, epoch: 'e2', seq: 2 },
+          }));
+        }
+        if (scenario === 'conflict') {
+          return Promise.resolve(frame([], 3, 'e2', {
+            item_revs: { c1: 2 },
+            op_status: { op_id: lastOpId, status: 'applied', conversation_id: 'c1', archived: true, epoch: 'e2', seq: 2 },
+          }));
+        }
+        if (scenario === 'unknown-503') {
+          return Promise.reject(createArchiveHttpError(503, 'Service Unavailable'));
+        }
+        return Promise.resolve(frame([], 0, 'e4', {
+          item_revs: {},
+          op_status: { op_id: lastOpId, status: 'not_found' },
+        }));
+      }
+      lastOpId = change.op_id;
+      return pD.promise;
+    });
+    await cs.sync.start();
+    const pW = cs.sync.setArchived('c1', true);
+    const pG = cs.sync.refresh({ silentOnError: true });
+    gD.resolve(frame([], 1, 'e3', { item_revs: {} }));
+    pD.resolve(frame(['c1'], 2, 'e2', { item_revs: { c1: 1 } }));
+    await pG;
+    if (scenario === 'success') {
+      await pW;
+      assert.deepEqual(cs.last().archiveIds, ['c1']);
+      assert.equal(cs.last().unconfirmedIds.size, 0);
+    } else if (scenario === 'conflict') {
+      await assert.rejects(() => pW, (e) => e.authoritativeConflict === true);
+      assert.deepEqual(cs.last().archiveIds, []);
+      assert.equal(cs.last().unconfirmedIds.size, 0);
+    } else {
+      await assert.rejects(() => pW, (e) => e.resultUnknown === true && !e.authoritativeConflict);
+      assert.ok(cs.last().unconfirmedIds.has('c1'));
+    }
+    cs.sync.dispose();
+  }
 });
 
 test('SSE out-of-order, connectionId binding, malformed frame guard, and stale confirm-GET revision fencing', async () => {
@@ -189,23 +269,31 @@ test('Cross-device conflict: same-epoch SSE seq=7 negates in-flight PUT seq=6 ->
   assert.equal(c.last().unconfirmedIds.size, 0);
 });
 
-test('Dropped response / delayed PUT timing proof: timeout marks resultUnknown with ZERO auto-retry, GET ?op_id not_found stays honest, delayed SSE commit auto-resolves, and manual retry uses SAME idempotent op_id without overwriting Device 2', async () => {
+test('Honest unknown outcome: removes unsafe retry, blocks setArchived while unknown, verifies 3-field receipt (op_id+conversation_id+archived), handles 409 item_rev conflict, and disables retry on old server', async () => {
   let putCalls = [];
   let getOpIds = [];
   let serverIds = ['target'];
   let serverSeq = 5;
+  let serverItemRevs = { target: 1 };
   const appliedOps = new Map();
   let nextPutMode = 'timeout';
+  let corruptReceiptMode = null;
 
   const c = makeClient((change, opts = {}) => {
     if (!change) {
       if (opts.opId) getOpIds.push(opts.opId);
-      const snap = frame([...serverIds], serverSeq, 'e1');
+      const snap = frame([...serverIds], serverSeq, 'e1', { item_revs: { ...serverItemRevs } });
       if (opts.opId) {
-        const rec = appliedOps.get(opts.opId);
-        snap.op_status = rec
-          ? { op_id: opts.opId, status: 'applied', ...rec }
-          : { op_id: opts.opId, status: 'not_found' };
+        if (corruptReceiptMode === 'wrong-conv') {
+          snap.op_status = { op_id: opts.opId, status: 'applied', conversation_id: 'other-id', archived: false, epoch: 'e1', seq: 6 };
+        } else if (corruptReceiptMode === 'wrong-dir') {
+          snap.op_status = { op_id: opts.opId, status: 'applied', conversation_id: 'target', archived: true, epoch: 'e1', seq: 6 };
+        } else {
+          const rec = appliedOps.get(opts.opId);
+          snap.op_status = rec
+            ? { op_id: opts.opId, status: 'applied', ...rec }
+            : { op_id: opts.opId, status: 'not_found' };
+        }
       }
       return Promise.resolve(snap);
     }
@@ -215,96 +303,87 @@ test('Dropped response / delayed PUT timing proof: timeout marks resultUnknown w
       err.name = 'TimeoutError';
       return Promise.reject(err);
     }
-    // Simulate real server SQLite idempotency for op_id!
-    if (change.op_id && appliedOps.has(change.op_id)) {
-      const rec = appliedOps.get(change.op_id);
-      return Promise.resolve(
-        frame([...serverIds], serverSeq, 'e1', {
-          op_status: { op_id: change.op_id, status: 'applied', ...rec, replayed: true },
+    if (nextPutMode === '409') {
+      return Promise.reject(
+        createArchiveHttpError(409, 'Conflict', {
+          conflictMessage: '该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作',
+          conflictSnapshot: frame(['target'], 9, 'e1', { item_revs: { target: 4 } }),
         }),
       );
     }
     if (change.archived) {
-      if (!serverIds.includes(change.id)) {
-        serverIds = [change.id, ...serverIds];
-        serverSeq += 1;
-      }
+      if (!serverIds.includes(change.id)) { serverIds = [change.id, ...serverIds]; serverSeq += 1; }
     } else if (serverIds.includes(change.id)) {
-      serverIds = serverIds.filter((x) => x !== change.id);
-      serverSeq += 1;
+      serverIds = serverIds.filter((x) => x !== change.id); serverSeq += 1;
     }
+    serverItemRevs[change.id] = (serverItemRevs[change.id] || 0) + 1;
     const rec = { conversation_id: change.id, archived: change.archived, epoch: 'e1', seq: serverSeq };
     if (change.op_id) appliedOps.set(change.op_id, rec);
-    return Promise.resolve(
-      frame([...serverIds], serverSeq, 'e1', {
-        op_status: { op_id: change.op_id, status: 'applied', ...rec, replayed: false },
-      }),
-    );
+    return Promise.resolve(frame([...serverIds], serverSeq, 'e1', {
+      item_rev: serverItemRevs[change.id],
+      item_revs: { ...serverItemRevs },
+      op_status: { op_id: change.op_id, status: 'applied', ...rec, replayed: false },
+    }));
   });
 
   await c.sync.start();
-  assert.deepEqual(c.last().archiveIds, ['target']);
+  assert.equal(typeof c.sync.retryUnknownOp, 'undefined', 'unsafe retryUnknownOp MUST be removed');
 
-  // Step 1: Unarchive times out -> stays hidden, marks resultUnknown, ZERO auto-retry!
+  // Step 1: Unarchive times out -> sends expected_item_rev=1, marks resultUnknown, ZERO auto-retry!
   let timeoutErr = null;
   await c.sync.setArchived('target', false).catch((e) => { timeoutErr = e; });
   assert.ok(timeoutErr && timeoutErr.resultUnknown === true && timeoutErr.opId);
   const op1 = timeoutErr.opId;
-  assert.equal(putCalls.length, 1, 'ZERO automatic PUT retry after timeout');
-  assert.deepEqual(c.last().archiveIds, ['target'], 'hidden state preserved on timeout');
+  assert.equal(putCalls.length, 1);
+  assert.equal(putCalls[0].expected_item_rev, 1, 'PUT includes per-conversation expected_item_rev');
+  assert.deepEqual(c.last().archiveIds, ['target']);
   assert.ok(c.last().unconfirmedIds.has('target'));
 
-  // Step 2: Delayed PUT is STILL in flight on server -> read-only GET ?op_id=op1 returns not_found!
-  // Client MUST stay honestly unknown (NOT claim it never happened, NOT auto-retry PUT)!
+  // Calling setArchived while unknown MUST be blocked (no blind retry!)
+  await assert.rejects(
+    () => c.sync.setArchived('target', false),
+    (e) => e.resultUnknown === true && e.retryBlocked === true,
+  );
+  assert.equal(putCalls.length, 1, 'blocked retry sends ZERO PUTs');
+
+  // Step 2: Read-only GET ?op_id=op1 returns not_found -> stays honestly unknown!
   const check1 = await c.sync.checkUnknownOp('target');
   assert.equal(check1.status, 'not_found');
   assert.equal(getOpIds[getOpIds.length - 1], op1);
-  assert.equal(putCalls.length, 1, 'checkUnknownOp is strictly read-only');
-  assert.ok(c.last().unconfirmedIds.has('target'), 'stays honestly unknown when op_status=not_found');
-  assert.deepEqual(c.last().archiveIds, ['target']);
+  assert.ok(c.last().unconfirmedIds.has('target'));
 
-  // Step 3A: Delayed PUT finally commits on server at seq=6 [] and SSE pushes seq=6 [] ->
-  // engine automatically triggers read-only GET ?op_id=op1 -> status=applied -> clears unknown cleanly!
+  // Step 3: Mismatched receipt (wrong conversation_id or wrong archived direction) MUST be rejected!
+  corruptReceiptMode = 'wrong-conv';
+  const chkBadConv = await c.sync.checkUnknownOp('target');
+  assert.equal(chkBadConv.status, 'mismatch');
+  assert.ok(c.last().unconfirmedIds.has('target'), 'wrong conversation_id receipt MUST NOT clear unknown');
+
+  corruptReceiptMode = 'wrong-dir';
+  const chkBadDir = await c.sync.checkUnknownOp('target');
+  assert.equal(chkBadDir.status, 'mismatch');
+  assert.ok(c.last().unconfirmedIds.has('target'), 'wrong archived direction receipt MUST NOT clear unknown');
+
+  // Step 4: Valid 3-field receipt via delayed SSE commit auto-resolves cleanly!
+  corruptReceiptMode = null;
   serverIds = [];
   serverSeq = 6;
+  serverItemRevs.target = 2;
   appliedOps.set(op1, { conversation_id: 'target', archived: false, epoch: 'e1', seq: 6 });
   c.sync.receive(frame([], 6, 'e1'), { connectionId: 'conn-1' });
   await new Promise((r) => setTimeout(r, 15));
   assert.deepEqual(c.last().archiveIds, []);
-  assert.equal(c.last().unconfirmedIds.size, 0, 'delayed PUT commit + SSE auto-resolved unknown via read-only op_status');
-  assert.equal(putCalls.length, 1, 'still ZERO automatic PUT retries');
+  assert.equal(c.last().unconfirmedIds.size, 0);
+  assert.equal(putCalls.length, 1);
 
-  // Step 3B: Dropped-response race with Device 2 flip + explicit manual retry using SAME op_id!
-  // Re-archive target at seq=7 first.
-  nextPutMode = 'normal';
-  await c.sync.setArchived('target', true);
-  assert.deepEqual(c.last().archiveIds, ['target']);
-  assert.equal(c.last().seq, 7);
-
-  // Now unarchive PUT times out on client, EVEN THOUGH server actually committed op2 at seq=8 [],
-  // AND Device 2 immediately re-archived target at seq=9 ['target']!
-  nextPutMode = 'timeout';
-  let err2 = null;
-  await c.sync.setArchived('target', false).catch((e) => { err2 = e; });
-  assert.ok(err2 && err2.resultUnknown === true);
-  const op2 = err2.opId;
-  // Simulate server had already committed op2 at seq=8, then Device 2 flipped at seq=9!
-  appliedOps.set(op2, { conversation_id: 'target', archived: false, epoch: 'e1', seq: 8 });
-  serverIds = ['target'];
-  serverSeq = 9;
-
-  // User clicks manual "重试" -> sends PUT with SAME op_id=op2 -> server replays without overwriting Device 2!
-  nextPutMode = 'normal';
-  const beforeRetryPuts = putCalls.length;
+  // Step 5: HTTP 409 item_rev conflict syncs authoritative conflictSnapshot & rejects cleanly (NOT unknown)!
+  nextPutMode = '409';
   await assert.rejects(
-    () => c.sync.retryUnknownOp('target'),
-    (err) => err.authoritativeConflict === true && err.message.includes('服务端'),
+    () => c.sync.setArchived('target', true),
+    (e) => e.authoritativeConflict === true && e.itemRevConflict === true && e.status === 409,
   );
-  assert.equal(putCalls.length, beforeRetryPuts + 1);
-  assert.equal(putCalls[putCalls.length - 1].op_id, op2, 'manual retry reuses SAME idempotent op_id');
-  assert.deepEqual(c.last().archiveIds, ['target'], 'Device 2 concurrent archive preserved');
+  assert.deepEqual(c.last().archiveIds, ['target'], '409 conflict adopted authoritative snapshot');
   assert.equal(c.last().seq, 9);
-  assert.equal(c.last().unconfirmedIds.size, 0, 'unknown cleared after authoritative replay');
+  assert.equal(c.last().unconfirmedIds.size, 0);
 });
 
 test('Old server compatibility (404/405/501 degrade + no op_status dismiss escape), 422 definitive rejection, and dispose isolation', async () => {
@@ -329,7 +408,7 @@ test('Old server compatibility (404/405/501 degrade + no op_status dismiss escap
   assert.ok(cNoOpStatus.last().unconfirmedIds.has('target'));
 
   const chk = await cNoOpStatus.sync.checkUnknownOp('target');
-  assert.equal(chk.status, 'unknown');
+  assert.equal(chk.status, 'receipt_unsupported');
   assert.ok(cNoOpStatus.last().unconfirmedIds.has('target'));
 
   // Definitive 422 on another ID does NOT enter unknownOps!
