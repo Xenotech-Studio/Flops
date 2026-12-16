@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Folder, FolderPlus, MessageSquare, Plus, Search } from 'lucide-react';
-import { getArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import { decryptConvListTitles } from '../utils/convTitleDecrypt.js';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import { sortByUpdatedAtDesc } from '../utils/conversationTimeSort.js';
@@ -11,6 +10,7 @@ import FlowtaskProjectGraphPanel from './FlowtaskProjectGraphPanel.jsx';
 import './FlowtaskProjectDetailPage.css';
 
 const API_BASE = '/api';
+const EMPTY_ARCHIVED_IDS = new Set();
 
 function openConversationInNewTab(conversationId) {
   const id = encodeURIComponent(String(conversationId ?? '').trim());
@@ -19,9 +19,9 @@ function openConversationInNewTab(conversationId) {
 }
 
 /** 渲染单个对话条目（在分组列表与未分组列表之间复用） */
-function renderConversationListItem(c, handleConvClick, timeZone) {
+function renderConversationListItem(c, handleConvClick, timeZone, archivedIds) {
   const id = String(c.id);
-  const arch = getArchivedConversationIds().has(id);
+  const arch = Boolean(archivedIds && archivedIds.has(id));
   return (
     <li key={id}>
       <button
@@ -52,7 +52,12 @@ function renderConversationListItem(c, handleConvClick, timeZone) {
  *
  * @param {{ projectId: string, getAuthHeaders: () => Record<string,string>, onNewChat?: (opts: { flowtaskProjectId?: string|null, flowtaskFolderId?: string|null }) => void }} props
  */
-export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, onNewChat }) {
+export default function FlowtaskProjectDetailPage({
+  projectId,
+  getAuthHeaders,
+  onNewChat,
+  archivedIds = EMPTY_ARCHIVED_IDS,
+}) {
   const navigate = useNavigate();
   const { timeZone } = useDisplaySettings();
   const rootRef = useRef(null);
@@ -529,7 +534,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                           ) : (
                             <ul className="flowtask-project-detail-conv-list">
                               {activeFolderConversations.map((c) =>
-                                renderConversationListItem(c, handleConvClick, timeZone),
+                                renderConversationListItem(c, handleConvClick, timeZone, archivedIds),
                               )}
                             </ul>
                           )}
@@ -545,7 +550,7 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                           ) : (
                             <ul className="flowtask-project-detail-conv-list">
                               {activeFolderConversations.map((c) =>
-                                renderConversationListItem(c, handleConvClick, timeZone),
+                                renderConversationListItem(c, handleConvClick, timeZone, archivedIds),
                               )}
                             </ul>
                           )}
@@ -556,7 +561,9 @@ export default function FlowtaskProjectDetailPage({ projectId, getAuthHeaders, o
                     </div>
                   ) : (
                     <ul className="flowtask-project-detail-conv-list">
-                      {filteredConversations.map((c) => renderConversationListItem(c, handleConvClick, timeZone))}
+                      {filteredConversations.map((c) =>
+                        renderConversationListItem(c, handleConvClick, timeZone, archivedIds),
+                      )}
                     </ul>
                   )}
                 </section>

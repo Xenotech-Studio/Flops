@@ -107,6 +107,10 @@ import {
   buildUnifiedSlashOptions,
   detectDirectSubagentCommand,
   isDirectSubagentQueueItem,
+  useRealtimeCall,
+  RealtimeCallButton,
+  RealtimeCallPanel,
+  RealtimeCallFloatingBar,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -114,7 +118,11 @@ import {
 } from '../utils/subagentAccessEvents.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
-import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
+import {
+  VoiceAudioSubscriber,
+  acquireVoiceMicGuard,
+  releaseVoiceMicGuard,
+} from '../utils/voiceSynthesis.js';
 import { getVoiceDeviceId } from '../utils/ttsDevicePreference.js';
 import VoiceToggleButton from '../components/VoiceToggleButton.jsx';
 import ThemeToggleButton from '../components/ThemeToggleButton.jsx';
@@ -221,6 +229,11 @@ import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
 import { useThinkingStrength } from '../hooks/useThinkingStrength.js';
 import { useSpeedPreference } from '../hooks/useSpeedPreference.js';
+import {
+  buildWebArchiveAccountKey,
+  useConversationArchives,
+} from '../hooks/useConversationArchives.js';
+import { readSidebarSnapshot } from '../utils/sidebarSnapshotCache.js';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
@@ -884,6 +897,77 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // 同步镜像，供 inbox SSE 回调等无依赖闭包里读最新值
   const conversationRef = useRef(null);
   conversationRef.current = conversation;
+
+  const getRealtimeFetchInit = useCallback((baseInit = {}) => ({
+    ...baseInit,
+    headers: getAuthHeadersRef.current ? getAuthHeadersRef.current() : { 'Content-Type': 'application/json' },
+    credentials: 'include',
+  }), []);
+
+  const resolveRealtimeCallKeys = useCallback(async ({
+    conversationId: targetCid,
+    encrypted: isEnc,
+    boundAgentId,
+  }) => {
+    if (!isEnc && !boundAgentId) return null;
+    const pub = await getTransportPubkey();
+    let kConvBytes = null;
+    let kConvWire = null;
+    let kAgentWire = null;
+    if (isEnc) {
+      kConvBytes = getCachedKConv(targetCid);
+      if (!kConvBytes) {
+        const err = new Error('Encrypted conversation key K_conv is not unlocked');
+        err.code = 'k_conv_required_or_invalid';
+        throw err;
+      }
+      kConvWire = wrapKConvForWire(kConvBytes, pub);
+    }
+    if (boundAgentId) {
+      const convForAgent =
+        conversationRef.current && String(conversationRef.current.id) === String(targetCid)
+          ? conversationRef.current
+          : null;
+      const kAgent = _resolveKAgentForSend(convForAgent, boundAgentId);
+      if (kAgent) {
+        kAgentWire = wrapKAgentForWire(kAgent, pub);
+      }
+    }
+    return { kConvBytes, kConvWire, kAgentWire };
+  }, []);
+
+  const handleRealtimeReloadConversation = useCallback(async (targetCid) => {
+    const cid = String(targetCid || '').trim();
+    if (!cid) return;
+    if (String(conversationIdRef.current || '') === cid) {
+      const refetch = refetchConversationCanonicalRef.current;
+      if (typeof refetch === 'function') {
+        await refetch(cid);
+      }
+    } else if (loadedConversationIdRef.current === cid) {
+      loadedConversationIdRef.current = null;
+    }
+  }, []);
+
+  const handleRealtimeNavigateConversation = useCallback((targetCid) => {
+    const cid = String(targetCid || '').trim();
+    if (!cid) return;
+    navigate(`/c/${encodeURIComponent(cid)}`);
+  }, [navigate]);
+
+  const realtimeCall = useRealtimeCall({
+    authenticated: Boolean(authenticated),
+    userId: user?.id || user?.user_id || '',
+    viewingConversationId: conversationId || null,
+    viewingConversation: conversation,
+    apiBase: API_BASE,
+    getFetchInit: getRealtimeFetchInit,
+    resolveCallKeys: resolveRealtimeCallKeys,
+    acquireMicGuard: acquireVoiceMicGuard,
+    releaseMicGuard: releaseVoiceMicGuard,
+    onReloadConversation: handleRealtimeReloadConversation,
+    onNavigateToConversation: handleRealtimeNavigateConversation,
+  });
   /**
    * 上下文环真投影缓存（E2E 会话）：server 只读 GET 无 K_conv 解不开密文，返回
    * {plaintext_available:false}；唯独 chat_stream（有 K_conv，在真明文上算）经 SSE 下发真值。
@@ -2201,8 +2285,89 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return clampConversationSidebarWidthPx(CONVERSATION_SIDEBAR_DEFAULT_PX);
   });
   const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
-  /** 底栏账户菜单「已归档的对话」：递增以切换侧栏为「仅已归档」筛选视图 */
-  const [expandArchivedSeq, setExpandArchivedSeq] = useState(0);
+  const archiveAccountKey = buildWebArchiveAccountKey({ authenticated, userId: user?.id });
+  const seededOwnedConvIds = useMemo(() => {
+    if (!authenticated || !user?.id) return new Set();
+    const snap = readSidebarSnapshot(String(user.id));
+    const list = Array.isArray(snap?.conversations) ? snap.conversations : [];
+    const out = new Set();
+    for (let i = 0; i < list.length; i += 1) {
+      const cid = String(list[i]?.id ?? '').trim();
+      if (cid) out.add(cid);
+    }
+    return out;
+  }, [authenticated, user?.id]);
+  const [ownedConvIdsBucket, setOwnedConvIdsBucket] = useState(() => ({
+    accountKey: archiveAccountKey,
+    ids: seededOwnedConvIds,
+  }));
+  const handleOwnedConversationIdsChange = useCallback((key, ids) => {
+    setOwnedConvIdsBucket({ accountKey: key, ids });
+  }, []);
+  const ownedConversationIds = useMemo(() => {
+    if (!archiveAccountKey) return new Set();
+    const base =
+      ownedConvIdsBucket.accountKey === archiveAccountKey
+        ? ownedConvIdsBucket.ids
+        : seededOwnedConvIds;
+    const loadedId = conversation?.id != null ? String(conversation.id).trim() : '';
+    const loadedOwner = conversation?.user_id != null ? String(conversation.user_id).trim() : '';
+    const canIncludeLoaded =
+      Boolean(loadedId) &&
+      (!loadedOwner || loadedOwner === String(user?.id ?? '').trim());
+    if (!canIncludeLoaded || base.has(loadedId)) return base;
+    const merged = new Set(base);
+    merged.add(loadedId);
+    return merged;
+  }, [archiveAccountKey, ownedConvIdsBucket, seededOwnedConvIds, conversation?.id, conversation?.user_id, user?.id]);
+  const {
+    archivedIds: archivedConversationIds,
+    syncedArchivedIds: syncedArchivedConversationIds,
+    legacyPendingIds: legacyPendingArchiveIds,
+    unconfirmedArchiveIds,
+    archiveSupported,
+    canArchive,
+    canOpenArchivedView,
+    archiveError,
+    clearArchiveError,
+    setConversationArchived,
+    syncLegacyArchiveToServer,
+    dismissLegacyArchive,
+    syncAllLegacyArchivesToServer,
+    dismissAllLegacyArchives,
+    refreshArchives,
+    applyArchiveFrame,
+    checkUnknownArchiveOp,
+    dismissUnknownArchiveOp,
+    clearDeletedConversationArchive,
+  } = useConversationArchives({
+    authenticated,
+    userId: user?.id,
+    getAuthHeaders,
+    ownedConversationIds,
+  });
+  /**
+   * 底栏账户菜单「已归档的对话」一次性请求（绑定账号身份）：
+   * 消费后立即清除，切换账号/登出时同步作废，避免 canOpenArchivedView 从 false→true 时重放旧请求。
+   */
+  const [expandArchivedRequest, setExpandArchivedRequest] = useState(null);
+  const expandArchivedReqSeqRef = useRef(0);
+  const activeExpandArchivedRequest =
+    expandArchivedRequest &&
+    archiveAccountKey &&
+    expandArchivedRequest.accountKey === archiveAccountKey
+      ? expandArchivedRequest
+      : null;
+  const requestOpenArchivedConversations = useCallback(() => {
+    if (!archiveAccountKey || !canOpenArchivedView) return;
+    setExpandArchivedRequest({
+      id: ++expandArchivedReqSeqRef.current,
+      accountKey: archiveAccountKey,
+    });
+  }, [archiveAccountKey, canOpenArchivedView]);
+  const consumeExpandArchivedRequest = useCallback((reqId) => {
+    setExpandArchivedRequest((prev) => (prev && prev.id === reqId ? null : prev));
+  }, []);
   const conversationSidebarResizeStartX = useRef(0);
   const conversationSidebarResizeStartWidth = useRef(0);
   const conversationSidebarWidthRef = useRef(conversationSidebarWidth);
@@ -9872,19 +10037,42 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onConversationUnreadEvent={handleConversationUnreadEvent}
           onInboxUnreadSnapshot={handleInboxUnreadSnapshot}
           onActiveConversationInboxState={setActiveConvInboxState}
-          expandArchivedSignal={expandArchivedSeq}
+          expandArchivedRequest={activeExpandArchivedRequest}
+          onConsumeExpandArchivedRequest={consumeExpandArchivedRequest}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
           onConversationRun={handleInboxConversationRun}
           onConversationHistoryChanged={(cid) => handleInboxConversationRun(cid, false)}
           onBackgroundTasks={setBackgroundTasksByConversation}
+          archivedIds={archivedConversationIds}
+          syncedArchivedIds={syncedArchivedConversationIds}
+          legacyPendingIds={legacyPendingArchiveIds}
+          unconfirmedArchiveIds={unconfirmedArchiveIds}
+          archiveSupported={archiveSupported}
+          canArchive={canArchive}
+          canOpenArchivedView={canOpenArchivedView}
+          archiveError={archiveError}
+          onClearArchiveError={clearArchiveError}
+          onSetConversationArchived={setConversationArchived}
+          onSyncLegacyArchive={syncLegacyArchiveToServer}
+          onDismissLegacyArchive={dismissLegacyArchive}
+          onSyncAllLegacyArchives={syncAllLegacyArchivesToServer}
+          onDismissAllLegacyArchives={dismissAllLegacyArchives}
+          onArchiveFrame={applyArchiveFrame}
+          onRefreshArchives={refreshArchives}
+          onCheckUnknownArchiveOp={checkUnknownArchiveOp}
+          onDismissUnknownArchiveOp={dismissUnknownArchiveOp}
+          onConversationDeleted={clearDeletedConversationArchive}
+          onOwnedConversationIdsChange={handleOwnedConversationIdsChange}
         />
         <AccountMenu
           user={user}
           onLogout={logout}
           variant="sidebar"
           className="chat-sidebar-account-menu"
-          onOpenArchivedConversations={() => setExpandArchivedSeq((n) => n + 1)}
+          onOpenArchivedConversations={
+            canOpenArchivedView ? requestOpenArchivedConversations : undefined
+          }
         />
         <div
           className="conversation-list-resize-handle"
@@ -9993,6 +10181,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             projectId={routeFlowtaskProjectId}
             getAuthHeaders={getAuthHeaders}
             onNewChat={handleNewChat}
+            archivedIds={archivedConversationIds}
           />
         ) : (
           <>
@@ -10079,6 +10268,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             </div>
           </div>
           <div className="header-actions">
+            {conversationId ? (
+              <RealtimeCallButton
+                disabled={!authenticated || !conversationId}
+                isCallLive={realtimeCall.isCallLive}
+                isBoundToViewingConversation={realtimeCall.isBoundToViewingConversation}
+                panelOpen={realtimeCall.panelOpen}
+                elapsedSeconds={realtimeCall.elapsedSeconds}
+                boundConversationTitle={realtimeCall.boundConversationTitle}
+                onClick={realtimeCall.openOrFocusCall}
+              />
+            ) : null}
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
@@ -10091,6 +10291,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               hasKUser={(() => {
                 try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
               })()}
+              isArchived={Boolean(conversationId && archivedConversationIds.has(String(conversationId)))}
+              onToggleArchive={
+                conversation &&
+                conversationId &&
+                (canArchive || archivedConversationIds.has(String(conversationId)))
+                  ? () => {
+                      const sid = String(conversationId);
+                      const nextArchived = !archivedConversationIds.has(sid);
+                      void setConversationArchived(sid, nextArchived).catch(() => {});
+                    }
+                  : undefined
+              }
               onOpenInfo={openConversationInfoFromHeader}
               onMarkUnread={
                 conversation &&
@@ -10486,6 +10698,51 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 </div>
               ) : null}
               <div className="chat-body-main__stack">
+              <RealtimeCallFloatingBar
+                isCallLive={realtimeCall.isCallLive}
+                isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+                boundConversationId={realtimeCall.boundConversationId}
+                boundConversationTitle={realtimeCall.boundConversationTitle}
+                callState={realtimeCall.callState}
+                elapsedSeconds={realtimeCall.elapsedSeconds}
+                onReturnToCall={realtimeCall.returnToBoundConversation}
+                onToggleMute={realtimeCall.toggleMute}
+                onEndCall={realtimeCall.endCall}
+              />
+              <RealtimeCallPanel
+                conversationId={conversationId || null}
+                conversationTitle={conversation?.title || ''}
+                conversationModelId={effectiveSelectedModel || ''}
+                conversationModelLabel={selectedModelLabel || ''}
+                encrypted={Boolean(conversation?.encrypted || conversation?.is_encrypted)}
+                normalTurnActive={Boolean(streaming)}
+                panelOpen={realtimeCall.panelOpen}
+                statusLoading={realtimeCall.statusLoading}
+                statusSnapshot={realtimeCall.statusSnapshot}
+                statusError={realtimeCall.statusError}
+                remoteStopNotice={realtimeCall.remoteStopNotice}
+                selectedProvider={realtimeCall.selectedProvider}
+                selectedModel={realtimeCall.selectedModel}
+                selectedVoice={realtimeCall.selectedVoice}
+                callState={realtimeCall.callState}
+                isCallLive={realtimeCall.isCallLive}
+                isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+                elapsedSeconds={realtimeCall.elapsedSeconds}
+                onSelectProvider={realtimeCall.setSelectedProvider}
+                onSelectModel={realtimeCall.setSelectedModel}
+                onSelectVoice={realtimeCall.setSelectedVoice}
+                onRefreshStatus={realtimeCall.refreshStatus}
+                onStartCall={realtimeCall.startCall}
+                onEndCall={realtimeCall.endCall}
+                onEndRemoteCall={realtimeCall.endRemoteCall}
+                onToggleMute={realtimeCall.toggleMute}
+                onInterrupt={realtimeCall.interrupt}
+                onSendText={realtimeCall.sendText}
+                onUnlockAudio={realtimeCall.unlockAudioPlayback}
+                onClearError={realtimeCall.clearError}
+                onClosePanel={() => realtimeCall.setPanelOpen(false)}
+                onOpenProviderSettings={() => handleOpenModelSettings('add-provider')}
+              />
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
               <ConversationAgentLabelContext.Provider value={composerAgentLabel}>

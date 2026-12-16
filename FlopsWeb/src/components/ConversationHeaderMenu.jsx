@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bug, GitBranch, Info, Lock, Mail } from 'lucide-react';
+import { Archive, ArchiveRestore, Bug, GitBranch, Info, Lock, Mail } from 'lucide-react';
 import './ConversationHeaderMenu.css';
 
 const ITEM_ICON_PX = 15;
@@ -25,6 +25,8 @@ const ITEM_ICON_PX = 15;
 export default function ConversationHeaderMenu({
   conversation,
   hasKUser,
+  isArchived = false,
+  onToggleArchive,
   onOpenInfo,
   onMarkUnread,
   onOpenDiag,
@@ -114,6 +116,21 @@ export default function ConversationHeaderMenu({
             >
               <GitBranch size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
               <span>在新对话续聊</span>
+            </button>
+          ) : null}
+          {onToggleArchive ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="conv-header-menu-item"
+              onClick={handleItem(onToggleArchive)}
+            >
+              {isArchived ? (
+                <ArchiveRestore size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              ) : (
+                <Archive size={ITEM_ICON_PX} strokeWidth={2} aria-hidden className="conv-header-menu-item-icon" />
+              )}
+              <span>{isArchived ? '取消归档' : '归档对话'}</span>
             </button>
           ) : null}
           <button
