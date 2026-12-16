@@ -239,6 +239,10 @@ class ChatV2RunStore:
         except Exception:
             return False
 
+    def is_active_member_checked(self, run_id: str) -> bool:
+        """同 is_active_member，但 Redis 异常向上抛出，供调用方区分「确定已死」与「状态未知」。"""
+        return bool(self.r.sismember(_active_runs_key(), run_id))
+
     # -------------------- buffer --------------------
     def append_chunks(self, run_id: str, chunks: List[str]) -> int:
         """RPUSH 多个 chunk，返回 push 后 list 长度。空列表时返回当前长度。

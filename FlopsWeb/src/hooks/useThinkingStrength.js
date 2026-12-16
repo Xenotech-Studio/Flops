@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 
 const STORAGE_PREFIX = 'flops_thinking_strength:v1:';
-const STRENGTHS = ['adaptive', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'enabled', 'disabled'];
+const STRENGTHS = ['adaptive', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'enabled', 'disabled'];
 const idOf = (value) => typeof value === 'string' ? value.trim() : '';
 
 function serviceAddress(apiBase) {

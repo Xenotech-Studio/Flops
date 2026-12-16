@@ -15,7 +15,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from subsystems.auth_system.current_user import get_current_user_id
 from agent.llm_system.model_config import (
     KNOWN_ALLOWLIST_PROVIDER_KEYS,
+    ensure_byok_provider_allowlisted,
     get_model_config_payload,
+    get_model_provider_key,
     set_user_selected_model,
     set_conversation_model,
     set_user_allowlist,
@@ -55,6 +57,9 @@ async def set_model_config(request: Dict[str, Any], user_id: str = Depends(get_c
     if conversation_id:
         selected = set_conversation_model(user_id, conversation_id, model_name)
         payload = get_model_config_payload(user_id)
+        provider_map = payload.get("model_provider_keys")
+        if isinstance(provider_map, dict) and selected and selected not in provider_map:
+            cast(Dict[str, str], provider_map)[selected] = get_model_provider_key(selected)
         payload["message"] = f"Conversation model updated to {selected}"
         payload["conversation_id"] = conversation_id
         payload["conversation_model"] = selected
@@ -105,12 +110,18 @@ async def set_provider_key(request: Dict[str, Any], user_id: str = Depends(get_c
         raise HTTPException(status_code=400, detail="api_key must be a string")
     if provider == "xai" and request.get("purpose", "x_research") != "x_research":
         raise HTTPException(400, "该配置仅用于 X 信息研究。")
-    if provider == "xai" and (len(api_key) > 4096 or any(c in api_key for c in "\r\n")):
+    if provider in ("xai", "openai", "gemini", "anthropic") and (len(api_key) > 4096 or any(c in api_key for c in "\r\n")):
         raise HTTPException(400, "API Key 格式无效。")
+    was_configured = user_provider_keys.has_user_provider_key(user_id, provider)
     try:
         user_provider_keys.set_user_provider_key(user_id, provider, api_key)
     except Exception:
         raise HTTPException(503, "保存供应商密钥失败，请稍后重试。") from None
+    # 首次绑定一个聊天 BYOK 供应商时，若用户此前保存过自定义 allowlist / provider_allowlist，
+    # 顺手把该供应商及其模型补进白名单（与 SIWC 连接语义一致），避免老用户刚绑好 key 却看到 0 个可用模型；
+    # 仅在从无到有时补进，避免更换已有 key 时覆盖用户主动取消勾选的模型。
+    if api_key.strip() and not was_configured and provider != "xai":
+        ensure_byok_provider_allowlisted(user_id, provider)
     payload = get_model_config_payload(user_id)
     payload["message"] = (
         f"Cleared API key for {provider}" if not api_key.strip() else f"Saved API key for {provider}"
@@ -136,6 +147,8 @@ async def test_provider_key(request: Dict[str, Any], user_id: str = Depends(get_
         if request.get("mode", "auth_only") != "auth_only" or len(key) > 4096 or any(c in key for c in "\r\n"):
             raise HTTPException(400, "xAI 仅支持 auth_only 密钥检查，请检查输入。")
         return await xai_auth.check_api_key(key)
+    if provider in ("openai", "gemini", "anthropic") and (len(key) > 4096 or any(c in key for c in "\r\n")):
+        raise HTTPException(400, "API Key 格式无效。")
     ok, message = await asyncio.to_thread(test_provider_api_key, provider, key)
     return {"ok": ok, "message": message}
 

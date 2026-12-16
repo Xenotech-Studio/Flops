@@ -22,9 +22,11 @@ from flops_agent.crypto import aes_gcm_decrypt
 
 from agent.crypto_system.crypto_context import get_active_kagent
 from agent.llm_system.auxiliary_model import (
+    auxiliary_completion,
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id,
     temperature_kwargs,
+    uses_custom_backend_for_auxiliary,
 )
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
 from infra.paths import LOGS_DIR
@@ -299,14 +301,23 @@ def _suggest_conversation_summary_with_reason(
             "max_tokens": 500, "timeout": _LLM_TIMEOUT_SECONDS,
             **temperature_kwargs(litellm_model, 0), **kwargs,
         }
-        try:
-            response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                **completion_args, response_format={"type": "json_object"},
+        if uses_custom_backend_for_auxiliary(bundle.logical_model_id):
+            response = auxiliary_completion(
+                bundle.logical_model_id,
+                messages=completion_args["messages"],
+                max_tokens=500,
+                timeout=_LLM_TIMEOUT_SECONDS,
+                **temperature_kwargs(litellm_model, 0),
             )
-        except Exception:
-            response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                **completion_args,
-            )
+        else:
+            try:
+                response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    **completion_args, response_format={"type": "json_object"},
+                )
+            except Exception:
+                response = litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                    **completion_args,
+                )
         llm_ms = round((time.perf_counter() - llm_started) * 1000, 1)
         usage = parse_usage_from_chunk_or_response(response)
         choices = getattr(response, "choices", None)

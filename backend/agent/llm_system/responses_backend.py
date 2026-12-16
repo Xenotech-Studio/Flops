@@ -179,6 +179,12 @@ class ResponsesBackendConfig:
     """该后端遇到 Chat-only 请求（见 :func:`chat_only_reason`）时可否回落 litellm 的
     chat/completions 路。siwc 不行（OAuth 令牌只授权 Responses），国内直连供应商可以。"""
 
+    custom_iter_chat_chunks: Optional[
+        Callable[[Dict[str, Any], str, "ResponsesBackendConfig"], AsyncGenerator[Dict[str, Any], None]]
+    ] = None
+    """可选自定义协议流生成器（如 Google Gemini 原生 REST / Anthropic Messages 原生 REST）。
+    设置后 :func:`iter_chat_chunks` 直接委托给它，复用同一套 sentinel、流式/聚合与 NativeHistory 管道。"""
+
     @property
     def log_label(self) -> str:
         return self.label or self.name
@@ -685,6 +691,10 @@ async def iter_chat_chunks(
     probe = body.pop(CACHE_DIAGNOSTIC_KWARG, None)
     if protected:
         probe = None
+    if config.custom_iter_chat_chunks is not None:
+        async for piece in config.custom_iter_chat_chunks(body, access_token, config):
+            yield piece
+        return
     probe = probe if (config.name in ("siwc", "codex") and isinstance(probe, CacheProbe)
                       and probe.model.startswith(config.name + "/")) else None
     payload, dropped = build_responses_payload(body, config)

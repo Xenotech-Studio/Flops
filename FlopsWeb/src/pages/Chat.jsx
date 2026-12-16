@@ -178,7 +178,13 @@ import ContextRingHoverCard from '../components/ContextRingHoverCard.jsx';
 import AttachmentPreviewModal from '../flowdoc-editor-core/AttachmentPreviewModal.jsx';
 import ComposerExecutorPill from '../components/ComposerExecutorPill.jsx';
 import { settingsSectionHref } from '../constants/settingsNavigation.js';
-import { deriveModelLandingState, resolveLandingLanguage } from '../utils/modelLandingState.js';
+import {
+  createEmptyModelConfigSnapshot,
+  deriveModelLandingState,
+  mergeSelectModelConfigSnapshot,
+  modelConfigSnapshotFromApiData,
+  resolveLandingLanguage,
+} from '../utils/modelLandingState.js';
 import { Paperclip, ListTree } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
@@ -515,76 +521,6 @@ function attachAuthorizationToBlocks(localAssistantBlocks, data, findLastToolByI
   }
 }
 
-function modelConfigSnapshotFromApiData(data) {
-  if (!data || typeof data !== 'object') return null;
-  const ref =
-    data.model_price_reference && typeof data.model_price_reference === 'object'
-      ? data.model_price_reference
-      : {};
-  const sel = typeof data.selected_model === 'string' ? data.selected_model : null;
-  const label =
-    typeof data.selected_model_label === 'string' ? data.selected_model_label : sel;
-  const am =
-    data.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
-      ? data.available_models
-      : {};
-  // /api/models/config 新返回字段：每个 model_id → 该模型在 thinking 维度可下发的强度档列表。
-  // 老服务器没这个字段时设为空对象，前端逻辑会回退到"不显示强度选择器"。
-  const tsMap =
-    data.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
-      ? data.model_thinking_strengths
-      : {};
-  const speedModesMap =
-    data.model_speed_modes && typeof data.model_speed_modes === 'object' && !Array.isArray(data.model_speed_modes)
-      ? data.model_speed_modes
-      : null;
-  // 每个 model_id → admin 能力测试持久化的画像（basic_text / image_understanding /
-  // text_reading / thinking / thinking_adaptive / thinking_disabled 各 supports + last_run_id）。
-  // ModelPicker 与 allowlist 编辑用同一份数据展示能力 icon。
-  const capsMap =
-    data.model_capabilities && typeof data.model_capabilities === 'object' && !Array.isArray(data.model_capabilities)
-      ? data.model_capabilities
-      : {};
-  const officialSub =
-    data.official_subscription && typeof data.official_subscription === 'object' && !Array.isArray(data.official_subscription)
-      ? data.official_subscription
-      : {};
-  const providerKeyStatus =
-    data.provider_key_status && typeof data.provider_key_status === 'object' && !Array.isArray(data.provider_key_status)
-      ? data.provider_key_status
-      : {};
-  const siwc =
-    data.siwc && typeof data.siwc === 'object' && !Array.isArray(data.siwc)
-      ? data.siwc
-      : {};
-  const codex =
-    data.codex && typeof data.codex === 'object' && !Array.isArray(data.codex)
-      ? data.codex
-      : {};
-  const flopsOnlineModelIds = Array.isArray(data.flops_online_model_ids)
-    ? data.flops_online_model_ids
-    : [];
-  const allowlistProviderCatalog = Array.isArray(data.allowlist_provider_catalog)
-    ? data.allowlist_provider_catalog
-    : [];
-  return {
-    model_price_reference: ref,
-    selected_model: sel,
-    selected_model_label: label,
-    available_models: am,
-    model_thinking_strengths: tsMap,
-    model_speed_modes: speedModesMap,
-    model_capabilities: capsMap,
-    model_context_window_info: data.model_context_window_info || {},
-    model_context_window_default_info: data.model_context_window_default_info,
-    official_subscription: officialSub,
-    provider_key_status: providerKeyStatus,
-    siwc,
-    codex,
-    flops_online_model_ids: flopsOnlineModelIds,
-    allowlist_provider_catalog: allowlistProviderCatalog,
-  };
-}
 /* server reload 实测：3s shutdown 优雅期 + ~1-3s startup hooks + recovery sweep dispatch ≈ 5-8s。
    20 × 500ms = 10s 兜底覆盖该窗口；2.4s 太短会让 reload 期间所有重连都耗尽。 */
 const CHAT_V2_RECONNECT_MAX = 20;
@@ -1175,21 +1111,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [trailingThinkingText, setTrailingThinkingText] = useState(null);
   const [toolCardViewMode, setToolCardViewMode] = useState({});
   /** 目录价与当前选用模型，供用量悬停与底部模型切换 */
-  const [modelConfigSnapshot, setModelConfigSnapshot] = useState({
-    model_price_reference: {},
-    selected_model: null,
-    selected_model_label: null,
-    available_models: {},
-    model_thinking_strengths: {},
-    model_speed_modes: null,
-    model_capabilities: {},
-    official_subscription: {},
-    provider_key_status: {},
-    siwc: {},
-    codex: {},
-    flops_online_model_ids: [],
-    allowlist_provider_catalog: [],
-  });
+  const [modelConfigSnapshot, setModelConfigSnapshot] = useState(() => createEmptyModelConfigSnapshot());
   const [modelConfigStatus, setModelConfigStatus] = useState('idle');
   const [modelConfigError, setModelConfigError] = useState('');
   const modelConfigRequestSeqRef = useRef(0);
@@ -5365,21 +5287,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   useEffect(() => {
     if (!authenticated) {
       modelConfigRequestSeqRef.current += 1;
-      setModelConfigSnapshot({
-        model_price_reference: {},
-        selected_model: null,
-        selected_model_label: null,
-        available_models: {},
-        model_thinking_strengths: {},
-        model_speed_modes: null,
-        model_capabilities: {},
-        official_subscription: {},
-        provider_key_status: {},
-        siwc: {},
-        codex: {},
-        flops_online_model_ids: [],
-        allowlist_provider_catalog: [],
-      });
+      setModelConfigSnapshot(createEmptyModelConfigSnapshot());
       setModelConfigStatus('idle');
       setModelConfigError('');
       return;
@@ -5585,46 +5493,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           throw new Error(errText || `HTTP ${res.status}`);
         }
         const data = await res.json();
-        setModelConfigSnapshot((s) => {
-          const ref =
-            data?.model_price_reference && typeof data.model_price_reference === 'object'
-              ? data.model_price_reference
-              : s.model_price_reference;
-          const sel = typeof data?.selected_model === 'string' ? data.selected_model : model;
-          const label =
-            typeof data?.selected_model_label === 'string'
-              ? data.selected_model_label
-              : opt?.label ?? sel;
-          const am =
-            data?.available_models && typeof data.available_models === 'object' && !Array.isArray(data.available_models)
-              ? data.available_models
-              : s.available_models;
-          // model_capabilities / model_thinking_strengths 跟着切换模型而变的概率近 0
-          // （它们是 model_id → 能力 / 强度档的全局映射）。/models/select 不返回这俩字段时
-          // 沿用之前 snapshot 的，不能整体替换对象时把它们丢光（之前的 bug：切完模型上拉框 caps 全没了）。
-          const capsMap =
-            data?.model_capabilities && typeof data.model_capabilities === 'object' && !Array.isArray(data.model_capabilities)
-              ? data.model_capabilities
-              : s.model_capabilities;
-          const tsMap =
-            data?.model_thinking_strengths && typeof data.model_thinking_strengths === 'object' && !Array.isArray(data.model_thinking_strengths)
-              ? data.model_thinking_strengths
-              : s.model_thinking_strengths;
-          const speedMap =
-            data?.model_speed_modes && typeof data.model_speed_modes === 'object' && !Array.isArray(data.model_speed_modes)
-              ? data.model_speed_modes
-              : s.model_speed_modes;
-          return {
-            ...s,
-            model_price_reference: ref,
-            selected_model: sel,
-            selected_model_label: label,
-            available_models: am,
-            model_capabilities: capsMap,
-            model_thinking_strengths: tsMap,
-            model_speed_modes: speedMap,
-          };
-        });
+        setModelConfigSnapshot((s) => mergeSelectModelConfigSnapshot(s, data, model, opt?.label));
       } catch (e) {
         console.error(e);
         setModelConfigSnapshot(snapshotBefore);

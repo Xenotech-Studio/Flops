@@ -293,6 +293,11 @@ def list_user_unread_flags(user_id: str) -> dict[str, bool]:
     return conversation_data.list_user_unread_flags(user_id)
 
 
+def list_user_pending_interactions(user_id: str) -> dict[str, tuple[dict[str, Any], int | None]]:
+    """返回该用户在 SQLite 中仍带有 pending_user_interaction 的会话（仅用于 Redis 缺键冷恢复兜底）。"""
+    return conversation_data.list_user_pending_interactions(user_id)
+
+
 def patch_conversation_meta_fields(
     conv_id: str,
     user_id: str,

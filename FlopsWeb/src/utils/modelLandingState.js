@@ -3,6 +3,87 @@ import { getAllowlistProviderKeyFromModelId, providerKeyLabel } from './models.j
 /** Specialist-only BYOK providers (not usable as chat conversation models). */
 const NON_CHAT_BYOK_PROVIDERS = new Set(['xai']);
 
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+export function createEmptyModelConfigSnapshot() {
+  return {
+    model_price_reference: {},
+    selected_model: null,
+    selected_model_label: null,
+    available_models: {},
+    model_thinking_strengths: {},
+    model_speed_modes: null,
+    model_capabilities: {},
+    model_provider_keys: {},
+    official_subscription: {},
+    provider_key_status: {},
+    siwc: {},
+    codex: {},
+    flops_online_model_ids: [],
+    allowlist_provider_catalog: [],
+  };
+}
+
+export function modelConfigSnapshotFromApiData(data) {
+  if (!isPlainObject(data)) return null;
+  const sel = typeof data.selected_model === 'string' ? data.selected_model : null;
+  const label = typeof data.selected_model_label === 'string' ? data.selected_model_label : sel;
+  return {
+    model_price_reference: isPlainObject(data.model_price_reference) ? data.model_price_reference : {},
+    selected_model: sel,
+    selected_model_label: label,
+    available_models: isPlainObject(data.available_models) ? data.available_models : {},
+    model_thinking_strengths: isPlainObject(data.model_thinking_strengths) ? data.model_thinking_strengths : {},
+    model_speed_modes: isPlainObject(data.model_speed_modes) ? data.model_speed_modes : null,
+    model_capabilities: isPlainObject(data.model_capabilities) ? data.model_capabilities : {},
+    model_provider_keys: isPlainObject(data.model_provider_keys) ? data.model_provider_keys : {},
+    model_context_window_info: isPlainObject(data.model_context_window_info) ? data.model_context_window_info : {},
+    model_context_window_default_info: data.model_context_window_default_info,
+    official_subscription: isPlainObject(data.official_subscription) ? data.official_subscription : {},
+    provider_key_status: isPlainObject(data.provider_key_status) ? data.provider_key_status : {},
+    siwc: isPlainObject(data.siwc) ? data.siwc : {},
+    codex: isPlainObject(data.codex) ? data.codex : {},
+    flops_online_model_ids: Array.isArray(data.flops_online_model_ids) ? data.flops_online_model_ids : [],
+    allowlist_provider_catalog: Array.isArray(data.allowlist_provider_catalog) ? data.allowlist_provider_catalog : [],
+  };
+}
+
+/**
+ * 合并 `POST /api/models/select` 响应到当前 Chat `modelConfigSnapshot`：
+ * 保留并同步刷新 `model_provider_keys`、`allowlist_provider_catalog` 及能力/思考/速度表，
+ * 旧版服务端未返回某字段时沿用旧快照，不丢弃已有分类与能力信息。
+ */
+export function mergeSelectModelConfigSnapshot(prev, data, fallbackModel, fallbackLabel) {
+  const s = prev || createEmptyModelConfigSnapshot();
+  const sel = typeof data?.selected_model === 'string' ? data.selected_model : fallbackModel;
+  const label =
+    typeof data?.selected_model_label === 'string'
+      ? data.selected_model_label
+      : fallbackLabel ?? sel;
+  return {
+    ...s,
+    model_price_reference: isPlainObject(data?.model_price_reference)
+      ? data.model_price_reference
+      : s.model_price_reference,
+    selected_model: sel,
+    selected_model_label: label,
+    available_models: isPlainObject(data?.available_models) ? data.available_models : s.available_models,
+    model_capabilities: isPlainObject(data?.model_capabilities) ? data.model_capabilities : s.model_capabilities,
+    model_thinking_strengths: isPlainObject(data?.model_thinking_strengths)
+      ? data.model_thinking_strengths
+      : s.model_thinking_strengths,
+    model_speed_modes: isPlainObject(data?.model_speed_modes) ? data.model_speed_modes : s.model_speed_modes,
+    model_provider_keys: isPlainObject(data?.model_provider_keys)
+      ? data.model_provider_keys
+      : s.model_provider_keys,
+    allowlist_provider_catalog: Array.isArray(data?.allowlist_provider_catalog)
+      ? data.allowlist_provider_catalog
+      : s.allowlist_provider_catalog,
+  };
+}
+
 /**
  * Resolve UI language for logged-in Chat landing surfaces without introducing
  * any new persistence key: honors existing `flops_public_language` preference,
@@ -51,10 +132,10 @@ function getConfiguredChatByokProviders(snapshot) {
     .map(([key]) => key);
 }
 
-function summarizeAvailableSources(entries, hasOfficialSubscription) {
+function summarizeAvailableSources(entries, hasOfficialSubscription, snapshot) {
   const sourceSet = new Set();
   for (const entry of entries) {
-    const pk = getAllowlistProviderKeyFromModelId(entry.value);
+    const pk = getAllowlistProviderKeyFromModelId(entry.value, snapshot);
     if (pk === 'official') {
       if (hasOfficialSubscription) sourceSet.add('official');
     } else if (pk === 'siwc') {
@@ -126,7 +207,7 @@ export function deriveModelLandingState({
     codexConnected,
     onlineFlopsCount,
     fetchError: typeof fetchError === 'string' ? fetchError : '',
-    sources: summarizeAvailableSources(availableEntries, hasOfficialSubscription),
+    sources: summarizeAvailableSources(availableEntries, hasOfficialSubscription, snapshot),
   };
 
   if (!authenticated) {

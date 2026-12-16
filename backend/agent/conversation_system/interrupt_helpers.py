@@ -551,3 +551,560 @@ def atomic_transition_pending_record(
     if rec is None:
         return False, None, None
     return False, rec, None
+
+
+# ── 等待用户回应状态（awaiting_user）：结构化四类交互统一投影与在途阻塞登记 ───────────
+# 覆盖四类强阻断结构化决策：
+#   - sensitive_review（高风险命令/删除确认）
+#   - ask_user_question（选择题：含挂起态与运行中桥接原地等待）
+#   - titles_authorization（批量标题解密授权）
+#   - conversation_access（跨对话读取/发送/agent 访问授权）
+# 明确排除普通文本提问与可选 reply_recommendations。
+
+AWAITING_USER_KINDS = frozenset({
+    "sensitive_review",
+    "ask_user_question",
+    "titles_authorization",
+    "conversation_access",
+})
+
+INFLIGHT_AWAITING_TTL_SECONDS = 7200
+
+_CLEAR_INFLIGHT_AWAITING_LUA = """
+local function _str(v)
+    if v == nil or v == cjson.null then
+        return ''
+    end
+    return tostring(v)
+end
+local raw = redis.call('HGET', KEYS[1], ARGV[1])
+if not raw then
+    return 0
+end
+local exp_run = ARGV[2]
+local exp_kind = ARGV[3]
+local exp_rid = ARGV[4]
+local exp_ts = ARGV[5]
+if exp_run ~= '' or exp_kind ~= '' or exp_rid ~= '' or exp_ts ~= '' then
+    local ok, data = pcall(cjson.decode, raw)
+    if not ok or type(data) ~= 'table' then
+        return 0
+    end
+    if exp_run ~= '' then
+        local cur_run = _str(data['run_id'])
+        if cur_run ~= '' and cur_run ~= exp_run then
+            return 0
+        end
+    end
+    if exp_kind ~= '' and _str(data['kind']) ~= exp_kind then
+        return 0
+    end
+    if exp_rid ~= '' and _str(data['review_id']) ~= exp_rid then
+        return 0
+    end
+    if exp_ts ~= '' then
+        local cur_ts = _str(data['created_at'])
+        if cur_ts ~= '' and cur_ts ~= exp_ts then
+            return 0
+        end
+    end
+end
+return redis.call('HDEL', KEYS[1], ARGV[1])
+"""
+
+_DELETE_PENDING_OWNED_LUA = """
+local function _str(v)
+    if v == nil or v == cjson.null then
+        return ''
+    end
+    return tostring(v)
+end
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+    return 0
+end
+local ok, data = pcall(cjson.decode, raw)
+if not ok or type(data) ~= 'table' then
+    return 0
+end
+if _str(data['status']) ~= 'pending' then
+    return 0
+end
+local exp_run = ARGV[1]
+if exp_run ~= '' then
+    local cur_run = _str(data['run_id'])
+    if cur_run ~= '' and cur_run ~= exp_run then
+        return 0
+    end
+end
+local exp_ts = ARGV[2]
+if exp_ts ~= '' then
+    local cur_ts = _str(data['created_at'])
+    if cur_ts ~= '' and cur_ts ~= exp_ts then
+        return 0
+    end
+end
+return redis.call('DEL', KEYS[1])
+"""
+
+
+def inflight_awaiting_key(user_id: str) -> str:
+    """运行中原地阻塞等待（如桥接 ask_user_question / 阻塞模式 sensitive_review）的轻索引 hash。"""
+    return f"chat_v2_awaiting_inflight:{user_id}"
+
+
+def set_inflight_awaiting(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    kind: str,
+    review_id: str = "",
+    run_id: str = "",
+    created_at: str = "",
+) -> None:
+    if redis_client is None or not user_id or not conversation_id or kind not in AWAITING_USER_KINDS:
+        return
+    key = inflight_awaiting_key(user_id)
+    entry: Dict[str, Any] = {
+        "kind": kind,
+        "review_id": str(review_id or "").strip(),
+        "run_id": str(run_id or "").strip(),
+        "created_at": str(created_at or "").strip(),
+    }
+    try:
+        redis_client.hset(key, conversation_id, _json.dumps(entry, ensure_ascii=False))
+        redis_client.expire(key, INFLIGHT_AWAITING_TTL_SECONDS)
+    except Exception:
+        logger.debug("set_inflight_awaiting failed conv=%s kind=%s", conversation_id, kind, exc_info=True)
+
+
+def _inflight_entry_matches(
+    entry: Optional[Dict[str, Any]],
+    *,
+    run_id: str,
+    kind: str,
+    review_id: str,
+    created_at: str,
+) -> bool:
+    if not (run_id or kind or review_id or created_at):
+        return True
+    if not isinstance(entry, dict):
+        return False
+    if run_id:
+        cur_run = str(entry.get("run_id") or "").strip()
+        if cur_run and cur_run != run_id:
+            return False
+    if kind and str(entry.get("kind") or "").strip() != kind:
+        return False
+    if review_id and str(entry.get("review_id") or "").strip() != review_id:
+        return False
+    if created_at:
+        cur_ts = str(entry.get("created_at") or "").strip()
+        if cur_ts and cur_ts != created_at:
+            return False
+    return True
+
+
+def clear_inflight_awaiting(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    run_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    review_id: Optional[str] = None,
+    created_at: Optional[str] = None,
+) -> bool:
+    """原子条件删除在途等待标记。
+
+    若传入 run_id / kind / review_id / created_at 中任一非空条件，则在 Redis 端通过 Lua
+    （不支持 EVAL 的测试替身回落到 WATCH/MULTI/EXEC）原子校验身份后再 HDEL，
+    防止旧请求/过期 404/结束中的旧 run 误删并发新请求写入的活跃等待态。
+    返回 True 仅当本次调用实际删除了对应条目。
+    """
+    if redis_client is None or not user_id or not conversation_id:
+        return False
+    key = inflight_awaiting_key(user_id)
+    exp_run = str(run_id or "").strip()
+    exp_kind = str(kind or "").strip()
+    exp_rid = str(review_id or "").strip()
+    exp_ts = str(created_at or "").strip()
+
+    eval_fn: Any = getattr(redis_client, "eval", None)
+    if callable(eval_fn):
+        try:
+            removed: Any = eval_fn(
+                _CLEAR_INFLIGHT_AWAITING_LUA,
+                1,
+                key,
+                conversation_id,
+                exp_run,
+                exp_kind,
+                exp_rid,
+                exp_ts,
+            )
+            return bool(int(removed or 0))
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            # fakeredis 未装 lupa 等场景回落到 WATCH/MULTI/EXEC；真实 Redis Lua 语法外不会触发
+            if "lua" not in str(exc).lower() and "lupa" not in str(exc).lower() and "unknown command" not in str(exc).lower():
+                logger.debug("clear_inflight_awaiting eval failed conv=%s: %s", conversation_id, exc)
+                return False
+
+    from redis.exceptions import WatchError
+
+    pipeline_fn = getattr(redis_client, "pipeline", None)
+    if callable(pipeline_fn):
+        for _ in range(8):
+            pipe: Any = redis_client.pipeline()
+            try:
+                pipe.watch(key)
+                raw = pipe.hget(key, conversation_id)
+                if raw is None:
+                    pipe.unwatch()
+                    return False
+                if exp_run or exp_kind or exp_rid or exp_ts:
+                    entry = _decode_redis_json(raw)
+                    if not _inflight_entry_matches(
+                        entry, run_id=exp_run, kind=exp_kind, review_id=exp_rid, created_at=exp_ts,
+                    ):
+                        pipe.unwatch()
+                        return False
+                pipe.multi()
+                pipe.hdel(key, conversation_id)
+                res = pipe.execute()
+                return bool(res and int(res[0] or 0))
+            except WatchError:
+                continue
+            except Exception:
+                logger.debug("clear_inflight_awaiting watch failed conv=%s", conversation_id, exc_info=True)
+                return False
+            finally:
+                try:
+                    pipe.reset()
+                except Exception:
+                    pass
+        return False
+
+    try:
+        raw = redis_client.hget(key, conversation_id)
+        if raw is None:
+            return False
+        if exp_run or exp_kind or exp_rid or exp_ts:
+            entry = _decode_redis_json(raw)
+            if not _inflight_entry_matches(
+                entry, run_id=exp_run, kind=exp_kind, review_id=exp_rid, created_at=exp_ts,
+            ):
+                return False
+        return bool(int(redis_client.hdel(key, conversation_id) or 0))
+    except Exception:
+        logger.debug("clear_inflight_awaiting failed conv=%s", conversation_id, exc_info=True)
+        return False
+
+
+def delete_pending_interaction_key_if_owned(
+    redis_client: Any,
+    key: str,
+    *,
+    expected_run_id: str = "",
+    expected_created_at: str = "",
+) -> bool:
+    """原子校验底层交互键仍为 status=='pending' 且归属当前 run/created_at 后再删除。
+
+    用于 _block_wait 超时或取消清理，避免旧 run 退出时误删同会话并发新 run 刚写入的
+    ask_user_question / sensitive_review 记录（加密封包中 status/run_id/created_at 均为公开字段）。
+    """
+    if redis_client is None or not key:
+        return False
+    exp_run = str(expected_run_id or "").strip()
+    exp_ts = str(expected_created_at or "").strip()
+
+    eval_fn: Any = getattr(redis_client, "eval", None)
+    if callable(eval_fn):
+        try:
+            removed: Any = eval_fn(_DELETE_PENDING_OWNED_LUA, 1, key, exp_run, exp_ts)
+            return bool(int(removed or 0))
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if "lua" not in str(exc).lower() and "lupa" not in str(exc).lower() and "unknown command" not in str(exc).lower():
+                logger.debug("delete_pending_interaction_key_if_owned eval failed key=%s: %s", key, exc)
+                return False
+
+    from redis.exceptions import WatchError
+
+    def _owned_pending(raw_val: Any) -> bool:
+        rec = _decode_redis_json(raw_val)
+        if not isinstance(rec, dict) or str(rec.get("status") or "") != "pending":
+            return False
+        if exp_run:
+            cur_run = str(rec.get("run_id") or "").strip()
+            if cur_run and cur_run != exp_run:
+                return False
+        if exp_ts:
+            cur_ts = str(rec.get("created_at") or "").strip()
+            if cur_ts and cur_ts != exp_ts:
+                return False
+        return True
+
+    pipeline_fn = getattr(redis_client, "pipeline", None)
+    if callable(pipeline_fn):
+        for _ in range(8):
+            pipe: Any = redis_client.pipeline()
+            try:
+                pipe.watch(key)
+                raw = pipe.get(key)
+                if raw is None or not _owned_pending(raw):
+                    pipe.unwatch()
+                    return False
+                pipe.multi()
+                pipe.delete(key)
+                res = pipe.execute()
+                return bool(res and int(res[0] or 0))
+            except WatchError:
+                continue
+            except Exception:
+                logger.debug("delete_pending_interaction_key_if_owned watch failed key=%s", key, exc_info=True)
+                return False
+            finally:
+                try:
+                    pipe.reset()
+                except Exception:
+                    pass
+        return False
+
+    try:
+        raw = redis_client.get(key)
+        if raw is None or not _owned_pending(raw):
+            return False
+        return bool(int(redis_client.delete(key) or 0))
+    except Exception:
+        logger.debug("delete_pending_interaction_key_if_owned failed key=%s", key, exc_info=True)
+        return False
+
+
+def read_inflight_awaiting_map(
+    redis_client: Any,
+    user_id: str,
+    *,
+    raise_on_error: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    if redis_client is None or not user_id:
+        return {}
+    try:
+        raw_map_obj: Any = redis_client.hgetall(inflight_awaiting_key(user_id))
+    except Exception:
+        if raise_on_error:
+            raise
+        return {}
+    if not isinstance(raw_map_obj, dict):
+        return {}
+    raw_map = cast(Dict[Any, Any], raw_map_obj)
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, v in raw_map.items():
+        cid = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+        entry = _decode_redis_json(v)
+        if cid and isinstance(entry, dict) and str(entry.get("kind") or "").strip() in AWAITING_USER_KINDS:
+            out[cid] = entry
+    return out
+
+
+def _underlying_key_for_interaction(
+    user_id: str,
+    conversation_id: str,
+    marker: Dict[str, Any],
+    *,
+    get_sensitive_review_key: Callable[[str, str, str], str],
+    get_ask_user_question_key: Callable[[str, str], str],
+) -> Optional[str]:
+    kind = str(marker.get("kind") or "").strip()
+    if kind == "sensitive_review":
+        rid = str(marker.get("review_id") or "").strip()
+        return get_sensitive_review_key(user_id, conversation_id, rid) if rid else None
+    if kind == "ask_user_question":
+        return get_ask_user_question_key(user_id, conversation_id)
+    if kind == "titles_authorization":
+        trid = str(marker.get("titles_request_id") or "").strip()
+        return conv_titles_req_key(user_id, trid) if trid else None
+    if kind == "conversation_access":
+        arid = str(marker.get("access_request_id") or "").strip()
+        return conv_access_req_key(user_id, arid) if arid else None
+    return None
+
+
+def is_marker_superseded_by_messages(marker: Dict[str, Any], live_msg_count: Optional[int]) -> bool:
+    """判断挂起标记是否已被后续新消息覆盖放弃（列表、快照、详情、/meta 共用同一口径）。"""
+    if live_msg_count is None:
+        return False
+    baseline = marker.get("msg_count_at_suspend")
+    if isinstance(baseline, int) and not isinstance(baseline, bool) and baseline >= 0:
+        return live_msg_count > baseline
+    return False
+
+
+_is_marker_superseded_by_messages = is_marker_superseded_by_messages
+
+
+def resolve_awaiting_user_for_conversations(
+    redis_client: Any,
+    user_id: str,
+    *,
+    suspended_candidates: Dict[str, Tuple[Dict[str, Any], Optional[int]]],
+    inflight_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    only_conv_ids: Optional[set[str]] = None,
+    get_sensitive_review_key: Callable[[str, str, str], str],
+    get_ask_user_question_key: Callable[[str, str], str],
+    is_run_live_checked_fn: Optional[Callable[[str], Optional[bool]]] = None,
+    raise_on_error: bool = False,
+) -> Dict[str, bool]:
+    """批量校验候选会话是否真的处于「等待用户回应」状态（单次 Redis MGET，零明文解密）。
+
+    关键容错约定：
+    - 仅在底层 Redis 交互键确实可读且 ``status == "pending"`` 时判定为 awaiting=True；
+    - 对带 ``run_id`` 的在途 ``inflight`` 等待，经 ``is_run_live_checked_fn`` 区分三态：
+      - ``True``：run 存活，进入底层键校验；
+      - ``False``：run 确定已死（如进程崩溃/异常终止），原子清理该死 run 归属的 ``inflight``
+        与底层孤儿 pending 键，避免 40 分钟幽灵等待图标；
+      - ``None`` 或抛异常：run 存活状态未知（如 Redis 瞬断），绝不删除任何 inflight 或底层键；
+        ``raise_on_error=True`` 时向上抛出，由快照/对账层区分「未知」而非「已过期」。
+    - Redis ``MGET`` 异常时，同样绝不将异常当成空结果，绝不删除任何 inflight 活跃等待态。
+    """
+    if redis_client is None or not user_id:
+        return {}
+    if inflight_map is None:
+        inflight_map = read_inflight_awaiting_map(
+            redis_client, user_id, raise_on_error=raise_on_error,
+        )
+
+    # cid -> list of (source_tag, redis_key, inflight_entry_or_None)
+    candidates: Dict[str, List[Tuple[str, str, Optional[Dict[str, Any]]]]] = {}
+    unique_keys: List[str] = []
+    seen_keys: set[str] = set()
+    dead_inflight: List[Tuple[str, str, Dict[str, Any]]] = []
+    liveness_cache: Dict[str, Optional[bool]] = {}
+
+    def _add_candidate(cid: str, source: str, rkey: str, entry: Optional[Dict[str, Any]]) -> None:
+        if only_conv_ids is not None and cid not in only_conv_ids:
+            return
+        candidates.setdefault(cid, []).append((source, rkey, entry))
+        if rkey not in seen_keys:
+            seen_keys.add(rkey)
+            unique_keys.append(rkey)
+
+    for cid, (marker, msg_count) in suspended_candidates.items():
+        if not isinstance(marker, dict) or not marker:  # pyright: ignore[reportUnnecessaryIsInstance]
+            continue
+        if str(marker.get("kind") or "").strip() not in AWAITING_USER_KINDS:
+            continue
+        if is_marker_superseded_by_messages(marker, msg_count):
+            continue
+        rkey = _underlying_key_for_interaction(
+            user_id, cid, marker,
+            get_sensitive_review_key=get_sensitive_review_key,
+            get_ask_user_question_key=get_ask_user_question_key,
+        )
+        if rkey:
+            _add_candidate(cid, "suspended", rkey, None)
+
+    for cid, entry in inflight_map.items():
+        if only_conv_ids is not None and cid not in only_conv_ids:
+            continue
+        if not isinstance(entry, dict) or not entry:  # pyright: ignore[reportUnnecessaryIsInstance]
+            continue
+        rkey = _underlying_key_for_interaction(
+            user_id, cid, entry,
+            get_sensitive_review_key=get_sensitive_review_key,
+            get_ask_user_question_key=get_ask_user_question_key,
+        )
+        if not rkey:
+            continue
+        run_id = str(entry.get("run_id") or "").strip()
+        if run_id and is_run_live_checked_fn is not None:
+            if run_id not in liveness_cache:
+                try:
+                    liveness_cache[run_id] = is_run_live_checked_fn(run_id)
+                except Exception:
+                    liveness_cache[run_id] = None
+            live_state = liveness_cache[run_id]
+            if live_state is None:
+                if raise_on_error:
+                    raise RuntimeError(f"run liveness unavailable for run_id={run_id}")
+                # 状态未知：不清理、不删除，跳过本次判活
+                continue
+            if live_state is False:
+                # run 确定已死：原子回收死 run 的 inflight 与孤儿 pending 键
+                dead_inflight.append((cid, rkey, entry))
+                continue
+        _add_candidate(cid, "inflight", rkey, entry)
+
+    for cid, rkey, entry in dead_inflight:
+        exp_run = str(entry.get("run_id") or "").strip()
+        exp_ts = str(entry.get("created_at") or "").strip()
+        delete_pending_interaction_key_if_owned(
+            redis_client,
+            rkey,
+            expected_run_id=exp_run,
+            expected_created_at=exp_ts,
+        )
+        clear_inflight_awaiting(
+            redis_client,
+            user_id,
+            cid,
+            run_id=exp_run or None,
+            kind=str(entry.get("kind") or "") or None,
+            review_id=str(entry.get("review_id") or "") or None,
+            created_at=exp_ts or None,
+        )
+
+    if not unique_keys:
+        return {}
+
+    try:
+        raw_vals_obj: Any = redis_client.mget(unique_keys)
+    except Exception:
+        if raise_on_error:
+            raise
+        logger.warning("resolve_awaiting_user_for_conversations mget failed user=%s", user_id, exc_info=True)
+        return {}
+
+    if not isinstance(raw_vals_obj, (list, tuple)):
+        if raise_on_error:
+            raise RuntimeError("redis mget returned unexpected shape")
+        return {}
+    raw_vals: List[Any] = list(cast(List[Any], raw_vals_obj))
+    if len(raw_vals) != len(unique_keys):
+        if raise_on_error:
+            raise RuntimeError("redis mget returned unexpected shape")
+        return {}
+
+    key_is_pending: Dict[str, bool] = {}
+    for rkey, raw in zip(unique_keys, raw_vals):
+        rec = _decode_redis_json(raw)
+        key_is_pending[rkey] = isinstance(rec, dict) and rec.get("status") == "pending"
+
+    out: Dict[str, bool] = {}
+    stale_inflight: List[Tuple[str, Dict[str, Any]]] = []
+    for cid, checks in candidates.items():
+        is_live = False
+        for source, rkey, entry in checks:
+            if key_is_pending.get(rkey, False):
+                is_live = True
+            elif source == "inflight" and entry is not None:
+                stale_inflight.append((cid, entry))
+        if is_live:
+            out[cid] = True
+
+    for cid, entry in stale_inflight:
+        clear_inflight_awaiting(
+            redis_client,
+            user_id,
+            cid,
+            run_id=str(entry.get("run_id") or "") or None,
+            kind=str(entry.get("kind") or "") or None,
+            review_id=str(entry.get("review_id") or "") or None,
+            created_at=str(entry.get("created_at") or "") or None,
+        )
+
+    return out

@@ -705,7 +705,7 @@ def _call_params(request: dict[str, Any], model: str) -> dict[str, Any]:
         call["temperature"] = temperature
     thinking: dict[str, Any] = {}
     extra_body = cast(dict[str, Any], request.get("extra_body") or {})
-    effort_levels = ("none", "minimal", "low", "medium", "high", "xhigh")
+    effort_levels = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     if request.get("reasoning_effort") in effort_levels:
         thinking["reasoning_effort"] = request["reasoning_effort"]
     for block in (request.get("thinking"), extra_body.get("thinking")):
@@ -713,6 +713,18 @@ def _call_params(request: dict[str, Any], model: str) -> dict[str, Any]:
             mode = cast(dict[str, Any], block).get("type")
             if mode in ("enabled", "disabled", "adaptive"):
                 thinking["type"] = mode
+    output_cfg = request.get("output_config") or extra_body.get("output_config")
+    if isinstance(output_cfg, dict):
+        out_effort = cast(dict[str, Any], output_cfg).get("effort")
+        if out_effort in effort_levels:
+            thinking["output_effort"] = out_effort
+    tc = request.get("thinkingConfig") or extra_body.get("thinkingConfig")
+    if isinstance(tc, dict):
+        tc_dict = cast(dict[str, Any], tc)
+        if tc_dict.get("thinkingLevel") in effort_levels:
+            thinking["thinking_level"] = tc_dict["thinkingLevel"]
+        elif isinstance(tc_dict.get("thinkingBudget"), int) and not isinstance(tc_dict.get("thinkingBudget"), bool):
+            thinking["thinking_budget"] = tc_dict["thinkingBudget"]
     if isinstance(extra_body.get("enable_thinking"), bool):
         thinking["enable_thinking"] = extra_body["enable_thinking"]
     if thinking:

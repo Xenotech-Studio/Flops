@@ -679,6 +679,56 @@ def list_user_unread_flags(user_id: str) -> dict[str, bool]:
     return {str(r["id"]): bool(r["manual"]) for r in rows}
 
 
+def list_user_pending_interactions(user_id: str) -> dict[str, tuple[dict[str, Any], int | None]]:
+    """返回该用户在 SQLite meta_json 中仍带有 pending_user_interaction 的会话：{conv_id: (marker, message_count)}。
+
+    仅用于 Redis 根 key 缺失（冷恢复/被驱逐）时的兜底补齐；存在 Redis 根 key 的会话仍以 Redis 为准。
+    """
+    _require_nonempty_str(user_id, "user_id")
+    out: dict[str, tuple[dict[str, Any], int | None]] = {}
+    try:
+        rows = get_conn().execute(
+            """
+            SELECT id, message_count, json_extract(meta_json, '$.pending_user_interaction') AS pui_json
+            FROM conversations
+            WHERE user_id = ?
+              AND json_extract(meta_json, '$.pending_user_interaction') IS NOT NULL
+            """,
+            (user_id,),
+        ).fetchall()
+        for r in rows:
+            raw_pui = r["pui_json"]
+            if not raw_pui:
+                continue
+            try:
+                parsed: Any = json.loads(raw_pui) if isinstance(raw_pui, str) else raw_pui
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict) and parsed:
+                mc_raw = r["message_count"]
+                mc = int(mc_raw) if isinstance(mc_raw, int) and not isinstance(mc_raw, bool) else None
+                out[str(r["id"])] = (cast(dict[str, Any], parsed), mc)
+        return out
+    except sqlite3.Error:
+        rows = get_conn().execute(
+            "SELECT id, message_count, meta_json FROM conversations WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        for r in rows:
+            try:
+                m_raw: Any = json.loads(r["meta_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(m_raw, dict):
+                m_d = cast(dict[str, Any], m_raw)
+                pui = m_d.get("pending_user_interaction")
+                if isinstance(pui, dict) and pui:
+                    mc_raw = r["message_count"]
+                    mc = int(mc_raw) if isinstance(mc_raw, int) and not isinstance(mc_raw, bool) else None
+                    out[str(r["id"])] = (cast(dict[str, Any], pui), mc)
+        return out
+
+
 def count_all_conversations() -> int:
     row = get_conn().execute(
         "SELECT COUNT(*) AS n FROM conversations"

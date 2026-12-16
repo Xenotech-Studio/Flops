@@ -9,6 +9,7 @@ import {
   applyInboxUnreadToWebHold,
   applyInboxSnapshotToWebHold,
 } from '../src/utils/manualUnreadHold.js';
+import * as awaitingUserState from '../src/utils/awaitingUserState.js';
 
 const require = createRequire(import.meta.url);
 
@@ -265,6 +266,7 @@ test('Real ConversationList.jsx right-click menu invokes onMarkConversationUnrea
       };
     }
     if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+    if (spec === '../utils/awaitingUserState.js') return awaitingUserState;
     if (spec === '../utils/sidebarSnapshotCache.js') {
       return {
         readSidebarSnapshot: () => ({ conversations: seedConvs, projects: [], foldersByProject: {} }),

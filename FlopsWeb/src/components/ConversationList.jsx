@@ -44,6 +44,12 @@ import UsageHoverTooltip from '../flops-chat-ui/UsageHoverTooltip.jsx';
 import FlowtaskCreateProjectModal from './FlowtaskCreateProjectModal.jsx';
 import FlowtaskCreateFolderModal from './FlowtaskCreateFolderModal.jsx';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
+import {
+  mergeAwaitingUserFromList,
+  reduceAwaitingUserFromEvent,
+  removeConversationFromAwaitingUser,
+  resolveConversationRowStatus,
+} from '../utils/awaitingUserState.js';
 import { formatUserDateTime, userInstantEpoch } from '../utils/userTime.js';
 import { filterAndSortArchivedByUpdatedAtDesc } from '../utils/conversationTimeSort.js';
 import { buildSidebarRows } from './sidebarRowsModel.js';
@@ -157,6 +163,8 @@ export default function ConversationList({
   const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
   const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
+  /** 等待用户结构化回应（高风险确认 / 选择题 / 批量标题授权 / 对话访问授权）：列表单槽最高优先级 */
+  const [chatV2AwaitingByConv, setChatV2AwaitingByConv] = useState({});
   /** 侧栏对话项右键菜单：{ conv, archived, x, y } | null */
   const [rowContextMenu, setRowContextMenu] = useState(null);
   const rowContextMenuRef = useRef(null);
@@ -394,7 +402,10 @@ export default function ConversationList({
 
   /** 项目集合变化时：批量拉 folders；并监听 flowtask-folders-changed 触发增量刷新 */
   useEffect(() => {
-    if (!authenticated) return undefined;
+    if (!authenticated) {
+      setChatV2AwaitingByConv({});
+      return undefined;
+    }
     let cancelled = false;
     const ids = projects.map((p) => String(p?.id || '')).filter(Boolean);
     if (ids.length === 0) {
@@ -452,7 +463,10 @@ export default function ConversationList({
    * 补齐断开期间漏掉的状态。组件卸载 / token 变化时 cancelled=true + abort 当前 AC，定时器一并清掉。
    */
   useEffect(() => {
-    if (!authenticated) return undefined;
+    if (!authenticated) {
+      setChatV2AwaitingByConv({});
+      return undefined;
+    }
     let cancelled = false;
     let attempt = 0;
     let activeAc = null;
@@ -538,6 +552,14 @@ export default function ConversationList({
                 }
                 setChatV2UnreadByConv(nextUnread);
               }
+              if (
+                msg.type === 'inbox_snapshot' &&
+                msg.awaiting_user &&
+                typeof msg.awaiting_user === 'object' &&
+                !Array.isArray(msg.awaiting_user)
+              ) {
+                setChatV2AwaitingByConv((prev) => reduceAwaitingUserFromEvent(prev, msg));
+              }
               if (['inbox_snapshot', 'cloud_background', 'task_status'].includes(msg.type)) {
                 setBgTaskIdsByConv(prev => reduceBackgroundTasks(prev, msg));
                 if (msg.type === 'inbox_snapshot') window.dispatchEvent(new Event('flopsInboxReconnected'));
@@ -578,6 +600,8 @@ export default function ConversationList({
                 } catch {
                   /* ignore */
                 }
+              } else if (msg.type === 'conversation_awaiting_user' && msg.conversation_id != null) {
+                setChatV2AwaitingByConv((prev) => reduceAwaitingUserFromEvent(prev, msg));
               } else if (msg.type === 'conversation_access_request' && msg.request_id) {
                 /* 档 B 授权解密桥：agent 想读一条它无权解的加密对话，服务端来问用户。
                    inbox 流是用户级的（发起方对话未必开着），这里只负责把事件转出去，
@@ -820,6 +844,7 @@ export default function ConversationList({
           });
           return next;
         });
+        setChatV2AwaitingByConv((prev) => mergeAwaitingUserFromList(prev, data));
         // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
         void autoMintFromList(dataRaw);
       }
@@ -879,6 +904,7 @@ export default function ConversationList({
           delete next[id];
           return next;
         });
+        setChatV2AwaitingByConv((prev) => removeConversationFromAwaitingUser(prev, id));
         if (conversationId === id) {
           navigate('/');
         }
@@ -1728,36 +1754,77 @@ export default function ConversationList({
             conv.title || '新对话'
           )}
         </div>
-        {/* 优先级 agent 在跑 > 后台任务在跑 > 未读，与 Desktop 的 tab 一致（ChatTab.jsx）。
-            三种状态三个图标：转圈（agent 正在答）/ 时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
-            后台任务不能也用转圈——那会让人以为 agent 在答。
-            bgTaskIdsByConv 里剪过空项，有 key 即有任务在跑。 */}
-        {chatV2RunningByConv[conv.id] ? (
-          <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />
-        ) : bgTaskIdsByConv[conv.id] ? (
-          /* 与 Desktop .conversation-tab-task-icon 同一个时钟：circle r=9 + 时针分针 */
-          <svg
-            className="inbox-bg-task"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            role="img"
-            aria-label="有未完成后台任务"
-          >
-            <title>有未完成后台任务</title>
-            <circle cx="12" cy="12" r="9" />
-            <polyline points="12 7 12 12 15 14" />
-          </svg>
-        ) : chatV2UnreadByConv[conv.id] ? (
-          <span className="inbox-unread-check" title="新回复" aria-label="新回复">
-            ✓
-          </span>
-        ) : null}
+        {/* 优先级 等待用户回应 > agent 在跑 > 后台任务在跑 > 未读，与 Desktop/Mobile 一致。
+            四种状态四个图标：白色说话气泡内三个点（等待用户回应）/ 转圈（agent 正在答）/
+            时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
+            打开会话不清除等待用户回应，直到作答/确认/失效。 */}
+        {(() => {
+          const rowStatus = resolveConversationRowStatus({
+            awaitingUser: Boolean(chatV2AwaitingByConv[conv.id]),
+            running: Boolean(chatV2RunningByConv[conv.id]),
+            hasBgTasks: Boolean(bgTaskIdsByConv[conv.id]),
+            unread: Boolean(chatV2UnreadByConv[conv.id]),
+          });
+          if (rowStatus === 'awaiting_user') {
+            return (
+              <span
+                className="inbox-awaiting-user"
+                title="等待你回应"
+                aria-label="等待你回应"
+              >
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+                  <circle cx="8" cy="12" r="1.15" fill="currentColor" stroke="none" />
+                  <circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" />
+                  <circle cx="16" cy="12" r="1.15" fill="currentColor" stroke="none" />
+                </svg>
+              </span>
+            );
+          }
+          if (rowStatus === 'running') {
+            return <span className="inbox-run-spinner" title="生成中" aria-label="生成中" />;
+          }
+          if (rowStatus === 'bg_tasks') {
+            /* 与 Desktop .conversation-tab-task-icon 同一个时钟：circle r=9 + 时针分针 */
+            return (
+              <svg
+                className="inbox-bg-task"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                role="img"
+                aria-label="有未完成后台任务"
+              >
+                <title>有未完成后台任务</title>
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15 14" />
+              </svg>
+            );
+          }
+          if (rowStatus === 'unread') {
+            return (
+              <span className="inbox-unread-check" title="新回复" aria-label="新回复">
+                ✓
+              </span>
+            );
+          }
+          return null;
+        })()}
       </div>
       <div className="conversation-meta">
         {formatUserDateTime(conv.updated_at, timeZone, {

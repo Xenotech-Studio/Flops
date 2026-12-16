@@ -50,8 +50,10 @@ from agent.memory_system.tool_guard import encryption_block_reason
 # llm_system 尚未纳入类型门槛（返回裸 dict），下方调用点已 cast 到具体类型
 from agent.llm_system.responses_backend import FLOPS_BACKEND_KWARG
 from agent.llm_system.auxiliary_model import (
+    auxiliary_completion,  # pyright: ignore[reportUnknownVariableType]
     temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
+    uses_custom_backend_for_auxiliary,
 )
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
@@ -554,18 +556,30 @@ def run_dream_sync(
             _msgs = maybe_apply_dashscope_context_cache(
                 cast(List[Mapping[str, Any]], msg_list), logical_model
             )
-            with llm_proxy_env_for_model(logical_model):
+            if uses_custom_backend_for_auxiliary(logical_model):
                 response = cast(
                     "ModelResponse",
-                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                        model=_lm_model,
+                    auxiliary_completion(
+                        logical_model,
                         messages=_msgs,
                         tools=DREAM_TOOLS,
                         tool_choice="auto",
                         **temperature_kwargs(_lm_model, 0),
-                        **_lm_kw,
                     ),
                 )
+            else:
+                with llm_proxy_env_for_model(logical_model):
+                    response = cast(
+                        "ModelResponse",
+                        litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                            model=_lm_model,
+                            messages=_msgs,
+                            tools=DREAM_TOOLS,
+                            tool_choice="auto",
+                            **temperature_kwargs(_lm_model, 0),
+                            **_lm_kw,
+                        ),
+                    )
             step_u = parse_usage_from_chunk_or_response(response)
             if step_u:
                 if usage_acc is None:

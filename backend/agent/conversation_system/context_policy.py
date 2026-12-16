@@ -901,6 +901,8 @@ def _is_explicit_context_overflow(exc: BaseException) -> bool:
                 "context length exceeded",
                 "context window exceeded",
                 "exceeds the context window",
+                "exceeds the maximum number of tokens",
+                "input token count exceeds",
                 "prompt is too long",
                 "input is too long",
             )

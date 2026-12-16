@@ -26,7 +26,7 @@ from agent.llm_system.model_identity import (
 )
 from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
 from agent.llm_system import x_research
-from agent.llm_system.vision_caps import normalize_vision_caps_stored
+from agent.llm_system.vision_caps import DECLARED_VISION_MARKET_IDS, normalize_vision_caps_stored
 from agent.llm_system.context_window import (
     ContextWindowInfo,
     default_context_window_info,
@@ -72,6 +72,31 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "Grok 4.1 Fast": "openrouter/x-ai/grok-4.1-fast",
     "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
     "Mistral Small 3.2": "openrouter/mistralai/mistral-small-3.2-24b-instruct",
+    # --- OpenAI 官方 API（纯 BYOK：用户自配 platform.openai.com API Key，后台默认不设共享 key）---
+    # 官方文档（developers.openai.com，2026-12 核对）：现行 4 款通用对话模型均支持文本/图片输入、
+    # 工具调用与 Responses API；不收入已废弃或已停服的旧代模型（如 GPT-5.4 / GPT-4.1 / GPT-4o / o3-mini / o4-mini）。
+    "OpenAI · GPT-6.3 Astra": "openai/gpt-6.3-astra",
+    "OpenAI · GPT-6.2 Sol": "openai/gpt-6.2-sol",
+    "OpenAI · GPT-6.1 Terra": "openai/gpt-6.1-terra",
+    "OpenAI · GPT-6 Luna": "openai/gpt-6-luna",
+    # --- Google Gemini 官方 API（纯 BYOK：用户自配 Google AI Studio Gemini Developer API Key，后台默认不设共享 key）---
+    # 官方文档（ai.google.dev/gemini-api/docs/models，2026-12 核对）：均支持文本/图片多模态输入、
+    # 原生 function calling 与 thinkingConfig.thinkingLevel；独立于 OpenRouter 及 Vertex AI。
+    # 不收入自 2026-12-01 起已下架并自动改路由至 gemini-3.8-flash 的 gemini-2.5-pro。
+    "Gemini · Gemini 4 Carbon": "gemini/gemini-4-carbon",
+    "Gemini · Gemini 4 Neon": "gemini/gemini-4-neon",
+    "Gemini · Gemini 4 Hydrogen": "gemini/gemini-4-hydrogen",
+    "Gemini · Gemini 3.8 Flash": "gemini/gemini-3.8-flash",
+    "Gemini · Gemini 3.5 Flash-Lite": "gemini/gemini-3.5-flash-lite",
+    # --- Anthropic Claude 官方 API（纯 BYOK：用户自配 Anthropic Console API Key，后台默认不设共享 key）---
+    # 官方文档（platform.claude.com / docs.anthropic.com，2026-12 核对）：直连原生 /v1/messages，
+    # 支持多模态图片输入、原生工具调用、自适应思考与提示词缓存；独立于 OpenRouter。
+    "Claude · Claude Opus 5.5": "anthropic/claude-opus-5-5",
+    "Claude · Claude Sonnet 5.5": "anthropic/claude-sonnet-5-5",
+    "Claude · Claude Haiku 5.5": "anthropic/claude-haiku-5-5",
+    "Claude · Claude Opus 4.8": "anthropic/claude-opus-4-8",
+    "Claude · Claude Sonnet 4.6": "anthropic/claude-sonnet-4-6",
+    "Claude · Claude Haiku 4.5": "anthropic/claude-haiku-4-5",
     # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
     "MiniMax M2.5": "minimax/MiniMax-M2.5",
     "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
@@ -308,6 +333,28 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     "openrouter/x-ai/grok-4.1-fast": {"input": 0.20, "output": 0.50},
     "openrouter/mistralai/mistral-large-2512": {"input": 0.50, "output": 1.50},
     "openrouter/mistralai/mistral-small-3.2-24b-instruct": {"input": 0.08, "output": 0.20},
+    # OpenAI 官方 API（$/M，Standard 档 ≤272K 输入，developers.openai.com/api/docs/pricing 2026-12 核对；
+    # >272K 长上下文倍率、Fast Mode、Batch 折扣与缓存命中另计，此处仅作本地估算，以官方账单为准）
+    "openai/gpt-6.3-astra": {"input": 8.00, "output": 40.00},
+    "openai/gpt-6.2-sol": {"input": 2.00, "output": 10.00},
+    "openai/gpt-6.1-terra": {"input": 1.00, "output": 5.00},
+    "openai/gpt-6-luna": {"input": 0.10, "output": 0.50},
+    # Google Gemini 官方 API（$/M，Paid 档标准报价，ai.google.dev/gemini-api/docs/pricing 2026-12 核对；
+    # 思考 token 计入输出计费，gemini-3.8-flash $0.75/$3.75 为截至 2026-12-31 的推广价、2027-01-01 起 $1.50/$7.50，
+    # 长上下文分档/缓存/Batch 折扣另计，以官方账单为准）
+    "gemini/gemini-4-carbon": {"input": 4.00, "output": 20.00},
+    "gemini/gemini-4-neon": {"input": 3.00, "output": 15.00},
+    "gemini/gemini-4-hydrogen": {"input": 1.50, "output": 7.50},
+    "gemini/gemini-3.8-flash": {"input": 0.75, "output": 3.75},
+    "gemini/gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
+    # Anthropic Claude 官方 API（$/M，标准首档报价，platform.claude.com 2026-12 核对；
+    # Haiku 5.5 超过 100K 输入为 $0.50/$2.50，Prompt Caching / Batch 折扣另计，以官方账单为准）
+    "anthropic/claude-opus-5-5": {"input": 4.00, "output": 20.00},
+    "anthropic/claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
+    "anthropic/claude-haiku-5-5": {"input": 0.10, "output": 0.50},
+    "anthropic/claude-opus-4-8": {"input": 5.00, "output": 25.00},
+    "anthropic/claude-sonnet-4-6": {"input": 3.00, "output": 15.00},
+    "anthropic/claude-haiku-4-5": {"input": 1.00, "output": 5.00},
     # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
     "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
     "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
@@ -502,6 +549,25 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     "deepseek/deepseek-v4-flash-vision-exp": 1_000_000,
     "deepseek/deepseek-chat": 131_072,
     "deepseek/deepseek-reasoner": 131_072,
+    # --- OpenAI 官方 API（developers.openai.com 2026-12：总上下文 1,050,000 = 最大输入 922,000 + 最大输出 128,000）---
+    "openai/gpt-6.3-astra": 922_000,
+    "openai/gpt-6.2-sol": 922_000,
+    "openai/gpt-6.1-terra": 922_000,
+    "openai/gpt-6-luna": 922_000,
+    # --- Google Gemini 官方 API（ai.google.dev 2026-12：Gemini 4 为统一 1,048,576 窗口共享输入/思考/输出，
+    # 扣留 65,536 默认输出余量取 983,040；Gemini 3.x 输入与输出预算分离，最大输入 1,048,576）---
+    "gemini/gemini-4-carbon": 983_040,
+    "gemini/gemini-4-neon": 983_040,
+    "gemini/gemini-4-hydrogen": 983_040,
+    "gemini/gemini-3.8-flash": 1_048_576,
+    "gemini/gemini-3.5-flash-lite": 1_048_576,
+    # --- Anthropic Claude 官方 API（platform.claude.com 2026-12：5.5 / 4.8 / Sonnet 4.6 原生 1M 窗口；Haiku 4.5 为 200K）---
+    "anthropic/claude-opus-5-5": 1_000_000,
+    "anthropic/claude-sonnet-5-5": 1_000_000,
+    "anthropic/claude-haiku-5-5": 1_000_000,
+    "anthropic/claude-opus-4-8": 1_000_000,
+    "anthropic/claude-sonnet-4-6": 1_000_000,
+    "anthropic/claude-haiku-4-5": 200_000,
     # --- DashScope 直连（model_info.max_input_tokens，权威）---
     "dashscope/qwen-plus": 997_952,
     "dashscope/qwen3.6-plus": 991_808,
@@ -617,6 +683,10 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     "dashscope/qwen3.7": 991_808,
     "dashscope/qwen3.8": 991_808,
     "minimax/MiniMax-M3": 1_000_000,
+    "gemini/gemini-4": 983_040,
+    "gemini/gemini-3": 1_048_576,
+    "gemini/gemini-2.5": 1_048_576,
+    "anthropic/claude-": 200_000,
     # flops/ 全族兜底：任何未单列的本地 tag（含量化后缀变体 qwen3.5:27b-instruct-q4_K_M 等）
     # 都按节点默认窗口算，而不是回退 litellm→200K（本地模型绝无 200K，那是**高估 → 必超限**）。
     # 优先级在节点上报之后，节点报了真值就用真值。
@@ -939,6 +1009,9 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("official", "订阅"),
     ("xai", "Grok / xAI"),
     ("openrouter", "OpenRouter"),
+    ("openai", "OpenAI 官方 API"),
+    ("gemini", "Google Gemini 官方 API"),
+    ("anthropic", "Anthropic Claude 官方 API"),
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
     ("deepseek", "DeepSeek 官方 API"),
@@ -982,9 +1055,28 @@ def _normalize_provider_allowlist_token(raw: object) -> str | None:
     return None
 
 
+def _specialist_provider_keys() -> Set[str]:
+    """从 PROVIDER_ALLOWLIST_CATALOG 动态识别非聊天专项供应商（声明了 purposes，如 xai）。"""
+    out: Set[str] = set()
+    for entry in PROVIDER_ALLOWLIST_CATALOG:
+        key = str(entry.get("key") or "").strip()
+        purposes = entry.get("purposes")
+        if key and isinstance(purposes, list) and len(cast(List[Any], purposes)) > 0:
+            out.add(key)
+    return out
+
+
 def _get_allowlist_provider_key(model_id: str) -> str:
-    """从 owner 限定 id 推断供应商 allowlist key（与路由前缀一致），用于与用户 allowlist 求交。
-    资源节点 flops/ 归 "flops"；官方套餐（flops_official owner）归 "official"；其余按 market 路由段。"""
+    """从 owner 限定 id 推断供应商 allowlist key（服务端单一真相源），用于 allowlist 求交与客户端分类下发。
+
+    规则：
+    1. 资源节点 ``flops/`` → ``"flops"``；
+    2. 官方套餐（``flops_official`` owner）→ ``"official"``；
+    3. 动态订阅渠道（Codex / SIWC）→ ``"codex"`` / ``"siwc"``；
+    4. 其余按 market 路由首段（``<prefix>/...``）命中服务端已注册供应商表（兼容已停用的 ``bailianplan``）→ ``prefix``；
+       排除合成键（``official`` / ``flops`` / ``other``）与声明了 ``purposes`` 的非聊天专项供应商（如 ``xai``）；
+    5. 兜底 → ``"other"``。
+    """
     if not model_id or not isinstance(model_id, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis / 请求体来的历史 id
         return "other"
     owner, mid = split_owner(str(model_id).strip())
@@ -992,37 +1084,38 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "flops"
     if owner == OFFICIAL_OWNER:
         return "official"
-    if mid.startswith("openrouter/"):
-        return "openrouter"
-    if mid.startswith("minimax/"):
-        return "minimax"
-    if mid.startswith("dashscope/"):
-        return "dashscope"
-    if mid.startswith("deepseek/"):
-        return "deepseek"
-    if mid.startswith("boundlessai/"):
-        return "boundlessai"
-    if mid.startswith("bailianplan/"):
-        return "bailianplan"
-    if mid.startswith("kimicode/"):
-        return "kimicode"
-    if mid.startswith("zhipu-coding/"):
-        return "zhipu-coding"
-    if mid.startswith("zhipu/"):
-        return "zhipu"
-    if mid.startswith("compshare-coding/"):
-        return "compshare-coding"
-    if mid.startswith("suanli-guochan/"):
-        return "suanli-guochan"
-    if mid.startswith("suanli/"):
-        return "suanli"
-    if mid.startswith("compshare/"):
-        return "compshare"
     if codex_catalog.is_codex_market_id(mid):
         return "codex"
     if siwc_tokens.is_siwc_market_id(mid):
         return "siwc"
+    slash = mid.find("/")
+    if slash > 0:
+        prefix = mid[:slash]
+        if (
+            prefix not in ("official", "flops", "other")
+            and prefix not in _specialist_provider_keys()
+            and (prefix in _PROVIDER_ALLOWLIST_KEY_SET or prefix == "bailianplan")
+        ):
+            return prefix
     return "other"
+
+
+def get_model_provider_key(model_id: str) -> str:
+    """公开入口：返回单个模型 ID 的权威供应商分类 key（与 ``_get_allowlist_provider_key`` 一致）。"""
+    return _get_allowlist_provider_key(model_id)
+
+
+def build_model_provider_keys_map(model_ids: Iterable[str]) -> Dict[str, str]:
+    """按完整 logical model_id（保留 owner）构建服务端权威 ``{model_id: provider_key}`` 映射表。"""
+    out: Dict[str, str] = {}
+    for raw_id in model_ids:
+        if not isinstance(raw_id, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 防御性校验
+            continue
+        mid = raw_id.strip()
+        if not mid or mid in out:
+            continue
+        out[mid] = _get_allowlist_provider_key(mid)
+    return out
 
 
 def _get_user_provider_allowlist_key(user_id: str) -> str:
@@ -1124,6 +1217,18 @@ def ensure_models_allowlisted(user_id: str, model_ids: List[str]) -> List[str]:
         _get_user_allowlist_key(user_id), json.dumps(saved + added).encode("utf-8")
     )
     return added
+
+
+def ensure_byok_provider_allowlisted(user_id: str, provider_key: str) -> None:
+    """首次绑定 BYOK 聊天供应商时，将该供应商及其目录模型补进用户已保存的白名单（未保存过则为空操作）。"""
+    key = _normalize_provider_allowlist_token(provider_key)
+    if not key:
+        return
+    ensure_provider_allowlisted(user_id, key)
+    catalog = build_user_catalog_map(user_id)
+    provider_model_ids = [mid for mid in catalog.values() if _get_allowlist_provider_key(mid) == key]
+    if provider_model_ids:
+        ensure_models_allowlisted(user_id, provider_model_ids)
 
 
 def _allowlist_id_valid(full_id: str) -> bool:
@@ -1340,10 +1445,20 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
                 if isinstance(parsed, dict):
                     capabilities_map[mid] = (
                         normalize_vision_caps_stored(cast(Dict[str, Any], parsed), mid)
-                        if siwc_tokens.is_siwc_market_id(mid) else parsed
+                        if (
+                            siwc_tokens.is_siwc_market_id(mid)
+                            or mid.startswith(("openai/", "gemini/", "anthropic/"))
+                        )
+                        else parsed
                     )
     except Exception:
         capabilities_map = {}
+    # 声明支持视觉但 Redis 尚未落过实测记录的模型（如 OpenAI 官方 GPT-6 系），按同一归一化口补齐，
+    # 保证前端 modelSupportsVision / 能力图标与后端 wire_prep 剥图门控一致（零额外 Redis 读取）。
+    for _cid in catalog.values():
+        _cmid = market_id_of(_cid)
+        if _cmid in DECLARED_VISION_MARKET_IDS and _cmid not in capabilities_map:
+            capabilities_map[_cmid] = normalize_vision_caps_stored({}, _cmid)
     # provider 目录：official 那条按用户档位显示档位名（创始人订阅 / 股东订阅），
     # 这样组标题在任意前端 bundle 上都按档位显示（后端驱动，不依赖前端 tier 覆盖逻辑）；
     # 模型名仍统一「订阅 · xxx」。未订阅回落「订阅」（其官方组本就为空、不渲染）。
@@ -1382,11 +1497,28 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             _modes = []
         if _modes:
             speed_modes_map[_mid] = _modes
+    online_flops_ids = get_flops_online_model_ids()
+    new_package_models = get_new_package_models(user_id)
+    default_model = _preferred_default_model(enabled_list)
+    # 服务端权威「完整 model_id → 供应商分类 key」表：Web / Desktop 优先消费此表，
+    # 避免新接入供应商时各端硬编码前缀遗漏导致模型落入「其他」。保留 owner 区分 official vs BYOK。
+    provider_map_source_ids: List[str] = [
+        *unique_catalog_mids,
+        *enabled_map.values(),
+        *allowlist_ids,
+        *new_package_models,
+        *online_flops_ids,
+    ]
+    if selected:
+        provider_map_source_ids.append(selected)
+    if default_model:
+        provider_map_source_ids.append(default_model)
+    model_provider_keys_map = build_model_provider_keys_map(provider_map_source_ids)
     return {
         "available_models": enabled_map,
         "all_models": catalog,
         "allowlist_ids": allowlist_ids,
-        "new_package_models": get_new_package_models(user_id),
+        "new_package_models": new_package_models,
         "allowlist_provider_keys": provider_allowlist,
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
@@ -1394,7 +1526,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "siwc": siwc_status,
         "codex": {"connected": codex_catalog.has_connection(user_id)},
         "official_subscription": official_block,
-        "flops_online_model_ids": get_flops_online_model_ids(),
+        "flops_online_model_ids": online_flops_ids,
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "model_thinking_strengths": thinking_strengths_map,
         "model_speed_modes": speed_modes_map,
@@ -1405,9 +1537,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             for mid in catalog.values() if siwc_tokens.is_siwc_market_id(market_id_of(mid))
         },
         "model_capabilities": capabilities_map,
+        "model_provider_keys": model_provider_keys_map,
         "selected_model": selected,
         "selected_model_label": selected_label,
-        "default_model": _preferred_default_model(enabled_list),
+        "default_model": default_model,
     }
 
 

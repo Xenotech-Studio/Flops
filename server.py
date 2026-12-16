@@ -3581,6 +3581,7 @@ from agent.conversation_system.flops_runner import (
     set_sidebar_refresh_notifier as _set_flops_runner_sidebar_notifier,
     set_conversation_summary_notifier as _set_flops_runner_summary_notifier,
     set_pending_decision_notifier as _set_flops_runner_pending_decision_notifier,
+    set_awaiting_user_notifier as _set_flops_runner_awaiting_user_notifier,
 )
 
 
@@ -3985,6 +3986,7 @@ def startup_event() -> None:
     _set_flops_runner_sidebar_notifier(_inbox_sse_notify_sidebar_refresh)
     _set_flops_runner_summary_notifier(_inbox_sse_notify_conversation_summary)
     _set_flops_runner_pending_decision_notifier(_inbox_sse_notify_pending_decision)
+    _set_flops_runner_awaiting_user_notifier(_inbox_sse_notify_conversation_awaiting_user)
     from agent.conversation_system import reply_recommendations
     reply_recommendations.notify_ready = _inbox_sse_notify_reply_update
     # run.stop() → 执行端在途任务 cancel_tool（/cancel 端点仍保留直接下发以覆盖
@@ -6689,7 +6691,11 @@ def _subagent_cli_task_finished_push(
 # PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
 from agent.conversation_system.interrupt_helpers import (
     atomic_transition_pending_record as _atomic_transition_pending_record,
+    cleanup_interaction_record as _cleanup_interaction_record,
+    clear_inflight_awaiting as _clear_inflight_awaiting,
     get_pending_user_interaction as _get_pending_user_interaction,
+    is_marker_superseded_by_messages as _is_marker_superseded_by_messages,
+    resolve_awaiting_user_for_conversations as _resolve_awaiting_user_for_conversations,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
     stash_titles_plain as _stash_titles_plain,
@@ -6755,6 +6761,9 @@ def _get_live_pending_user_interaction(
     if not still_pending:
         # 底层已 resolve / 记录缺失 → 僵尸标记，自愈清除（框架 meta 字段）。
         runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="stale")
+        _schedule_awaiting_user_notify(
+            user_id, conversation_id, False, kind=kind or None, reason="expired",
+        )
         return None
     # 底层仍 pending，但**挂起之后对话又产生了新消息**（用户没回应这条确认、直接继续对话/发新指令）
     # → 视同用户已放弃这条待确认，不该再永久挡住后台任务自动触发([_maybe_spawn_background_run_for_task])。
@@ -6774,6 +6783,17 @@ def _get_live_pending_user_interaction(
                     live, baseline, conversation_id,
                 )
                 runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason="abandoned")
+                _cleanup_interaction_record(
+                    redis_client_user,
+                    user_id,
+                    conversation_id,
+                    marker,
+                    get_sensitive_review_key=_get_sensitive_review_key,
+                    get_ask_user_question_key=_get_ask_user_question_key,
+                )
+                _schedule_awaiting_user_notify(
+                    user_id, conversation_id, False, kind=kind or None, reason="abandoned",
+                )
                 return None
     except Exception:
         # 判定失败别误清——保持原挂起语义，下次再判。
@@ -9881,111 +9901,136 @@ def _build_pending_decision(
 def _project_pending_interaction(out: Dict[str, Any], user_id: str, conversation_id: str) -> None:
     """把当前挂起态投影进会话读响应（GET 全量 + /meta 共用），供客户端刷新/服务重启后重建可点的
     内嵌确认卡——awaiting 态只活在挂起标记 + redis 请求记录里，历史 messages 渲染不出这些卡。
-    四类统一：敏感审核 / ask_user_question / 批量标题授权 / 档 B 对话访问授权。全轻量 redis 读。"""
-    if not SUSPEND_RESUME_USER_INPUT:
-        return
-    try:
-        _mk = _get_pending_user_interaction(user_id, conversation_id)
-    except Exception:
-        _mk = None
-    if not _mk:
-        return
-    kind = str(_mk.get("kind") or "")
-    try:
-        if kind == "sensitive_review":
-            _rid = str(_mk.get("review_id") or "").strip()
-            _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
-            _rv: Optional[Dict[str, Any]] = json.loads(_rraw) if _rraw else None
-            if isinstance(_rv, dict) and _rv.get("status") == "pending":
-                if "protected_interaction_ciphertext" in _rv:
-                    out["protected_pending_interaction"] = {"kind": kind, "record": _rv,
-                        "purpose": "review:" + _rid, "tool_call_id": _mk.get("tool_call_id"),
-                        "tool_name": _mk.get("tool_name")}
-                    return
-                out["pending_safety_review"] = {
-                    "review_id": _rid,
-                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                    "tool_name": str(_mk.get("tool_name") or ""),
-                    "command": _rv.get("command"),
-                    "cwd": _rv.get("cwd"),
-                    "review": {
-                        "decision": _rv.get("decision"),
-                        "reason": _rv.get("reason"),
-                        "advice": _rv.get("advice"),
-                        "matched_rules": _rv.get("matched_rules"),
-                    },
-                }
-        elif kind == "ask_user_question":
-            _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            _av: Optional[Dict[str, Any]] = json.loads(_araw) if _araw else None
-            if isinstance(_av, dict) and _av.get("status") == "pending":
-                if "protected_interaction_ciphertext" in _av:
-                    out["protected_pending_interaction"] = {"kind": kind, "record": _av,
-                        "purpose": "questions", "tool_call_id": _mk.get("tool_call_id"),
-                        "tool_name": _mk.get("tool_name")}
-                    return
-                _aq = _av.get("questions")
-                if not (isinstance(_aq, list) and _aq):
-                    _aq = _mk.get("questions")
-                out["pending_ask_user_question"] = {
-                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                    "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
-                    "questions": _aq,
-                }
-        elif kind == "titles_authorization":
-            _trid = str(_mk.get("titles_request_id") or "").strip()
-            _traw = redis_client_user.get(_conv_titles_req_key(user_id, _trid))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            _tr: Optional[Dict[str, Any]] = json.loads(_traw) if _traw else None
-            if isinstance(_tr, dict) and _tr.get("status") == "pending":
-                _tids: Any = _tr.get("target_ids") or []
-                out["pending_titles_authorization"] = {
-                    "request_id": _trid,
-                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                    "tool_name": str(_mk.get("tool_name") or "list_conversations"),
-                    "requester_conversation_id": str(_tr.get("requester_conversation_id") or conversation_id),
-                    "target_ids": _tids,
-                    "count": len(cast(List[Any], _tids)) if isinstance(_tids, list) else 0,
-                }
-        elif kind == "conversation_access":
-            _arid = str(_mk.get("access_request_id") or "").strip()
-            _araw2 = redis_client_user.get(_conv_access_req_key(user_id, _arid))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
-            _ar: Optional[Dict[str, Any]] = json.loads(_araw2) if _araw2 else None
-            if isinstance(_ar, dict) and _ar.get("status") == "pending":
-                out["pending_conversation_access"] = {
-                    "request_id": _arid,
-                    "tool_call_id": str(_mk.get("tool_call_id") or ""),
-                    "tool_name": str(_mk.get("tool_name") or "request_conversation_access"),
-                    "requester_conversation_id": str(_ar.get("requester_conversation_id") or conversation_id),
-                    "target_conversation_id": str(_ar.get("target_conversation_id") or ""),
-                    "reason": _ar.get("reason") or "",
-                    # send 写授权（subagent_continue）vs read 读授权（subagent_get_session /
-                    # request_conversation_access）：仅供前端切文案，重载后仍显示对的那套。
-                    "action": (
-                        "use_agent" if _ar.get("mode") == "use_agent"
-                        else ("send" if _ar.get("mode") == "send" else "read")
-                    ),
-                    # 刷新/重启后恢复出来的授权卡，同样要知道本次该解哪几把钥，否则点允许又少带
-                    # target_k_agent_wire（老请求无此字段 → 按历史语义只要 conv 钥）。
-                    "need_conv_key": bool(_ar.get("need_conv_key", True)),
-                    "need_agent_key": bool(_ar.get("need_agent_key", False)),
-                    "target_agent_id": str(_ar.get("target_agent_id") or ""),
-                }
-        # 归一化出口：从上面刚落的那个旧键派生，不再读一次 redis，也天然继承"status==pending"门禁。
-        # 挂起槽是单数（内核 marker 写 session 单字段），所以这里是单对象而非数组。
-        _legacy_key = {
-            "sensitive_review": "pending_safety_review",
-            "ask_user_question": "pending_ask_user_question",
-            "titles_authorization": "pending_titles_authorization",
-            "conversation_access": "pending_conversation_access",
-        }.get(kind)
-        if _legacy_key:
-            _d = out.get(_legacy_key)
-            if isinstance(_d, dict):
-                _nd = _build_pending_decision(kind, conversation_id, cast(Dict[str, Any], _d))
-                if _nd is not None:
-                    out["pending_decision"] = _nd
-    except Exception:
-        pass
+    四类统一：敏感审核 / ask_user_question / 批量标题授权 / 档 B 对话访问授权。全轻量 redis 读。
+    同时投影会话级布尔字段 ``chat_v2_awaiting_user``（涵盖挂起态与运行中桥接/阻塞等待态，
+    与列表 / inbox_snapshot 共用同一 msg_count_at_suspend 放弃判据、SQLite 冷恢复兜底与死 run 自愈）。"""
+    out["chat_v2_awaiting_user"] = False
+    if SUSPEND_RESUME_USER_INPUT:
+        try:
+            _mk, _live_mc = _read_conv_pending_marker_and_count(
+                user_id, conversation_id, conv_hint=out, raise_on_error=False,
+            )
+            if _mk and _is_marker_superseded_by_messages(_mk, _live_mc):
+                _mk = None
+        except Exception:
+            _mk = None
+        if _mk:
+            kind = str(_mk.get("kind") or "")
+            try:
+                if kind == "sensitive_review":
+                    _rid = str(_mk.get("review_id") or "").strip()
+                    _rraw = redis_client_user.get(_get_sensitive_review_key(user_id, conversation_id, _rid))  # pyright: ignore[reportOptionalMemberAccess] —— 请求处理期 redis_client_user 必已注入（startup 接线）
+                    _rv: Optional[Dict[str, Any]] = json.loads(_rraw) if _rraw else None
+                    if isinstance(_rv, dict) and _rv.get("status") == "pending":
+                        out["chat_v2_awaiting_user"] = True
+                        if "protected_interaction_ciphertext" in _rv:
+                            out["protected_pending_interaction"] = {"kind": kind, "record": _rv,
+                                "purpose": "review:" + _rid, "tool_call_id": _mk.get("tool_call_id"),
+                                "tool_name": _mk.get("tool_name")}
+                            return
+                        out["pending_safety_review"] = {
+                            "review_id": _rid,
+                            "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                            "tool_name": str(_mk.get("tool_name") or ""),
+                            "command": _rv.get("command"),
+                            "cwd": _rv.get("cwd"),
+                            "review": {
+                                "decision": _rv.get("decision"),
+                                "reason": _rv.get("reason"),
+                                "advice": _rv.get("advice"),
+                                "matched_rules": _rv.get("matched_rules"),
+                            },
+                        }
+                elif kind == "ask_user_question":
+                    _araw = redis_client_user.get(_get_ask_user_question_key(user_id, conversation_id))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+                    _av: Optional[Dict[str, Any]] = json.loads(_araw) if _araw else None
+                    if isinstance(_av, dict) and _av.get("status") == "pending":
+                        out["chat_v2_awaiting_user"] = True
+                        if "protected_interaction_ciphertext" in _av:
+                            out["protected_pending_interaction"] = {"kind": kind, "record": _av,
+                                "purpose": "questions", "tool_call_id": _mk.get("tool_call_id"),
+                                "tool_name": _mk.get("tool_name")}
+                            return
+                        _aq = _av.get("questions")
+                        if not (isinstance(_aq, list) and _aq):
+                            _aq = _mk.get("questions")
+                        out["pending_ask_user_question"] = {
+                            "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                            "tool_name": str(_mk.get("tool_name") or "ask_user_question"),
+                            "questions": _aq,
+                        }
+                elif kind == "titles_authorization":
+                    _trid = str(_mk.get("titles_request_id") or "").strip()
+                    _traw = redis_client_user.get(_conv_titles_req_key(user_id, _trid))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+                    _tr: Optional[Dict[str, Any]] = json.loads(_traw) if _traw else None
+                    if isinstance(_tr, dict) and _tr.get("status") == "pending":
+                        out["chat_v2_awaiting_user"] = True
+                        _tids: Any = _tr.get("target_ids") or []
+                        out["pending_titles_authorization"] = {
+                            "request_id": _trid,
+                            "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                            "tool_name": str(_mk.get("tool_name") or "list_conversations"),
+                            "requester_conversation_id": str(_tr.get("requester_conversation_id") or conversation_id),
+                            "target_ids": _tids,
+                            "count": len(cast(List[Any], _tids)) if isinstance(_tids, list) else 0,
+                        }
+                elif kind == "conversation_access":
+                    _arid = str(_mk.get("access_request_id") or "").strip()
+                    _araw2 = redis_client_user.get(_conv_access_req_key(user_id, _arid))  # pyright: ignore[reportOptionalMemberAccess] —— 同上
+                    _ar: Optional[Dict[str, Any]] = json.loads(_araw2) if _araw2 else None
+                    if isinstance(_ar, dict) and _ar.get("status") == "pending":
+                        out["chat_v2_awaiting_user"] = True
+                        out["pending_conversation_access"] = {
+                            "request_id": _arid,
+                            "tool_call_id": str(_mk.get("tool_call_id") or ""),
+                            "tool_name": str(_mk.get("tool_name") or "request_conversation_access"),
+                            "requester_conversation_id": str(_ar.get("requester_conversation_id") or conversation_id),
+                            "target_conversation_id": str(_ar.get("target_conversation_id") or ""),
+                            "reason": _ar.get("reason") or "",
+                            # send 写授权（subagent_continue）vs read 读授权（subagent_get_session /
+                            # request_conversation_access）：仅供前端切文案，重载后仍显示对的那套。
+                            "action": (
+                                "use_agent" if _ar.get("mode") == "use_agent"
+                                else ("send" if _ar.get("mode") == "send" else "read")
+                            ),
+                            # 刷新/重启后恢复出来的授权卡，同样要知道本次该解哪几把钥，否则点允许又少带
+                            # target_k_agent_wire（老请求无此字段 → 按历史语义只要 conv 钥）。
+                            "need_conv_key": bool(_ar.get("need_conv_key", True)),
+                            "need_agent_key": bool(_ar.get("need_agent_key", False)),
+                            "target_agent_id": str(_ar.get("target_agent_id") or ""),
+                        }
+                # 归一化出口：从上面刚落的那个旧键派生，不再读一次 redis，也天然继承"status==pending"门禁。
+                # 挂起槽是单数（内核 marker 写 session 单字段），所以这里是单对象而非数组。
+                _legacy_key = {
+                    "sensitive_review": "pending_safety_review",
+                    "ask_user_question": "pending_ask_user_question",
+                    "titles_authorization": "pending_titles_authorization",
+                    "conversation_access": "pending_conversation_access",
+                }.get(kind)
+                if _legacy_key:
+                    _d = out.get(_legacy_key)
+                    if isinstance(_d, dict):
+                        _nd = _build_pending_decision(kind, conversation_id, cast(Dict[str, Any], _d))
+                        if _nd is not None:
+                            out["pending_decision"] = _nd
+            except Exception:
+                pass
+    if not out["chat_v2_awaiting_user"]:
+        try:
+            _inflight_map = _resolve_awaiting_user_for_conversations(
+                redis_client_user,
+                user_id,
+                suspended_candidates={},
+                only_conv_ids={conversation_id},
+                get_sensitive_review_key=_get_sensitive_review_key,
+                get_ask_user_question_key=_get_ask_user_question_key,
+                is_run_live_checked_fn=_inflight_run_liveness_checker(),
+                raise_on_error=False,
+            )
+            if _inflight_map.get(conversation_id):
+                out["chat_v2_awaiting_user"] = True
+        except Exception:
+            pass
 from agent.tools.executor_memory import (
     _load_executor_memory,
     _record_executor_memory_success,
@@ -12878,6 +12923,28 @@ def _chat_v2_run_is_live(run_id: Any) -> bool:
         return False
 
 
+def _chat_v2_run_is_live_checked(run_id: Any) -> Optional[bool]:
+    """三态 run 判活（专供 inflight_awaiting 死 run 自愈）：
+    - ``True``：run 在 Redis 中明确处于 ``running``（或 meta 过期但仍在 ``active_runs`` 集合）；
+    - ``False``：Redis 明确查到 run 已完结/已中断/不存在（可安全自愈回收死 run 孤儿等待）；
+    - ``None``：``_chatv2_store`` 未就绪或 Redis 瞬断未知（绝不误清活跃等待）。
+    """
+    rid = str(run_id or "").strip()
+    if not rid or _chatv2_store is None:
+        return None
+    try:
+        meta = _chatv2_store.get_meta(rid)
+        if meta is not None:
+            return meta.status == "running"
+        return _chatv2_store.is_active_member_checked(rid)
+    except Exception:
+        return None
+
+
+def _inflight_run_liveness_checker() -> Optional[Callable[[str], Optional[bool]]]:
+    return _chat_v2_run_is_live_checked if _chatv2_store is not None else None
+
+
 def _resolve_active_run_continues_turn(
     user_id: str,
     conversation_id: str,
@@ -13326,6 +13393,287 @@ async def _inbox_sse_notify_conversation_unread(
     await _inbox_sse_broadcast_line(user_id, line)
 
 
+async def _inbox_sse_notify_conversation_awaiting_user(
+    user_id: str,
+    conversation_id: str,
+    awaiting: bool,
+    *,
+    kind: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> None:
+    """推送会话级「等待用户回应」状态变更（零敏感内容，仅承载 conversation_id / awaiting / kind / reason）。"""
+    payload: Dict[str, Any] = {
+        "type": "conversation_awaiting_user",
+        "conversation_id": str(conversation_id or ""),
+        "awaiting": bool(awaiting),
+    }
+    if kind:
+        payload["kind"] = str(kind)
+    if reason:
+        payload["reason"] = str(reason)
+    line = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    await _inbox_sse_broadcast_line(user_id, line)
+
+
+def _schedule_awaiting_user_notify(
+    user_id: str,
+    conversation_id: str,
+    awaiting: bool,
+    *,
+    kind: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> None:
+    if not user_id or not conversation_id:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(
+        _inbox_sse_notify_conversation_awaiting_user(
+            user_id, conversation_id, awaiting, kind=kind, reason=reason,
+        )
+    )
+    task.add_done_callback(lambda _t: _t.exception() if not _t.cancelled() else None)
+
+
+def _extract_meta_message_count(meta: Dict[str, Any]) -> Optional[int]:
+    counts: List[int] = []
+    mw = meta.get("messages_window")
+    if isinstance(mw, dict):
+        tot = cast(Dict[str, Any], mw).get("total")
+        if isinstance(tot, int) and not isinstance(tot, bool):
+            counts.append(int(tot))
+    mc = meta.get("message_count")
+    if isinstance(mc, int) and not isinstance(mc, bool):
+        counts.append(int(mc))
+    msgs = meta.get("messages")
+    if isinstance(msgs, list):
+        counts.append(len(cast(List[Any], msgs)))
+    return max(counts) if counts else None
+
+
+def _read_conv_pending_marker_and_count(
+    user_id: str,
+    conversation_id: str,
+    *,
+    conv_hint: Optional[Dict[str, Any]] = None,
+    raise_on_error: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], Optional[int]]:
+    """读取单会话的 ``(pending_user_interaction, live_message_count)``（统一真源）：
+    - Redis 根键存在时以 Redis 为准（不从 SQLite 复活已清除的挂起）；
+    - Redis 根键缺失（冷恢复/被驱逐）时回落 ``conv_hint`` 或 SQLite ``hybrid_store.get_conversation``；
+    - ``raise_on_error=True`` 时 Redis 读异常向上抛出，由调用方区分「未知」而非「无等待」。
+    """
+    hint_count = _extract_meta_message_count(conv_hint) if isinstance(conv_hint, dict) else None
+    raw: Any = None
+    redis_missing = False
+    if redis_client_user is not None:
+        try:
+            raw = redis_client_user.get(f"conversation:{user_id}:{conversation_id}")
+            redis_missing = raw is None
+        except Exception:
+            if raise_on_error:
+                raise
+            raw = None
+    else:
+        if raise_on_error:
+            raise RuntimeError("redis unavailable")
+        redis_missing = True
+
+    if raw is not None:
+        try:
+            blob = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            if '"pending_user_interaction"' not in blob:
+                return None, hint_count
+            parsed: Any = json.loads(blob)
+            if isinstance(parsed, dict):
+                meta_d = cast(Dict[str, Any], parsed)
+                pui = meta_d.get("pending_user_interaction")
+                live_mc = _extract_meta_message_count(meta_d)
+                if live_mc is None:
+                    live_mc = hint_count
+                elif hint_count is not None:
+                    live_mc = max(live_mc, hint_count)
+                if isinstance(pui, dict) and pui:
+                    return cast(Dict[str, Any], pui), live_mc
+                return None, live_mc
+        except Exception:
+            if raise_on_error:
+                raise
+        return None, hint_count
+
+    if redis_missing:
+        # 冷恢复兜底：先看已加载的 conv_hint（GET 全量 / /meta 已走过 SQLite 回源），再查 SQLite 行
+        if isinstance(conv_hint, dict):
+            pui_h = conv_hint.get("pending_user_interaction")
+            if isinstance(pui_h, dict) and pui_h:
+                return cast(Dict[str, Any], pui_h), hint_count
+        try:
+            row = hybrid_store.get_conversation(conversation_id)
+            if isinstance(row, dict) and str(row.get("user_id") or "") == str(user_id):
+                row_meta = row.get("meta")
+                pui_s = (
+                    cast(Dict[str, Any], row_meta).get("pending_user_interaction")
+                    if isinstance(row_meta, dict)
+                    else row.get("pending_user_interaction")
+                )
+                mc_s = _extract_meta_message_count(row)
+                if mc_s is None:
+                    mc_s = hint_count
+                elif hint_count is not None:
+                    mc_s = max(mc_s, hint_count)
+                if isinstance(pui_s, dict) and pui_s:
+                    return cast(Dict[str, Any], pui_s), mc_s
+                return None, mc_s
+        except Exception:
+            if raise_on_error:
+                raise
+    return None, hint_count
+
+
+def _compute_awaiting_user_snapshot(
+    user_id: str,
+    *,
+    root_pairs: Optional[List[Tuple[str, Dict[str, Any]]]] = None,
+    only_conv_ids: Optional[set[str]] = None,
+    include_sqlite_fallback: bool = True,
+    raise_on_error: bool = False,
+) -> Dict[str, bool]:
+    """统一计算该用户所有（或指定子集）会话的 awaiting_user 布尔映射（单次 MGET，无明文解密）。"""
+    if not redis_client_user or not user_id:
+        if raise_on_error:
+            raise RuntimeError("redis unavailable")
+        return {}
+    if root_pairs is None:
+        root_pairs = _inbox_snapshot_conv_pairs(
+            user_id,
+            only_conv_ids=list(only_conv_ids) if only_conv_ids is not None else None,
+            only_fields=_INBOX_FLAG_FIELDS,
+            raise_on_error=raise_on_error,
+        )
+    suspended_candidates: Dict[str, Tuple[Dict[str, Any], Optional[int]]] = {}
+    redis_seen_cids: set[str] = set()
+    for cid, conv_data in root_pairs:
+        redis_seen_cids.add(cid)
+        pui = conv_data.get("pending_user_interaction")
+        if isinstance(pui, dict) and pui:
+            suspended_candidates[cid] = (
+                cast(Dict[str, Any], pui),
+                _extract_meta_message_count(conv_data),
+            )
+    if include_sqlite_fallback:
+        try:
+            sqlite_pending = hybrid_store.list_user_pending_interactions(user_id)
+            for cid, (marker, mc) in sqlite_pending.items():
+                if cid in redis_seen_cids:
+                    continue
+                if only_conv_ids is not None and cid not in only_conv_ids:
+                    continue
+                suspended_candidates[cid] = (marker, mc)
+        except Exception:
+            pass
+    return _resolve_awaiting_user_for_conversations(
+        redis_client_user,
+        user_id,
+        suspended_candidates=suspended_candidates,
+        only_conv_ids=only_conv_ids,
+        get_sensitive_review_key=_get_sensitive_review_key,
+        get_ask_user_question_key=_get_ask_user_question_key,
+        is_run_live_checked_fn=_inflight_run_liveness_checker(),
+        raise_on_error=raise_on_error,
+    )
+
+
+def _is_conversation_awaiting_user_checked(user_id: str, conversation_id: str) -> Optional[bool]:
+    """三态检查单会话是否仍等待用户回应（同步 Redis/SQLite，异步端点必须经 ``asyncio.to_thread`` 调用）：
+    - ``True``：仍有活跃等待；
+    - ``False``：明确无活跃等待（可安全广播 ``awaiting=False``）；
+    - ``None``：Redis/存储瞬态异常导致状态未知（绝不误发 ``awaiting=False``）。
+    """
+    if not redis_client_user or not user_id or not conversation_id:
+        return None
+    try:
+        marker, live_mc = _read_conv_pending_marker_and_count(
+            user_id, conversation_id, raise_on_error=True,
+        )
+        suspended: Dict[str, Tuple[Dict[str, Any], Optional[int]]] = {}
+        if marker is not None:
+            suspended[conversation_id] = (marker, live_mc)
+        res = _resolve_awaiting_user_for_conversations(
+            redis_client_user,
+            user_id,
+            suspended_candidates=suspended,
+            only_conv_ids={conversation_id},
+            get_sensitive_review_key=_get_sensitive_review_key,
+            get_ask_user_question_key=_get_ask_user_question_key,
+            is_run_live_checked_fn=_inflight_run_liveness_checker(),
+            raise_on_error=True,
+        )
+        return bool(res.get(conversation_id))
+    except Exception:
+        return None
+
+
+def _clear_superseded_pending_interaction_sync(
+    user_id: str,
+    conversation_id: str,
+    *,
+    reason: str,
+    session: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """纯同步作废未答挂起确认（供 ``asyncio.to_thread`` 调用，避免阻塞事件循环）：
+    清框架 suspended 态、会话内存态与底层匹配记录，返回被清理的 marker（无则返回 None）。"""
+    marker, _ = _read_conv_pending_marker_and_count(user_id, conversation_id, raise_on_error=False)
+    if not marker and session is not None:
+        _meta = getattr(session, "meta", None)
+        _sf = getattr(session, "suspended_field", "pending_user_interaction")
+        if isinstance(_meta, dict):
+            _cand = cast(Dict[str, Any], _meta).get(_sf)
+            if isinstance(_cand, dict) and _cand:
+                marker = cast(Dict[str, Any], _cand)
+    if not marker:
+        return None
+    try:
+        runtime.clear_session_suspended(conversation_id, owner_id=user_id, reason=reason)
+    except Exception:
+        pass
+    if session is not None:
+        _meta = getattr(session, "meta", None)
+        _sf = getattr(session, "suspended_field", "pending_user_interaction")
+        if isinstance(_meta, dict):
+            cast(Dict[str, Any], _meta).pop(_sf, None)
+    _cleanup_interaction_record(
+        redis_client_user,
+        user_id,
+        conversation_id,
+        marker,
+        get_sensitive_review_key=_get_sensitive_review_key,
+        get_ask_user_question_key=_get_ask_user_question_key,
+    )
+    return marker
+
+
+async def _clear_superseded_pending_interaction(
+    user_id: str,
+    conversation_id: str,
+    *,
+    reason: str,
+    session: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """异步作废未答挂起确认（线程池执行同步存储清理 + 广播 awaiting=False(superseded)）。"""
+    marker = await asyncio.to_thread(
+        _clear_superseded_pending_interaction_sync,
+        user_id, conversation_id, reason=reason, session=session,
+    )
+    if marker:
+        kind = str(marker.get("kind") or "").strip()
+        await _inbox_sse_notify_conversation_awaiting_user(
+            user_id, conversation_id, False, kind=kind or None, reason="superseded",
+        )
+    return marker
+
+
 def _on_session_run_marked(session: Any, run_id: str) -> None:
     """框架活跃标记写入后的产品语义层（原 _chat_v2_write_active_run_meta 的 wire 部分）：
     run 起跑视为已读（清 chat_v2_unread，patch_meta 手术写）+ inbox 广播 running=True。
@@ -13436,6 +13784,16 @@ def _on_session_run_cleared(session: Any, run_id: str, reason: str) -> None:
         await _inbox_sse_notify_conversation_run(uid, cid, False, run_id=run_id)
         if set_unread:
             await _inbox_sse_notify_conversation_unread(uid, cid, True)
+        if redis_client_user is not None and run_id:
+            _cleared_inflight = await asyncio.to_thread(
+                _clear_inflight_awaiting, redis_client_user, uid, cid, run_id=run_id,
+            )
+            if _cleared_inflight:
+                _still = await asyncio.to_thread(_is_conversation_awaiting_user_checked, uid, cid)
+                if _still is False:
+                    await _inbox_sse_notify_conversation_awaiting_user(
+                        uid, cid, False, reason="cancelled" if reason == "stale" else "run_ended",
+                    )
 
     try:
         asyncio.create_task(_notify())
@@ -13827,7 +14185,12 @@ emitters.cobrowser_proxy_preference_emitter = _inbox_sse_notify_cobrowser_proxy_
 #: inbox（侧栏 running/unread）真正会从根 blob 里读的顶层字段。两个调用方都只读这两个，
 #: 作为 _inbox_snapshot_conv_pairs(only_fields=...) 的实参跳过绝大多数 json.loads。
 #: 往覆盖循环里加字段时**必须**同步加到这里，否则新字段会恒为 None。
-_INBOX_FLAG_FIELDS: Tuple[str, ...] = ("active_chat_v2_run_id", "chat_v2_unread", "chat_v2_unread_manual")
+_INBOX_FLAG_FIELDS: Tuple[str, ...] = (
+    "active_chat_v2_run_id",
+    "chat_v2_unread",
+    "chat_v2_unread_manual",
+    "pending_user_interaction",
+)
 
 
 def _inbox_snapshot_conv_pairs(
@@ -18826,8 +19189,19 @@ async def _load_conversation_list(
         except Exception:
             _run_task_map = {}
         _cloud_task_map = _cloud_background_projection(user_id)
+        try:
+            _awaiting_map = _compute_awaiting_user_snapshot(
+                user_id,
+                root_pairs=_root_pairs,
+                only_conv_ids=set(_page_ids),
+                include_sqlite_fallback=True,
+                raise_on_error=False,
+            )
+        except Exception:
+            _awaiting_map = {}
         for _c in conversations:
             _c["has_running_tasks"] = _c["id"] in _run_task_map or _c["id"] in _cloud_task_map
+            _c["chat_v2_awaiting_user"] = bool(_awaiting_map.get(_c["id"]))
 
         if limit is None:
             payload: Any = conversations  # 旧契约：裸数组、全量
@@ -18865,7 +19239,13 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
         # connect() failed 111 + 进程满核）。与 _redis_get_conversation_json_for_api 同款处理。
         # 一次 MGET 同时算出 running / unread 两份，避免重复取数。
-        def _both_snapshots() -> Tuple[Optional[Dict[str, bool]], Dict[str, bool], Dict[str, bool], Optional[Dict[str, List[str]]]]:
+        def _both_snapshots() -> Tuple[
+            Optional[Dict[str, bool]],
+            Dict[str, bool],
+            Dict[str, bool],
+            Optional[Dict[str, bool]],
+            Optional[Dict[str, List[str]]],
+        ]:
             run_out: Dict[str, bool] = {}
             unread_out: Dict[str, bool] = {}
             manual_unread_out: Dict[str, bool] = {}
@@ -18875,7 +19255,7 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                     user_id, only_fields=_INBOX_FLAG_FIELDS, raise_on_error=True,
                 )
             except Exception:
-                return None, unread_out, manual_unread_out, None
+                return None, unread_out, manual_unread_out, None, None
             redis_seen_cids: set[str] = set()
             for conv_id, conv_data in pairs:
                 redis_seen_cids.add(conv_id)
@@ -18898,12 +19278,43 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                         manual_unread_out[conv_id] = True
             except Exception:
                 pass
+            # 等待用户回应快照：Redis 异常时返回 None（未知）而非 {}，避免误清三端等待态。
+            try:
+                awaiting_out: Optional[Dict[str, bool]] = _compute_awaiting_user_snapshot(
+                    user_id,
+                    root_pairs=pairs,
+                    include_sqlite_fallback=True,
+                    raise_on_error=True,
+                )
+            except Exception:
+                awaiting_out = None
             # 后台任务运行集：cid -> [task_id,...]（单次 SMEMBERS pipeline）。查询失败返回 None
             # （而非 {}），避免客户端将未知状态误判为“已确认无后台任务”。
             tasks_out = running_bg_task_ids_by_conversation_checked(
                 redis_client_user, user_id, [cid for cid, _ in pairs]
             )
-            return run_out, unread_out, manual_unread_out, tasks_out
+            return run_out, unread_out, manual_unread_out, awaiting_out, tasks_out
+
+        def _reconcile_awaiting_snapshot(target_ids: set[str]) -> Optional[Dict[str, bool]]:
+            """周期对账：仅校验已知 awaiting 会话是否自然 TTL 过期；Redis 异常返回 None（绝不误报 expired）。"""
+            if not target_ids:
+                return {}
+            try:
+                pairs = _inbox_snapshot_conv_pairs(
+                    user_id,
+                    only_conv_ids=list(target_ids),
+                    only_fields=_INBOX_FLAG_FIELDS,
+                    raise_on_error=True,
+                )
+                return _compute_awaiting_user_snapshot(
+                    user_id,
+                    root_pairs=pairs,
+                    only_conv_ids=target_ids,
+                    include_sqlite_fallback=True,
+                    raise_on_error=True,
+                )
+            except Exception:
+                return None
 
         def _safe_cloud_projection() -> Optional[Dict[str, Dict[str, Any]]]:
             try:
@@ -18932,12 +19343,15 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         )
         archive_revision: conversation_archives.Revision | None = None
         archive_reconcile_at = 0.0
+        known_awaiting_ids: set[str] = set()
         try:
-            snap_run, snap_unread, snap_manual_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
-            base_incomplete = snap_run is None or snap_tasks is None
+            snap_run, snap_unread, snap_manual_unread, snap_awaiting, snap_tasks = await asyncio.to_thread(_both_snapshots)
+            base_incomplete = snap_run is None or snap_awaiting is None or snap_tasks is None
+            if isinstance(snap_awaiting, dict):
+                known_awaiting_ids = {cid for cid, flag in snap_awaiting.items() if flag}
             cloud_revision = str(time.time_ns())
             cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
-            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'awaiting_user': snap_awaiting, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
             reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
@@ -18956,10 +19370,19 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                     revision = str(time.time_ns())
                     cloud_tasks = await asyncio.to_thread(_safe_cloud_projection)
                     if base_incomplete:
-                        snap_run, snap_unread, snap_manual_unread, snap_tasks = await asyncio.to_thread(_both_snapshots)
-                        base_incomplete = snap_run is None or snap_tasks is None
-                        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
+                        snap_run, snap_unread, snap_manual_unread, snap_awaiting, snap_tasks = await asyncio.to_thread(_both_snapshots)
+                        base_incomplete = snap_run is None or snap_awaiting is None or snap_tasks is None
+                        if isinstance(snap_awaiting, dict):
+                            known_awaiting_ids = {cid for cid, flag in snap_awaiting.items() if flag}
+                        yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'awaiting_user': snap_awaiting, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
                     else:
+                        if known_awaiting_ids:
+                            reconciled = await asyncio.to_thread(_reconcile_awaiting_snapshot, set(known_awaiting_ids))
+                            if reconciled is not None:
+                                expired_cids = sorted(cid for cid in known_awaiting_ids if not reconciled.get(cid))
+                                known_awaiting_ids = {cid for cid, flag in reconciled.items() if flag}
+                                for expired_cid in expired_cids:
+                                    yield f"data: {json.dumps({'type': 'conversation_awaiting_user', 'conversation_id': expired_cid, 'awaiting': False, 'reason': 'expired'}, ensure_ascii=False)}\n\n"
                         yield f"data: {json.dumps({'type': 'cloud_background', 'cloud_tasks': cloud_tasks, 'cloud_revision': revision}, ensure_ascii=False)}\n\n"
                     reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
                 try:
@@ -18968,6 +19391,19 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                     if shutdown_event is not None and shutdown_event.is_set():
                         break
                     if line:
+                        if '"conversation_awaiting_user"' in line and line.startswith("data: "):
+                            try:
+                                _ev_obj: Any = json.loads(line[6:].strip())
+                                if isinstance(_ev_obj, dict):
+                                    _ev_d = cast(Dict[str, Any], _ev_obj)
+                                    _ev_cid = str(_ev_d.get("conversation_id") or "")
+                                    if _ev_cid:
+                                        if _ev_d.get("awaiting"):
+                                            known_awaiting_ids.add(_ev_cid)
+                                        else:
+                                            known_awaiting_ids.discard(_ev_cid)
+                            except Exception:
+                                pass
                         yield line
                     else:
                         archive_wake_pending = False
@@ -20547,6 +20983,40 @@ async def cancel_conversation(
         _cancel_patch["cancelled_by_device_id"] = device_id
     patch_conversation_root_meta(redis_client_user, key, _cancel_patch)
 
+    _aborted_run_id = str(abort_result.get("run_id") or "").strip()
+    if _aborted_run_id:
+        _cleared_cancel = await asyncio.to_thread(
+            _clear_inflight_awaiting, redis_client_user, user_id, conversation_id, run_id=_aborted_run_id,
+        )
+        if _cleared_cancel:
+            _still_after_cancel = await asyncio.to_thread(
+                _is_conversation_awaiting_user_checked, user_id, conversation_id,
+            )
+            if _still_after_cancel is False:
+                await _inbox_sse_notify_conversation_awaiting_user(
+                    user_id, conversation_id, False, reason="cancelled",
+                )
+    else:
+        # 即使 active_chat_v2_run_id 已被清理，也触发一次死 run inflight 孤儿自愈检查；
+        # 探查遇 Redis 瞬态异常时返回 None（未知）：不抛 500，也绝不伪称已清除/误广播 awaiting=False。
+        def _probe_inflight_orphan() -> Optional[bool]:
+            if redis_client_user is None:
+                return None
+            try:
+                return bool(redis_client_user.hget(f"chat_v2_awaiting_inflight:{user_id}", conversation_id))
+            except Exception:
+                return None
+
+        _had_inflight_before = await asyncio.to_thread(_probe_inflight_orphan)
+        if _had_inflight_before is True:
+            _still_after_reap = await asyncio.to_thread(
+                _is_conversation_awaiting_user_checked, user_id, conversation_id,
+            )
+            if _still_after_reap is False:
+                await _inbox_sse_notify_conversation_awaiting_user(
+                    user_id, conversation_id, False, reason="cancelled",
+                )
+
     stopped = bool(abort_result.get("stopped"))
     return {
         "ok": True,
@@ -20626,14 +21096,43 @@ async def submit_sensitive_review_decision(
         redis_client_user, review_key, ttl_seconds=_review_ttl, transform=_apply_review_decision,
     )
     if stored_rec is None:
+        # 严格按 (kind, review_id) 原子清理，绝不误删并发新审核或桥接提问的活跃等待态
+        await asyncio.to_thread(
+            _clear_inflight_awaiting,
+            redis_client_user, user_id, conversation_id,
+            kind="sensitive_review", review_id=review_id,
+        )
+        if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="sensitive_review", reason="expired",
+            )
         raise HTTPException(status_code=404, detail="Sensitive review request not found or expired")
     if not transitioned:
+        await asyncio.to_thread(
+            _clear_inflight_awaiting,
+            redis_client_user, user_id, conversation_id,
+            kind="sensitive_review", review_id=review_id,
+        )
+        if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="sensitive_review", reason="resolved",
+            )
         return {
             "ok": True,
             "review_id": review_id,
             "status": resolved_status or stored_rec.get("status"),
             "message": "Review already resolved",
         }
+
+    await asyncio.to_thread(
+        _clear_inflight_awaiting,
+        redis_client_user, user_id, conversation_id,
+        kind="sensitive_review", review_id=review_id,
+    )
+    if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+        await _inbox_sse_notify_conversation_awaiting_user(
+            user_id, conversation_id, False, kind="sensitive_review", reason="resolved",
+        )
 
     # 挂起/恢复：本轮早已结束，写完决定后自主续起一个 run 把被挂起的工具调用跑完（或回灌拒绝）。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到这条决定自行解阻塞。
@@ -20695,9 +21194,34 @@ async def submit_ask_user_question_answer(
         redis_client_user, aq_key, ttl_seconds=_aq_ttl, transform=_apply_ask_answer,
     )
     if stored_rec is None:
+        # 404 时不盲删 inflight：经统一判活按身份自愈过期项，绝不误删并发新等待态；Redis 未知时绝不误广播
+        if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="ask_user_question", reason="expired",
+            )
         raise HTTPException(status_code=404, detail="No pending question (expired or already answered)")
+    _aq_ts = str(stored_rec.get("created_at") or "").strip() or None
     if not transitioned:
+        await asyncio.to_thread(
+            _clear_inflight_awaiting,
+            redis_client_user, user_id, conversation_id,
+            kind="ask_user_question", created_at=_aq_ts,
+        )
+        if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="ask_user_question", reason="resolved",
+            )
         return {"ok": True, "status": resolved_status or stored_rec.get("status"), "message": "already resolved"}
+
+    await asyncio.to_thread(
+        _clear_inflight_awaiting,
+        redis_client_user, user_id, conversation_id,
+        kind="ask_user_question", created_at=_aq_ts,
+    )
+    if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+        await _inbox_sse_notify_conversation_awaiting_user(
+            user_id, conversation_id, False, kind="ask_user_question", reason="resolved",
+        )
 
     # 挂起/恢复：本轮早已结束，写完答案后自主续起一个 run 把答案作工具结果喂回续跑。
     # 关闭时维持老行为：仍在阻塞的本轮 run 会轮询到答案自行解阻塞。
@@ -21106,8 +21630,9 @@ async def _spawn_send_queue_drain_run_unlocked(
             return
         if _get_pending_user_interaction(user_id, conversation_id):
             if head.get("metadata", {}).get("supersede_suspension"):
-                runtime.clear_session_suspended(conversation_id, owner_id=user_id,
-                    reason="superseded_by_new_message")
+                await _clear_superseded_pending_interaction(
+                    user_id, conversation_id, reason="superseded_by_new_message",
+                )
             else:
                 return  # Explicitly queued input waits for the user's interaction decision.
         # 「打算复用」不等于「真有得复用」：本函数也会从 sanitize 清陈旧指针那条路
@@ -22586,12 +23111,25 @@ async def _chat_stream(
                     redis_client=redis_client_user,
                 )
             )
+            # 重新生成/编辑旧消息后历史已回滚，任何未答的旧挂起确认一并作废，避免图标和确认卡永久滞留
+            if await _clear_superseded_pending_interaction(
+                user_id, conversation_id, reason="superseded_by_regenerate", session=session,
+            ):
+                logging.getLogger(__name__).info(
+                    "[pui] regenerate 作废未答挂起确认 conv=%s", conversation_id
+                )
             # Re-answer keeps its selected user/task anchor as the first item of
             # the new run.  This derives from the completed entity rewind, never
             # from a timestamp or a search for the last user message.
             _run_boundary_trigger = "regenerate"
         elif _req.continue_agent:
             await asyncio.to_thread(lambda: prepare_continue(_req, **_cenv))             # 尾部形态校验（400）+ meta patch
+            if await _clear_superseded_pending_interaction(
+                user_id, conversation_id, reason="superseded_by_continue", session=session,
+            ):
+                logging.getLogger(__name__).info(
+                    "[pui] continue_agent 作废未答挂起确认 conv=%s", conversation_id
+                )
             _run_boundary_trigger = "continue_agent"
         elif _req.internal_resume:
             prepare_internal_resume(_req, **_cenv)      # reload 恢复：可续检查
@@ -22630,13 +23168,9 @@ async def _chat_stream(
             # 标记（框架 suspended 态 + meta 字段 + 旧 key），让本轮及之后的未读标记 / agent 循环 / 状态流转
             # 都不被一条被遗忘的待答问题卡住（用户真回答问题走 resume_user_interaction 分支、不经这里；
             # Mobile 点不动回答卡时改发新消息，也能靠这条恢复正常）。
-            if _get_pending_user_interaction(user_id, conversation_id):
-                try:
-                    runtime.clear_session_suspended(
-                        conversation_id, owner_id=user_id, reason="superseded_by_new_message"
-                    )
-                except Exception:
-                    pass
+            if await _clear_superseded_pending_interaction(
+                user_id, conversation_id, reason="superseded_by_new_message", session=session,
+            ):
                 logging.getLogger(__name__).info(
                     "[pui] 新用户消息作废未答挂起确认（自动放弃）conv=%s", conversation_id
                 )
@@ -22923,9 +23457,22 @@ async def submit_conversation_access_decision(
         redis_client_user, req_key, ttl_seconds=7 * 24 * 3600, transform=_apply_access_decision,
     )
     if areq_opt is None:
+        if conversation_id and await asyncio.to_thread(
+            _is_conversation_awaiting_user_checked, user_id, conversation_id,
+        ) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="conversation_access", reason="expired",
+            )
         raise HTTPException(status_code=404, detail="授权请求不存在或已过期")
     areq: Dict[str, Any] = areq_opt
     if not transitioned:
+        _req_cid = str(areq.get("requester_conversation_id") or conversation_id or "").strip()
+        if _req_cid and await asyncio.to_thread(
+            _is_conversation_awaiting_user_checked, user_id, _req_cid,
+        ) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, _req_cid, False, kind="conversation_access", reason="resolved",
+            )
         return {"ok": True, "status": areq.get("status"), "message": "该授权请求已处理"}
     requester, target = cast(Tuple[str, str], meta_pair)
     logging.getLogger(__name__).info(
@@ -23011,6 +23558,13 @@ async def submit_conversation_access_decision(
     # apply_resume 带凭据重跑 request_conversation_access 读到内容（approve）或回拒绝（reject）作为
     # 挂起工具调用的返回值注入续跑。加密发起方续跑需 requester_wire（客户端此刻在看它、手里有 K_conv）；
     # 缺则 SKIP，用户下次打开发起方对话时读时投影重现挂起卡（重启不丢，approve 凭据是内存态仅本进程内有效）。
+    _req_cid_done = requester or conversation_id
+    if _req_cid_done and await asyncio.to_thread(
+        _is_conversation_awaiting_user_checked, user_id, _req_cid_done,
+    ) is False:
+        await _inbox_sse_notify_conversation_awaiting_user(
+            user_id, _req_cid_done, False, kind="conversation_access", reason="resolved",
+        )
     if SUSPEND_RESUME_USER_INPUT and requester:
         asyncio.create_task(
             _spawn_user_interaction_resume_run(user_id, requester, requester_wire, requester_agent_wire)
@@ -23337,9 +23891,22 @@ async def submit_conversation_titles_decision(
         redis_client_user, req_key, ttl_seconds=_TITLES_REQ_TTL, transform=_apply_titles_decision,
     )
     if areq_opt is None:
+        if conversation_id and await asyncio.to_thread(
+            _is_conversation_awaiting_user_checked, user_id, conversation_id,
+        ) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="titles_authorization", reason="expired",
+            )
         raise HTTPException(status_code=404, detail="标题授权请求不存在或已过期")
     areq: Dict[str, Any] = areq_opt
     if not transitioned:
+        _req_cid_t = str(areq.get("requester_conversation_id") or conversation_id or "").strip()
+        if _req_cid_t and await asyncio.to_thread(
+            _is_conversation_awaiting_user_checked, user_id, _req_cid_t,
+        ) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, _req_cid_t, False, kind="titles_authorization", reason="resolved",
+            )
         return {"ok": True, "status": areq.get("status"), "message": "该标题授权请求已处理"}
     requester, _allowed_ids = cast(Tuple[str, Set[Any]], titles_meta)
 
@@ -23367,6 +23934,13 @@ async def submit_conversation_titles_decision(
         "[conv-titles] 决策(真挂起) req=%s decision=%s requester=%s cached=%d",
         request_id, decision, requester, _cached_n,
     )
+    _req_cid_tdone = requester or conversation_id
+    if _req_cid_tdone and await asyncio.to_thread(
+        _is_conversation_awaiting_user_checked, user_id, _req_cid_tdone,
+    ) is False:
+        await _inbox_sse_notify_conversation_awaiting_user(
+            user_id, _req_cid_tdone, False, kind="titles_authorization", reason="resolved",
+        )
     # 续起被挂起那轮：写完决策后自主起一个 resume run，apply_resume 把重建结果注入挂起的工具调用续跑。
     if SUSPEND_RESUME_USER_INPUT and requester:
         asyncio.create_task(
@@ -23452,17 +24026,21 @@ async def delete_conversation(
             return ("conflict", _unupgraded)
 
         from agent.conversation_system.store import delete_conversation_completely
+        deleted_cids: List[str] = [conversation_id]
         if _unupgraded and _cascade:
             for _cid in _unupgraded:
                 try:
                     _ck = f"conversation:{user_id}:{_cid}"
                     delete_conversation_completely(redis_client_user, _ck, sqlite_first=True)
                     redis_client_user.srem(f"conversations:{user_id}", _cid)
+                    _clear_inflight_awaiting(redis_client_user, user_id, _cid)
+                    deleted_cids.append(_cid)
                 except Exception:
                     logging.getLogger(__name__).warning("cascade delete child failed cid=%s", _cid)
         # Commit the owned SQLite row and its archive removal before mutating
         # the parent's legacy Redis indexes so a storage failure can be retried.
         delete_conversation_completely(redis_client_user, key, sqlite_first=True)
+        _clear_inflight_awaiting(redis_client_user, user_id, conversation_id)
         archive_events.publish(redis_client_user, user_id)
         # 清掉本对话作为父的「未升级 child」索引 key（无论是否级联）
         try:
@@ -23528,7 +24106,7 @@ async def delete_conversation(
                     "remove flowtask folder reverse index on delete failed: uid=%s fid=%s cid=%s",
                     user_id, prev_ftfid, conversation_id,
                 )
-        return ("ok", pins_val)
+        return ("ok", (pins_val, deleted_cids))
 
     status_tag, payload = await asyncio.to_thread(_delete_conversation_sync)
     if status_tag == "not_found":
@@ -23546,8 +24124,15 @@ async def delete_conversation(
                 "children": _unupgraded,
             },
         )
-    pins = cast(Dict[str, Any], payload)
+    pins, deleted_cids_out = cast(Tuple[Dict[str, Any], List[str]], payload)
     await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n")
+    for _del_cid in deleted_cids_out:
+        try:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, _del_cid, False, reason="deleted",
+            )
+        except Exception:
+            pass
 
     try:
         await _inbox_sse_notify_sidebar_refresh(

@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  createEmptyModelConfigSnapshot,
   deriveModelLandingState,
   formatReadySourceCaption,
+  mergeSelectModelConfigSnapshot,
+  modelConfigSnapshotFromApiData,
   resolveLandingLanguage,
 } from './modelLandingState.js';
 
@@ -231,4 +234,82 @@ test('unauthenticated falls back safely without setup prompts', () => {
 test('resolveLandingLanguage honors explicit language overrides', () => {
   assert.equal(resolveLandingLanguage('zh'), 'zh');
   assert.equal(resolveLandingLanguage('en'), 'en');
+});
+
+test('ready state recognizes unknown new BYOK provider via server model_provider_keys and old-server catalog fallback', () => {
+  const withServerMap = deriveModelLandingState({
+    authenticated: true,
+    fetchStatus: 'loaded',
+    snapshot: {
+      available_models: { 'Acme Nova 9': 'alice:acmecloud/nova-9' },
+      selected_model: 'alice:acmecloud/nova-9',
+      model_provider_keys: { 'alice:acmecloud/nova-9': 'acmecloud' },
+      provider_key_status: { acmecloud: { configured: true, hint: '••••1234' } },
+      allowlist_provider_catalog: [{ key: 'acmecloud', label: 'Acme Cloud' }],
+    },
+  });
+  assert.equal(withServerMap.kind, 'ready');
+  assert.deepEqual(withServerMap.sources, ['byok']);
+  assert.deepEqual(withServerMap.configuredByokLabels, ['Acme Cloud']);
+
+  const oldServerCatalogOnly = deriveModelLandingState({
+    authenticated: true,
+    fetchStatus: 'loaded',
+    snapshot: {
+      available_models: { 'Acme Nova 9': 'alice:acmecloud/nova-9' },
+      selected_model: 'alice:acmecloud/nova-9',
+      provider_key_status: { acmecloud: { configured: true, hint: '••••1234' } },
+      allowlist_provider_catalog: [{ key: 'acmecloud', label: 'Acme Cloud' }],
+    },
+  });
+  assert.equal(oldServerCatalogOnly.kind, 'ready');
+  assert.deepEqual(oldServerCatalogOnly.sources, ['byok']);
+});
+
+test('Chat snapshot lifecycle preserves & refreshes model_provider_keys across load, select, old server, and logout reset', () => {
+  const empty = createEmptyModelConfigSnapshot();
+  assert.deepEqual(empty.model_provider_keys, {});
+  assert.deepEqual(empty.allowlist_provider_catalog, []);
+
+  const initial = modelConfigSnapshotFromApiData({
+    available_models: { 'OpenAI · Sol': 'alice:openai/gpt-6.2-sol' },
+    selected_model: 'alice:openai/gpt-6.2-sol',
+    selected_model_label: 'OpenAI · Sol',
+    model_provider_keys: { 'alice:openai/gpt-6.2-sol': 'openai' },
+    allowlist_provider_catalog: [{ key: 'openai', label: 'OpenAI 官方 API' }],
+    provider_key_status: { openai: { configured: true } },
+  });
+  assert.deepEqual(initial.model_provider_keys, { 'alice:openai/gpt-6.2-sol': 'openai' });
+
+  const afterSelect = mergeSelectModelConfigSnapshot(
+    initial,
+    {
+      available_models: { 'Acme · Nova 9': 'alice:opaque-acme-9' },
+      selected_model: 'alice:opaque-acme-9',
+      selected_model_label: 'Acme · Nova 9',
+      model_provider_keys: { 'alice:opaque-acme-9': 'acmecloud' },
+      allowlist_provider_catalog: [{ key: 'acmecloud', label: 'Acme Cloud' }],
+    },
+    'alice:opaque-acme-9',
+    'Acme · Nova 9',
+  );
+  assert.deepEqual(afterSelect.model_provider_keys, { 'alice:opaque-acme-9': 'acmecloud' });
+  const landing = deriveModelLandingState({
+    authenticated: true,
+    fetchStatus: 'loaded',
+    snapshot: afterSelect,
+  });
+  assert.equal(landing.kind, 'ready');
+  assert.deepEqual(landing.sources, ['byok']);
+
+  const afterOldServerSelect = mergeSelectModelConfigSnapshot(
+    afterSelect,
+    {
+      selected_model: 'alice:opaque-acme-9',
+      selected_model_label: 'Acme · Nova 9',
+    },
+    'alice:opaque-acme-9',
+    'Acme · Nova 9',
+  );
+  assert.deepEqual(afterOldServerSelect.model_provider_keys, { 'alice:opaque-acme-9': 'acmecloud' });
 });

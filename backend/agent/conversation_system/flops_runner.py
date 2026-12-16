@@ -88,9 +88,12 @@ from . import run_memory_snapshot
 from .interrupt_helpers import (
     claim_interaction_resume,
     cleanup_interaction_record,
+    clear_inflight_awaiting,
+    delete_pending_interaction_key_if_owned,
     get_pending_user_interaction,
     interaction_markers_match,
     is_interaction_still_pending,
+    set_inflight_awaiting,
 )
 from .store import (
     LAYOUT_META_FIELDS,
@@ -423,21 +426,32 @@ async def stage_authorization_suspend(
     except Exception as _susp_e:
         logger.warning(f"[{runner.request_id}] suspend(authorization) save failed: {_susp_e}")
     notify_pending_decision(runner, str((marker or {}).get("kind") or ""))
+    notify_awaiting_user(
+        runner.user_id,
+        runner.conversation_id,
+        True,
+        kind=str((marker or {}).get("kind") or ""),
+        reason="suspended",
+    )
 
 
 def record_ask_user_question(
     runner: "FlopsRunner", questions: List[Any], tool_index: int, ttl_seconds: int,
-) -> None:
+) -> str:
     """提问登记：aq Redis 记录（客户端 GET 待答 / 自愈判活 / ``/ask/answer`` 幂等与桥接轮询的
     落点）+ APNs 提醒。挂起提问（框架路径）与桥接提问（原地等待）共用。"""
     redis_client_user: Any = redis_clients.redis_client_user
+    now = datetime.now(timezone.utc).isoformat()
+    run_id = str(getattr(runner, "chat_run_id", "") or "")
+    runner.aq_created_at = now
     redis_client_user.set(
         _get_ask_user_question_key(runner.user_id, runner.conversation_id),
         json.dumps(seal_interaction({
             "status": "pending",
             "questions": questions,
             "tool_index": tool_index,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "run_id": run_id,
+            "created_at": now,
         }, "questions")),
         ex=ttl_seconds,
     )
@@ -450,6 +464,7 @@ def record_ask_user_question(
         extra={"tool_name": "ask_user_question"},
         dedup_ttl=30,
     ))
+    return now
 
 
 def stage_ask_user_question(runner: "FlopsRunner", tool_index: int, questions: List[Any]) -> None:
@@ -463,8 +478,23 @@ def stage_ask_user_question(runner: "FlopsRunner", tool_index: int, questions: L
              'index': tool_index, 'questions': questions},
             ensure_ascii=False)
     ]
-    record_ask_user_question(runner, questions, tool_index, ASK_USER_QUESTION_TTL_SECONDS)
+    created_at = record_ask_user_question(runner, questions, tool_index, ASK_USER_QUESTION_TTL_SECONDS)
+    set_inflight_awaiting(
+        redis_clients.redis_client_user,
+        runner.user_id,
+        runner.conversation_id,
+        kind="ask_user_question",
+        run_id=str(getattr(runner, "chat_run_id", "") or ""),
+        created_at=created_at,
+    )
     notify_pending_decision(runner, "ask_user_question")
+    notify_awaiting_user(
+        runner.user_id,
+        runner.conversation_id,
+        True,
+        kind="ask_user_question",
+        reason="inflight",
+    )
 
 
 async def stage_safety_review(
@@ -493,7 +523,10 @@ async def stage_safety_review(
         _rev_lo = max(_rev_lo, recent_messages.window_start)
     _review_tail = list(recent_messages[_rev_lo:])
 
-    safety_review = _sr.review_sensitive_local_command(
+    # 放到 worker 线程执行同步审核（含 litellm / OpenAI Responses 同步补全），
+    # 避免在运行中的主 asyncio 事件循环上阻塞或触发 asyncio.run() 冲突。
+    safety_review = await asyncio.to_thread(
+        _sr.review_sensitive_local_command,
         command_text,
         cwd_text,
         _review_tail,
@@ -524,6 +557,7 @@ async def stage_safety_review(
         review_payload = {
             "review_id": review_id,
             "status": "pending",
+            "run_id": str(getattr(runner, "chat_run_id", "") or ""),
             "decision": review_decision,
             "reason": safety_review.get("reason"),
             "advice": safety_review.get("advice"),
@@ -599,6 +633,13 @@ async def stage_safety_review(
             )
 
             notify_pending_decision(runner, "sensitive_review")
+            notify_awaiting_user(
+                runner.user_id,
+                runner.conversation_id,
+                True,
+                kind="sensitive_review",
+                reason="suspended",
+            )
             runner.safety_suspend = True
             runner.safety_review_events.append(
                 _ev.Suspended({'kind': 'sensitive_review', 'review_id': review_id,
@@ -608,6 +649,23 @@ async def stage_safety_review(
 
         # 阻塞等待模式：循环轮询用户决定
         runner.safety_review_id = review_id
+        runner.safety_review_created_at = now
+        set_inflight_awaiting(
+            redis_client_user,
+            runner.user_id,
+            runner.conversation_id,
+            kind="sensitive_review",
+            review_id=review_id,
+            run_id=str(getattr(runner, "chat_run_id", "") or ""),
+            created_at=now,
+        )
+        notify_awaiting_user(
+            runner.user_id,
+            runner.conversation_id,
+            True,
+            kind="sensitive_review",
+            reason="inflight",
+        )
         return
 
     if review_decision == "dangerous_without_confirm":
@@ -934,12 +992,14 @@ class FlopsRunner(Runner):
         self.resume_dispatch_only_this_step = False
         # ── ask_user_question / 敏感审核 staging ─────────────────────────
         self.aq_questions: Any = None
+        self.aq_created_at: str = ""
         self.aq_events: List[Any] = []
         self.ask_poll: Any = None
         self.ask_timeout_result: Any = None
         self.safety_review: Any = None
         self.safety_review_events: List[Any] = []
         self.safety_review_id: Any = None
+        self.safety_review_created_at: str = ""
         self.safety_suspend = False
         self.safety_rejected = False
         self.safety_autoapproved = False
@@ -1342,10 +1402,10 @@ class FlopsRunner(Runner):
 
 
     def _mark_reasoning_kind(self, message: Dict[str, Any]) -> None:
-        """SIWC 的 reasoning 通道仅为可展示摘要，覆盖正常收尾与打断快照。"""
+        """SIWC / Codex / OpenAI Responses 的 reasoning 通道仅为可展示摘要，覆盖正常收尾与打断快照。"""
         from agent.llm_system.model_identity import market_id_of
 
-        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/")):
+        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/", "openai/", "gemini/", "anthropic/")):
             message.setdefault("metadata", {})["reasoning_kind"] = "summary"
 
     def _assistant_with_reasoning(self, content: str, reasoning: str = "") -> Dict[str, Any]:
@@ -3154,7 +3214,7 @@ class FlopsRunner(Runner):
         if not isinstance(content, str) or self.runtime.llm is None:
             request = None
         answer: dict[str, Any] = {"role": "assistant", "content": content if isinstance(content, str) else ""}
-        if request and request.get("flops_backend") == "codex":
+        if request and request.get("flops_backend") in ("codex", "openai"):
             try:
                 native = await asyncio.to_thread(
                     responses_metadata.unpack_history, final, user_id=self.user_id,
@@ -3247,6 +3307,13 @@ class FlopsRunner(Runner):
         if req.kind == "ask_user_question":
             record_ask_user_question(
                 self, list(req.payload.get("questions") or []), index, SUSPENDED_USER_INPUT_TTL_SECONDS,
+            )
+            notify_awaiting_user(
+                self.user_id,
+                self.conversation_id,
+                True,
+                kind="ask_user_question",
+                reason="suspended",
             )
 
     @override
@@ -3638,10 +3705,10 @@ class FlopsRunner(Runner):
         if anchor is not None:
             self._regenerate_wire_user_count = sum(m.get("role") == "user" for m in projected)
         projected = responses_metadata.add_projection_markers(projected, history[projection.tail_start:], self.model_for_user)
-        if ":codex/" in (self.model_for_user or ""):
+        if any(channel in (self.model_for_user or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/")):
             from agent.llm_system.model_identity import owner_of
             if owner_of(self.model_for_user) != self.user_id:
-                raise ValueError("Codex model owner mismatch")
+                raise ValueError("Responses native history model owner mismatch")
             self._responses_history = {}
             # Projection deliberately strips product metadata. Its returned tail_start
             # and assistant order identify the selected canonical tail without scanning
@@ -4078,18 +4145,19 @@ class FlopsRunner(Runner):
             await self._publish_context_usage(wire=call_messages, tools=_tools_for_request, persist=True)
         except Exception as exc:
             logger.debug("[%s] request usage observation skipped: %s", request_id, type(exc).__name__)
-        if ":codex/" in (model_for_user or ""):
+        if any(channel in (model_for_user or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/")):
             from agent.llm_system.model_identity import owner_of
             if owner_of(model_for_user) != self.user_id:
-                raise ValueError("Codex model owner mismatch")
+                raise ValueError("Responses native history model owner mismatch")
             # Add native items only after logging/numeric observation. No opaque blob
             # enters logs, metadata.llm, run facts, or a different provider's wire.
             native_messages = [dict(m) for m in call_messages]
             for m in native_messages:
                 attach_wire_native_history(m, self._responses_history)
             _completion_kw["messages"] = native_messages
-            from agent.llm_system.codex_stream import session_cache_key
-            _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
+            if ":codex/" in (model_for_user or ""):
+                from agent.llm_system.codex_stream import session_cache_key
+                _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
         if selection is not None and selection.service_tier is not None:
             from agent.llm_system import codex_catalog
             from agent.llm_system.responses_backend import ResponsesUpstreamError
@@ -5191,18 +5259,74 @@ class FlopsRunner(Runner):
         timeout_result = _a("_timeout_result", {"success": False, "status": "timeout"})
         waited = 0.0
         since_keepalive = 0.0
-        while waited < timeout:
-            res = (await poll()) if poll is not None else None
-            if res is not None:
-                yield None, res
-                return
-            if since_keepalive >= keepalive_every:
-                since_keepalive = 0.0
-                yield keepalive, _INTERACT_UNSET
-            await asyncio.sleep(interval)
-            waited += interval
-            since_keepalive += interval
-        yield None, timeout_result
+        end_reason = "cancelled"
+        try:
+            while waited < timeout:
+                res = (await poll()) if poll is not None else None
+                if res is not None:
+                    end_reason = "resolved"
+                    if isinstance(res, dict):
+                        res_d = cast(Dict[str, Any], res)
+                        _st = str(res_d.get("status") or "").strip().lower()
+                        _rst = str(res_d.get("review_status") or "").strip().lower()
+                        if _st in ("timeout", "expired") or _rst in ("timeout", "expired"):
+                            end_reason = "expired"
+                        elif _st in ("cancelled", "canceled") or _rst in ("cancelled", "canceled"):
+                            end_reason = "cancelled"
+                    yield None, res
+                    return
+                if since_keepalive >= keepalive_every:
+                    since_keepalive = 0.0
+                    yield keepalive, _INTERACT_UNSET
+                await asyncio.sleep(interval)
+                waited += interval
+                since_keepalive += interval
+            end_reason = "expired"
+            yield None, timeout_result
+        finally:
+            if kind in ("ask", "safety"):
+                _await_kind = "ask_user_question" if kind == "ask" else "sensitive_review"
+                _run_id = str(getattr(self, "chat_run_id", "") or "")
+                _review_id = str(getattr(self, "safety_review_id", "") or "") if kind == "safety" else ""
+                _created_at = str(
+                    getattr(self, "aq_created_at" if kind == "ask" else "safety_review_created_at", "") or ""
+                )
+                _r = redis_clients.redis_client_user
+                if end_reason != "resolved" and _r is not None:
+                    try:
+                        if kind == "ask":
+                            delete_pending_interaction_key_if_owned(
+                                _r,
+                                _get_ask_user_question_key(self.user_id, self.conversation_id),
+                                expected_run_id=_run_id,
+                                expected_created_at=_created_at,
+                            )
+                        elif _review_id:
+                            delete_pending_interaction_key_if_owned(
+                                _r,
+                                _get_sensitive_review_key(self.user_id, self.conversation_id, _review_id),
+                                expected_run_id=_run_id,
+                                expected_created_at=_created_at,
+                            )
+                    except Exception:
+                        logger.debug("_block_wait cleanup pending key failed conv=%s kind=%s", self.conversation_id, kind, exc_info=True)
+                _cleared = clear_inflight_awaiting(
+                    _r,
+                    self.user_id,
+                    self.conversation_id,
+                    run_id=_run_id or None,
+                    kind=_await_kind,
+                    review_id=_review_id or None,
+                    created_at=_created_at or None,
+                )
+                if _cleared:
+                    notify_awaiting_user(
+                        self.user_id,
+                        self.conversation_id,
+                        False,
+                        kind=_await_kind,
+                        reason=end_reason,
+                    )
 
     @override
     async def after_execute(self, call: Any, result: Any, index: int) -> Interaction:
@@ -5932,6 +6056,39 @@ def notify_pending_decision(runner: "FlopsRunner", kind: str) -> None:
     try:
         _t = asyncio.create_task(fn(runner.user_id, runner.conversation_id, kind))
         _t.add_done_callback(lambda _f: _f.exception())
+    except Exception:
+        pass
+
+
+_awaiting_user_notifier: Any = None
+
+
+def set_awaiting_user_notifier(fn: Any) -> None:
+    global _awaiting_user_notifier
+    _awaiting_user_notifier = fn
+
+
+def notify_awaiting_user(
+    user_id: str,
+    conversation_id: str,
+    awaiting: bool,
+    *,
+    kind: str = "",
+    reason: str = "",
+) -> None:
+    """推送会话级 waiting-for-user-response 状态变化（inbox SSE）。best-effort。"""
+    fn = _awaiting_user_notifier
+    if fn is None or not user_id or not conversation_id:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    try:
+        _t = loop.create_task(
+            fn(user_id, conversation_id, bool(awaiting), kind=kind or None, reason=reason or None)
+        )
+        _t.add_done_callback(lambda _f: _f.exception() if not _f.cancelled() else None)
     except Exception:
         pass
 

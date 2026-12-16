@@ -25,7 +25,11 @@ from agent.identity_system.storage import (
     read_agent_memory_text_by_recall_source,
     resolve_conversation_bound_agent_id,
 )
-from agent.llm_system.auxiliary_model import auxiliary_task_litellm_bundle
+from agent.llm_system.auxiliary_model import (
+    auxiliary_completion,
+    auxiliary_task_litellm_bundle,
+    uses_custom_backend_for_auxiliary,
+)
 from agent.conversation_system.store import parse_conversation_key
 from agent.conversation_system.data import hybrid_store as _hybrid
 
@@ -682,7 +686,18 @@ async def _extract_keywords_llm(query: str, main_model_id: str) -> List[str]:
         kwargs["api_base"] = bundle.api_base
 
     def _call() -> str:
-        resp = cast("ModelResponse", litellm.completion(**kwargs))  # pyright: ignore[reportUnknownMemberType]
+        if uses_custom_backend_for_auxiliary(bundle.logical_model_id):
+            resp = cast(
+                "ModelResponse",
+                auxiliary_completion(
+                    bundle.logical_model_id,
+                    messages=kwargs["messages"],
+                    temperature=0.2,
+                    max_tokens=512,
+                ),
+            )
+        else:
+            resp = cast("ModelResponse", litellm.completion(**kwargs))  # pyright: ignore[reportUnknownMemberType]
         ch0 = cast("Choices", resp.choices[0])
         msg = getattr(ch0, "message", None)
         return str(getattr(msg, "content", None) or "").strip()
