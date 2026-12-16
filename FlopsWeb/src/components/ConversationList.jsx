@@ -2080,7 +2080,7 @@ export default function ConversationList({
           )}
         </div>
         {/* 优先级 等待用户回应 > agent 在跑 > 后台任务在跑 > 未读，与 Desktop/Mobile 一致。
-            四种状态四个图标：白色圆圈问号（等待用户回应）/ 转圈（agent 正在答）/
+            四种状态四个图标：白色说话气泡内三个点（等待用户回应）/ 转圈（agent 正在答）/
             时钟（agent 没跑但挂着后台任务）/ 对勾（未读）。
             打开会话不清除等待用户回应，直到作答/确认/失效。 */}
         {(() => {
@@ -2098,8 +2098,8 @@ export default function ConversationList({
                 aria-label="等待你回应"
               >
                 <svg
-                  width="14"
-                  height="14"
+                  width="13"
+                  height="13"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -2108,9 +2108,10 @@ export default function ConversationList({
                   strokeLinejoin="round"
                   aria-hidden="true"
                 >
-                  <circle cx="12" cy="12" r="9.5" />
-                  <path d="M9.4 9.2a2.7 2.7 0 0 1 5.1.9c0 1.7-2.5 2.2-2.5 3.6" />
-                  <circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none" />
+                  <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+                  <circle cx="8" cy="12" r="1.15" fill="currentColor" stroke="none" />
+                  <circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" />
+                  <circle cx="16" cy="12" r="1.15" fill="currentColor" stroke="none" />
                 </svg>
               </span>
             );

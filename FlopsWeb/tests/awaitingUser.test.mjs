@@ -307,6 +307,19 @@ test('Real ConversationList.jsx renders awaiting-user priority, processes live S
     assert.ok(rowWaitRun && rowRun && rowUnread);
 
     assert.equal(hasClass(rowWaitRun, 'inbox-awaiting-user'), true, 'awaiting_user must win over running and unread');
+    const awaitingEl = collectElements(rowWaitRun, (el) => el.props?.className === 'inbox-awaiting-user')[0];
+    assert.ok(awaitingEl, 'awaiting-user indicator element must exist');
+    assert.equal(awaitingEl.props['aria-label'], '等待你回应');
+    assert.equal(
+      collectElements(awaitingEl, (el) => el.type === 'path' && el.props?.d === 'M7.9 20A9 9 0 1 0 4 16.1L2 22Z').length,
+      1,
+      'awaiting-user icon must render speech bubble outline path',
+    );
+    assert.equal(
+      collectElements(awaitingEl, (el) => el.type === 'circle' && el.props?.cy === '12').length,
+      3,
+      'awaiting-user icon must render 3 dots inside the speech bubble',
+    );
     assert.equal(hasClass(rowWaitRun, 'inbox-run-spinner'), false, 'spinner must not show when awaiting_user is active');
     assert.equal(hasClass(rowWaitRun, 'inbox-unread-check'), false, 'unread check must not show when awaiting_user is active');
     assert.equal(hasClass(rowRun, 'inbox-run-spinner'), true);

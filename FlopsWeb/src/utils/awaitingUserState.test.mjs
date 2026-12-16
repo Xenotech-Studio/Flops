@@ -96,7 +96,7 @@ test('resolveConversationRowStatus: strict priority awaiting_user > running > bg
   );
 });
 
-test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup, and white circle ? light/dark styling', () => {
+test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup, and white speech-bubble ellipsis light/dark styling', () => {
   const jsx = readFileSync(join(webSrcRoot, 'components/ConversationList.jsx'), 'utf8');
   const css = readFileSync(join(webSrcRoot, 'components/ConversationList.css'), 'utf8');
 
@@ -106,6 +106,8 @@ test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup,
   assert.match(jsx, /removeConversationFromAwaitingUser/);
   assert.match(jsx, /msg\.awaiting_user &&[\s\S]*typeof msg\.awaiting_user === 'object'/);
   assert.match(jsx, /className="inbox-awaiting-user"/);
+  assert.match(jsx, /M7\.9 20A9 9 0 1 0 4 16\.1L2 22Z/);
+  assert.doesNotMatch(jsx, /M9\.4 9\.2a2\.7/);
   // 打开会话点击 handler 不清 awaiting
   const clickBlock = jsx.slice(jsx.indexOf('const handleConversationClick'), jsx.indexOf('const handleDeleteConversation'));
   assert.doesNotMatch(clickBlock, /setChatV2AwaitingByConv/);
