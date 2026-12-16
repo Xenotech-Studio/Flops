@@ -232,6 +232,7 @@ def open_summary(text: str, user_id: str, conversation_id: str, summary_id: str)
 INTERACTION_CIPHERTEXT = "protected_interaction_ciphertext"
 _INTERACTION_PUBLIC = frozenset({
     "status", "kind", "run_id", "tool_index", "tool_call_id", "tool_name", "review_id",
+    "titles_request_id", "access_request_id",
     "created_at", "msg_count_at_suspend", "resolved_at", "resolved_by_device_id", "thinking_selection",
 })
 

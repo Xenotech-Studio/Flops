@@ -915,6 +915,28 @@
   font-style: italic;
 }
 
+/* 「等待用户回应」：白色圆圈问号（浅色模式用深中性圆形衬底保持白色图标清晰可见，暗色模式透明衬底纯白图标） */
+.inbox-awaiting-user {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #52525b;
+  color: #ffffff;
+}
+
+.inbox-awaiting-user svg {
+  display: block;
+}
+
+html[data-theme='dark'] .inbox-awaiting-user {
+  background: transparent;
+  color: #ffffff;
+}
+
 .inbox-run-spinner {
   flex-shrink: 0;
   width: 14px;
