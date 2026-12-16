@@ -563,8 +563,30 @@ def test_conversation_archive_delete_recreate_ttl_expiry_and_deploy_gate(archive
         assert put_while_draining.json()["detail"]["code"] == "archive_cas_gate_not_enforced"
         assert put_while_draining.json()["detail"]["cas_gate_mode"] == "draining"
 
-        # 3B. Operator drains all old write nodes -> confirms drained -> gate transitions to enforced!
-        gate_after_drain = archive_store.confirm_old_writers_drained()
+        # 3B. Blind enable without positive evidence MUST be rejected and stay in draining!
+        with pytest.raises(archive_store.ArchiveCasGateVerificationError):
+            archive_store.confirm_old_writers_drained(
+                operator="ops-tester",
+                change_id="chg-reject-1",
+                verified_nodes=[],
+                drain_evidence="",
+            )
+        assert archive_store.get_cas_gate_status()["mode"] == "draining"
+        rejected_audit = archive_store.read_gate_audit(limit=5)
+        assert rejected_audit and rejected_audit[0]["outcome"] == "rejected"
+
+        # Operator drains all old write nodes -> supplies positive evidence -> gate transitions to enforced!
+        gate_after_drain = archive_store.confirm_old_writers_drained(
+            operator="ops-tester",
+            change_id="chg-enable-1",
+            verified_nodes=[{
+                "node": "http://127.0.0.1:9994",
+                "cas_code_present": True,
+                "old_writers_stopped": True,
+                "in_flight_drained": True,
+            }],
+            drain_evidence="all old workers stopped; shard lock verified; 30s in-flight drain complete",
+        )
         assert gate_after_drain["mode"] == "enforced" and gate_after_drain["cas_supported"] is True
         get_enforced = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
         assert get_enforced["cas_supported"] is True and get_enforced["cas_gate_mode"] == "enforced"
@@ -597,9 +619,35 @@ def test_conversation_archive_delete_recreate_ttl_expiry_and_deploy_gate(archive
         assert put_tripped.status_code == 503
         assert put_tripped.json()["detail"]["cas_gate_mode"] == "legacy_writer_detected"
 
-        # After draining the rogue node and explicitly confirming drained, rev was bumped 2 -> 3 by trigger!
+        # Without allow_legacy_reset=True, enabling MUST be rejected while sticky legacy_writer_detected is active!
         monkeypatch.delenv(archive_store.CAS_GATE_ENV_VAR, raising=False)
-        archive_store.confirm_old_writers_drained()
+        with pytest.raises(archive_store.ArchiveCasGateVerificationError):
+            archive_store.confirm_old_writers_drained(
+                operator="ops-tester",
+                change_id="chg-reset-denied",
+                verified_nodes=[{
+                    "node": "http://127.0.0.1:9994",
+                    "cas_code_present": True,
+                    "old_writers_stopped": True,
+                    "in_flight_drained": True,
+                }],
+                drain_evidence="attempted without explicit legacy reset",
+            )
+        assert archive_store.get_cas_gate_status()["mode"] == "legacy_writer_detected"
+
+        # After draining the rogue node and explicitly confirming drained with allow_legacy_reset=True, rev was bumped 2 -> 3 by trigger!
+        archive_store.confirm_old_writers_drained(
+            operator="ops-tester",
+            change_id="chg-reset-ok",
+            verified_nodes=[{
+                "node": "http://127.0.0.1:9994",
+                "cas_code_present": True,
+                "old_writers_stopped": True,
+                "in_flight_drained": True,
+            }],
+            drain_evidence="rogue old writer killed and drained; re-verified",
+            allow_legacy_reset=True,
+        )
         get_recovered = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
         assert get_recovered["cas_supported"] is True
         assert get_recovered["item_revs"][c_ttl] == 3
@@ -611,3 +659,196 @@ def test_conversation_archive_delete_recreate_ttl_expiry_and_deploy_gate(archive
         ).status_code == 409
     finally:
         client.close()
+
+
+def test_archive_cas_gate_cli_end_to_end_isolated_db(archive_api, monkeypatch, capsys):
+    """End-to-end verification of scripts/archive_cas_gate.py strictly on an isolated test DB + loopback server.
+
+    Covers:
+    - Read-only `status`, audited `drain` & `rollback`
+    - Rejects old write node omitting `cas_gate_mode` (stays draining)
+    - `--dry-run` does not mutate DB
+    - Post-enablement 200/409 failure auto-reverts gate back to `draining` with `reverted` audit row
+    - Successful `enable` verifies 200 + 409 on real FastAPI route, records `applied` audit row,
+      and NEVER leaks Bearer probe token into stdout, stderr, or SQLite audit JSON
+    - `rollback` closes conditional writes (draining -> 503) BEFORE starting any old binary.
+    """
+    import http.server
+    import importlib.util
+    import json
+    import threading
+    from pathlib import Path
+    import uvicorn
+
+    server, backing = archive_api
+    from agent.conversation_system.data import archives as archive_store
+    from infra import sqlite as infra_sqlite
+
+    cli_path = Path(__file__).resolve().parents[2] / "scripts" / "archive_cas_gate.py"
+    spec = importlib.util.spec_from_file_location("archive_cas_gate_cli", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    db_path = str(infra_sqlite.DB_PATH.resolve())
+    probe_user = str(uuid4())
+    secret_token = f"super-secret-probe-tok-{uuid4().hex}"
+    backing.setex(f"access_token_lookup:{secret_token}", 120, probe_user)
+    backing.setex(f"access_token:{probe_user}:{secret_token}", 120, "synthetic")
+    probe_conv = f"probe-conv-{uuid4().hex[:8]}"
+    server.hybrid_store.save_conversation({
+        "id": probe_conv,
+        "user_id": probe_user,
+        "title": "CLI Gate Probe",
+        "meta": {},
+    })
+    monkeypatch.setenv("FLOPS_ARCHIVE_PROBE_TOKEN", secret_token)
+
+    # Start real FastAPI app on an ephemeral loopback port
+    import socket as _sock
+    with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        real_port = s.getsockname()[1]
+
+    uv_config = uvicorn.Config(server.app, host="127.0.0.1", port=real_port, log_level="warning", lifespan="off")
+    uv_server = uvicorn.Server(uv_config)
+    uv_thread = threading.Thread(target=uv_server.run, daemon=True)
+    uv_thread.start()
+    for _ in range(80):
+        if uv_server.started:
+            break
+        import time as _t
+        _t.sleep(0.05)
+    assert uv_server.started, "isolated uvicorn loopback failed to start"
+
+    # Start a simulated OLD write node (omits cas_gate_mode / cas_supported)
+    class OldNodeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = json.dumps({"conversation_ids": [], "epoch": "0", "seq": 0}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    old_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OldNodeHandler)
+    old_port = old_httpd.server_address[1]
+    old_thread = threading.Thread(target=old_httpd.serve_forever, daemon=True)
+    old_thread.start()
+
+    real_url = f"http://127.0.0.1:{real_port}"
+    old_url = f"http://127.0.0.1:{old_port}"
+
+    def run_cli(argv: list[str]) -> tuple[int, dict]:
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        assert secret_token not in captured.out, "probe token leaked to stdout!"
+        assert secret_token not in captured.err, "probe token leaked to stderr!"
+        return rc, json.loads(captured.out)
+
+    try:
+        # 1. Put gate in draining first (pre-deploy pause)
+        rc, out = run_cli([
+            "drain", "--db", db_path, "--operator", "alice", "--change-id", "CHG-100",
+            "--reason", "pre-cutover pause",
+        ])
+        assert rc == 0 and out["gate"]["mode"] == "draining"
+
+        # 2. Read-only status
+        rc, st = run_cli(["status", "--db", db_path])
+        assert rc == 0 and st["effective_mode"] == "draining" and st["schema"]["ok"] is True
+
+        # 3. Enable against OLD node MUST fail at pre_node_probe and stay in draining!
+        rc, fail_old = run_cli([
+            "enable", "--db", db_path, "--operator", "alice", "--change-id", "CHG-101",
+            "--drain-evidence", "checked", "--node", old_url,
+            "--probe-conv-id", probe_conv, "--allow-no-local-holders",
+        ])
+        assert rc == 1 and fail_old["stage"] == "pre_node_probe"
+        assert archive_store.get_cas_gate_status()["mode"] == "draining"
+
+        # 3B. Unaccounted local process holding the isolated SQLite DB MUST block enable (stays draining)!
+        import subprocess as _sp
+        import sys as _sys
+        holder_proc = _sp.Popen(
+            [_sys.executable, "-c", "import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute('SELECT 1').fetchall(); print('OPEN', flush=True); time.sleep(30)", db_path],
+            stdout=_sp.PIPE,
+            text=True,
+        )
+        try:
+            assert holder_proc.stdout is not None
+            assert holder_proc.stdout.readline().strip() == "OPEN"
+            rc, fail_holder = run_cli([
+                "enable", "--db", db_path, "--operator", "alice", "--change-id", "CHG-101B",
+                "--drain-evidence", "checked", "--node", real_url,
+                "--probe-conv-id", probe_conv,
+            ])
+            assert rc == 1 and fail_holder["stage"] == "local_holder_check"
+            assert any(h["pid"] == holder_proc.pid for h in fail_holder["unaccounted_holders"])
+            assert archive_store.get_cas_gate_status()["mode"] == "draining"
+        finally:
+            holder_proc.terminate()
+            holder_proc.wait(timeout=5)
+
+        # 4. --dry-run against real new node passes pre-checks WITHOUT mutating DB!
+        rc, dry = run_cli([
+            "enable", "--dry-run", "--db", db_path, "--operator", "alice", "--change-id", "CHG-102",
+            "--drain-evidence", "old workers stopped; 30s drain complete",
+            "--node", real_url, "--probe-conv-id", probe_conv, "--allow-no-local-holders",
+        ])
+        assert rc == 0 and dry["dry_run"] is True, f"dry-run failed: {dry}"
+        assert archive_store.get_cas_gate_status()["mode"] == "draining"
+
+        # 5. Post-enablement 200/409 probe failure (non-owned/non-existent probe conv fails PUT 200->item_rev=0)
+        # MUST auto-revert gate back to draining with outcome='reverted'!
+        rc, fail_post = run_cli([
+            "enable", "--db", db_path, "--operator", "alice", "--change-id", "CHG-103",
+            "--drain-evidence", "old workers stopped; 30s drain complete",
+            "--node", real_url, "--probe-conv-id", "non-existent-conv-id", "--allow-no-local-holders",
+        ])
+        assert rc == 1 and fail_post["stage"] == "post_enable_200_409_probe"
+        assert fail_post["reverted_to_draining"] is True
+        assert archive_store.get_cas_gate_status()["mode"] == "draining"
+        audits = archive_store.read_gate_audit(limit=5)
+        assert audits[0]["action"] == "enable_revert" and audits[0]["outcome"] == "reverted"
+
+        # 6. Full successful enable against real new FastAPI node (verifies GET 200 + PUT 200 + stale PUT 409!)
+        rc, ok_en = run_cli([
+            "enable", "--db", db_path, "--operator", "alice", "--change-id", "CHG-104",
+            "--drain-evidence", "all old workers stopped; shard lock verified; 30s drain complete",
+            "--node", real_url, "--probe-conv-id", probe_conv, "--allow-no-local-holders",
+        ])
+        assert rc == 0 and ok_en["ok"] is True
+        assert ok_en["gate"]["mode"] == "enforced"
+        assert ok_en["post_checks"][0]["post_put_409_verified"] is True
+        assert archive_store.get_cas_gate_status()["mode"] == "enforced"
+
+        # Confirm ZERO secrets in SQLite audit table!
+        all_audits = archive_store.read_gate_audit(limit=20)
+        assert secret_token not in json.dumps(all_audits)
+
+        # 7. Rollback closes conditional writes FIRST (mode -> draining -> conditional PUT returns 503!)
+        rc, rb = run_cli([
+            "rollback", "--db", db_path, "--operator", "alice", "--change-id", "CHG-105",
+            "--reason", "pre-rollback close conditional writes",
+        ])
+        assert rc == 0 and rb["action"] == "rollback_drain"
+        assert rb["gate"]["mode"] == "draining"
+        assert archive_store.get_cas_gate_status()["mode"] == "draining"
+
+        st_503, body_503, _ = cli._http_json(
+            "PUT",
+            f"{real_url}/api/user/conversation-archives/{probe_conv}",
+            bearer_token=secret_token,
+            payload={"archived": True, "op_id": "op-after-rollback", "expected_item_rev": 1},
+        )
+        assert st_503 == 503
+        assert isinstance(body_503, dict) and body_503["detail"]["code"] == "archive_cas_gate_not_enforced"
+    finally:
+        uv_server.should_exit = True
+        old_httpd.shutdown()
+        old_httpd.server_close()
+        uv_thread.join(timeout=5)
+        old_thread.join(timeout=5)

@@ -1,9 +1,10 @@
 """Account-scoped archives, committed with the canonical conversation rows."""
 
+import json
 import os
 import time
 from sqlite3 import Connection
-from typing import Any
+from typing import Any, Sequence, cast
 from uuid import uuid4
 
 from infra.sqlite import transaction
@@ -14,6 +15,27 @@ CAS_GATE_ENV_VAR = "FLOPS_ARCHIVE_CAS_GATE"
 GATE_MODE_DRAINING = "draining"
 GATE_MODE_ENFORCED = "enforced"
 GATE_MODE_LEGACY_DETECTED = "legacy_writer_detected"
+
+REQUIRED_SCHEMA_TABLES: tuple[str, ...] = (
+    "conversation_archive_revisions",
+    "conversation_archives",
+    "conversation_archive_item_versions",
+    "conversation_archive_ops",
+    "conversation_archive_writer_gate",
+    "conversation_archive_gate_audit",
+)
+
+REQUIRED_SCHEMA_TRIGGERS: tuple[str, ...] = (
+    "conversation_archive_member_insert",
+    "conversation_archive_member_delete",
+    "conversation_archive_owner_change",
+    "conversation_archive_item_ver_on_conv_delete",
+    "conversation_archive_item_ver_on_owner_change",
+    "conversation_archive_legacy_insert_guard",
+    "conversation_archive_legacy_delete_guard",
+)
+
+_SENSITIVE_KEY_TOKENS = ("token", "secret", "password", "authorization", "cookie", "key", "bearer")
 
 SCHEMA = (
     """
@@ -50,6 +72,23 @@ SCHEMA = (
         legacy_writer_detected_at REAL,
         updated_at REAL NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_archive_gate_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        action TEXT NOT NULL,
+        from_mode TEXT,
+        to_mode TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'rejected', 'reverted')),
+        operator TEXT NOT NULL,
+        change_id TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_conversation_archive_gate_audit_time
+        ON conversation_archive_gate_audit(created_at DESC)
     """,
     """
     CREATE TABLE IF NOT EXISTS conversation_archive_ops (
@@ -182,6 +221,77 @@ class ArchiveCasGateNotEnforced(Exception):
         self.legacy_writer_detected_at = legacy_writer_detected_at
 
 
+class ArchiveCasGateVerificationError(ValueError):
+    """Raised when enabling the CAS gate fails mandatory positive verification checks."""
+
+
+def _sanitize_audit_value(value: Any) -> Any:
+    """Recursively strip credential-like keys before writing any audit evidence to SQLite."""
+    if isinstance(value, dict):
+        mapping = cast(dict[object, object], value)
+        cleaned: dict[str, Any] = {}
+        for k, v in mapping.items():
+            ks = str(k)
+            lower = ks.lower()
+            if any(tok in lower for tok in _SENSITIVE_KEY_TOKENS):
+                cleaned[ks] = "[REDACTED]"
+            else:
+                cleaned[ks] = _sanitize_audit_value(v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        seq = cast(Sequence[object], value)
+        return [_sanitize_audit_value(v) for v in seq]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def verify_archive_schema(conn: Connection) -> dict[str, Any]:
+    """Verify all required archive CAS tables and triggers exist in the SQLite database."""
+    rows = conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger')"
+    ).fetchall()
+    tables = {str(r["name"]) for r in rows if str(r["type"]) == "table"}
+    triggers = {str(r["name"]) for r in rows if str(r["type"]) == "trigger"}
+    missing_tables = [t for t in REQUIRED_SCHEMA_TABLES if t not in tables]
+    missing_triggers = [tr for tr in REQUIRED_SCHEMA_TRIGGERS if tr not in triggers]
+    return {
+        "ok": not missing_tables and not missing_triggers,
+        "missing_tables": missing_tables,
+        "missing_triggers": missing_triggers,
+    }
+
+
+def _record_gate_audit(
+    conn: Connection,
+    *,
+    action: str,
+    from_mode: str | None,
+    to_mode: str,
+    outcome: str,
+    operator: str,
+    change_id: str,
+    evidence: dict[str, Any],
+    now: float,
+) -> None:
+    safe_evidence = _sanitize_audit_value(evidence)
+    conn.execute(
+        """INSERT INTO conversation_archive_gate_audit
+               (action, from_mode, to_mode, outcome, operator, change_id, evidence_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            action,
+            from_mode,
+            to_mode,
+            outcome,
+            operator,
+            change_id,
+            json.dumps(safe_evidence, ensure_ascii=False, sort_keys=True),
+            now,
+        ),
+    )
+
+
 def _env_gate_override() -> str | None:
     raw = os.environ.get(CAS_GATE_ENV_VAR, "").strip().lower()
     if raw in (GATE_MODE_DRAINING, GATE_MODE_ENFORCED):
@@ -259,10 +369,29 @@ def get_cas_gate_status() -> dict[str, Any]:
         return _ensure_gate_row(conn, allow_write=False)
 
 
-def set_cas_gate_draining() -> dict[str, Any]:
-    """Enter draining mode before a rolling deploy where old write nodes may still run."""
+def set_cas_gate_draining(
+    *,
+    operator: str = "system",
+    change_id: str = "manual-drain",
+    reason: str = "",
+    action: str = "drain",
+    outcome: str = "applied",
+    evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Enter draining mode before a rolling deploy, rollback, or post-enablement verification failure."""
+    op = operator.strip()
+    cid = change_id.strip()
+    if not op or not cid:
+        raise ArchiveCasGateVerificationError("operator and change_id are required for gate audit")
     with transaction(immediate=True) as conn:
         now = time.time()
+        prev = _ensure_gate_row(conn, allow_write=False)
+        from_mode = str(prev["mode"])
+        target_mode = (
+            GATE_MODE_LEGACY_DETECTED
+            if from_mode == GATE_MODE_LEGACY_DETECTED
+            else GATE_MODE_DRAINING
+        )
         conn.execute(
             """INSERT INTO conversation_archive_writer_gate
                    (id, mode, active_v2_tx, legacy_writer_detected_at, updated_at)
@@ -272,28 +401,169 @@ def set_cas_gate_draining() -> dict[str, Any]:
                        WHEN mode = 'legacy_writer_detected' THEN 'legacy_writer_detected'
                        ELSE 'draining'
                    END,
+                   active_v2_tx = 0,
                    updated_at = ?""",
             (now, now),
+        )
+        _record_gate_audit(
+            conn,
+            action=action,
+            from_mode=from_mode,
+            to_mode=target_mode,
+            outcome=outcome,
+            operator=op,
+            change_id=cid,
+            evidence={"reason": reason, **(evidence or {})},
+            now=now,
         )
         return _ensure_gate_row(conn, allow_write=False)
 
 
-def confirm_old_writers_drained() -> dict[str, Any]:
-    """Enable enforced CAS mode ONLY after all old write nodes have been stopped and drained."""
+def confirm_old_writers_drained(
+    *,
+    operator: str,
+    change_id: str,
+    verified_nodes: Sequence[dict[str, Any]],
+    drain_evidence: str,
+    allow_legacy_reset: bool = False,
+) -> dict[str, Any]:
+    """Enable enforced CAS mode ONLY with explicit audited positive verification evidence.
+
+    NEVER equates "legacy_writer_detected trigger did not fire" with "old writers drained":
+    old write nodes performing same-state writes fire ZERO SQLite triggers. Callers MUST supply
+    positive per-node verification evidence (every write node running CAS-capable code, old
+    writers stopped, and in-flight requests drained) plus a verified DB schema.
+
+    If ANY check fails, records a `rejected` audit entry, keeps the gate in its existing
+    non-enforced mode (`draining` / `legacy_writer_detected`), and raises
+    `ArchiveCasGateVerificationError`.
+    """
+    op = operator.strip()
+    cid = change_id.strip()
+    drain_note = drain_evidence.strip()
+
+    errors: list[str] = []
+    if not op:
+        errors.append("missing non-empty operator")
+    if not cid:
+        errors.append("missing non-empty change_id")
+    if not drain_note:
+        errors.append("missing positive drain_evidence (absence of trigger trip is NOT proof of drain)")
+
+    nodes_list = list(verified_nodes) if verified_nodes else []
+    if not nodes_list:
+        errors.append("verified_nodes must list at least one positively verified write node")
+    else:
+        for idx, node in enumerate(nodes_list):
+            nid = str(node.get("node", "")).strip()
+            if not nid:
+                errors.append(f"verified_nodes[{idx}] missing node identifier")
+            if node.get("cas_code_present") is not True:
+                errors.append(f"node {nid or idx}: cas_code_present must be True")
+            if node.get("old_writers_stopped") is not True:
+                errors.append(f"node {nid or idx}: old_writers_stopped must be True")
+            if node.get("in_flight_drained") is not True:
+                errors.append(f"node {nid or idx}: in_flight_drained must be True")
+
+    rejected_msg: str | None = None
+    gate_result: dict[str, Any] | None = None
     with transaction(immediate=True) as conn:
         now = time.time()
-        conn.execute(
-            """INSERT INTO conversation_archive_writer_gate
-                   (id, mode, active_v2_tx, legacy_writer_detected_at, updated_at)
-               VALUES (1, 'enforced', 0, NULL, ?)
-               ON CONFLICT(id) DO UPDATE SET
-                   mode = 'enforced',
-                   active_v2_tx = 0,
-                   legacy_writer_detected_at = NULL,
-                   updated_at = ?""",
-            (now, now),
-        )
-        return _ensure_gate_row(conn, allow_write=False)
+        schema_status = verify_archive_schema(conn)
+        if not schema_status["ok"]:
+            errors.append(
+                f"incomplete archive schema: missing_tables={schema_status['missing_tables']}, "
+                f"missing_triggers={schema_status['missing_triggers']}"
+            )
+        prev = _ensure_gate_row(conn, allow_write=True)
+        from_mode = str(prev["mode"])
+        if from_mode == GATE_MODE_LEGACY_DETECTED and not allow_legacy_reset:
+            errors.append(
+                "gate is in sticky legacy_writer_detected mode; re-drain all old write nodes and "
+                "pass allow_legacy_reset=True with fresh positive evidence"
+            )
+
+        audit_evidence: dict[str, Any] = {
+            "drain_evidence": drain_note,
+            "verified_nodes": nodes_list,
+            "schema_ok": schema_status["ok"],
+            "allow_legacy_reset": allow_legacy_reset,
+            "errors": errors,
+        }
+        if errors:
+            if schema_status["ok"] or "conversation_archive_gate_audit" not in schema_status["missing_tables"]:
+                _record_gate_audit(
+                    conn,
+                    action="enable",
+                    from_mode=from_mode,
+                    to_mode=from_mode,
+                    outcome="rejected",
+                    operator=op or "unknown",
+                    change_id=cid or "unknown",
+                    evidence=audit_evidence,
+                    now=now,
+                )
+            rejected_msg = "; ".join(errors)
+        else:
+            conn.execute(
+                """INSERT INTO conversation_archive_writer_gate
+                       (id, mode, active_v2_tx, legacy_writer_detected_at, updated_at)
+                   VALUES (1, 'enforced', 0, NULL, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       mode = 'enforced',
+                       active_v2_tx = 0,
+                       legacy_writer_detected_at = NULL,
+                       updated_at = ?""",
+                (now, now),
+            )
+            _record_gate_audit(
+                conn,
+                action="enable",
+                from_mode=from_mode,
+                to_mode=GATE_MODE_ENFORCED,
+                outcome="applied",
+                operator=op,
+                change_id=cid,
+                evidence=audit_evidence,
+                now=now,
+            )
+            gate_result = _ensure_gate_row(conn, allow_write=False)
+
+    if rejected_msg is not None:
+        raise ArchiveCasGateVerificationError(rejected_msg)
+    assert gate_result is not None
+    return gate_result
+
+
+def read_gate_audit(limit: int = 20) -> list[dict[str, Any]]:
+    """Read recent archive CAS gate audit records (read-only)."""
+    capped = max(1, min(int(limit), 200))
+    with transaction() as conn:
+        rows = conn.execute(
+            """SELECT id, action, from_mode, to_mode, outcome, operator, change_id, evidence_json, created_at
+               FROM conversation_archive_gate_audit
+               ORDER BY id DESC
+               LIMIT ?""",
+            (capped,),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                ev = json.loads(str(r["evidence_json"]))
+            except ValueError:
+                ev = {}
+            result.append({
+                "id": int(r["id"]),
+                "action": str(r["action"]),
+                "from_mode": str(r["from_mode"]) if r["from_mode"] is not None else None,
+                "to_mode": str(r["to_mode"]),
+                "outcome": str(r["outcome"]),
+                "operator": str(r["operator"]),
+                "change_id": str(r["change_id"]),
+                "evidence": ev,
+                "created_at": float(r["created_at"]),
+            })
+        return result
 
 
 def _revision(conn: Connection, user_id: str) -> Revision:
