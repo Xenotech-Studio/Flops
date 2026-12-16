@@ -160,6 +160,8 @@ export function useConversationArchives({
             let detail = '';
             let conflictSnapshot = null;
             let conflictMessage = '';
+            let casGateMode = '';
+            let casGateMessage = '';
             try {
               const body = await res.json();
               if (body && typeof body.detail === 'string') {
@@ -172,16 +174,26 @@ export function useConversationArchives({
                 if (body.detail.snapshot && typeof body.detail.snapshot === 'object') {
                   conflictSnapshot = body.detail.snapshot;
                 }
+                if (
+                  body.detail.code === 'archive_cas_gate_not_enforced' &&
+                  typeof body.detail.cas_gate_mode === 'string'
+                ) {
+                  casGateMode = body.detail.cas_gate_mode;
+                  casGateMessage = typeof body.detail.message === 'string' ? body.detail.message : '';
+                }
               }
             } catch {
               /* ignore non-JSON error body */
             }
+            const extra = {};
+            if (conflictSnapshot) extra.conflictSnapshot = conflictSnapshot;
+            if (conflictMessage) extra.conflictMessage = conflictMessage;
+            if (casGateMode) extra.casGateMode = casGateMode;
+            if (casGateMessage) extra.casGateMessage = casGateMessage;
             throw createArchiveHttpError(
               res.status,
               detail ? `归档同步失败（${res.status}）：${detail}` : `归档同步失败（${res.status}）`,
-              conflictSnapshot || conflictMessage
-                ? { conflictSnapshot, conflictMessage }
-                : null,
+              Object.keys(extra).length > 0 ? extra : null,
             );
           }
           return res.json();
@@ -218,6 +230,11 @@ export function useConversationArchives({
           unconfirmedIds: next.unconfirmedIds || EMPTY_SET,
           supported: next.supported,
           unsupported: next.unsupported,
+          casCapability: next.casCapability || 'unknown',
+          casGateMode: next.casGateMode || null,
+          casSupported: Boolean(next.casSupported),
+          legacyDegraded: Boolean(next.legacyDegraded),
+          canWrite: Boolean(next.canWrite),
         });
         if (!next.unconfirmedIds || next.unconfirmedIds.size === 0) {
           setErrorState((prev) =>
@@ -466,10 +483,16 @@ export function useConversationArchives({
   const dismissUnknownArchiveOp = useCallback(
     (id) => {
       const entry = syncEntryRef.current;
+      let res = null;
       if (entry && entry.accountKey === accountKey) {
-        entry.sync.dismissUnknownOp(id);
+        res = entry.sync.dismissUnknownOp(id);
       }
-      setErrorState((prev) => (prev && prev.accountKey === accountKey ? null : prev));
+      if (res?.dismissed && res.warning) {
+        setErrorState({ accountKey, message: res.warning, sticky: true });
+      } else {
+        setErrorState((prev) => (prev && prev.accountKey === accountKey ? null : prev));
+      }
+      return res;
     },
     [accountKey],
   );
@@ -510,6 +533,10 @@ export function useConversationArchives({
     serverArchivedIds: activeServerSnapshot ? activeServerSnapshot.archivedIds : EMPTY_SET,
     archiveSupported,
     archiveUnsupported,
+    casCapability: activeServerSnapshot?.casCapability || 'unknown',
+    casGateMode: activeServerSnapshot?.casGateMode || null,
+    casSupported: Boolean(activeServerSnapshot?.casSupported),
+    legacyDegraded: Boolean(activeServerSnapshot?.legacyDegraded),
     canArchive,
     canOpenArchivedView,
     legacyOverlay: activeOverlay,

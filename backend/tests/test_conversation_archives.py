@@ -374,7 +374,14 @@ def test_conversation_archive_delayed_first_put_eviction_and_zero_epoch_race(arc
 
         # --- Sequence 3: Fresh 0/0 concurrent GET + successful first-archive PUT -> new_epoch/1 ---
         init_fresh = client.get(f"{route}?include_item_revs=1", headers=fresh_auth).json()
-        assert init_fresh == {"conversation_ids": [], "epoch": "0", "seq": 0, "item_revs": {}}
+        assert init_fresh == {
+            "conversation_ids": [],
+            "epoch": "0",
+            "seq": 0,
+            "cas_supported": True,
+            "cas_gate_mode": "enforced",
+            "item_revs": {},
+        }
 
         def do_get():
             return client.get(f"{route}?include_item_revs=1", headers=fresh_auth)
@@ -400,5 +407,207 @@ def test_conversation_archive_delayed_first_put_eviction_and_zero_epoch_race(arc
         final_fresh = client.get(f"{route}?op_id=op-fresh-1", headers=fresh_auth).json()
         assert final_fresh["epoch"] == put_body["epoch"] and final_fresh["seq"] == 1
         assert final_fresh["op_status"]["status"] == "applied"
+    finally:
+        client.close()
+
+
+def test_conversation_archive_delete_recreate_ttl_expiry_and_deploy_gate(archive_api, monkeypatch):
+    """Real FastAPI + isolated SQLite adversarial regressions:
+    1. Delete + recreate same conversation ID NEVER reuses `item_rev` (both never-archived rev=0 and archived rev>0).
+    2. Receipt TTL expiry (>24h) enforced on BOTH GET and PUT; expired replay with stale expected_item_rev blocked 409 even with 0 intervening writes; same-state writes advance item_rev.
+    3. Verifiable deploy gate:
+       - Upgrading an existing DB defaults fail-closed to `draining` (cas_supported=False, omits item_revs, conditional PUT -> 503).
+       - After draining all old write nodes (`confirm_old_writers_drained()`), gate becomes `enforced` and conditional PUT succeeds.
+       - An un-drained old write node mutating `conversation_archives` directly trips `legacy_writer_detected` (sticky against env override!) and advances item_rev.
+       - Legitimate `DELETE /api/conversations/{id}` cascade NEVER false-positives `legacy_writer_detected`.
+    """
+    server, backing = archive_api
+    from agent.conversation_system.data import archives as archive_store
+    from infra.sqlite import transaction
+
+    def login():
+        user_id, token = str(uuid4()), uuid4().hex
+        backing.setex(f"access_token_lookup:{token}", 120, user_id)
+        backing.setex(f"access_token:{user_id}:{token}", 120, "synthetic")
+        return user_id, {"Authorization": f"Bearer {token}"}
+
+    def make_conv(uid: str, cid: str | None = None) -> str:
+        conv_id = cid or str(uuid4())
+        server.hybrid_store.save_conversation({
+            "id": conv_id,
+            "user_id": uid,
+            "title": "Adv Fixture",
+            "meta": {},
+        })
+        return conv_id
+
+    owner_id, owner_auth = login()
+    route = "/api/user/conversation-archives"
+    client = TestClient(server.app)
+
+    try:
+        # === 1A. Delete + recreate NEVER-ARCHIVED conversation (rev=0 -> delete bumps to 1 -> recreate stays 1) ===
+        c_never = f"conv-recreate-never-{uuid4().hex[:8]}"
+        make_conv(owner_id, c_never)
+        snap0 = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert snap0["cas_supported"] is True
+        assert snap0["cas_gate_mode"] == "enforced"
+        assert snap0["item_revs"].get(c_never, 0) == 0
+
+        # Real HTTP DELETE /api/conversations/{id}
+        del_resp = client.delete(f"/api/conversations/{c_never}", headers=owner_auth)
+        assert del_resp.status_code == 200
+        # Legitimate DELETE cascade MUST NOT trip legacy_writer_detected!
+        assert archive_store.get_cas_gate_status()["mode"] == "enforced"
+
+        # Recreate conversation with the EXACT SAME ID
+        make_conv(owner_id, c_never)
+        snap_after_recreate = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert snap_after_recreate["item_revs"][c_never] == 1, "delete+recreate MUST NOT reset item_rev to 0"
+
+        # Delayed PUT from BEFORE deletion (expected_item_rev=0) MUST fail with 409!
+        stale_before_del = client.put(
+            f"{route}/{c_never}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-stale-before-del-0", "expected_item_rev": 0},
+        )
+        assert stale_before_del.status_code == 409
+        assert c_never not in stale_before_del.json()["detail"]["snapshot"]["conversation_ids"]
+
+        # Fresh client using recreated rev=1 succeeds (rev -> 2)
+        fresh_recreate_put = client.put(
+            f"{route}/{c_never}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-after-recreate-1", "expected_item_rev": 1},
+        )
+        assert fresh_recreate_put.status_code == 200
+        assert fresh_recreate_put.json()["item_rev"] == 2
+
+        # === 1B. Delete + recreate PREVIOUSLY-ARCHIVED conversation (rev=2 -> delete bumps to 3) ===
+        assert client.delete(f"/api/conversations/{c_never}", headers=owner_auth).status_code == 200
+        # Legitimate cascade delete of an archived conversation MUST NOT trip legacy_writer_detected!
+        assert archive_store.get_cas_gate_status()["mode"] == "enforced"
+
+        make_conv(owner_id, c_never)
+        snap_re2 = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert snap_re2["item_revs"][c_never] == 3
+        for stale_rev in (0, 1, 2):
+            r_stale = client.put(
+                f"{route}/{c_never}",
+                headers=owner_auth,
+                json={"archived": True, "op_id": f"op-stale-{stale_rev}", "expected_item_rev": stale_rev},
+            )
+            assert r_stale.status_code == 409
+        r_ok3 = client.put(
+            f"{route}/{c_never}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-fresh-rev3", "expected_item_rev": 3},
+        )
+        assert r_ok3.status_code == 200
+        assert r_ok3.json()["item_rev"] == 4
+
+        # === 2. Receipt TTL expiry (>24h) + same-state write ===
+        c_ttl = make_conv(owner_id)
+        r_ttl = client.put(
+            f"{route}/{c_ttl}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-will-expire", "expected_item_rev": 0},
+        )
+        assert r_ttl.status_code == 200 and r_ttl.json()["item_rev"] == 1
+
+        # Age op-will-expire past OP_TTL_SECONDS (24h) with ZERO intervening writes!
+        with transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE conversation_archive_ops SET created_at = created_at - ? WHERE user_id = ? AND op_id = ?",
+                (archive_store.OP_TTL_SECONDS + 60.0, owner_id, "op-will-expire"),
+            )
+        # GET ?op_id=op-will-expire MUST return not_found immediately (exact read-side TTL)
+        exp_get = client.get(f"{route}?op_id=op-will-expire", headers=owner_auth).json()
+        assert exp_get["op_status"]["status"] == "not_found"
+        # Expired replay with stale expected_item_rev=0 MUST fail 409 even with 0 intervening writes!
+        exp_replay = client.put(
+            f"{route}/{c_ttl}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-will-expire", "expected_item_rev": 0},
+        )
+        assert exp_replay.status_code == 409
+
+        # Same-state write (archived=True when already archived) advances item_rev 1 -> 2
+        r_same = client.put(
+            f"{route}/{c_ttl}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-same-state", "expected_item_rev": 1},
+        )
+        assert r_same.status_code == 200
+        assert r_same.json()["item_rev"] == 2
+        assert r_same.json()["op_status"]["op_id"] == "op-same-state"
+        assert r_same.json()["op_status"]["archived"] is True
+
+        # === 3. Verifiable Deploy Gate & Mixed Old/New Write-Node Detection ===
+        # 3A. Simulate upgrading an existing DB (has conversation_archive_revisions rows, gate row absent yet)
+        with transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM conversation_archive_writer_gate")
+        monkeypatch.delenv(archive_store.CAS_GATE_ENV_VAR, raising=False)
+        get_draining = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert get_draining["cas_supported"] is False
+        assert get_draining["cas_gate_mode"] == "draining"
+        assert "item_revs" not in get_draining, "draining gate MUST NOT advertise item_revs"
+
+        # Conditional CAS PUT MUST be rejected with 503 while draining!
+        put_while_draining = client.put(
+            f"{route}/{c_ttl}",
+            headers=owner_auth,
+            json={"archived": False, "op_id": "op-while-draining", "expected_item_rev": 2},
+        )
+        assert put_while_draining.status_code == 503
+        assert put_while_draining.json()["detail"]["code"] == "archive_cas_gate_not_enforced"
+        assert put_while_draining.json()["detail"]["cas_gate_mode"] == "draining"
+
+        # 3B. Operator drains all old write nodes -> confirms drained -> gate transitions to enforced!
+        gate_after_drain = archive_store.confirm_old_writers_drained()
+        assert gate_after_drain["mode"] == "enforced" and gate_after_drain["cas_supported"] is True
+        get_enforced = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert get_enforced["cas_supported"] is True and get_enforced["cas_gate_mode"] == "enforced"
+        assert get_enforced["item_revs"][c_ttl] == 2
+
+        # 3C. Rogue un-drained old write node writes directly to conversation_archives (without active_v2_tx=1):
+        # passive SQLite trigger MUST BOTH advance item_rev AND trip mode='legacy_writer_detected'!
+        with transaction(immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM conversation_archives WHERE conversation_id = ? AND user_id = ?",
+                (c_ttl, owner_id),
+            )
+        # Even if env var tries to force enforced, sticky legacy_writer_detected MUST stay fail-closed!
+        monkeypatch.setenv(archive_store.CAS_GATE_ENV_VAR, "enforced")
+        gate_tripped = archive_store.get_cas_gate_status()
+        assert gate_tripped["mode"] == "legacy_writer_detected"
+        assert gate_tripped["cas_supported"] is False
+        assert gate_tripped["legacy_writer_detected_at"] is not None
+
+        get_tripped = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert get_tripped["cas_supported"] is False
+        assert get_tripped["cas_gate_mode"] == "legacy_writer_detected"
+        assert "item_revs" not in get_tripped
+
+        put_tripped = client.put(
+            f"{route}/{c_ttl}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-after-rogue", "expected_item_rev": 2},
+        )
+        assert put_tripped.status_code == 503
+        assert put_tripped.json()["detail"]["cas_gate_mode"] == "legacy_writer_detected"
+
+        # After draining the rogue node and explicitly confirming drained, rev was bumped 2 -> 3 by trigger!
+        monkeypatch.delenv(archive_store.CAS_GATE_ENV_VAR, raising=False)
+        archive_store.confirm_old_writers_drained()
+        get_recovered = client.get(f"{route}?include_item_revs=1", headers=owner_auth).json()
+        assert get_recovered["cas_supported"] is True
+        assert get_recovered["item_revs"][c_ttl] == 3
+        # Stale expected_item_rev=2 from before rogue old-node write is rejected 409!
+        assert client.put(
+            f"{route}/{c_ttl}",
+            headers=owner_auth,
+            json={"archived": True, "op_id": "op-stale-after-rogue", "expected_item_rev": 2},
+        ).status_code == 409
     finally:
         client.close()

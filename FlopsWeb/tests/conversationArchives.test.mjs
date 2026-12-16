@@ -1274,13 +1274,27 @@ test('Option A Non-optimistic Nav Guard: Real ConversationList blocks navigation
 
   const sync = createConversationArchiveSync({
     request: async (change) => {
-      if (!change) return { conversation_ids: [], epoch: 'e1', seq: 5 };
+      if (!change) return { conversation_ids: [], epoch: 'e1', seq: 5, cas_supported: true, cas_gate_mode: 'enforced', item_revs: {} };
       putCalls += 1;
       if (putMode === '503') throw createArchiveHttpError(503, 'Service Unavailable');
+      if (putMode === 'bad-receipt') {
+        return {
+          conversation_ids: [],
+          epoch: 'e1',
+          seq: 5,
+          cas_supported: true,
+          cas_gate_mode: 'enforced',
+          item_revs: {},
+          op_status: { op_id: 'wrong-op-id', status: 'applied', conversation_id: 'c1', archived: true, epoch: 'e1', seq: 5 },
+        };
+      }
       return {
         conversation_ids: ['c1'],
         epoch: 'e1',
         seq: 6,
+        cas_supported: true,
+        cas_gate_mode: 'enforced',
+        item_revs: { c1: 1 },
         op_status: { op_id: change.op_id, status: 'applied', conversation_id: 'c1', archived: true, epoch: 'e1', seq: 6, replayed: false },
       };
     },
@@ -1433,14 +1447,28 @@ test('Option A Non-optimistic Nav Guard: Real ConversationList blocks navigation
     );
     const dismissBtn = collectElements(badge, (el) => el.type === 'button' && el.props['aria-label'] === '忽略未知状态提示')[0];
     assert.ok(dismissBtn);
+    assert.ok(
+      String(dismissBtn.props.title || '').includes('不会取消') && String(dismissBtn.props.title || '').includes('仍可能'),
+      '忽略 button title MUST warn that earlier request is NOT cancelled and may still execute',
+    );
     // Inline 归档 button on c1 is disabled/hidden while c1 is unknown (only c2 has one)
     const archiveBtnsWhileUnknown = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档');
     assert.equal(archiveBtnsWhileUnknown.length, 1, 'c1 inline 归档 button hidden while unknown');
 
-    // User clicks 忽略 -> unlocks c1 -> then explicit click once server recovers -> navigates cleanly!
+    // User clicks 忽略 -> unlocks c1 -> PUT 200 with mismatched op_id MUST STILL block navigation & mark unknown!
     dismissBtn.props.onClick({ stopPropagation() {} });
     await flushMicrotasks();
     assert.equal(latestSyncState.unconfirmedIds.size, 0);
+    tree = renderList();
+    putMode = 'bad-receipt';
+    const archiveBtnsBad = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档');
+    archiveBtnsBad[0].props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+    assert.deepEqual(navigatedTo, [], 'PUT 200 with mismatched op_id MUST NOT navigate');
+    assert.ok(latestSyncState.unconfirmedIds.has('c1'), 'mismatched PUT 200 receipt marks c1 unknown');
+
+    // Dismiss again, then explicit click with verified 3-field receipt -> navigates cleanly!
+    sync.dismissUnknownOp('c1');
     tree = renderList();
     putMode = 'ok';
     const archiveBtns2 = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档');
@@ -1864,7 +1892,11 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO retry AP
       const includeRevs = parsed.searchParams.get('include_item_revs') === '1';
       if (qOpId) getOpIdQueries.push(qOpId);
       const snap = { conversation_ids: [...serverIds], epoch: 'e1', seq: serverSeq };
-      if (includeRevs || qOpId) snap.item_revs = { ...itemRevs };
+      if (includeRevs || qOpId) {
+        snap.cas_supported = true;
+        snap.cas_gate_mode = 'enforced';
+        snap.item_revs = { ...itemRevs };
+      }
       if (qOpId) {
         const rec = appliedOps.get(qOpId);
         snap.op_status = rec
@@ -1907,7 +1939,14 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO retry AP
               conversation_id: id,
               expected_item_rev: body.expected_item_rev,
               current_item_rev: curRev,
-              snapshot: { conversation_ids: [...serverIds], epoch: 'e1', seq: serverSeq, item_revs: { ...itemRevs } },
+              snapshot: {
+                conversation_ids: [...serverIds],
+                epoch: 'e1',
+                seq: serverSeq,
+                cas_supported: true,
+                cas_gate_mode: 'enforced',
+                item_revs: { ...itemRevs },
+              },
             },
           }),
         };
@@ -1927,6 +1966,8 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO retry AP
           conversation_ids: [...serverIds],
           epoch: 'e1',
           seq: serverSeq,
+          cas_supported: true,
+          cas_gate_mode: 'enforced',
           item_revs: { ...itemRevs },
           op_status: { op_id: body.op_id, status: 'applied', ...rec, replayed: false },
         }),
@@ -2013,7 +2054,7 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO retry AP
     assert.equal(api.archivedIds.has('c1'), false, '409 snapshot adopted into hook state');
     assert.equal(api.unconfirmedArchiveIds.size, 0);
 
-    // 7. Manual dismiss escape hatch works cleanly!
+    // 7. Manual dismiss escape hatch unlocks AND surfaces honest non-cancellation warning!
     nextPutMode = 'timeout';
     await assert.rejects(() => api.setConversationArchived('c1', true), (e) => e.resultUnknown === true);
     api = h.render(useConversationArchives, u1Props);
@@ -2021,6 +2062,10 @@ test('Option A Real Web Hook + UI: timeout marks 结果未知 with ZERO retry AP
     api.dismissUnknownArchiveOp('c1');
     api = h.render(useConversationArchives, u1Props);
     assert.equal(api.unconfirmedArchiveIds.size, 0);
+    assert.ok(
+      api.archiveError.includes('不会取消') && api.archiveError.includes('仍可能'),
+      'dismissUnknownArchiveOp MUST display honest warning that old op may still execute',
+    );
 
     h.unmount();
   } finally {

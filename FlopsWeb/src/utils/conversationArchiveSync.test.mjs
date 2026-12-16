@@ -13,6 +13,26 @@ const frame = (ids, seq, epoch = 'epoch-1', extra = {}) => ({
   ...extra,
 });
 
+const casFrame = (ids, seq, epoch = 'epoch-1', itemRevs = {}, extra = {}) => ({
+  conversation_ids: ids,
+  seq,
+  epoch,
+  cas_supported: true,
+  cas_gate_mode: 'enforced',
+  item_revs: itemRevs,
+  ...extra,
+});
+
+const appliedReceipt = (change, seq, epoch = 'epoch-1') => ({
+  op_id: change.op_id,
+  status: 'applied',
+  conversation_id: change.id,
+  archived: change.archived,
+  epoch,
+  seq,
+  replayed: false,
+});
+
 function deferred() {
   let resolve;
   let reject;
@@ -23,13 +43,14 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function makeClient(requestImpl) {
+function makeClient(requestImpl, opts = {}) {
   const states = [];
   const errors = [];
   const sync = createConversationArchiveSync({
     request: requestImpl,
     onChange: (state) => states.push(state),
     onError: (err) => errors.push(err),
+    ...opts,
   });
   return { sync, states, errors, last: () => states[states.length - 1] };
 }
@@ -97,9 +118,12 @@ test('First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concur
   const c = makeClient((change) => {
     if (!change) {
       getCalls += 1;
-      return Promise.resolve(frame([], 0, '0', { item_revs: {} }));
+      return Promise.resolve(casFrame([], 0, '0', {}));
     }
-    return Promise.resolve(frame(['c1'], 1, 'uuid-epoch-1', { item_rev: 1, item_revs: { c1: 1 } }));
+    return Promise.resolve(casFrame(['c1'], 1, 'uuid-epoch-1', { c1: 1 }, {
+      item_rev: 1,
+      op_status: appliedReceipt(change, 1, 'uuid-epoch-1'),
+    }));
   });
   await c.sync.start();
   await c.sync.setArchived('c1', true);
@@ -112,12 +136,14 @@ test('First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concur
   const putDef = deferred();
   const concGetDef = deferred();
   let r2 = 0;
+  let lastChange2 = null;
   const cRace = makeClient((change) => {
     if (!change) {
       r2 += 1;
-      if (r2 === 1) return Promise.resolve(frame([], 0, '0', { item_revs: {} }));
+      if (r2 === 1) return Promise.resolve(casFrame([], 0, '0', {}));
       return concGetDef.promise;
     }
+    lastChange2 = change;
     return putDef.promise;
   });
   await cRace.sync.start();
@@ -126,8 +152,11 @@ test('First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concur
   const pFirst = cRace.sync.setArchived('c1', true);
   // Start concurrent GET while PUT is in flight -> returns stale 0/0!
   const pConcGet = cRace.sync.refresh({ silentOnError: true });
-  concGetDef.resolve(frame([], 0, '0', { item_revs: {} }));
-  putDef.resolve(frame(['c1'], 1, 'uuid-epoch-2', { item_rev: 1, item_revs: { c1: 1 } }));
+  concGetDef.resolve(casFrame([], 0, '0', {}));
+  putDef.resolve(casFrame(['c1'], 1, 'uuid-epoch-2', { c1: 1 }, {
+    item_rev: 1,
+    op_status: appliedReceipt(lastChange2, 1, 'uuid-epoch-2'),
+  }));
   await pConcGet;
   await pFirst;
   assert.equal(cRace.last().epoch, 'uuid-epoch-2', '0/0 concurrent GET MUST NOT cause false conflict on successful PUT');
@@ -140,40 +169,39 @@ test('First archive transitions epoch 0 -> uuid directly AND resolves 0/0 concur
     const pD = deferred();
     const gD = deferred();
     let reads = 0;
-    let lastOpId = null;
+    let lastChange = null;
     const cs = makeClient((change) => {
       if (!change) {
         reads += 1;
-        if (reads === 1) return Promise.resolve(frame([], 5, 'e1', { item_revs: {} }));
+        if (reads === 1) return Promise.resolve(casFrame([], 5, 'e1', {}));
         if (reads === 2) return gD.promise;
         if (scenario === 'success') {
-          return Promise.resolve(frame(['c1'], 2, 'e2', {
-            item_revs: { c1: 1 },
-            op_status: { op_id: lastOpId, status: 'applied', conversation_id: 'c1', archived: true, epoch: 'e2', seq: 2 },
+          return Promise.resolve(casFrame(['c1'], 2, 'e2', { c1: 1 }, {
+            op_status: appliedReceipt(lastChange, 2, 'e2'),
           }));
         }
         if (scenario === 'conflict') {
-          return Promise.resolve(frame([], 3, 'e2', {
-            item_revs: { c1: 2 },
-            op_status: { op_id: lastOpId, status: 'applied', conversation_id: 'c1', archived: true, epoch: 'e2', seq: 2 },
+          return Promise.resolve(casFrame([], 3, 'e2', { c1: 2 }, {
+            op_status: appliedReceipt(lastChange, 2, 'e2'),
           }));
         }
         if (scenario === 'unknown-503') {
           return Promise.reject(createArchiveHttpError(503, 'Service Unavailable'));
         }
-        return Promise.resolve(frame([], 0, 'e4', {
-          item_revs: {},
-          op_status: { op_id: lastOpId, status: 'not_found' },
+        return Promise.resolve(casFrame([], 0, 'e4', {}, {
+          op_status: { op_id: lastChange.op_id, status: 'not_found' },
         }));
       }
-      lastOpId = change.op_id;
+      lastChange = change;
       return pD.promise;
     });
     await cs.sync.start();
     const pW = cs.sync.setArchived('c1', true);
     const pG = cs.sync.refresh({ silentOnError: true });
-    gD.resolve(frame([], 1, 'e3', { item_revs: {} }));
-    pD.resolve(frame(['c1'], 2, 'e2', { item_revs: { c1: 1 } }));
+    gD.resolve(casFrame([], 1, 'e3', {}));
+    pD.resolve(casFrame(['c1'], 2, 'e2', { c1: 1 }, {
+      op_status: appliedReceipt(lastChange, 2, 'e2'),
+    }));
     await pG;
     if (scenario === 'success') {
       await pW;
@@ -282,7 +310,7 @@ test('Honest unknown outcome: removes unsafe retry, blocks setArchived while unk
   const c = makeClient((change, opts = {}) => {
     if (!change) {
       if (opts.opId) getOpIds.push(opts.opId);
-      const snap = frame([...serverIds], serverSeq, 'e1', { item_revs: { ...serverItemRevs } });
+      const snap = casFrame([...serverIds], serverSeq, 'e1', { ...serverItemRevs });
       if (opts.opId) {
         if (corruptReceiptMode === 'wrong-conv') {
           snap.op_status = { op_id: opts.opId, status: 'applied', conversation_id: 'other-id', archived: false, epoch: 'e1', seq: 6 };
@@ -307,7 +335,7 @@ test('Honest unknown outcome: removes unsafe retry, blocks setArchived while unk
       return Promise.reject(
         createArchiveHttpError(409, 'Conflict', {
           conflictMessage: '该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作',
-          conflictSnapshot: frame(['target'], 9, 'e1', { item_revs: { target: 4 } }),
+          conflictSnapshot: casFrame(['target'], 9, 'e1', { target: 4 }),
         }),
       );
     }
@@ -319,9 +347,8 @@ test('Honest unknown outcome: removes unsafe retry, blocks setArchived while unk
     serverItemRevs[change.id] = (serverItemRevs[change.id] || 0) + 1;
     const rec = { conversation_id: change.id, archived: change.archived, epoch: 'e1', seq: serverSeq };
     if (change.op_id) appliedOps.set(change.op_id, rec);
-    return Promise.resolve(frame([...serverIds], serverSeq, 'e1', {
+    return Promise.resolve(casFrame([...serverIds], serverSeq, 'e1', { ...serverItemRevs }, {
       item_rev: serverItemRevs[change.id],
-      item_revs: { ...serverItemRevs },
       op_status: { op_id: change.op_id, status: 'applied', ...rec, replayed: false },
     }));
   });
@@ -417,8 +444,10 @@ test('Old server compatibility (404/405/501 degrade + no op_status dismiss escap
   assert.equal(cNoOpStatus.last().unconfirmedIds.has('other'), false);
   assert.ok(cNoOpStatus.last().unconfirmedIds.has('target'), '422 on other ID preserves existing unknown');
 
-  // Explicit user dismiss clears unknown cleanly!
-  cNoOpStatus.sync.dismissUnknownOp('target');
+  // Explicit user dismiss clears unknown AND returns honest non-cancellation warning!
+  const dismissRes = cNoOpStatus.sync.dismissUnknownOp('target');
+  assert.equal(dismissRes.dismissed, true);
+  assert.ok(dismissRes.warning.includes('不会取消') && dismissRes.warning.includes('仍可能'));
   assert.equal(cNoOpStatus.last().unconfirmedIds.size, 0);
 
   // 3. Dispose aborts in-flight requests and drops delayed responses.
@@ -435,4 +464,101 @@ test('Old server compatibility (404/405/501 degrade + no op_status dismiss escap
   delayed.resolve(frame(['leak'], 99, 'e1'));
   await startP;
   assert.equal(cDisp.states.length, 0, 'disposed sync never emits delayed frames');
+});
+
+test('Counterexample 3: SSE-before-GET / held initial GET forbids writes (0 PUTs); draining/legacy_writer_detected blocks writes; confirmed legacy server exposes legacyDegraded & respects strict policy', async () => {
+  // 3A. Initial GET held while SSE arrives first -> casCapability stays 'unknown' -> setArchived MUST reject with 0 PUTs!
+  const initGetDef = deferred();
+  const putCalls = [];
+  const c = makeClient((change) => {
+    if (!change) return initGetDef.promise;
+    putCalls.push(change);
+    return Promise.resolve(casFrame(['c1'], 6, 'e1', { c1: 2 }, {
+      item_rev: 2,
+      op_status: appliedReceipt(change, 6, 'e1'),
+    }));
+  });
+  const startP = c.sync.start();
+  c.sync.receive(frame([], 5, 'e1'), { connectionId: 'conn-1' });
+  assert.equal(c.last().supported, true);
+  assert.equal(c.last().casCapability, 'unknown');
+  assert.equal(c.last().canWrite, false);
+
+  await assert.rejects(() => c.sync.setArchived('c1', true), (e) => e.capabilityUnknown === true);
+  assert.equal(putCalls.length, 0, 'SSE-before-GET MUST NOT send unconditional PUT');
+
+  // Once initial GET resolves with cas_supported=true + item_revs (same seq=5 as SSE!), capability upgrades & conditional PUT works!
+  initGetDef.resolve(casFrame([], 5, 'e1', { c1: 1 }));
+  await startP;
+  assert.equal(c.last().casCapability, 'supported');
+  assert.equal(c.last().casSupported, true);
+  assert.equal(c.last().canWrite, true);
+
+  await c.sync.setArchived('c1', true);
+  assert.equal(putCalls.length, 1);
+  assert.equal(putCalls[0].expected_item_rev, 1, 'conditional PUT carries expected_item_rev after GET confirmed CAS');
+
+  // 3B. Server in draining / legacy_writer_detected mode -> gate_disabled -> ZERO PUTs!
+  const drainPuts = [];
+  const cDrain = makeClient((change) => {
+    if (!change) {
+      return Promise.resolve(frame([], 5, 'e1', { cas_supported: false, cas_gate_mode: 'draining' }));
+    }
+    drainPuts.push(change);
+    return Promise.resolve(frame(['c1'], 6, 'e1'));
+  });
+  await cDrain.sync.start();
+  assert.equal(cDrain.last().casCapability, 'gate_disabled');
+  assert.equal(cDrain.last().casGateMode, 'draining');
+  assert.equal(cDrain.last().canWrite, false);
+  await assert.rejects(() => cDrain.sync.setArchived('c1', true), (e) => e.casGateBlocked === true);
+  assert.equal(drainPuts.length, 0);
+
+  // 3C. Confirmed old pre-CAS server exposes legacyDegraded=true, casSupported=false, and obeys allowLegacyNoCasWrites=false!
+  const legacyPuts = [];
+  const cStrictLegacy = makeClient((change) => {
+    if (!change) return Promise.resolve(frame([], 5, 'e1'));
+    legacyPuts.push(change);
+    return Promise.resolve(frame(['c1'], 6, 'e1'));
+  }, { allowLegacyNoCasWrites: false });
+  await cStrictLegacy.sync.start();
+  assert.equal(cStrictLegacy.last().casCapability, 'legacy_no_cas');
+  assert.equal(cStrictLegacy.last().casSupported, false);
+  assert.equal(cStrictLegacy.last().legacyDegraded, true);
+  assert.equal(cStrictLegacy.last().canWrite, false);
+  await assert.rejects(() => cStrictLegacy.sync.setArchived('c1', true), (e) => e.legacyWriteBlocked === true);
+  assert.equal(legacyPuts.length, 0);
+});
+
+test('Counterexample 4: PUT 200 MUST verify op_id + conversation_id + archived direction (rejects mismatch/missing as resultUnknown) and dismiss warns old op may still run', async () => {
+  for (const badMode of ['wrong_op_id', 'wrong_conv', 'wrong_dir', 'missing_receipt']) {
+    const c = makeClient((change) => {
+      if (!change) return Promise.resolve(casFrame([], 5, 'e1', { c1: 1 }));
+      const badReceipt =
+        badMode === 'missing_receipt'
+          ? undefined
+          : {
+              op_id: badMode === 'wrong_op_id' ? 'other-op' : change.op_id,
+              status: 'applied',
+              conversation_id: badMode === 'wrong_conv' ? 'other-conv' : change.id,
+              archived: badMode === 'wrong_dir' ? !change.archived : change.archived,
+              epoch: 'e1',
+              seq: 6,
+            };
+      return Promise.resolve(casFrame(['c1'], 6, 'e1', { c1: 2 }, {
+        ...(badReceipt !== undefined ? { op_status: badReceipt } : {}),
+      }));
+    });
+    await c.sync.start();
+    await assert.rejects(
+      () => c.sync.setArchived('c1', true),
+      (e) => e.resultUnknown === true && e.receiptMismatch === true,
+      `PUT 200 with ${badMode} MUST NOT resolve as success`,
+    );
+    assert.ok(c.last().unconfirmedIds.has('c1'), `${badMode} keeps c1 marked unknown`);
+    const dis = c.sync.dismissUnknownOp('c1');
+    assert.equal(dis.dismissed, true);
+    assert.ok(dis.warning.includes('不会取消') && dis.warning.includes('仍可能'));
+    c.sync.dispose();
+  }
 });

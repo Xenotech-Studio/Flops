@@ -13270,6 +13270,16 @@ async def put_conversation_archive(
             normalized_op_id,
             expected_item_rev,
         )
+    except conversation_archives.ArchiveCasGateNotEnforced as gate_err:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "archive_cas_gate_not_enforced",
+                "cas_gate_mode": gate_err.mode,
+                "legacy_writer_detected_at": gate_err.legacy_writer_detected_at,
+                "message": "服务端尚未排空旧写节点，归档条件写入已暂时禁用以防止并发覆盖，请待升级完成后再试",
+            },
+        ) from gate_err
     except conversation_archives.ArchiveItemRevisionConflict as conflict:
         raise HTTPException(
             status_code=409,
