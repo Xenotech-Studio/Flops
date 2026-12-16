@@ -14,10 +14,15 @@
  * - Internal read results distinguish genuine authoritative responses (`applied`) from superseded,
  *   discarded, aborted, unsupported, or failed reads — a superseded read whose replacement fails
  *   (e.g. 503) NEVER falls back to cached `serverFrame`.
- * - Post-PUT confirmation verifies BOTH operation version (`epoch === putFrame.epoch && seq >= putFrame.seq`)
- *   AND target membership (`conversation_ids.includes(id) === archived`). On failure or conflict it
- *   keeps retrying and, if retries exhaust, explicitly rejects with `confirmationPending: true` while
- *   preserving unconfirmed projection in `unconfirmedOps` (never falsely resolving or navigating).
+ * - Post-PUT completion (both direct adoption and confirm-GET) strictly distinguishes three outcomes:
+ *   1. `confirmed`: final accepted authoritative snapshot covers `putFrame` (`epoch === putFrame.epoch &&
+ *      seq >= putFrame.seq`) AND target membership matches `archived` -> resolves cleanly.
+ *   2. `conflict`: authoritative snapshot covers `putFrame` (`epoch === putFrame.epoch && seq >= putFrame.seq`)
+ *      AND explicitly contradicts `archived` -> converges UI to authoritative `serverFrame` (no stale
+ *      `unconfirmedOps`), surfaces error via `onError`, and rejects with `authoritativeConflict: true`.
+ *   3. `unknown`: confirmation failed (`503`/network/superseded) or only saw an older/other epoch ->
+ *      tracks in `unconfirmedOps` (rejects with `confirmationPending: true`, never navigates) and
+ *      avoids exposing potentially-archived items into the active list until server truth arrives.
  */
 
 const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
@@ -83,6 +88,24 @@ function isFrameConfirmedForOp(frame, op) {
   return frame.conversation_ids.includes(op.id) === op.archived;
 }
 
+function isDefinitiveAuthoritativeConflict(frame, op) {
+  if (!frame || !op?.putFrame) return false;
+  if (frame.epoch !== op.putFrame.epoch) return false;
+  if (frame.seq < op.putFrame.seq) return false;
+  return frame.conversation_ids.includes(op.id) !== op.archived;
+}
+
+function createAuthoritativeConflictError(archived) {
+  const err = new Error(
+    archived
+      ? '该对话已在其他设备恢复，当前保持未归档状态'
+      : '该对话已在其他设备重新归档，当前保持已归档状态',
+  );
+  err.confirmationConflict = true;
+  err.authoritativeConflict = true;
+  return err;
+}
+
 export function createConversationArchiveSync({
   request,
   onChange,
@@ -132,10 +155,14 @@ export function createConversationArchiveSync({
       retryWake = wake;
     });
 
-  const pruneSatisfiedUnconfirmedOps = () => {
+  const pruneResolvedUnconfirmedOps = () => {
     if (!serverFrame || unconfirmedOps.length === 0) return false;
     const before = unconfirmedOps.length;
-    unconfirmedOps = unconfirmedOps.filter((op) => !isFrameConfirmedForOp(serverFrame, op));
+    unconfirmedOps = unconfirmedOps.filter(
+      (op) =>
+        !isFrameConfirmedForOp(serverFrame, op) &&
+        !isDefinitiveAuthoritativeConflict(serverFrame, op),
+    );
     if (unconfirmedOps.length === 0) {
       pendingConfirmTrigger = null;
     }
@@ -145,7 +172,19 @@ export function createConversationArchiveSync({
   const emit = () => {
     if (disposed) return;
     const baseIds = serverFrame ? serverFrame.conversation_ids : [];
-    const projectedOps = unconfirmedOps.length > 0 ? [...unconfirmedOps, ...pending] : pending;
+    // Privacy-preserving projection for genuinely unknown state:
+    // - Unconfirmed archives (`archived: true`) remain projected into `archiveIds` (hidden from active).
+    // - Unconfirmed or uncertain unarchives (`archived: false`) do NOT optimistically remove the item
+    //   from `archiveIds` while server truth is unknown, avoiding exposing still-possibly-archived items.
+    const safeUnconfirmedProjections = unconfirmedOps.filter((op) => op.archived === true);
+    const safePendingProjections = pending.filter(
+      (op) => !(op.archived === false && op.confirmUncertain),
+    );
+    const projectedOps =
+      safeUnconfirmedProjections.length > 0
+        ? [...safeUnconfirmedProjections, ...safePendingProjections]
+        : safePendingProjections;
+    const allTrackedOps = unconfirmedOps.length > 0 ? [...unconfirmedOps, ...pending] : pending;
     const archiveIds = supported ? projectArchiveIds(baseIds, projectedOps) : [];
     onChange?.({
       archiveIds,
@@ -155,7 +194,7 @@ export function createConversationArchiveSync({
       unsupported,
       seq: serverFrame ? serverFrame.seq : -1,
       epoch: serverFrame?.epoch,
-      pendingIds: new Set(projectedOps.map((p) => p.id)),
+      pendingIds: new Set(allTrackedOps.map((p) => p.id)),
       unconfirmedIds: new Set(unconfirmedOps.map((p) => p.id)),
     });
   };
@@ -182,7 +221,7 @@ export function createConversationArchiveSync({
     lastAcceptedMeta = { source, connectionId };
     supported = true;
     unsupported = false;
-    pruneSatisfiedUnconfirmedOps();
+    pruneResolvedUnconfirmedOps();
     wakeRetryWait();
     emit();
     return true;
@@ -203,11 +242,6 @@ export function createConversationArchiveSync({
     return false;
   };
 
-  /**
-   * Internal structured refresh returning `{ status, frame, error }` so callers can cleanly
-   * distinguish a genuine authoritative response (`applied`) from `superseded`, `discarded`,
-   * `failed`, `unsupported`, or `aborted` without ever mistaking cached `serverFrame` for fresh truth.
-   */
   const refreshInternal = ({
     silentOnError = false,
     confirmRollback = false,
@@ -241,17 +275,13 @@ export function createConversationArchiveSync({
           isLatestRead;
         const frameAdvancedDuringRead = frameRevision !== startFrameRevision;
 
-        // If a newer read is in flight, follow its real outcome (never fall back to cached serverFrame!).
         if (!isLatestRead) {
           if (latestRefreshRun && latestRefreshRun !== run) {
             return await latestRefreshRun;
           }
-          // The newer read already finished before we returned: never fabricate authoritative truth.
           return { status: 'superseded', frame: null, error: null };
         }
 
-        // If a newer frame advanced serverFrame while this GET was in flight, discard this stale GET
-        // so it can NEVER roll back the newer frame; re-query if rollback/epoch ambiguity remains.
         if (frameAdvancedDuringRead) {
           if (canConfirmRollback) {
             rollbackConfirmMinReadId = 0;
@@ -291,9 +321,7 @@ export function createConversationArchiveSync({
         const allowRollback = canConfirmRollback || (changedEpoch && isLatestRead);
         const applied = accept(normalizedRaw, { allowRollback, source: 'get' });
         if (!applied) {
-          // Even if normalizedRaw matched current serverFrame (seq === serverFrame.seq, same epoch),
-          // this GET was a genuine authoritative latest read; re-check unconfirmedOps against it.
-          const pruned = pruneSatisfiedUnconfirmedOps();
+          const pruned = pruneResolvedUnconfirmedOps();
           if (pruned) emit();
         }
         return { status: 'applied', frame: normalizedRaw, error: null };
@@ -381,9 +409,12 @@ export function createConversationArchiveSync({
     let lastErr = null;
 
     for (let attempt = 0; attempt <= retries.length; attempt += 1) {
-      if (disposed) return { confirmed: false, error: null };
+      if (disposed) return { outcome: 'aborted', error: null };
       if (isFrameConfirmedForOp(serverFrame, current)) {
-        return { confirmed: true, error: null };
+        return { outcome: 'confirmed', error: null };
+      }
+      if (isDefinitiveAuthoritativeConflict(serverFrame, current)) {
+        return { outcome: 'conflict', error: createAuthoritativeConflictError(current.archived) };
       }
 
       const res = await refreshInternal({
@@ -396,29 +427,68 @@ export function createConversationArchiveSync({
         },
       });
       if (disposed || res.status === 'aborted') {
-        return { confirmed: false, error: res.error };
+        return { outcome: 'aborted', error: res.error };
       }
       if (res.status === 'applied') {
         if (isFrameConfirmedForOp(res.frame, current)) {
-          return { confirmed: true, error: null };
+          return { outcome: 'confirmed', error: null };
         }
-        const conflictErr = new Error('归档状态与服务端最新快照不一致，请稍后重试');
-        conflictErr.confirmationConflict = true;
-        lastErr = conflictErr;
+        if (isDefinitiveAuthoritativeConflict(res.frame, current)) {
+          return { outcome: 'conflict', error: createAuthoritativeConflictError(current.archived) };
+        }
+        // Authoritative GET returned an older/different epoch that does not yet cover putFrame:
+        // state is still genuinely unknown; mark uncertain and retry.
+        lastErr = new Error('归档状态尚未同步到最新版本，请稍后重试');
+      } else if (isFrameConfirmedForOp(serverFrame, current)) {
+        return { outcome: 'confirmed', error: null };
+      } else if (isDefinitiveAuthoritativeConflict(serverFrame, current)) {
+        return { outcome: 'conflict', error: createAuthoritativeConflictError(current.archived) };
       } else if (res.status === 'failed') {
         lastErr = res.error;
-      } else if (isFrameConfirmedForOp(serverFrame, current)) {
-        return { confirmed: true, error: null };
       } else {
         lastErr = res.error || new Error('归档状态确认被中断，请稍后重试');
       }
 
+      if (!current.confirmUncertain) {
+        current.confirmUncertain = true;
+        emit();
+      }
       if (attempt < retries.length && !disposed) {
         await sleepForRetry(retries[attempt]);
       }
     }
 
-    return { confirmed: false, error: lastErr || new Error('归档状态确认失败，请稍后重试') };
+    return { outcome: 'unknown', error: lastErr || new Error('归档状态确认失败，请稍后重试') };
+  };
+
+  const settleConflict = (current, conflictErr) => {
+    if (pending[0] === current) pending.shift();
+    unconfirmedOps = unconfirmedOps.filter((op) => op.id !== current.id);
+    if (unconfirmedOps.length === 0) pendingConfirmTrigger = null;
+    emit();
+    const err = conflictErr || createAuthoritativeConflictError(current.archived);
+    onError?.(err);
+    current.reject(err);
+  };
+
+  const settleUnknown = (current, unknownErr) => {
+    if (pending[0] === current) pending.shift();
+    unconfirmedOps = [
+      ...unconfirmedOps.filter((op) => op.id !== current.id),
+      { id: current.id, archived: current.archived, putFrame: current.putFrame },
+    ];
+    pendingConfirmTrigger = {
+      epoch: current.putFrame.epoch,
+      seq: current.putFrame.seq,
+      forceReconfirm: true,
+    };
+    emit();
+    const finalErr = unknownErr || new Error('归档状态确认失败，请稍后重试');
+    finalErr.confirmationPending = true;
+    if (finalErr?.name !== 'AbortError') {
+      onError?.(finalErr);
+    }
+    current.reject(finalErr);
   };
 
   const drain = async () => {
@@ -451,37 +521,30 @@ export function createConversationArchiveSync({
 
           if (canAdoptDirectly) {
             accept(putFrame, { allowRollback: false, source: 'put' });
-            if (pending[0] === current) pending.shift();
-            emit();
-            current.resolve(serverFrame);
-          } else {
-            const { confirmed, error: confirmErr } = await confirmPutAfterResponse(current);
-            if (disposed) break;
-            if (confirmed) {
+            // Always verify the FINAL accepted serverFrame satisfies both version AND target
+            // membership (handles same-epoch SSE e1/7 negating in-flight PUT e1/6!).
+            if (isFrameConfirmedForOp(serverFrame, current)) {
               if (pending[0] === current) pending.shift();
               emit();
               current.resolve(serverFrame);
-            } else {
-              // Confirmation failed or conflicted after retries: preserve unconfirmed optimistic
-              // projection (never silently drop it or falsely resolve success / allow navigation).
-              if (pending[0] === current) pending.shift();
-              unconfirmedOps = [
-                ...unconfirmedOps.filter((op) => op.id !== current.id),
-                { id: current.id, archived: current.archived, putFrame },
-              ];
-              pendingConfirmTrigger = {
-                epoch: putFrame.epoch,
-                seq: putFrame.seq,
-                forceReconfirm: true,
-              };
-              emit();
-              const finalErr = confirmErr || new Error('归档状态确认失败，请稍后重试');
-              finalErr.confirmationPending = true;
-              if (finalErr?.name !== 'AbortError') {
-                onError?.(finalErr);
-              }
-              current.reject(finalErr);
+              continue;
             }
+            if (isDefinitiveAuthoritativeConflict(serverFrame, current)) {
+              settleConflict(current, createAuthoritativeConflictError(current.archived));
+              continue;
+            }
+          }
+
+          const { outcome, error: confirmErr } = await confirmPutAfterResponse(current);
+          if (disposed || outcome === 'aborted') break;
+          if (outcome === 'confirmed') {
+            if (pending[0] === current) pending.shift();
+            emit();
+            current.resolve(serverFrame);
+          } else if (outcome === 'conflict') {
+            settleConflict(current, confirmErr);
+          } else {
+            settleUnknown(current, confirmErr);
           }
         } catch (error) {
           if (disposed) break;
@@ -537,6 +600,7 @@ export function createConversationArchiveSync({
           reject,
           putSucceeded: false,
           putFrame: null,
+          confirmUncertain: false,
         });
         emit();
         void drain();

@@ -1562,3 +1562,359 @@ test('R2 Finding 2: Real ConversationList + createConversationArchiveSync does N
     globalThis.fetch = origFetch;
   }
 });
+
+test('R4 Findings 1 & 3: Real ConversationList blocks navigation on same-epoch SSE conflict (e1/5 -> PUT e1/6 -> SSE e1/7) and enforces account-scoped one-shot expandArchivedRequest', async () => {
+  const { createConversationArchiveSync } = await import(
+    path.resolve(process.cwd(), 'src/utils/conversationArchiveSync.js')
+  );
+  const listPath = path.resolve(process.cwd(), 'src/components/ConversationList.jsx');
+  const built = await esbuild.build({
+    entryPoints: [listPath],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    jsx: 'transform',
+    jsxFactory: 'React.createElement',
+    jsxFragment: 'React.Fragment',
+    external: [
+      'react', 'react-dom', 'react-router-dom', '@tanstack/react-virtual', 'lucide-react',
+      '../userSystem/app/index.js', '../context/DisplaySettingsContext.jsx',
+      '../utils/sidebarSnapshotCache.js', '../utils/flowtaskSidebarStorage.js',
+      '../utils/convTitleDecrypt.js', '../utils/subagentAccessEvents.js',
+      '../flops-chat-ui', '../flops-chat-ui/backgroundTasks.js',
+      '../flops-chat-ui/UsageHoverTooltip.jsx', '../utils/clientInstance.js',
+      '../utils/userTime.js', '../utils/conversationTimeSort.js',
+      './FlowtaskCreateProjectModal.jsx', './FlowtaskCreateFolderModal.jsx',
+      './sidebarRowsModel.js',
+    ],
+    plugins: [{
+      name: 'ignore-css',
+      setup(build) {
+        build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
+      },
+    }],
+  });
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  let currentUser = { id: 'u1' };
+  const navigatedTo = [];
+  let resolvePut = null;
+  let latestSync = { archiveIds: [], archivedIds: new Set(), unconfirmedIds: new Set(), supported: false };
+  const syncErrors = [];
+
+  const sync = createConversationArchiveSync({
+    request: async (change) => {
+      if (!change) return { conversation_ids: [], epoch: 'e1', seq: 5 };
+      return new Promise((resolve) => {
+        resolvePut = () => resolve({ conversation_ids: ['c1'], epoch: 'e1', seq: 6 });
+      });
+    },
+    onChange: (st) => { latestSync = st; },
+    onError: (e) => { syncErrors.push(e); },
+  });
+  await sync.start();
+
+  globalThis.window = {
+    location: { origin: 'https://flops.example.test' },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    matchMedia: () => ({ matches: true }),
+    open() {},
+  };
+  globalThis.document = { body: {}, addEventListener() {}, removeEventListener() {} };
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/conversations/inbox/stream')) {
+      return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () =>
+        currentUser.id === 'u1'
+          ? [
+              { id: 'c1', title: 'U1 First', updated_at: '2026-12-15T10:00:00Z' },
+              { id: 'c2', title: 'U1 Second', updated_at: '2026-12-15T09:00:00Z' },
+              { id: 'u1-leg', title: 'U1 Secret Legacy', updated_at: '2026-12-15T08:00:00Z' },
+            ]
+          : [
+              { id: 'u2-act', title: 'U2 Active', updated_at: '2026-12-15T11:00:00Z' },
+              { id: 'u2-leg', title: 'U2 Secret Legacy', updated_at: '2026-12-15T08:00:00Z' },
+            ],
+    };
+  };
+
+  const harness = createHookHarness();
+  const Dummy = () => null;
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', 'React', built.outputFiles[0].text)(
+    (spec) => {
+      if (spec === 'react') return { __esModule: true, default: harness.ReactMock, ...harness.ReactMock };
+      if (spec === 'react-dom') return { createPortal: (n) => n };
+      if (spec === 'react-router-dom') return { useNavigate: () => (to) => navigatedTo.push(to) };
+      if (spec === '@tanstack/react-virtual') {
+        return {
+          useVirtualizer: ({ count }) => ({
+            getTotalSize: () => count * 44,
+            getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+            measureElement: () => {},
+          }),
+        };
+      }
+      if (spec === 'lucide-react') return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+      if (spec === '../userSystem/app/index.js') return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: `Bearer ${currentUser.id}` }), user: currentUser }) };
+      if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+      if (spec === '../utils/sidebarSnapshotCache.js') {
+        return {
+          readSidebarSnapshot: (uid) =>
+            uid === 'u1'
+              ? {
+                  conversations: [
+                    { id: 'c1', title: 'U1 First', updated_at: '2026-12-15T10:00:00Z' },
+                    { id: 'c2', title: 'U1 Second', updated_at: '2026-12-15T09:00:00Z' },
+                    { id: 'u1-leg', title: 'U1 Secret Legacy', updated_at: '2026-12-15T08:00:00Z' },
+                  ],
+                  projects: [],
+                  foldersByProject: {},
+                }
+              : {
+                  conversations: [
+                    { id: 'u2-act', title: 'U2 Active', updated_at: '2026-12-15T11:00:00Z' },
+                    { id: 'u2-leg', title: 'U2 Secret Legacy', updated_at: '2026-12-15T08:00:00Z' },
+                  ],
+                  projects: [],
+                  foldersByProject: {},
+                },
+          writeSidebarConversations: () => {},
+          writeSidebarProjects: () => {},
+          writeSidebarFoldersByProject: () => {},
+          conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+          projectListFingerprint: () => 'p',
+          foldersByProjectFingerprint: () => 'f',
+        };
+      }
+      if (spec === '../utils/flowtaskSidebarStorage.js') {
+        return {
+          getExpandedFlowtaskProjectIds: () => new Set(),
+          setExpandedFlowtaskProjectIds: () => {},
+          getProjectArchivedExpandedIds: () => new Set(),
+          setProjectArchivedExpandedIds: () => {},
+          getGlobalArchivedSectionExpanded: () => false,
+          setGlobalArchivedSectionExpanded: () => {},
+          getExpandedFlowtaskFolderIds: () => new Set(),
+          setExpandedFlowtaskFolderIds: () => {},
+        };
+      }
+      if (spec === '../utils/convTitleDecrypt.js') return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+      if (spec === '../utils/subagentAccessEvents.js') return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+      if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+      if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+      if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+      if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+      if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+      if (spec === '../utils/conversationTimeSort.js') {
+        return { filterAndSortArchivedByUpdatedAtDesc: (list, ids) => (list || []).filter((c) => ids.has(String(c.id))) };
+      }
+      if (spec === './sidebarRowsModel.js') {
+        return {
+          buildSidebarRows: ({ conversations, archivedIds }) =>
+            (conversations || []).filter((c) => !archivedIds.has(String(c.id))).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+        };
+      }
+      return { __esModule: true, default: Dummy };
+    },
+    mod,
+    mod.exports,
+    harness.ReactMock,
+  );
+  const ConversationList = mod.exports.default;
+
+  try {
+    // R4 Finding 1: Real ConversationList blocks navigation when same-epoch SSE e1/7 negates in-flight PUT e1/6
+    let tree = harness.render(ConversationList, {
+      activeConversationId: 'c1',
+      archivedIds: latestSync.archivedIds,
+      syncedArchivedIds: latestSync.archivedIds,
+      legacyPendingIds: new Set(['u1-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      onSetConversationArchived: (id, archived) => sync.setArchived(id, archived),
+    });
+    const archBtn = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档')[0];
+    archBtn.props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+
+    sync.receive({ conversation_ids: [], epoch: 'e1', seq: 7 }, { connectionId: 1 });
+    resolvePut?.();
+    await flushMicrotasks();
+
+    assert.deepEqual(navigatedTo, [], 'MUST NOT navigate on same-epoch SSE conflict');
+    assert.equal(syncErrors.length, 1);
+    assert.equal(syncErrors[0].authoritativeConflict, true);
+    assert.equal(latestSync.unconfirmedIds.size, 0);
+
+    // R4 Finding 3: Account-scoped one-shot expandArchivedRequest!
+    const u1Key = 'https://flops.example.test|/api|u1';
+    const u2Key = 'https://flops.example.test|/api|u2';
+    const consumedIds = [];
+    let reqState = null;
+    const consume = (id) => {
+      consumedIds.push(id);
+      if (reqState && reqState.id === id) reqState = null;
+    };
+
+    // 3A. Normal click on u1 reliably opens archived view and consumes the one-shot request!
+    reqState = { id: 1, accountKey: u1Key };
+    harness.render(ConversationList, {
+      activeConversationId: 'c1',
+      archivedIds: new Set(['u1-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u1-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.deepEqual(consumedIds, [1]);
+    assert.equal(reqState, null);
+
+    tree = harness.render(ConversationList, {
+      activeConversationId: 'c1',
+      archivedIds: new Set(['u1-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u1-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.ok(collectElements(tree, (el) => el.props?.['data-legacy-archive-panel'] === 'true').length === 1);
+
+    // Close archived view back to normal sidebar
+    const closeBtn = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '关闭已归档列表')[0];
+    closeBtn.props.onClick();
+
+    // 3B. canOpenArchivedView flips false -> true after close (and even if stale req id=1 were re-passed) -> MUST NOT auto-open!
+    harness.render(ConversationList, {
+      activeConversationId: 'c1',
+      archivedIds: new Set(['u1-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u1-leg']),
+      archiveSupported: false,
+      canArchive: false,
+      canOpenArchivedView: false,
+      expandArchivedRequest: { id: 1, accountKey: u1Key },
+      onConsumeExpandArchivedRequest: consume,
+    });
+    tree = harness.render(ConversationList, {
+      activeConversationId: 'c1',
+      archivedIds: new Set(['u1-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u1-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: { id: 1, accountKey: u1Key },
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.equal(textOf(tree).includes('U1 Secret Legacy'), false, 'MUST NOT auto-reopen archived view when canOpenArchivedView flips false -> true');
+
+    // 3C. Switch to u2 while a stale u1 request (id=2) exists, and u2 flips canOpenArchivedView false -> true ->
+    // MUST invalidate stale u1 request and NEVER auto-open u2's legacy titles!
+    currentUser = { id: 'u2' };
+    reqState = { id: 2, accountKey: u1Key };
+    harness.render(ConversationList, {
+      activeConversationId: 'u2-act',
+      archivedIds: new Set(['u2-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u2-leg']),
+      archiveSupported: false,
+      canArchive: false,
+      canOpenArchivedView: false,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    tree = harness.render(ConversationList, {
+      activeConversationId: 'u2-act',
+      archivedIds: new Set(['u2-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u2-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.equal(textOf(tree).includes('U2 Secret Legacy'), false, 'u1 stale request MUST NOT auto-open u2 legacy titles');
+
+    // 3D. Request sent while canOpenArchivedView is false on u2 (id=3) -> consumed immediately, later false -> true MUST NOT auto-open!
+    reqState = { id: 3, accountKey: u2Key };
+    harness.render(ConversationList, {
+      activeConversationId: 'u2-act',
+      archivedIds: new Set(['u2-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u2-leg']),
+      archiveSupported: false,
+      canArchive: false,
+      canOpenArchivedView: false,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.equal(reqState, null);
+    tree = harness.render(ConversationList, {
+      activeConversationId: 'u2-act',
+      archivedIds: new Set(['u2-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u2-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.equal(textOf(tree).includes('U2 Secret Legacy'), false, 'request created while canOpenArchivedView=false MUST NOT replay later');
+
+    // 3E. Genuine click on u2 (id=4) while canOpenArchivedView=true reliably opens u2's archived view!
+    reqState = { id: 4, accountKey: u2Key };
+    harness.render(ConversationList, {
+      activeConversationId: 'u2-act',
+      archivedIds: new Set(['u2-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u2-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    tree = harness.render(ConversationList, {
+      activeConversationId: 'u2-act',
+      archivedIds: new Set(['u2-leg']),
+      syncedArchivedIds: new Set(),
+      legacyPendingIds: new Set(['u2-leg']),
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: reqState,
+      onConsumeExpandArchivedRequest: consume,
+    });
+    assert.ok(textOf(tree).includes('U2 Secret Legacy'), 'genuine click on u2 opens u2 archived view');
+
+    sync.dispose();
+    harness.unmount();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+  }
+});

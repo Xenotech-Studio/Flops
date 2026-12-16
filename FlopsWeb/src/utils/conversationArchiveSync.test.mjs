@@ -611,15 +611,12 @@ test('R3 Finding 1A: e1/5 -> PUT e2/2 -> confirm GET superseded by refresh -> co
   assert.equal(c2.last().unconfirmedIds.size, 0);
 });
 
-test('R3 Finding 1B: authoritative confirm GET without target (conflict) MUST NOT report success or lose unconfirmed state', async () => {
-  let reads = 0;
+test('R3 Finding 1B & R4 Finding 2: authoritative confirm GET without target is definitive conflict (grouped by authoritative state, no stale unconfirmed); stale/503 GET is genuinely unknown', async () => {
+  // Definitive authoritative conflict: PUT archive e2/2 ['target'] vs authoritative GET e2/2 []
   const c = makeClient(
     (change) => {
       if (!change) {
-        reads += 1;
-        if (reads === 1) return Promise.resolve(frame([], 5, 'e1'));
-        // Authoritative response on e2/2 (or e2/3) missing target!
-        return Promise.resolve(frame([], 2, 'e2'));
+        return Promise.resolve(c.states.length === 0 ? frame([], 5, 'e1') : frame([], 2, 'e2'));
       }
       return Promise.resolve(frame(['target'], 2, 'e2'));
     },
@@ -629,9 +626,151 @@ test('R3 Finding 1B: authoritative confirm GET without target (conflict) MUST NO
   await c.sync.start();
   await assert.rejects(
     () => c.sync.setArchived('target', true),
-    (err) => err.confirmationPending === true && err.confirmationConflict === true,
+    (err) => err.authoritativeConflict === true && err.confirmationConflict === true,
   );
-  assert.ok(reads >= 3, 'must retry on conflict before rejecting');
-  assert.ok(c.last().archiveIds.includes('target'), 'unconfirmed target projection MUST NOT be lost');
-  assert.ok(c.last().unconfirmedIds.has('target'));
+  assert.deepEqual(c.last().archiveIds, [], 'authoritative conflict groups by authoritative server state');
+  assert.equal(c.last().unconfirmedIds.size, 0, 'definitive conflict must NOT leave stale unconfirmed');
+  assert.equal(c.errors.length, 1);
+
+  // Genuine unknown: PUT archive e2/2 ['target'] vs GET still returning old epoch e1/5 []
+  let r2 = 0;
+  const cUnknown = makeClient(
+    (change) => {
+      if (!change) {
+        r2 += 1;
+        return Promise.resolve(frame([], 5, 'e1'));
+      }
+      return Promise.resolve(frame(['target'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cUnknown.sync.start();
+  await assert.rejects(
+    () => cUnknown.sync.setArchived('target', true),
+    (err) => err.confirmationPending === true && !err.authoritativeConflict,
+  );
+  assert.ok(r2 >= 3);
+  assert.ok(cUnknown.last().archiveIds.includes('target'), 'unknown archive stays projected hidden');
+  assert.ok(cUnknown.last().unconfirmedIds.has('target'));
+});
+
+test('R4 Finding 1: same-epoch e1/5 -> PUT e1/6 in flight -> SSE e1/7 negates target -> MUST reject as authoritative conflict (both directions + queued ops)', async () => {
+  // 1A. Archive PUT e1/6 ['target'] superseded by SSE e1/7 []
+  const putDef = deferred();
+  const c = makeClient((change) => {
+    if (!change) return Promise.resolve(frame([], 5, 'e1'));
+    return putDef.promise;
+  });
+  await c.sync.start();
+  const putP = c.sync.setArchived('target', true);
+  await flush();
+
+  // Newer same-epoch SSE e1/7 arrives without target before PUT e1/6 resolves!
+  c.sync.receive(frame([], 7, 'e1'), { connectionId: 1 });
+  assert.equal(c.last().seq, 7);
+
+  putDef.resolve(frame(['target'], 6, 'e1'));
+  await assert.rejects(
+    () => putP,
+    (err) => err.authoritativeConflict === true && err.confirmationConflict === true,
+  );
+  assert.equal(c.last().seq, 7);
+  assert.deepEqual(c.last().archiveIds, []);
+  assert.equal(c.last().unconfirmedIds.size, 0);
+  assert.equal(c.errors.length, 1);
+
+  // 1B. Opposite direction: Unarchive PUT e1/6 [] superseded by SSE e1/7 ['target']
+  const putDef2 = deferred();
+  const c2 = makeClient((change) => {
+    if (!change) return Promise.resolve(frame(['target'], 5, 'e1'));
+    return putDef2.promise;
+  });
+  await c2.sync.start();
+  const unarchP = c2.sync.setArchived('target', false);
+  await flush();
+  c2.sync.receive(frame(['target'], 7, 'e1'), { connectionId: 1 });
+  putDef2.resolve(frame([], 6, 'e1'));
+  await assert.rejects(
+    () => unarchP,
+    (err) => err.authoritativeConflict === true && err.confirmationConflict === true,
+  );
+  assert.deepEqual(c2.last().archiveIds, ['target'], 'must stay archived per authoritative e1/7');
+  assert.equal(c2.last().unconfirmedIds.size, 0);
+
+  // 1C. Multi-queued ops: op1 hits conflict at e1/7 [], op2 (archive) still drains cleanly to e1/8 ['target']
+  const qPut1 = deferred();
+  const qPut2 = deferred();
+  let writes = 0;
+  const c3 = makeClient((change) => {
+    if (!change) return Promise.resolve(frame([], 5, 'e1'));
+    writes += 1;
+    return writes === 1 ? qPut1.promise : qPut2.promise;
+  });
+  await c3.sync.start();
+  const qp1 = c3.sync.setArchived('target', true);
+  const qp2 = c3.sync.setArchived('target', true);
+  await flush();
+  c3.sync.receive(frame([], 7, 'e1'), { connectionId: 1 });
+  qPut1.resolve(frame(['target'], 6, 'e1'));
+  await assert.rejects(() => qp1, (err) => err.authoritativeConflict === true);
+  qPut2.resolve(frame(['target'], 8, 'e1'));
+  await qp2;
+  assert.equal(c3.last().seq, 8);
+  assert.deepEqual(c3.last().archiveIds, ['target']);
+});
+
+test('R4 Finding 2: unarchive PUT e2/2 [] -> authoritative GET e2/3 [target] keeps target archived with empty unconfirmed; 503 unknown keeps target hidden in archiveIds and marks unconfirmed', async () => {
+  // 2A. Authoritative conflict: unarchive PUT e2/2 [] vs authoritative GET e2/3 ['target']
+  let reads = 0;
+  const cConflict = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        return Promise.resolve(frame(['target'], 3, 'e2'));
+      }
+      return Promise.resolve(frame([], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cConflict.sync.start();
+  await assert.rejects(
+    () => cConflict.sync.setArchived('target', false),
+    (err) => err.authoritativeConflict === true && err.confirmationConflict === true,
+  );
+  assert.equal(cConflict.last().epoch, 'e2');
+  assert.equal(cConflict.last().seq, 3);
+  assert.deepEqual(cConflict.last().archiveIds, ['target'], 'MUST keep target in archived group per authoritative e2/3');
+  assert.equal(cConflict.last().unconfirmedIds.size, 0, 'MUST NOT leave stale unconfirmed on authoritative conflict');
+  assert.equal(cConflict.errors.length, 1);
+
+  // 2B. Genuine unknown: unarchive PUT e2/2 [] while confirm GET fails 503 ->
+  // MUST NOT expose still-possibly-archived target in active list, AND marks unconfirmed until later GET resolves!
+  let allowRecovery = false;
+  let r2 = 0;
+  const cUnknown = makeClient(
+    (change) => {
+      if (!change) {
+        r2 += 1;
+        if (r2 === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        if (!allowRecovery) return Promise.reject(createArchiveHttpError(503, 'Service Unavailable'));
+        return Promise.resolve(frame([], 2, 'e2'));
+      }
+      return Promise.resolve(frame([], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+  await cUnknown.sync.start();
+  await assert.rejects(
+    () => cUnknown.sync.setArchived('target', false),
+    (err) => err.confirmationPending === true && !err.authoritativeConflict,
+  );
+  assert.deepEqual(cUnknown.last().archiveIds, ['target'], 'unknown unarchive MUST NOT expose still-possibly-archived item');
+  assert.ok(cUnknown.last().unconfirmedIds.has('target'));
+
+  // Later recovery GET confirms e2/2 [] -> clears unconfirmed and moves target to active!
+  allowRecovery = true;
+  await cUnknown.sync.refresh({ silentOnError: true });
+  assert.deepEqual(cUnknown.last().archiveIds, []);
+  assert.equal(cUnknown.last().unconfirmedIds.size, 0);
 });

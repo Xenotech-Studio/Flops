@@ -118,7 +118,8 @@ export default function ConversationList({
   onConversationUnreadEvent,
   onInboxUnreadSnapshot,
   onActiveConversationInboxState,
-  expandArchivedSignal,
+  expandArchivedRequest = null,
+  onConsumeExpandArchivedRequest,
   activeFlowtaskProjectId,
   activeConversationId,
   onConversationRun,
@@ -164,6 +165,9 @@ export default function ConversationList({
   onRefreshArchivesRef.current = onRefreshArchives;
   const onOwnedConversationIdsChangeRef = useRef(onOwnedConversationIdsChange);
   onOwnedConversationIdsChangeRef.current = onOwnedConversationIdsChange;
+  const onConsumeExpandArchivedRequestRef = useRef(onConsumeExpandArchivedRequest);
+  onConsumeExpandArchivedRequestRef.current = onConsumeExpandArchivedRequest;
+  const lastConsumedExpandIdRef = useRef(0);
   const { authenticated, getAuthHeaders, user } = useAuthContext();
   const { timeZone } = useDisplaySettings();
   const userIdForCache = authenticated && user?.id ? String(user.id) : null;
@@ -2285,13 +2289,18 @@ export default function ConversationList({
     [sidebarConversations, effectiveSyncedArchivedIds],
   );
 
-  /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
+  /** 账户菜单「已归档对话」一次性请求：绑定账号身份、消费后立即清除，切号或能力延迟就绪绝不重放 */
   useEffect(() => {
-    if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
+    if (!expandArchivedRequest || !expandArchivedRequest.id) return;
+    const reqId = expandArchivedRequest.id;
+    if (lastConsumedExpandIdRef.current === reqId) return;
+    lastConsumedExpandIdRef.current = reqId;
+    onConsumeExpandArchivedRequestRef.current?.(reqId);
+    if (!accountKey || expandArchivedRequest.accountKey !== accountKey) return;
     if (!canOpenArchivedView) return;
     setListView('archived');
     void onRefreshArchivesRef.current?.();
-  }, [expandArchivedSignal, canOpenArchivedView, setListView]);
+  }, [expandArchivedRequest, accountKey, canOpenArchivedView, setListView]);
 
   /** 切换主栏 / 已归档时回到列表顶部，避免保留旧滚动位置 */
   useEffect(() => {

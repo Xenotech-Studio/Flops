@@ -2206,8 +2206,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     return clampConversationSidebarWidthPx(CONVERSATION_SIDEBAR_DEFAULT_PX);
   });
   const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
-  /** 底栏账户菜单「已归档的对话」：递增以切换侧栏为「仅已归档」筛选视图 */
-  const [expandArchivedSeq, setExpandArchivedSeq] = useState(0);
   const archiveAccountKey = buildWebArchiveAccountKey({ authenticated, userId: user?.id });
   const seededOwnedConvIds = useMemo(() => {
     if (!authenticated || !user?.id) return new Set();
@@ -2265,6 +2263,28 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     getAuthHeaders,
     ownedConversationIds,
   });
+  /**
+   * 底栏账户菜单「已归档的对话」一次性请求（绑定账号身份）：
+   * 消费后立即清除，切换账号/登出时同步作废，避免 canOpenArchivedView 从 false→true 时重放旧请求。
+   */
+  const [expandArchivedRequest, setExpandArchivedRequest] = useState(null);
+  const expandArchivedReqSeqRef = useRef(0);
+  const activeExpandArchivedRequest =
+    expandArchivedRequest &&
+    archiveAccountKey &&
+    expandArchivedRequest.accountKey === archiveAccountKey
+      ? expandArchivedRequest
+      : null;
+  const requestOpenArchivedConversations = useCallback(() => {
+    if (!archiveAccountKey || !canOpenArchivedView) return;
+    setExpandArchivedRequest({
+      id: ++expandArchivedReqSeqRef.current,
+      accountKey: archiveAccountKey,
+    });
+  }, [archiveAccountKey, canOpenArchivedView]);
+  const consumeExpandArchivedRequest = useCallback((reqId) => {
+    setExpandArchivedRequest((prev) => (prev && prev.id === reqId ? null : prev));
+  }, []);
   const conversationSidebarResizeStartX = useRef(0);
   const conversationSidebarResizeStartWidth = useRef(0);
   const conversationSidebarWidthRef = useRef(conversationSidebarWidth);
@@ -9934,7 +9954,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onConversationUnreadEvent={handleConversationUnreadEvent}
           onInboxUnreadSnapshot={handleInboxUnreadSnapshot}
           onActiveConversationInboxState={setActiveConvInboxState}
-          expandArchivedSignal={expandArchivedSeq}
+          expandArchivedRequest={activeExpandArchivedRequest}
+          onConsumeExpandArchivedRequest={consumeExpandArchivedRequest}
           activeFlowtaskProjectId={routeFlowtaskProjectId}
           activeConversationId={conversationId}
           onConversationRun={handleInboxConversationRun}
@@ -9963,7 +9984,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           variant="sidebar"
           className="chat-sidebar-account-menu"
           onOpenArchivedConversations={
-            canOpenArchivedView ? () => setExpandArchivedSeq((n) => n + 1) : undefined
+            canOpenArchivedView ? requestOpenArchivedConversations : undefined
           }
         />
         <div
