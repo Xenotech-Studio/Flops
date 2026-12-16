@@ -2148,7 +2148,14 @@ async def _execute_via_executor_inner(
         # never let a grantee continue an unowned native session, switch agent_type, or escape workspace_root.
         if _xshare.is_shared_id(active_device_id) and args.get("__wake_on_done") is False:
             _shared_dev_rec = _load_accessible_device_record(user_id, active_device_id)
-            _shared_ws = str((_shared_dev_rec or {}).get("workspace_root") or "").strip()
+            if _shared_dev_rec is None:
+                return {
+                    "ok": False, "success": False,
+                    "error_code": "device_unauthorized",
+                    "delivery": {"status": "not_delivered"},
+                    "error": "无权访问该共享设备或授权已撤销。",
+                }
+            _shared_ws = str(_shared_dev_rec.get("workspace_root") or "").strip()
             if function_name == "subagent_continue":
                 _chk_sid = str(args.get("session_id") or "").strip()
                 _chk_rec = get_subagent_session(redis_client_user, user_id, _chk_sid) if _chk_sid else None
@@ -16134,6 +16141,136 @@ def _load_previous_turn_messages_for_direct_resume(
     return decrypted, None
 
 
+def _resolve_direct_subagent_idempotent_replay(
+    existing_record: Dict[str, Any],
+    request: Dict[str, Any],
+    raw_message: Any,
+    attachments: List[Dict[str, Any]],
+    *,
+    k_conv: Optional[bytes] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve an idempotent same-``client_msg_id`` replay WITHOUT re-reading mutable history or live device state.
+
+    Security invariants:
+    - Caller has ALREADY passed conversation ownership and conversation-key checks; for encrypted
+      stored records we additionally verify AES-GCM decryption with ``k_conv`` (fail closed 403 on wrong key,
+      preventing any existence/content oracle).
+    - If the replayed request differs in direct-subagent intent (command, agent_type, mode, prompt,
+      background, device/session, or normal-vs-direct mismatch), raises HTTP 409 Conflict instead of
+      falling through to mutable history/device errors (which would falsely emit 400).
+    - Returning the stored ``direct_subagent`` spec lets downstream ``_durable_input.receive`` verify the
+      full HMAC/SHA-256 payload fingerprint and return the authentic existing receipt (or 409 on any
+      remaining diff such as message/refs/attachments/thinking/speed).
+    """
+    from agent.tools.direct_subagent import (
+        DIRECT_SUBAGENT_METADATA_KEY,
+        parse_plain_text_direct_subagent,
+        raw_message_has_media_or_attachments,
+        validate_direct_subagent_payload,
+    )
+
+    raw_stored_payload: Any = existing_record.get("payload")
+    stored_dict: Dict[str, Any] = cast(Dict[str, Any], raw_stored_payload) if isinstance(raw_stored_payload, dict) else {}
+    is_encrypted = bool(existing_record.get("encrypted"))
+
+    if is_encrypted:
+        if k_conv is None:
+            raise HTTPException(403, "Invalid conversation key")
+        if stored_dict:
+            from agent.conversation_system import message_crypto as _mc
+            try:
+                existing_plain = _mc.decrypt_message_for_use(stored_dict, k_conv)
+            except Exception:
+                raise HTTPException(403, "Invalid conversation key") from None
+            plain_meta_raw: Any = existing_plain.get("metadata")
+            plain_meta: Dict[str, Any] = cast(Dict[str, Any], plain_meta_raw) if isinstance(plain_meta_raw, dict) else {}
+            if (
+                existing_plain.get("content") is None
+                or plain_meta.get("direct_subagent_decryption_error")
+                or plain_meta.get("flops_refs_decryption_error")
+            ):
+                raise HTTPException(403, "Invalid conversation key")
+        else:
+            existing_plain = {}
+    else:
+        existing_plain = stored_dict
+
+    existing_meta_raw: Any = existing_plain.get("metadata")
+    existing_meta: Dict[str, Any] = cast(Dict[str, Any], existing_meta_raw) if isinstance(existing_meta_raw, dict) else {}
+    existing_ds_raw: Any = existing_meta.get(DIRECT_SUBAGENT_METADATA_KEY)
+    existing_ds: Optional[Dict[str, Any]] = (
+        dict(cast(Dict[str, Any], existing_ds_raw)) if isinstance(existing_ds_raw, dict) else None
+    )
+
+    has_media = raw_message_has_media_or_attachments(raw_message, attachments)
+    raw_structured = request.get("direct_subagent")
+
+    # Existing record was a normal chat message (or payload-cleared cancelled record).
+    if existing_ds is None:
+        if raw_structured is not None:
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+        draft, err = parse_plain_text_direct_subagent(raw_message, has_attachments=has_media)
+        if err is not None or draft is not None:
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+        return None
+
+    # Existing record IS a direct_subagent command; validate incoming intent purely locally.
+    if raw_structured is not None:
+        incoming_spec, err = validate_direct_subagent_payload(raw_structured, has_attachments=has_media)
+        if err or incoming_spec is None:
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+    else:
+        draft, err = parse_plain_text_direct_subagent(raw_message, has_attachments=has_media)
+        if err or draft is None:
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+        selector = str(draft.pop("device_selector", "") or "").strip()
+        if draft.get("mode") != "auto_resume":
+            ex_dev_id = str(existing_ds.get("device_id") or "").strip()
+            ex_dev_name = str(existing_ds.get("device_name_snapshot") or "").strip()
+            if not selector or (selector != ex_dev_id and selector.lower() != ex_dev_name.lower()):
+                raise HTTPException(409, "client_msg_id already belongs to a different message")
+            draft["device_id"] = ex_dev_id
+        incoming_spec, err2 = validate_direct_subagent_payload(draft, has_attachments=has_media)
+        if err2 or incoming_spec is None:
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+
+    incoming_is_auto = incoming_spec.get("mode") == "auto_resume" or incoming_spec.get("auto_resumed") is True
+    existing_is_auto = existing_ds.get("auto_resumed") is True
+    if incoming_is_auto != existing_is_auto:
+        raise HTTPException(409, "client_msg_id already belongs to a different message")
+
+    if (
+        incoming_spec.get("command") != existing_ds.get("command")
+        or incoming_spec.get("agent_type") != existing_ds.get("agent_type")
+        or incoming_spec.get("prompt") != existing_ds.get("prompt")
+        or bool(incoming_spec.get("background")) != bool(existing_ds.get("background"))
+        or incoming_spec.get("execution_mode") != existing_ds.get("execution_mode")
+    ):
+        raise HTTPException(409, "client_msg_id already belongs to a different message")
+
+    if existing_is_auto:
+        for opt_key in ("device_id", "session_id", "cwd", "device_name_snapshot", "session_title_snapshot"):
+            inc_val = str(incoming_spec.get(opt_key) or "").strip()
+            if inc_val and inc_val != str(existing_ds.get(opt_key) or "").strip():
+                raise HTTPException(409, "client_msg_id already belongs to a different message")
+    else:
+        if (
+            incoming_spec.get("mode") != existing_ds.get("mode")
+            or str(incoming_spec.get("device_id") or "") != str(existing_ds.get("device_id") or "")
+        ):
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+        if existing_ds.get("mode") == "continue" and (
+            str(incoming_spec.get("session_id") or "") != str(existing_ds.get("session_id") or "")
+        ):
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+        for opt_key in ("cwd", "device_name_snapshot", "session_title_snapshot"):
+            inc_val = str(incoming_spec.get(opt_key) or "").strip()
+            if inc_val and inc_val != str(existing_ds.get(opt_key) or "").strip():
+                raise HTTPException(409, "client_msg_id already belongs to a different message")
+
+    return existing_ds
+
+
 def _resolve_direct_subagent_at_admission(
     request: Dict[str, Any],
     raw_message: Any,
@@ -20570,7 +20707,9 @@ async def enqueue_send_message(
                 from_chat_stream=False, expected_agent_binding=None,
                 schedule_drain=False,
             )
-    if not sanitized.get("_direct_input"):
+    _receipt_raw: Any = result.get("receipt")
+    _receipt_state = str(cast(Dict[str, Any], _receipt_raw).get("state") or "") if isinstance(_receipt_raw, dict) else ""
+    if not sanitized.get("_direct_input") and _receipt_state in ("pending", "waiting_key", ""):
         _maybe_schedule_send_queue_drain(user_id, conversation_id, sanitized)
     return result
 
@@ -20618,17 +20757,34 @@ async def _enqueue_send_message_internal(
     if kconv is not None and not from_chat_stream:
         await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
     _req_cmid = str(request.get("client_msg_id") or "").strip()
-    # Both POST /chat_v2 and POST /send_queue must reject auto_resume while a run is active
-    # so a multi-step active run can NEVER be bypassed via POST /chat_v2 Intent.NEW_MESSAGE.
-    _has_active_run = (await runtime.active_run_async(conversation_id, owner_id=user_id)) is not None
-    direct_subagent_spec = await asyncio.to_thread(
-        _resolve_direct_subagent_at_admission,
-        request, raw_request_message, attachments, user_id, conversation_id,
-        k_conv=kconv,
-        check_pending_queue=True,
-        client_msg_id=_req_cmid,
-        has_active_run=_has_active_run,
+    _existing_inbound = (
+        await asyncio.to_thread(_inbound.get_record, user_id, conversation_id, _req_cmid)
+        if _req_cmid
+        else None
     )
+    if _existing_inbound is not None:
+        # Idempotent same-client_msg_id replay: after auth + kconv checks above, verify
+        # decryption (fail closed 403) and match against the already-accepted record WITHOUT
+        # re-querying mutable conversation history, active runs, pending queue, or live device
+        # online/share state. Mismatched payloads raise 409 Conflict; matching replays flow into
+        # _durable_input.receive for full HMAC/SHA-256 fingerprint verification and authentic receipt.
+        direct_subagent_spec = await asyncio.to_thread(
+            _resolve_direct_subagent_idempotent_replay,
+            _existing_inbound, request, raw_request_message, attachments,
+            k_conv=kconv,
+        )
+    else:
+        # Both POST /chat_v2 and POST /send_queue must reject auto_resume while a run is active
+        # so a multi-step active run can NEVER be bypassed via POST /chat_v2 Intent.NEW_MESSAGE.
+        _has_active_run = (await runtime.active_run_async(conversation_id, owner_id=user_id)) is not None
+        direct_subagent_spec = await asyncio.to_thread(
+            _resolve_direct_subagent_at_admission,
+            request, raw_request_message, attachments, user_id, conversation_id,
+            k_conv=kconv,
+            check_pending_queue=True,
+            client_msg_id=_req_cmid,
+            has_active_run=_has_active_run,
+        )
     if direct_subagent_spec is not None and not _client_chat_message_nonempty(message):
         # Construct readable fallback display message only if caller sent structured-only body.
         _ds_dev = direct_subagent_spec.get("device_name_snapshot") or direct_subagent_spec["device_id"]
@@ -20709,9 +20865,19 @@ async def _enqueue_send_message_internal(
     # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
     # from_chat_stream（来自 _chat_stream NEW_MESSAGE）：调用方 acceptance_stream 紧接着
     # 会同步 await _spawn_send_queue_drain_run，此处不再重复 create_task 抢锁。
-    if schedule_drain and not from_chat_stream and not request.get("_direct_input"):
+    if (
+        schedule_drain
+        and not from_chat_stream
+        and not request.get("_direct_input")
+        and str(accepted.get("state") or "") in ("pending", "waiting_key")
+    ):
         _maybe_schedule_send_queue_drain(user_id, conversation_id, request)
-    public_stored = {k: v for k, v in stored.items() if k != "_expected_agent_binding"}
+    _response_payload = (
+        cast(Dict[str, Any], _existing_inbound["payload"])
+        if (_existing_inbound is not None and isinstance(_existing_inbound.get("payload"), dict) and _existing_inbound["payload"])
+        else stored
+    )
+    public_stored = {k: v for k, v in _response_payload.items() if k != "_expected_agent_binding"}
     return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**public_stored, "id": item_id}}
 
 

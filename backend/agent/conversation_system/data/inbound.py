@@ -176,6 +176,27 @@ def get(user_id: str, conversation_id: str, client_msg_id: str) -> dict[str, Any
     return receipt(row) if row is not None else None
 
 
+def get_record(user_id: str, conversation_id: str, client_msg_id: str) -> dict[str, Any] | None:
+    """Return receipt, stored payload, fingerprint, and encryption flag for idempotent replay."""
+    init_schema()
+    row = get_conn().execute(
+        'SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND client_msg_id=?',
+        (user_id, conversation_id, client_msg_id),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload_obj: Any = json.loads(row['payload'])
+    except Exception:
+        payload_obj = {}
+    return {
+        'receipt': receipt(row),
+        'payload': payload_obj if isinstance(payload_obj, dict) else {},
+        'fingerprint': str(row['fingerprint']),
+        'encrypted': bool(row['encrypted']),
+    }
+
+
 def pending(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
     init_schema()
     rows = get_conn().execute("""SELECT * FROM conversation_inbound WHERE user_id=? AND conversation_id=?

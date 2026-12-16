@@ -2528,3 +2528,423 @@ def test_e2e_round2_active_run_chat_v2_and_concurrent_send_queue_atomicity(direc
             direct_e2e.llm.allow_calls = orig_allow_calls
 
     asyncio.run(_run())
+
+
+def test_e2e_round3_auto_resume_idempotent_replay_all_paths(direct_e2e: Any) -> None:
+    """Round 3 P0 regression: idempotent same-client_msg_id replay for auto_resume MUST return 200
+    with the authentic existing receipt across ALL mutable post-acceptance states (in-flight,
+    completed, after normal turn, after device offline, after share revocation, concurrent replay,
+    and encrypted conversations), while preserving 409 Conflict on payload mismatch, 403 on wrong
+    K_conv / revoked new requests, and zero duplicate execution.
+    """
+
+    async def _run() -> None:
+        server = direct_e2e.server
+        uid_owner = direct_e2e.uid_owner
+        uid_grantee = direct_e2e.uid_grantee
+        dev_main = f"dev_r3_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, uid_owner, dev_main, "R3Mac", online=True, workspace_root="/Users/me/RepoR3")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # ── Part 1: Plaintext in-flight (4A/4D), completed, after normal turn (4B), after offline (4C), 409 conflicts, concurrent same-ID ──
+            cid = (await client.post("/api/conversations", json={"title": "R3IdempotentPlain"})).json()["id"]
+            st1, _, err1 = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/codex @R3Mac @new\nturn 1 seed",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_main,
+                        "device_name_snapshot": "R3Mac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoR3",
+                        "prompt": "turn 1 seed",
+                    },
+                },
+            )
+            assert st1 == 200, err1
+
+            # Block the executor during Turn 2 so Turn 2 stays genuinely IN-FLIGHT!
+            exec_entered = asyncio.Event()
+            release_exec = asyncio.Event()
+
+            async def _gated_exec(entry: Dict[str, Any]) -> Dict[str, Any]:
+                exec_entered.set()
+                await release_exec.wait()
+                sid = str(entry["arguments"].get("resume_session_id") or f"sess-{uuid.uuid4().hex[:8]}")
+                return {
+                    "ok": True,
+                    "success": True,
+                    "task_id": entry["task_id"],
+                    "session_id": sid,
+                    "background": bool(entry["arguments"].get("background")),
+                    "cwd": entry["arguments"].get("cwd") or "/Users/me/RepoR3",
+                    "codex_control": True,
+                    "turn_id": f"turn-{entry['task_id'][:8]}",
+                    "delivery": {"status": "accepted"},
+                }
+
+            direct_e2e.exec_handler[0] = _gated_exec
+            direct_e2e.dispatched.clear()
+            cmid_inflight = f"r3_inflight_{uuid.uuid4().hex[:10]}"
+            turn2_body = {"message": "/codex run inflight task", "client_msg_id": cmid_inflight}
+            inflight_task = asyncio.create_task(_post_chat_v2_stream(client, cid, turn2_body))
+            try:
+                await asyncio.wait_for(exec_entered.wait(), timeout=5.0)
+                assert await server.runtime.active_run_async(cid, owner_id=uid_owner) is not None
+
+                # 4A: POST /send_queue replay while Turn 2 is IN-FLIGHT -> MUST return 200 existing receipt!
+                r_4a = await client.post(
+                    f"/api/conversations/{cid}/send_queue",
+                    json=turn2_body,
+                    headers={"X-Flops-Device-Id": "test-r3"},
+                )
+                assert r_4a.status_code == 200, f"4A expected 200, got {r_4a.status_code}: {r_4a.text}"
+                r_4a_json = r_4a.json()
+                assert r_4a_json["id"] == cmid_inflight
+                assert r_4a_json["receipt"]["client_msg_id"] == cmid_inflight
+                assert r_4a_json["receipt"]["state"] in ("pending", "delivered")
+
+                # 4D: POST /chat_v2 replay while Turn 2 is IN-FLIGHT -> MUST return 200 SSE with input_accepted!
+                replay_chat_task = asyncio.create_task(_post_chat_v2_stream(client, cid, turn2_body))
+                # Same client_msg_id with DIFFERENT prompt while in-flight -> MUST return 409 Conflict (NOT 400)!
+                r_conflict_inflight = await client.post(
+                    f"/api/conversations/{cid}/send_queue",
+                    json={"message": "/codex DIFFERENT prompt", "client_msg_id": cmid_inflight},
+                    headers={"X-Flops-Device-Id": "test-r3"},
+                )
+                assert r_conflict_inflight.status_code == 409, r_conflict_inflight.text
+                # Brand-new client_msg_id while Turn 2 is IN-FLIGHT -> STILL returns 400 active_run_blocks_auto_resume!
+                r_new_during_active = await client.post(
+                    f"/api/conversations/{cid}/chat_v2",
+                    json={"message": "/codex brand new during active", "client_msg_id": f"r3_new_{uuid.uuid4().hex[:8]}"},
+                    headers={"X-Flops-Device-Id": "test-r3"},
+                )
+                assert r_new_during_active.status_code == 400, r_new_during_active.text
+                assert r_new_during_active.headers.get("X-Flops-Direct-Subagent-Code") == "active_run_blocks_auto_resume"
+
+                release_exec.set()
+                st_t2, _, err_t2 = await asyncio.wait_for(inflight_task, timeout=10.0)
+                assert st_t2 == 200, err_t2
+                st_4d, ev_4d, err_4d = await asyncio.wait_for(replay_chat_task, timeout=10.0)
+                assert st_4d == 200, f"4D expected 200, got {st_4d}: {err_4d}"
+                assert any(
+                    e.get("type") == "input_accepted" and (e.get("receipt") or {}).get("client_msg_id") == cmid_inflight
+                    for e in ev_4d
+                ), f"4D missing input_accepted receipt: {ev_4d}"
+                # Strictly ONE executor dispatch (zero duplicate execution!)
+                assert len(direct_e2e.dispatched) == 1
+            finally:
+                direct_e2e.exec_handler[0] = None
+                release_exec.set()
+                if not inflight_task.done():
+                    await asyncio.wait_for(inflight_task, timeout=5.0)
+
+            # Completed replay via BOTH /send_queue and /chat_v2 -> 200 with existing receipt, 0 new dispatch!
+            r_done_sq = await client.post(
+                f"/api/conversations/{cid}/send_queue",
+                json=turn2_body,
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_done_sq.status_code == 200, r_done_sq.text
+            assert r_done_sq.json()["receipt"]["state"] in ("delivered", "completed")
+            st_done_cv2, ev_done_cv2, err_done_cv2 = await _post_chat_v2_stream(client, cid, turn2_body)
+            assert st_done_cv2 == 200, err_done_cv2
+            assert any(e.get("type") == "input_accepted" for e in ev_done_cv2)
+            assert len(direct_e2e.dispatched) == 1
+
+            # 4B: Run a subsequent NORMAL chat turn (changing previous turn to non-Codex),
+            #     then replay cmid_inflight -> MUST still return 200 (NOT 400 no_previous_turn_session)!
+            orig_allow = direct_e2e.llm.allow_calls
+            direct_e2e.llm.allow_calls = True
+            cmid_normal_t3 = f"r3_norm_t3_{uuid.uuid4().hex[:8]}"
+            try:
+                st_t3, _, err_t3 = await _post_chat_v2_stream(
+                    client,
+                    cid,
+                    {"message": "ordinary chat turn 3", "client_msg_id": cmid_normal_t3},
+                )
+                assert st_t3 == 200, err_t3
+            finally:
+                direct_e2e.llm.allow_calls = orig_allow
+
+            r_4b_sq = await client.post(
+                f"/api/conversations/{cid}/send_queue",
+                json=turn2_body,
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_4b_sq.status_code == 200, f"4B SQ expected 200, got {r_4b_sq.status_code}: {r_4b_sq.text}"
+            st_4b_cv2, ev_4b_cv2, err_4b_cv2 = await _post_chat_v2_stream(client, cid, turn2_body)
+            assert st_4b_cv2 == 200, f"4B chat_v2 expected 200, got {st_4b_cv2}: {err_4b_cv2}"
+            assert any(e.get("type") == "input_accepted" for e in ev_4b_cv2)
+            assert len(direct_e2e.dispatched) == 1
+
+            # 409 conflicts after history changed:
+            # (a) Same direct cmid with different prompt / command / --background / normal text -> 409!
+            for bad_body in (
+                {"message": "/codex altered prompt", "client_msg_id": cmid_inflight},
+                {"message": "/cc run inflight task", "client_msg_id": cmid_inflight},
+                {"message": "/codex --background run inflight task", "client_msg_id": cmid_inflight},
+                {"message": "plain chat stealing direct id", "client_msg_id": cmid_inflight},
+            ):
+                r_bad = await client.post(
+                    f"/api/conversations/{cid}/send_queue",
+                    json=bad_body,
+                    headers={"X-Flops-Device-Id": "test-r3"},
+                )
+                assert r_bad.status_code == 409, f"Expected 409 for {bad_body}, got {r_bad.status_code}: {r_bad.text}"
+            # (b) Reusing normal turn's client_msg_id with `/codex ...` -> MUST return 409 (NOT 400)!
+            r_steal_norm = await client.post(
+                f"/api/conversations/{cid}/send_queue",
+                json={"message": "/codex stealing normal id", "client_msg_id": cmid_normal_t3},
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_steal_norm.status_code == 409, r_steal_norm.text
+
+            # 4C: Device goes OFFLINE -> replaying already-accepted cmid_inflight returns 200;
+            #     brand-new client_msg_id on a Codex-previous conversation returns 400 device_offline!
+            cid_off = (await client.post("/api/conversations", json={"title": "R3OfflineReplay"})).json()["id"]
+            st_o1, _, err_o1 = await _post_chat_v2_stream(
+                client,
+                cid_off,
+                {
+                    "message": "/codex @R3Mac @new\nseed offline",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_main,
+                        "device_name_snapshot": "R3Mac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoR3",
+                        "prompt": "seed offline",
+                    },
+                },
+            )
+            assert st_o1 == 200, err_o1
+            direct_e2e.dispatched.clear()
+            cmid_before_off = f"r3_pre_off_{uuid.uuid4().hex[:8]}"
+            pre_off_body = {
+                "message": "/codex @R3Mac @seed\nbefore offline",
+                "client_msg_id": cmid_before_off,
+                "direct_subagent": {
+                    "version": 1,
+                    "command": "/codex",
+                    "agent_type": "codex",
+                    "mode": "auto_resume",
+                    "auto_resumed": True,
+                    "background": False,
+                    "execution_mode": "foreground",
+                    "prompt": "before offline",
+                    "device_name_snapshot": "R3Mac",
+                },
+            }
+            st_o2, _, err_o2 = await _post_chat_v2_stream(client, cid_off, pre_off_body)
+            assert st_o2 == 200, err_o2
+            assert len(direct_e2e.dispatched) == 1
+
+            # Take device offline!
+            _register_fake_device(server, uid_owner, dev_main, "R3Mac", online=False, workspace_root="/Users/me/RepoR3")
+            r_4c_sq = await client.post(
+                f"/api/conversations/{cid_off}/send_queue",
+                json=pre_off_body,
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_4c_sq.status_code == 200, f"4C SQ expected 200, got {r_4c_sq.status_code}: {r_4c_sq.text}"
+            st_4c_cv2, ev_4c_cv2, err_4c_cv2 = await _post_chat_v2_stream(client, cid_off, pre_off_body)
+            assert st_4c_cv2 == 200, f"4C chat_v2 expected 200, got {st_4c_cv2}: {err_4c_cv2}"
+            assert any(e.get("type") == "input_accepted" for e in ev_4c_cv2)
+            assert len(direct_e2e.dispatched) == 1
+            # Brand-new client_msg_id while offline MUST still fail 400 device_offline!
+            r_new_off = await client.post(
+                f"/api/conversations/{cid_off}/chat_v2",
+                json={"message": "/codex new while offline", "client_msg_id": f"r3_new_off_{uuid.uuid4().hex[:8]}"},
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_new_off.status_code == 400, r_new_off.text
+            assert r_new_off.headers.get("X-Flops-Direct-Subagent-Code") == "device_offline"
+
+            # Bring device back online for concurrent same-ID replay test!
+            _register_fake_device(server, uid_owner, dev_main, "R3Mac", online=True, workspace_root="/Users/me/RepoR3")
+            direct_e2e.dispatched.clear()
+            cmid_conc = f"r3_conc_{uuid.uuid4().hex[:8]}"
+            conc_body = {"message": "/codex concurrent identical replay", "client_msg_id": cmid_conc}
+            r_c1, r_c2 = await asyncio.gather(
+                client.post(f"/api/conversations/{cid_off}/send_queue", json=conc_body, headers={"X-Flops-Device-Id": "test-r3"}),
+                client.post(f"/api/conversations/{cid_off}/send_queue", json=conc_body, headers={"X-Flops-Device-Id": "test-r3"}),
+            )
+            assert r_c1.status_code == 200 and r_c2.status_code == 200, (r_c1.text, r_c2.text)
+            assert r_c1.json()["receipt"]["client_msg_id"] == cmid_conc
+            assert r_c2.json()["receipt"]["client_msg_id"] == cmid_conc
+            # Wait for drain to finish and confirm strictly 1 execution
+            conc_deadline = time.monotonic() + 5.0
+            while time.monotonic() < conc_deadline:
+                if await server.runtime.active_run_async(cid_off, owner_id=uid_owner) is None and not server._inbound.pending(uid_owner, cid_off):
+                    break
+                await asyncio.sleep(0.05)
+            assert len(direct_e2e.dispatched) == 1
+
+            # ── Part 2: Shared device revocation (撤权): replay of accepted returns 200 (0 dispatch), NEW request returns 403! ──
+            dev_shared_raw = f"dev_r3_sh_{uuid.uuid4().hex[:8]}"
+            _register_fake_device(server, uid_owner, dev_shared_raw, "R3SharedMac", online=True, workspace_root="/Users/owner/SharedWS")
+            _xshare.grant(redis_clients.redis_client_user, uid_owner, dev_shared_raw, uid_grantee)
+            shared_device_id = _xshare.compose_shared_id(uid_owner, dev_shared_raw)
+
+            direct_e2e.active_uid[0] = uid_grantee
+            try:
+                cid_sh = (await client.post("/api/conversations", json={"title": "R3SharedRevoke"})).json()["id"]
+                st_s1, _, err_s1 = await _post_chat_v2_stream(
+                    client,
+                    cid_sh,
+                    {
+                        "message": "/codex @R3SharedMac @new\nshared turn 1",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": "/codex",
+                            "agent_type": "codex",
+                            "device_id": shared_device_id,
+                            "device_name_snapshot": "R3SharedMac",
+                            "mode": "start",
+                            "cwd": "/Users/owner/SharedWS",
+                            "prompt": "shared turn 1",
+                        },
+                    },
+                )
+                assert st_s1 == 200, err_s1
+                direct_e2e.dispatched.clear()
+                cmid_sh_t2 = f"r3_sh_t2_{uuid.uuid4().hex[:8]}"
+                sh_t2_body = {"message": "/codex shared auto resume", "client_msg_id": cmid_sh_t2}
+                st_s2, _, err_s2 = await _post_chat_v2_stream(client, cid_sh, sh_t2_body)
+                assert st_s2 == 200, err_s2
+                assert len(direct_e2e.dispatched) == 1
+
+                # Owner revokes share!
+                assert _xshare.revoke(redis_clients.redis_client_user, uid_owner, dev_shared_raw, uid_grantee) is True
+
+                # Replay of ALREADY-ACCEPTED cmid_sh_t2 -> 200 existing receipt, ZERO dispatch to revoked device!
+                r_sh_replay = await client.post(
+                    f"/api/conversations/{cid_sh}/send_queue",
+                    json=sh_t2_body,
+                    headers={"X-Flops-Device-Id": "test-r3"},
+                )
+                assert r_sh_replay.status_code == 200, r_sh_replay.text
+                assert r_sh_replay.json()["receipt"]["client_msg_id"] == cmid_sh_t2
+                assert len(direct_e2e.dispatched) == 1
+
+                # Brand-new auto_resume after revocation -> MUST be 403 device_unauthorized (revocation NEVER bypassed)!
+                r_sh_new = await client.post(
+                    f"/api/conversations/{cid_sh}/chat_v2",
+                    json={"message": "/codex after revoke", "client_msg_id": f"r3_sh_new_{uuid.uuid4().hex[:8]}"},
+                    headers={"X-Flops-Device-Id": "test-r3"},
+                )
+                assert r_sh_new.status_code == 403, r_sh_new.text
+                assert r_sh_new.headers.get("X-Flops-Direct-Subagent-Code") == "device_unauthorized"
+                assert len(direct_e2e.dispatched) == 1
+            finally:
+                direct_e2e.active_uid[0] = uid_owner
+
+            # ── Part 3: Encrypted conversation (K_conv) idempotent replay + wrong-key 403 + 409 conflict + zero plaintext ──
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+
+            pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+            k_conv = os.urandom(32)
+            wrong_k_conv = os.urandom(32)
+            k_conv_wire = base64.b64encode(
+                pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))  # type: ignore[union-attr]
+            ).decode("ascii")
+            wrong_wire = base64.b64encode(
+                pub.encrypt(wrong_k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))  # type: ignore[union-attr]
+            ).decode("ascii")
+
+            cid_enc = (
+                await client.post(
+                    "/api/conversations",
+                    json={"title": "R3EncReplay", "encrypted": True, "k_conv_blob": base64.b64encode(os.urandom(48)).decode()},
+                )
+            ).json()["id"]
+
+            secret_enc_prompt = "TOP_SECRET_R3_REPLAY_PROMPT_9911"
+            st_e1, _, err_e1 = await _post_chat_v2_stream(
+                client,
+                cid_enc,
+                {
+                    "message": "/codex @R3Mac @new\nenc seed",
+                    "k_conv_wire": k_conv_wire,
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_main,
+                        "device_name_snapshot": "R3Mac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoR3",
+                        "prompt": "enc seed",
+                    },
+                },
+            )
+            assert st_e1 == 200, err_e1
+
+            direct_e2e.dispatched.clear()
+            cmid_enc = f"r3_enc_{uuid.uuid4().hex[:8]}"
+            enc_t2_body = {
+                "message": f"/codex {secret_enc_prompt}",
+                "client_msg_id": cmid_enc,
+                "k_conv_wire": k_conv_wire,
+            }
+            st_e2, _, err_e2 = await _post_chat_v2_stream(client, cid_enc, enc_t2_body)
+            assert st_e2 == 200, err_e2
+            assert len(direct_e2e.dispatched) == 1
+
+            # Take device offline on encrypted conv, then replay via BOTH /send_queue AND /chat_v2 with VALID k_conv_wire -> 200 & zero plaintext leak!
+            _register_fake_device(server, uid_owner, dev_main, "R3Mac", online=False, workspace_root="/Users/me/RepoR3")
+            r_enc_ok = await client.post(
+                f"/api/conversations/{cid_enc}/send_queue",
+                json=enc_t2_body,
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_enc_ok.status_code == 200, r_enc_ok.text
+            assert r_enc_ok.json()["receipt"]["client_msg_id"] == cmid_enc
+            assert secret_enc_prompt not in r_enc_ok.text
+            st_enc_cv2, ev_enc_cv2, err_enc_cv2 = await _post_chat_v2_stream(client, cid_enc, enc_t2_body)
+            assert st_enc_cv2 == 200, err_enc_cv2
+            assert secret_enc_prompt not in json.dumps(ev_enc_cv2, ensure_ascii=False)
+            assert len(direct_e2e.dispatched) == 1
+
+            # Replay with WRONG k_conv_wire -> MUST fail closed 403 on BOTH /send_queue and /chat_v2 (zero oracle)!
+            r_enc_wrong_key = await client.post(
+                f"/api/conversations/{cid_enc}/send_queue",
+                json={**enc_t2_body, "k_conv_wire": wrong_wire},
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_enc_wrong_key.status_code == 403, r_enc_wrong_key.text
+            assert secret_enc_prompt not in r_enc_wrong_key.text
+            r_enc_wrong_cv2 = await client.post(
+                f"/api/conversations/{cid_enc}/chat_v2",
+                json={**enc_t2_body, "k_conv_wire": wrong_wire},
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_enc_wrong_cv2.status_code == 403, r_enc_wrong_cv2.text
+            assert secret_enc_prompt not in r_enc_wrong_cv2.text
+
+            # Replay with MISSING k_conv_wire -> MUST fail closed 400/403!
+            r_enc_no_key = await client.post(
+                f"/api/conversations/{cid_enc}/send_queue",
+                json={"message": f"/codex {secret_enc_prompt}", "client_msg_id": cmid_enc},
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_enc_no_key.status_code in (400, 403), r_enc_no_key.text
+
+            # Replay with VALID k_conv_wire + DIFFERENT prompt -> MUST return 409 Conflict!
+            r_enc_conflict = await client.post(
+                f"/api/conversations/{cid_enc}/send_queue",
+                json={**enc_t2_body, "message": "/codex DIFFERENT_ENC_PROMPT"},
+                headers={"X-Flops-Device-Id": "test-r3"},
+            )
+            assert r_enc_conflict.status_code == 409, r_enc_conflict.text
+
+    asyncio.run(_run())

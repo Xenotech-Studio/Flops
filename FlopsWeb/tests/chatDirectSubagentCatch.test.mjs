@@ -160,9 +160,16 @@ test('Real Chat.jsx sendMessage catch block recovers HTTP 400/403 before inputAc
   assert.deepEqual(rAccepted.discarded, []);
   assert.equal(rAccepted.recovered.length, 0);
   assert.equal(rAccepted.errorMessages.length, 1);
+
+  // 4) HTTP 409 Conflict (same client_msg_id with different payload) -> MUST NOT trigger auto_resume recovery!
+  const err409 = Object.assign(new Error('client_msg_id already belongs to a different message'), { status: 409 });
+  const r409 = runWith({ error: err409, inputAccepted: false });
+  assert.deepEqual(r409.discarded, []);
+  assert.equal(r409.recovered.length, 0);
+  assert.equal(r409.errorMessages.length, 1);
 });
 
-test('Real Chat.jsx enqueueMessage catch block recovers HTTP 400/403 cleanly and discards durableRecord', () => {
+test('Real Chat.jsx enqueueMessage catch block recovers HTTP 400/403 cleanly, discards durableRecord, and never recovers on 409 Conflict', () => {
   const src = fs.readFileSync(CHAT_JSX_PATH, 'utf8');
   const marker = 'const recoveryCtx = dsQueueCheck?.recoveryContext;';
   const idx = src.indexOf(marker);
@@ -179,36 +186,46 @@ test('Real Chat.jsx enqueueMessage catch block recovers HTTP 400/403 cleanly and
     ${catchBlock}
   })`);
 
-  const discarded = [];
-  const recovered = [];
-  const alerts = [];
-  let queue = [{ id: 'tmp-q-1', pending: true }];
-  const fn = runner.runInThisContext();
-  fn({
-    e: Object.assign(new Error('当前对话有正在执行的任务'), { status: 400 }),
-    dsQueueCheck: {
-      recoveryContext: {
-        command: { command: '/codex', agent_type: 'codex' },
-        background: false,
-        rawPrompt: 'queued prompt verbatim',
+  const runQueue = (errObj) => {
+    const discarded = [];
+    const recovered = [];
+    const alerts = [];
+    let queue = [{ id: 'tmp-q-1', pending: true }];
+    const fn = runner.runInThisContext();
+    fn({
+      e: errObj,
+      dsQueueCheck: {
+        recoveryContext: {
+          command: { command: '/codex', agent_type: 'codex' },
+          background: false,
+          rawPrompt: 'queued prompt verbatim',
+        },
       },
-    },
-    durableRecord: {
-      scope: 'scope-q',
-      outbox: { discard: (scope, id) => discarded.push([scope, id]) },
-    },
-    tempId: 'tmp-q-1',
-    setSendQueue: (updater) => { queue = updater(queue); },
-    directSubagentRef: {
-      current: { recoverAutoResumeToComposer: (payload) => recovered.push(payload) },
-    },
-    window: { alert: (msg) => alerts.push(msg) },
-    console: { warn: () => {} },
-  });
+      durableRecord: {
+        scope: 'scope-q',
+        outbox: { discard: (scope, id) => discarded.push([scope, id]) },
+      },
+      tempId: 'tmp-q-1',
+      setSendQueue: (updater) => { queue = updater(queue); },
+      directSubagentRef: {
+        current: { recoverAutoResumeToComposer: (payload) => recovered.push(payload) },
+      },
+      window: { alert: (msg) => alerts.push(msg) },
+      console: { warn: () => {} },
+    });
+    return { discarded, recovered, alerts, queue };
+  };
 
-  assert.deepEqual(discarded, [['scope-q', 'tmp-q-1']]);
-  assert.equal(queue.length, 0);
-  assert.equal(alerts.length, 0);
-  assert.equal(recovered.length, 1);
-  assert.equal(recovered[0].rawPrompt, 'queued prompt verbatim');
+  const r400 = runQueue(Object.assign(new Error('当前对话有正在执行的任务'), { status: 400 }));
+  assert.deepEqual(r400.discarded, [['scope-q', 'tmp-q-1']]);
+  assert.equal(r400.queue.length, 0);
+  assert.equal(r400.alerts.length, 0);
+  assert.equal(r400.recovered.length, 1);
+  assert.equal(r400.recovered[0].rawPrompt, 'queued prompt verbatim');
+
+  // HTTP 409 Conflict MUST NOT recover or discard outbox!
+  const r409 = runQueue(Object.assign(new Error('client_msg_id already belongs to a different message'), { status: 409 }));
+  assert.deepEqual(r409.discarded, []);
+  assert.equal(r409.recovered.length, 0);
+  assert.equal(r409.alerts.length, 1);
 });
