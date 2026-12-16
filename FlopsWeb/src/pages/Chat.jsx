@@ -852,7 +852,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     ttsAutoplay,
     setTtsAutoplay,
     midGenerationSendMode,
-    directSubagentComposerMode,
   } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
   const conversationIdRef = useRef(conversationId);
@@ -7766,7 +7765,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [getAuthHeaders]);
 
   const directSubagent = useDirectSubagentComposer({
-    mode: directSubagentComposerMode,
     fetchDevices: fetchDirectDevices,
     fetchCodingSessions: fetchDirectCodingSessions,
     defaultExecutorId: conversation?.session_default_device_id || '',

@@ -54,12 +54,118 @@ function isPillElement(node) {
   return Element.isElement(node) && PILL_TYPES.has(node.type);
 }
 
+function findAnyDirectSubagentPillPath(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value)) return null;
+  for (let pIdx = 0; pIdx < value.length; pIdx += 1) {
+    const para = value[pIdx];
+    if (!Element.isElement(para)) continue;
+    const kids = para.children || [];
+    for (let cIdx = 0; cIdx < kids.length; cIdx += 1) {
+      const child = kids[cIdx];
+      if (Element.isElement(child) && child.type === 'direct-subagent-pill') {
+        return [pIdx, cIdx];
+      }
+    }
+  }
+  return null;
+}
+
+function clampSelectionAfterLeadingDirectPill(editor) {
+  const first = editor.children?.[0];
+  if (!Element.isElement(first)) return;
+  const pillIdx = findLeadingDirectSubagentPillIndex(first);
+  if (pillIdx < 0) return;
+  const sel = editor.selection;
+  if (!sel) return;
+  const beforePill = (pt) => Array.isArray(pt?.path) && pt.path[0] === 0 && pt.path[1] <= pillIdx;
+  if (!beforePill(sel.anchor) && !beforePill(sel.focus)) return;
+  const afterNode = first.children?.[pillIdx + 1];
+  if (!Text.isText(afterNode)) return;
+  const target = { path: [0, pillIdx + 1], offset: 0 };
+  if (Range.isCollapsed(sel)) {
+    Transforms.select(editor, target);
+  } else {
+    const anchor = beforePill(sel.anchor) ? target : sel.anchor;
+    const focus = beforePill(sel.focus) ? target : sel.focus;
+    Transforms.select(editor, { anchor, focus });
+  }
+}
+
 function withInlinesAndVoids(editor) {
-  const { isInline, isVoid, isElementReadOnly, markableVoid } = editor;
+  const {
+    isInline,
+    isVoid,
+    isElementReadOnly,
+    markableVoid,
+    insertText,
+    insertBreak,
+    insertFragment,
+    normalizeNode,
+  } = editor;
   editor.isInline = (element) => (isPillElement(element) ? true : isInline(element));
   editor.isVoid = (element) => (isPillElement(element) ? true : isVoid(element));
   editor.isElementReadOnly = (element) => (isPillElement(element) ? true : isElementReadOnly(element));
   editor.markableVoid = (element) => (isPillElement(element) ? true : markableVoid(element));
+  editor.insertText = (text) => {
+    clampSelectionAfterLeadingDirectPill(editor);
+    insertText(text);
+  };
+  editor.insertBreak = () => {
+    clampSelectionAfterLeadingDirectPill(editor);
+    insertBreak();
+  };
+  editor.insertFragment = (fragment) => {
+    clampSelectionAfterLeadingDirectPill(editor);
+    insertFragment(fragment);
+  };
+  editor.normalizeNode = (entry) => {
+    const [, path] = entry;
+    if (path.length === 0) {
+      const pillPath = findAnyDirectSubagentPillPath(editor);
+      if (pillPath) {
+        const [pIdx, cIdx] = pillPath;
+        if (pIdx > 0) {
+          const pillNode = editor.children[pIdx].children[cIdx];
+          Editor.withoutNormalizing(editor, () => {
+            Transforms.removeNodes(editor, { at: pillPath });
+            Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
+          });
+          return;
+        }
+        const firstKids = editor.children[0]?.children || [];
+        let strayBefore = '';
+        for (let i = 0; i < cIdx; i += 1) {
+          const ch = firstKids[i];
+          if (Text.isText(ch) && ch.text) {
+            strayBefore += ch.text;
+          }
+        }
+        if (strayBefore) {
+          const afterIdx = cIdx + 1;
+          Editor.withoutNormalizing(editor, () => {
+            for (let i = cIdx - 1; i >= 0; i -= 1) {
+              const ch = firstKids[i];
+              if (Text.isText(ch) && ch.text) {
+                Transforms.delete(editor, {
+                  at: {
+                    anchor: { path: [0, i], offset: 0 },
+                    focus: { path: [0, i], offset: ch.text.length },
+                  },
+                });
+              }
+            }
+            if (Text.isText(editor.children[0]?.children?.[afterIdx])) {
+              Transforms.insertText(editor, strayBefore, { at: { path: [0, afterIdx], offset: 0 } });
+              Transforms.select(editor, { path: [0, afterIdx], offset: strayBefore.length });
+            }
+          });
+          return;
+        }
+      }
+    }
+    normalizeNode(entry);
+  };
   return editor;
 }
 
@@ -79,7 +185,8 @@ function extractTextFromValue(nodes) {
 function normalizeDirectSubagentPillMode(node) {
   const hasDev = Boolean(String(node?.device_id || '').trim());
   if (!hasDev) return 'auto_resume';
-  if (node?.mode === 'start') return 'start';
+  const startTitle = String(node?.session_title || node?.title || '').trim();
+  if (node?.mode === 'start' && startTitle) return 'start';
   if (node?.mode === 'continue' && Boolean(String(node?.session_id || '').trim())) return 'continue';
   return 'pending_session';
 }
@@ -122,7 +229,8 @@ function walkParagraph(paraNode, out) {
         } else if (pillMode === 'pending_session') {
           out.push(`${cmd}${bg} @${dev} `);
         } else {
-          const sess = pillMode === 'start' ? 'new' : String(child.session_id || 'session').trim();
+          const startTitle = String(child.session_title || child.title || '').trim();
+          const sess = pillMode === 'start' ? (startTitle ? `new:${startTitle}` : 'new') : String(child.session_id || 'session').trim();
           out.push(`${cmd}${bg} @${dev} @${sess}\n`);
         }
       } else if (child.type === 'ref-pill') {
@@ -189,11 +297,17 @@ function extractDirectSubagentPill(editor) {
   const value = editor.children;
   if (!Array.isArray(value) || value.length === 0) return null;
   const first = value[0];
-  const pillIdx = findLeadingDirectSubagentPillIndex(first);
-  if (pillIdx < 0) return null;
-  const child = first.children[pillIdx];
+  let pillIdx = findLeadingDirectSubagentPillIndex(first);
+  let child = pillIdx >= 0 ? first.children[pillIdx] : null;
+  if (!child) {
+    const anyPath = findAnyDirectSubagentPillPath(editor);
+    if (!anyPath) return null;
+    child = value[anyPath[0]]?.children?.[anyPath[1]] || null;
+  }
+  if (!child) return null;
   const pillMode = normalizeDirectSubagentPillMode(child);
   const hasSession = pillMode === 'start' || pillMode === 'continue';
+  const startTitle = pillMode === 'start' ? String(child.session_title || child.title || '').trim() : '';
   return {
     command: String(child.command || ''),
     agent_type: String(child.agent_type || ''),
@@ -204,8 +318,10 @@ function extractDirectSubagentPill(editor) {
     device_token: String(child.device_token || child.device_id || ''),
     mode: pillMode,
     session_id: pillMode === 'continue' ? String(child.session_id || '') : '',
-    session_title: pillMode === 'continue' ? (child.session_title || null) : null,
-    session_label: hasSession ? String(child.session_label || (pillMode === 'start' ? '@new' : '')) : '',
+    session_title: pillMode === 'start' ? (startTitle || null) : (pillMode === 'continue' ? (child.session_title || null) : null),
+    session_label: hasSession
+      ? String(child.session_label || (pillMode === 'start' ? (startTitle ? `@new:${startTitle}` : '@new') : ''))
+      : '',
     cwd: hasSession ? String(child.cwd || '') : '',
     background: Boolean(child.background),
   };
@@ -450,6 +566,7 @@ function collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, o
   if (!pillData || !pillData.command) return;
   const pillMode = normalizeDirectSubagentPillMode(pillData);
   const hasSession = pillMode === 'start' || pillMode === 'continue';
+  const startTitle = pillMode === 'start' ? String(pillData.session_title || pillData.title || '').trim() : '';
   const pillProps = {
     type: 'direct-subagent-pill',
     command: String(pillData.command || ''),
@@ -461,8 +578,10 @@ function collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, o
     device_token: String(pillData.device_token || pillData.device_id || ''),
     mode: pillMode,
     session_id: pillMode === 'continue' ? String(pillData.session_id || '') : '',
-    session_title: pillMode === 'continue' ? (pillData.session_title || null) : null,
-    session_label: hasSession ? String(pillData.session_label || (pillMode === 'start' ? '@new' : '')) : '',
+    session_title: pillMode === 'start' ? (startTitle || null) : (pillMode === 'continue' ? (pillData.session_title || null) : null),
+    session_label: hasSession
+      ? String(pillData.session_label || (pillMode === 'start' ? (startTitle ? `@new:${startTitle}` : '@new') : ''))
+      : '',
     cwd: hasSession ? String(pillData.cwd || '') : '',
     background: Boolean(pillData.background),
   };
@@ -470,6 +589,76 @@ function collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, o
     ...pillProps,
     children: [{ text: '' }],
   };
+
+  let existingPillPath = null;
+  let existingSkillPath = null;
+  for (const [node, path] of Node.children(editor, [0])) {
+    if (Element.isElement(node) && node.type === 'direct-subagent-pill') {
+      existingPillPath = path;
+      break;
+    }
+    if (Element.isElement(node) && node.type === 'skill-pill') {
+      existingSkillPath = path;
+      break;
+    }
+  }
+
+  // In-place auto-resume recovery: preserves ALL existing `ref-pill` nodes and multiline structure!
+  if (typeof opts?.prependToExistingPrompt === 'string') {
+    const prepend = opts.prependToExistingPrompt;
+    if (existingPillPath) {
+      const afterIdx = existingPillPath[1] + 1;
+      Editor.withoutNormalizing(editor, () => {
+        Transforms.setNodes(editor, pillProps, { at: existingPillPath });
+        if (prepend && Text.isText(editor.children?.[0]?.children?.[afterIdx])) {
+          Transforms.insertText(editor, prepend, { at: { path: [0, afterIdx], offset: 0 } });
+        }
+      });
+      selectAfterLeadingDirectSubagentPill(editor, opts?.caretOffsetAfterPill ?? 1);
+      return;
+    }
+    if (!isEditorEmpty(editor)) {
+      const leading = getLeadingPlainTextOfFirstParagraph(editor);
+      const leadMatch = leading.match(/^\/(?:codex|cc|cursor|agy)(?:[ \t]+(?:--background|--bg))?[ \t]+/i);
+      const removeLen = leadMatch ? leadMatch[0].length : 0;
+      Editor.withoutNormalizing(editor, () => {
+        if (existingSkillPath) {
+          Transforms.removeNodes(editor, { at: existingSkillPath });
+        }
+        if (removeLen > 0) {
+          Transforms.delete(editor, {
+            at: {
+              anchor: { path: [0, 0], offset: 0 },
+              focus: { path: [0, 0], offset: removeLen },
+            },
+          });
+        }
+        if (prepend) {
+          Transforms.insertText(editor, prepend, { at: { path: [0, 0], offset: 0 } });
+        }
+        Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
+      });
+      selectAfterLeadingDirectSubagentPill(editor, opts?.caretOffsetAfterPill ?? 1);
+      return;
+    }
+    const fb = typeof opts?.fallbackPromptText === 'string' ? opts.fallbackPromptText : prepend;
+    const lines = fb.length === 0 ? [''] : fb.split('\n');
+    const paras = lines.map((line, idx) =>
+      idx === 0
+        ? { type: 'paragraph', children: [{ text: '' }, pillNode, { text: line }] }
+        : { type: 'paragraph', children: [{ text: line }] },
+    );
+    Transforms.deselect(editor);
+    const childCount = editor.children.length;
+    Editor.withoutNormalizing(editor, () => {
+      for (let i = childCount - 1; i >= 0; i -= 1) {
+        Transforms.removeNodes(editor, { at: [i] });
+      }
+      Transforms.insertNodes(editor, paras, { at: [0] });
+    });
+    selectAfterLeadingDirectSubagentPill(editor, opts?.caretOffsetAfterPill ?? 1);
+    return;
+  }
 
   if (typeof opts?.setPromptText === 'string') {
     const lines = opts.setPromptText.length === 0 ? [''] : opts.setPromptText.split('\n');
@@ -490,25 +679,12 @@ function collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, o
     return;
   }
 
-  let existingPillPath = null;
-  let existingSkillPath = null;
-  for (const [node, path] of Node.children(editor, [0])) {
-    if (Element.isElement(node) && node.type === 'direct-subagent-pill') {
-      existingPillPath = path;
-      break;
-    }
-    if (Element.isElement(node) && node.type === 'skill-pill') {
-      existingSkillPath = path;
-      break;
-    }
-  }
-
   if (existingPillPath && (opts?.updateExistingPill || opts?.replacePillOnly)) {
     const afterRange = opts?.replaceAfterRange || null;
     Editor.withoutNormalizing(editor, () => {
       Transforms.setNodes(editor, pillProps, { at: existingPillPath });
+      const afterIdx = existingPillPath[1] + 1;
       if (afterRange) {
-        const afterIdx = existingPillPath[1] + 1;
         const afterNode = editor.children?.[0]?.children?.[afterIdx];
         if (Text.isText(afterNode)) {
           const curText = afterNode.text || '';
@@ -526,7 +702,17 @@ function collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, o
           if (rep) {
             Transforms.insertText(editor, rep, { at: { path: [0, afterIdx], offset: s } });
           }
+          if (opts?.splitAfterReplacementToNextLine) {
+            Transforms.splitNodes(editor, {
+              at: { path: [0, afterIdx], offset: s + rep.length },
+              always: true,
+            });
+            Transforms.setNodes(editor, { type: 'paragraph' }, { at: [1] });
+          }
         }
+      }
+      if (opts?.mergeNextLine && editor.children.length > 1) {
+        Transforms.mergeNodes(editor, { at: [1] });
       }
     });
     if (typeof opts?.caretOffsetAfterPill === 'number') {
@@ -799,7 +985,10 @@ const DirectSubagentPillElement = (props) => {
     ? (element.device_display_label || element.device_name || element.device_id || '')
     : '';
   const sessLabel = hasSession
-    ? (element.session_label || (pillMode === 'start' ? '@new' : `@${element.session_id || ''}`))
+    ? (element.session_label ||
+        (pillMode === 'start'
+          ? (element.session_title ? `@new:${element.session_title}` : '@new')
+          : `@${element.session_id || ''}`))
     : '';
   const titleParts = [
     element.command,
@@ -1063,10 +1252,16 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       const empty = isEditorEmpty(editor);
       const text = extractTextFromValue(editor.children);
       const skillSlug = extractSkillSlug(editor);
+      const directSubagentPill = extractDirectSubagentPill(editor);
+      const directSubagentPrompt = directSubagentPill ? extractDirectSubagentPrompt(editor) : '';
+      const firstParagraphCaretOffset = getFirstParagraphCaretOffset(editor);
       const refKeys = extractRefKeys(editor);
       onChange({
         text,
         skillSlug,
+        directSubagentPill,
+        directSubagentPrompt,
+        firstParagraphCaretOffset,
         refKeys,
         pendingRefCount: pendingRefCount(editor),
         isMultiline: empty ? false : normalized,
@@ -1370,6 +1565,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       if (e.key === 'Enter' && e.shiftKey) {
         e.preventDefault();
         // 在当前位置插入一个新段落（块）；与 textarea 的 Shift+Enter 加换行等价
+        clampSelectionAfterLeadingDirectPill(editor);
         Transforms.splitNodes(editor, { always: true });
         Transforms.setNodes(editor, { type: 'paragraph' });
         return;
@@ -1398,6 +1594,10 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
           }}
           onCompositionEnd={() => {
             imeComposingRef.current = false;
+            changeRef.current();
+            queueMicrotask(() => {
+              if (!imeComposingRef.current) changeRef.current();
+            });
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
