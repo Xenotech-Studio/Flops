@@ -4065,3 +4065,322 @@ def test_e2e_subagent_done_auto_resume_producers_persistence_encryption_permissi
             assert len(llm.requests) == llm_before, "NO rejected direct command may EVER fall back to main LLM!"
 
     asyncio.run(_run())
+
+
+def test_e2e_c093ed75_subagent_done_blockers_and_edge_regressions(direct_e2e: Any) -> None:
+    """Real FastAPI + real notification producer regressions for ALL 4 blockers & 3 edges from c093ed75:
+    - Blocker 1 (P1a..P1f):
+      * P1a: Claude `_subagent_cli_task_finished_push` with `error_code='session_not_found'` + `delivery={'status':'not_delivered'}`
+             preserves both fields in plaintext event and rejects `/cc` with HTTP 400.
+      * P1b: AGY `terminal_error={'code':'agy_session_not_found'}` rejects `/agy` with HTTP 400.
+      * P1c: Encrypted AGY `terminal_error={'code':'session_not_found'}` (stripped by `encrypt_message_for_storage`,
+             0 plaintext in SQLite) rejects unlocked `/agy` with HTTP 400.
+      * P1d/P1f: `status='failed', agent_ok=False` with `delivery={'status':'unknown'}` or `launch_failed` rejects with HTTP 400.
+      * P1e: Encrypted Codex `record_codex_receipt` with `terminal_error={'code':'session_not_found'}` rejects unlocked `/codex` with HTTP 400.
+    - Blocker 3 (P2a): Mid-turn `arrival='injection'` second same-agent `subagent_done` rejects `/agy` with HTTP 400 `previous_turn_ambiguous`.
+    - Edge 1 (P2b): `subagent_done(codex, wake=False)` followed by `subagent_done(agy, wake=True)` + assistant:
+      `/codex` returns HTTP 400 (`previous_turn_wrong_agent`), `/agy` returns HTTP 200 resuming `agy`.
+    - Blocker 4 (P3a): Shared-device `_receive_codex_task_event` ignores untrusted executor `data['device_name']`
+      (owner hostname) and records grantee's authoritative personal alias.
+    - Edge 3 (Fast-finish writeback): `_subagent_cli_task_finished_push` writes `_done_device_id` into Redis session record
+      even when no prior `upsert_subagent_session` exists, preventing false `400 device_mismatch` on subsequent `/agy`.
+    """
+    import base64
+    import os
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from flops_agent.crypto.aes import aes_gcm_encrypt
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage
+    from agent.conversation_system.task_events import drain_pending_task_events, render_task_events_as_messages
+    from agent.tools.subagent.data import record_codex_receipt
+
+    server = direct_e2e.server
+    r = server.redis_client_user
+    uid = direct_e2e.uid_owner
+    grantee_uid = direct_e2e.uid_grantee
+    direct_e2e.active_uid[0] = uid
+    llm = direct_e2e.llm
+    dispatches = direct_e2e.dispatched
+
+    dev_main = f"dev_blk_{uuid.uuid4().hex[:8]}"
+    _register_fake_device(
+        server,
+        uid,
+        dev_main,
+        "WorkMac",
+        capabilities=[
+            "executor.agy.agent",
+            "executor.codex.agent",
+            "executor.claude.agent",
+            "executor.subagent.title.v1",
+        ],
+        workspace_root="/Users/me/Repo",
+    )
+
+    def _seed_msgs(cid: str, msgs: List[Dict[str, Any]], owner_uid: Optional[str] = None) -> None:
+        base_idx = len(server.hybrid_store.get_conv_messages(cid))
+        target_uid = owner_uid or str(direct_e2e.active_uid[0] or uid)
+        for offset, m in enumerate(msgs):
+            rec = dict(m)
+            rec["conversation_id"] = cid
+            rec["user_id"] = target_uid
+            rec["_msg_id"] = str(rec.get("_msg_id") or f"m-{uuid.uuid4().hex[:12]}")
+            rec["_msg_index"] = base_idx + offset
+            server.hybrid_store.save_message(rec)
+
+    class _DummyWS:
+        def __init__(self) -> None:
+            self.sent: List[Dict[str, Any]] = []
+
+        async def send_json(self, payload: Dict[str, Any]) -> None:
+            self.sent.append(payload)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            llm_before = len(llm.requests)
+            disp_before = len(dispatches)
+
+            # P1a: Claude real CLI failure with error_code='session_not_found' + delivery='not_delivered'
+            cid_p1a = (await client.post("/api/conversations", json={"title": "P1a Claude Fail"})).json()["id"]
+            sid_p1a = f"cc-fail-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(r, uid, sid_p1a, {"kind": "claude", "session_id": sid_p1a, "device_id": dev_main, "spawner_conversation_id": cid_p1a})
+            server._subagent_cli_task_finished_push(
+                uid,
+                f"t-p1a-{uuid.uuid4().hex[:8]}",
+                {"kind": "claude", "session_id": sid_p1a, "device_id": dev_main, "track": "notify", "spawner_conversation_id": cid_p1a},
+                {"status": "failed", "exit_code": 1, "agent_ok": False, "error_code": "session_not_found", "delivery": {"status": "not_delivered"}},
+            )
+            ev_p1a = drain_pending_task_events(r, uid, cid_p1a, consume=True)
+            assert len(ev_p1a) == 1
+            assert ev_p1a[0].get("error_code") == "session_not_found"
+            assert (ev_p1a[0].get("delivery") or {}).get("status") == "not_delivered"
+            _seed_msgs(cid_p1a, [*render_task_events_as_messages(ev_p1a, arrival="trigger"), {"role": "assistant", "content": "cc failed"}])
+            st_p1a, _, _ = await _post_chat_v2_stream(client, cid_p1a, {"message": "/cc retry after fail"})
+            assert st_p1a == 400
+
+            # P1b: AGY real CLI failure with terminal_error.code='agy_session_not_found'
+            cid_p1b = (await client.post("/api/conversations", json={"title": "P1b AGY SNF"})).json()["id"]
+            sid_p1b = f"agy-snf-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(r, uid, sid_p1b, {"kind": "agy", "session_id": sid_p1b, "device_id": dev_main, "spawner_conversation_id": cid_p1b})
+            server._subagent_cli_task_finished_push(
+                uid,
+                f"t-p1b-{uuid.uuid4().hex[:8]}",
+                {"kind": "agy", "session_id": sid_p1b, "device_id": dev_main, "track": "notify", "spawner_conversation_id": cid_p1b},
+                {"status": "failed", "exit_code": 1, "agent_ok": False, "terminal_error": {"code": "agy_session_not_found", "message": "not found"}},
+            )
+            ev_p1b = drain_pending_task_events(r, uid, cid_p1b, consume=True)
+            _seed_msgs(cid_p1b, [*render_task_events_as_messages(ev_p1b, arrival="trigger"), {"role": "assistant", "content": "agy missing"}])
+            st_p1b, _, _ = await _post_chat_v2_stream(client, cid_p1b, {"message": "/agy retry missing"})
+            assert st_p1b == 400
+
+            # P1c: Encrypted AGY failure with terminal_error='session_not_found' (stripped in storage -> STILL 400!)
+            pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+            k_conv = os.urandom(32)
+            wire = base64.b64encode(
+                pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            ).decode("ascii")
+            k_conv_blob = base64.b64encode(aes_gcm_encrypt(k_conv, os.urandom(32))).decode("ascii")
+            cid_p1c = (await client.post("/api/conversations", json={"title": "P1c Enc AGY Fail", "encrypted": True, "k_conv_blob": k_conv_blob})).json()["id"]
+            sid_p1c = f"agy-encf-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(r, uid, sid_p1c, {"kind": "agy", "session_id": sid_p1c, "device_id": dev_main, "spawner_conversation_id": cid_p1c, "spawner_encrypted": True})
+            server._subagent_cli_task_finished_push(
+                uid,
+                f"t-p1c-{uuid.uuid4().hex[:8]}",
+                {"kind": "agy", "session_id": sid_p1c, "device_id": dev_main, "track": "notify", "spawner_conversation_id": cid_p1c, "spawner_encrypted": True},
+                {"status": "failed", "exit_code": 1, "agent_ok": False, "terminal_error": {"code": "session_not_found", "message": "SECRET_ERR_P1C"}, "k_conv_wire": wire},
+            )
+            ev_p1c = drain_pending_task_events(r, uid, cid_p1c, consume=True)
+            assert "terminal_error" not in ev_p1c[0]
+            assert ev_p1c[0].get("agent_ok") is False and ev_p1c[0].get("status") == "failed"
+            enc_msg_p1c = encrypt_message_for_storage(render_task_events_as_messages(ev_p1c, arrival="trigger")[0], k_conv)
+            _seed_msgs(cid_p1c, [enc_msg_p1c])
+            st_p1c, _, _ = await _post_chat_v2_stream(client, cid_p1c, {"message": "/agy enc retry", "k_conv_wire": wire})
+            assert st_p1c == 400
+
+            # P1d & P1f: delivery.status='unknown' AND generic launch_failed -> both 400!
+            for label, payload_extra in (
+                ("unknown", {"status": "failed", "exit_code": 1, "agent_ok": False, "delivery": {"status": "unknown"}}),
+                ("launch_failed", {"status": "failed", "exit_code": 1, "agent_ok": False, "terminal_error": {"code": "launch_failed", "message": "spawn failed"}}),
+                ("done_but_delivery_unknown", {"status": "done", "exit_code": 0, "agent_ok": True, "delivery": {"status": "unknown"}}),
+            ):
+                cid_f = (await client.post("/api/conversations", json={"title": f"Fail {label}"})).json()["id"]
+                sid_f = f"agy-f-{uuid.uuid4().hex[:8]}"
+                upsert_subagent_session(r, uid, sid_f, {"kind": "agy", "session_id": sid_f, "device_id": dev_main, "spawner_conversation_id": cid_f})
+                server._subagent_cli_task_finished_push(
+                    uid,
+                    f"t-{label}-{uuid.uuid4().hex[:8]}",
+                    {"kind": "agy", "session_id": sid_f, "device_id": dev_main, "track": "notify", "spawner_conversation_id": cid_f},
+                    payload_extra,
+                )
+                ev_f = drain_pending_task_events(r, uid, cid_f, consume=True)
+                _seed_msgs(cid_f, [*render_task_events_as_messages(ev_f, arrival="trigger"), {"role": "assistant", "content": "done"}])
+                st_f, _, _ = await _post_chat_v2_stream(client, cid_f, {"message": f"/agy retry {label}"})
+                assert st_f == 400, f"Expected 400 for {label}, got {st_f}"
+
+            # P1e: Encrypted Codex record_codex_receipt with terminal_error='session_not_found' -> 400!
+            cid_p1e = (await client.post("/api/conversations", json={"title": "P1e Enc Codex Fail", "encrypted": True, "k_conv_blob": k_conv_blob})).json()["id"]
+            sid_p1e = f"codex-encf-{uuid.uuid4().hex[:8]}"
+            record_codex_receipt(
+                r,
+                uid,
+                dev_main,
+                cid_p1e,
+                {
+                    "session_id": sid_p1e,
+                    "turn_id": "turn-fail",
+                    "task_id": f"t-p1e-{uuid.uuid4().hex[:8]}",
+                    "execution_status": "failed",
+                    "agent_ok": False,
+                    "ok": False,
+                    "subagent_track": "notify",
+                    "background": True,
+                    "terminal_error": {"code": "session_not_found", "message": "SECRET_CODEX_SNF"},
+                },
+                finished=True,
+                encrypted=True,
+                k_conv=k_conv,
+            )
+            ev_p1e = drain_pending_task_events(r, uid, cid_p1e, consume=True)
+            assert "terminal_error" not in ev_p1e[0]
+            enc_msg_p1e = encrypt_message_for_storage(render_task_events_as_messages(ev_p1e, arrival="trigger")[0], k_conv)
+            _seed_msgs(cid_p1e, [enc_msg_p1e])
+            st_p1e, _, _ = await _post_chat_v2_stream(client, cid_p1e, {"message": "/codex enc retry", "k_conv_wire": wire})
+            assert st_p1e == 400
+
+            # P2a: Mid-turn arrival='injection' second same-agent subagent_done -> 400 previous_turn_ambiguous!
+            cid_p2a = (await client.post("/api/conversations", json={"title": "P2a Mid-Turn Injection Ambiguity"})).json()["id"]
+            sid_a1 = f"agy-first-{uuid.uuid4().hex[:8]}"
+            sid_a2 = f"agy-second-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(r, uid, sid_a1, {"kind": "agy", "session_id": sid_a1, "device_id": dev_main, "spawner_conversation_id": cid_p2a})
+            upsert_subagent_session(r, uid, sid_a2, {"kind": "agy", "session_id": sid_a2, "device_id": dev_main, "spawner_conversation_id": cid_p2a})
+            _seed_msgs(
+                cid_p2a,
+                [
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "first done",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "agy", "session_id": sid_a1, "device_id": dev_main, "status": "done", "agent_ok": True},
+                    },
+                    {"role": "assistant", "content": "first finished"},
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "injection",
+                        "content": "second done",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "agy", "session_id": sid_a2, "device_id": dev_main, "status": "done", "agent_ok": True},
+                    },
+                    {"role": "assistant", "content": "second also finished"},
+                ],
+            )
+            st_p2a, _, err_p2a = await _post_chat_v2_stream(client, cid_p2a, {"message": "/agy follow up"})
+            assert st_p2a == 400 and "多个" in err_p2a.decode("utf-8", errors="ignore")
+
+            # Verify zero dispatches & zero LLM calls for ALL refused cases above!
+            assert len(dispatches) == disp_before
+            assert len(llm.requests) == llm_before
+
+            # P2b: wake=False quiet notice (codex) followed by waking notice (agy) + assistant ->
+            # `/codex` MUST be rejected (400), `/agy` MUST resume agy (200)!
+            cid_p2b = (await client.post("/api/conversations", json={"title": "P2b Wake Boundary"})).json()["id"]
+            sid_q_codex = f"codex-q-{uuid.uuid4().hex[:8]}"
+            sid_w_agy = f"agy-w-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(r, uid, sid_q_codex, {"kind": "codex", "session_id": sid_q_codex, "device_id": dev_main, "spawner_conversation_id": cid_p2b})
+            upsert_subagent_session(r, uid, sid_w_agy, {"kind": "agy", "session_id": sid_w_agy, "device_id": dev_main, "spawner_conversation_id": cid_p2b})
+            _seed_msgs(
+                cid_p2b,
+                [
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "codex quiet",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "codex", "session_id": sid_q_codex, "device_id": dev_main, "status": "done", "agent_ok": True, "wake": False},
+                    },
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "agy wake",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "agy", "session_id": sid_w_agy, "device_id": dev_main, "status": "done", "agent_ok": True},
+                    },
+                    {"role": "assistant", "content": "agy finished and replied"},
+                ],
+            )
+            st_p2b_codex, _, _ = await _post_chat_v2_stream(client, cid_p2b, {"message": "/codex cross wake"})
+            assert st_p2b_codex == 400
+            st_p2b_agy, _, err_p2b_agy = await _post_chat_v2_stream(client, cid_p2b, {"message": "/agy continue wake"})
+            assert st_p2b_agy == 200, err_p2b_agy
+            assert dispatches[-1]["arguments"]["resume_session_id"] == sid_w_agy
+
+            # P3a: Shared device Codex completion MUST ignore untrusted executor data["device_name"]
+            #      (owner private hostname) and use grantee's authoritative personal alias!
+            raw_sh_dev = f"sh_alias_dev_{uuid.uuid4().hex[:8]}"
+            _register_fake_device(
+                server,
+                uid,
+                raw_sh_dev,
+                "OwnerPrivateHostName",
+                capabilities=["executor.codex.agent", "executor.subagent.title.v1"],
+                workspace_root="/srv/owner",
+            )
+            _xshare.grant(r, uid, raw_sh_dev, grantee_uid)
+            _xshare.set_shared_device_alias(r, grantee_uid, uid, raw_sh_dev, "GranteePersonalAlias")
+            comp_sh_dev = _xshare.compose_shared_id(uid, raw_sh_dev)
+            direct_e2e.active_uid[0] = grantee_uid
+            cid_p3a = (await client.post("/api/conversations", json={"title": "P3a Shared Alias"})).json()["id"]
+            sid_p3a = f"codex-sh-{uuid.uuid4().hex[:8]}"
+            dummy_ws = _DummyWS()
+            await server._receive_codex_task_event(
+                dummy_ws,
+                grantee_uid,
+                comp_sh_dev,
+                {
+                    "type": "task_finished",
+                    "conversation_id": cid_p3a,
+                    "session_id": sid_p3a,
+                    "turn_id": "turn-sh-1",
+                    "task_id": f"t-sh-{uuid.uuid4().hex[:8]}",
+                    "execution_status": "completed",
+                    "agent_ok": True,
+                    "ok": True,
+                    "subagent_track": "notify",
+                    "background": True,
+                    "device_name": "OwnerPrivateHostName",
+                    "result_text": "shared done",
+                },
+                shared=True,
+            )
+            ev_p3a = drain_pending_task_events(r, grantee_uid, cid_p3a, consume=True)
+            assert len(ev_p3a) == 1
+            assert ev_p3a[0]["device_id"] == comp_sh_dev
+            assert ev_p3a[0].get("device_name") == "GranteePersonalAlias"
+            assert "OwnerPrivateHostName" not in json.dumps(ev_p3a[0], ensure_ascii=False)
+            direct_e2e.active_uid[0] = uid
+
+            # Edge 3: Fast-finish Redis writeback — NO prior upsert_subagent_session exists,
+            #         `_subagent_cli_task_finished_push` writes `device_id`, and `/agy` resumes cleanly (200)!
+            cid_ff = (await client.post("/api/conversations", json={"title": "Fast Finish Writeback"})).json()["id"]
+            sid_ff = f"agy-ff-{uuid.uuid4().hex[:8]}"
+            server._subagent_cli_task_finished_push(
+                uid,
+                f"t-ff-{uuid.uuid4().hex[:8]}",
+                {"kind": "agy", "session_id": sid_ff, "device_id": dev_main, "track": "notify", "spawner_conversation_id": cid_ff},
+                {"status": "done", "exit_code": 0, "agent_ok": True, "title": "快结束任务", "result_text": "done quickly"},
+            )
+            rec_ff = server.get_subagent_session(r, uid, sid_ff)
+            assert isinstance(rec_ff, dict) and rec_ff.get("device_id") == dev_main
+            ev_ff = drain_pending_task_events(r, uid, cid_ff, consume=True)
+            _seed_msgs(cid_ff, [*render_task_events_as_messages(ev_ff, arrival="trigger"), {"role": "assistant", "content": "fast done"}])
+            st_ff, _, err_ff = await _post_chat_v2_stream(client, cid_ff, {"message": "/agy continue fast finish"})
+            assert st_ff == 200, err_ff
+            assert dispatches[-1]["arguments"]["resume_session_id"] == sid_ff
+            assert len(llm.requests) == llm_before
+
+    asyncio.run(_run())

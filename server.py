@@ -6452,11 +6452,12 @@ async def _receive_codex_task_event(
             if _ev_encrypted and finished
             else None
         )
-        _ev_data = data
-        if not _ev_encrypted and device_id and not str(data.get("device_name") or "").strip():
+        # 权威设备名：绝不信任执行端上报的 data["device_name"]（防共享设备覆盖被授权方个人备注或泄露主账号主机名）
+        _ev_data = {k: v for k, v in data.items() if k != "device_name"}
+        if not _ev_encrypted and device_id:
             _dn = _executor_display_name(user_id, device_id)
             if _dn:
-                _ev_data = {**data, "device_name": _dn}
+                _ev_data["device_name"] = _dn
         saved = record_codex_receipt(
             redis_client_user, user_id, device_id, spawner, _ev_data,
             finished=finished, encrypted=_ev_encrypted, k_conv=_ev_kc, shared=shared,
@@ -6519,7 +6520,8 @@ def _subagent_cli_task_finished_push(
     log_tail = str(data.get("log_tail") or "").strip()
     partial = data.get("partial") is True
     ok = (not partial and status in ("exited", "success", "done") and exit_code in (0, None)
-          and data.get("agent_ok") is not False)
+          and data.get("agent_ok") is not False
+          and not (isinstance(terminal_error, dict) and bool(cast(Dict[str, Any], terminal_error))))
     new_status = "partial" if partial else "done" if ok else "failed"
     result_text = str(data.get("result_text") or "").strip()
     if subagent_kind == "agy":
@@ -6528,6 +6530,12 @@ def _subagent_cli_task_finished_push(
         summary = result_text[-4000:] if result_text else log_tail[:400] if log_tail else (
             f"（{status}" + ("" if exit_code is None else f" exit_code={exit_code}") + "）"
         )
+    _delivery_meta: Dict[str, Any] = (
+        {"delivery": data["delivery"]}
+        if isinstance(data.get("delivery"), dict) and data["delivery"]
+        else {}
+    )
+    _err_code_str = str(data.get("error_code") or "").strip()
     agy_meta: Dict[str, Any] = (
         {k: data[k] for k in (
             "result_state", "result_text_truncated", "result_text_total_chars",
@@ -6560,6 +6568,12 @@ def _subagent_cli_task_finished_push(
         else ""
     )
     _spawner_enc = bool(assoc.get("spawner_encrypted")) or _is_conversation_encrypted(user_id, spawner)
+    _done_device_id = str(
+        assoc.get("device_id")
+        or (rec.get("device_id") if isinstance(rec, dict) else "")
+        or data.get("device_id")
+        or ""
+    ).strip()
     if session_id and (not user_interrupted or not rec or rec.get("task_id") in (None, "", task_id)):
         try:
             if isinstance(rec, dict) and not _spawner_enc:
@@ -6572,11 +6586,14 @@ def _subagent_cli_task_finished_push(
             _sess_update: Dict[str, Any] = {
                 "status": new_status,
                 "exit_code": exit_code,
+                **({"device_id": _done_device_id} if _done_device_id else {}),
                 **({"terminal_error": {}, "model_discovery": {}} if ok or _spawner_enc else {}),
                 **({"background_tools_pending": bool(data.get("background_tools_pending")),
                     "result_text_truncated": bool(data.get("result_text_truncated"))}
                    if subagent_kind == "agy" else {}),
                 **({} if _spawner_enc else rich_failure),
+                **(_delivery_meta if _delivery_meta else {}),
+                **({"error_code": _err_code_str} if (_err_code_str and not _spawner_enc) else {}),
                 **agy_meta,
                 **codex_quota_meta,
                 **({"task_id": task_id} if task_id else {}),
@@ -6600,12 +6617,6 @@ def _subagent_cli_task_finished_push(
         log.info("[subagent-cli] task=%s track=%s（不通知 spawner）", task_id, track)
         return
     _quiet_wake = assoc.get("wake_on_done") is False or data.get("subagent_wake_on_done") is False
-    _done_device_id = str(
-        assoc.get("device_id")
-        or (rec.get("device_id") if isinstance(rec, dict) else "")
-        or data.get("device_id")
-        or ""
-    ).strip()
     payload: Dict[str, Any] = {
         "kind": "subagent_done",
         "subagent_kind": subagent_kind,
@@ -6616,6 +6627,7 @@ def _subagent_cli_task_finished_push(
         "origin_attribution": task_origin(user_id, spawner, task_id,
                                           assoc.get("origin_device_id", data.get("origin_device_id"))),
         **({"model": model} if model else {}),
+        **(_delivery_meta if _delivery_meta else {}),
         **agy_meta,
         **codex_quota_meta,
         "status": new_status,
@@ -6635,6 +6647,8 @@ def _subagent_cli_task_finished_push(
             _sensitive_ev["title"] = title
         if title_source:
             _sensitive_ev["title_source"] = title_source
+        if _err_code_str:
+            _sensitive_ev["error_code"] = _err_code_str
         for _fk, _fv in rich_failure.items():
             if _fv:
                 _sensitive_ev[_fk] = _fv
@@ -6650,6 +6664,8 @@ def _subagent_cli_task_finished_push(
         payload["title"] = title
         payload["title_source"] = title_source
         payload["summary"] = summary
+        if _err_code_str:
+            payload["error_code"] = _err_code_str
         _dev_name_fn = globals().get("_executor_display_name")
         _done_dev_name = (
             str(_dev_name_fn(user_id, _done_device_id) or "").strip()

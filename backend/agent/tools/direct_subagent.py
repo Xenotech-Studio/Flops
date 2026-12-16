@@ -697,10 +697,8 @@ def is_direct_subagent_turn_boundary(msg: Dict[str, Any]) -> bool:
     return False
 
 
-def _is_subagent_done_trigger_boundary(msg: Dict[str, Any]) -> bool:
-    """True when ``msg`` is a standalone (non-injection) ``subagent_done`` task_event turn boundary."""
-    if msg.get("arrival") == "injection":
-        return False
+def _is_subagent_done_event_msg(msg: Dict[str, Any]) -> bool:
+    """True when ``msg`` is ANY ``subagent_done`` task_event message (trigger or mid-turn injection)."""
     role = msg.get("role")
     if not (role == "task_event" or (role == "user" and msg.get("kind") == "task_event")):
         return False
@@ -708,6 +706,56 @@ def _is_subagent_done_trigger_boundary(msg: Dict[str, Any]) -> bool:
     if not isinstance(te, dict):
         return False
     return str(cast(Dict[str, Any], te).get("kind") or "").strip().lower() == "subagent_done"
+
+
+def _is_subagent_done_trigger_boundary(msg: Dict[str, Any]) -> bool:
+    """True when ``msg`` is a standalone (non-injection) ``subagent_done`` task_event turn boundary."""
+    if msg.get("arrival") == "injection":
+        return False
+    return _is_subagent_done_event_msg(msg)
+
+
+def _subagent_done_wake_polarity(msg: Dict[str, Any]) -> bool:
+    """True for waking ``subagent_done`` notifications; False for explicit ``wake=False`` quiet notices."""
+    te = msg.get("task_event")
+    if not isinstance(te, dict):
+        return True
+    return cast(Dict[str, Any], te).get("wake") is not False
+
+
+def _is_subagent_done_failed_or_unconfirmed(te: Dict[str, Any]) -> bool:
+    """Fail-closed check for ``subagent_done`` notifications: reject failed, partial, interrupted,
+    undelivered, delivery-unknown, or session-not-found outcomes (including encrypted rows where
+    ``terminal_error`` was stripped from ``task_event`` while ``agent_ok=False``/``status='failed'`` remain)."""
+    done_status = str(te.get("status") or "").strip().lower()
+    if (
+        te.get("agent_ok") is False
+        or te.get("ok") is False
+        or done_status in ("failed", "error", "errored", "cancelled", "canceled", "aborted", "interrupted", "partial")
+    ):
+        return True
+    delivery_raw = te.get("delivery")
+    delivery_status = (
+        str(cast(Dict[str, Any], delivery_raw).get("status") or "").strip().lower()
+        if isinstance(delivery_raw, dict)
+        else ""
+    )
+    if delivery_status in ("not_delivered", "unknown", "failed", "rejected"):
+        return True
+    term_err_raw = te.get("terminal_error")
+    term_err_code = (
+        str(cast(Dict[str, Any], term_err_raw).get("code") or "").strip().lower()
+        if isinstance(term_err_raw, dict)
+        else ""
+    )
+    err_code = str(te.get("error_code") or term_err_code or "").strip().lower()
+    if err_code and (
+        err_code == "session_not_found"
+        or err_code.endswith("_session_not_found")
+        or te.get("agent_ok") is not True
+    ):
+        return True
+    return False
 
 
 def extract_previous_turn_direct_subagent_target(
@@ -757,13 +805,18 @@ def extract_previous_turn_direct_subagent_target(
         return {"ok": False, "code": "no_previous_turn_session", "reason": "当前对话尚无上一轮记录。"}
 
     # If the latest turn boundary is a standalone `subagent_done` trigger notification,
-    # include any immediately contiguous `subagent_done` trigger notifications that arrived
-    # in the same trigger batch (so multiple simultaneous same-agent completions are properly
-    # detected as ambiguous rather than silently picking the last one).
+    # include any immediately contiguous `subagent_done` trigger notifications that share
+    # the SAME wake polarity (do NOT merge an earlier `wake=False` quiet notice into a
+    # subsequent waking notification that triggered the assistant reply).
     if _is_subagent_done_trigger_boundary(messages[last_turn_idx]):
+        latest_wake = _subagent_done_wake_polarity(messages[last_turn_idx])
         while last_turn_idx > 0:
             prev_m = messages[last_turn_idx - 1]
-            if isinstance(prev_m, dict) and _is_subagent_done_trigger_boundary(prev_m):  # pyright: ignore[reportUnnecessaryIsInstance]
+            if (
+                isinstance(prev_m, dict)  # pyright: ignore[reportUnnecessaryIsInstance]
+                and _is_subagent_done_trigger_boundary(prev_m)
+                and _subagent_done_wake_polarity(prev_m) == latest_wake
+            ):
                 last_turn_idx -= 1
             else:
                 break
@@ -796,10 +849,12 @@ def extract_previous_turn_direct_subagent_target(
     incomplete_done_sids: List[str] = []
     candidates_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-    # 1) Inspect contiguous leading `subagent_done` trigger notification(s) for this turn ONLY.
+    # 1) Inspect ALL `subagent_done` notifications within this turn (both leading trigger
+    #    notifications and mid-turn `arrival == "injection"` notifications) so multi-target
+    #    completions interleaved during an active turn are reliably detected as ambiguous.
     for m in turn_msgs:
-        if not _is_subagent_done_trigger_boundary(m):
-            break
+        if not _is_subagent_done_event_msg(m):
+            continue
         te = cast(Dict[str, Any], m.get("task_event"))
         done_agent = str(te.get("subagent_kind") or "").strip().lower()
         if not done_agent:
@@ -809,21 +864,7 @@ def extract_previous_turn_direct_subagent_target(
                 other_agents.append(done_agent)
             continue
         same_agent_attempted = True
-        done_failed = te.get("agent_ok") is False or str(te.get("status") or "").strip().lower() == "failed"
-        delivery_raw = te.get("delivery")
-        delivery_status = (
-            str(cast(Dict[str, Any], delivery_raw).get("status") or "").strip().lower()
-            if isinstance(delivery_raw, dict)
-            else ""
-        )
-        term_err_raw = te.get("terminal_error")
-        term_err_code = (
-            str(cast(Dict[str, Any], term_err_raw).get("code") or "").strip().lower()
-            if isinstance(term_err_raw, dict)
-            else ""
-        )
-        err_code = str(te.get("error_code") or term_err_code or "").strip().lower()
-        if done_failed and (delivery_status == "not_delivered" or err_code == "session_not_found"):
+        if _is_subagent_done_failed_or_unconfirmed(te):
             continue
         sid = str(te.get("session_id") or "").strip()
         dev_id = str(te.get("device_id") or "").strip()
