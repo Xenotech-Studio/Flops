@@ -40,7 +40,7 @@ CAPTURE_KWARG = "_flops_request_capture"
 PROJECTION_RECORD_VERSION = "final-http-body-v1"
 _scope: contextvars.ContextVar[CaptureContext | None] = contextvars.ContextVar("capture_scope", default=None)
 _attempt: contextvars.ContextVar[Attempt | None] = contextvars.ContextVar("capture_http_attempt", default=None)
-_SECRET_FIELDS = frozenset(("authorization", "proxy_authorization", "api_key", "apikey", "x_api_key", "access_token",
+_SECRET_FIELDS = frozenset(("authorization", "proxy_authorization", "api_key", "apikey", "x_api_key", "x_goog_api_key", "access_token",
                             "refresh_token", "cookie", "cookies", "client_secret", "password", "k_conv_wire", "k_agent_wire", "k_conv_b64",
                             "token", "id_token", "session_token", "secret_key", "private_key", "credentials",
                             "k_agent_b64", "set_cookie", "x_auth_token"))
@@ -445,6 +445,7 @@ _REDACTED = "[redacted credential]"
 _DIAGNOSTIC_ENVELOPE = re.compile(r"flops-diag:v1:([A-Za-z0-9+/_=-]{80,})")
 _CREDENTIAL_TEXT = re.compile(
     r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}|\bsk-[A-Za-z0-9_-]{20,}"
+    r"|\bAIza[0-9A-Za-z_-]{20,}"
     r"|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"
     r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"

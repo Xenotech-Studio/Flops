@@ -5,7 +5,7 @@
 provider 为路由首段（``openrouter`` / ``minimax`` / ``dashscope`` / ``deepseek`` / ``kimicode`` / ``zhipu`` …），
 与 model_id 的 market 前缀一致。
 
-安全说明：历史供应商保持原存储。新增供应商（``xai``、``openai``）通过 data 的独立 AES-GCM
+安全说明：历史供应商保持原存储。新增供应商（``xai``、``openai``、``gemini``、``anthropic``）通过 data 的独立 AES-GCM
 凭据槽加密，绑定用户与供应商，调用前短暂解密。未迁移无关历史供应商。
 
 绝不把明文 key 回传客户端：对外只暴露「是否已配置」+ 末 4 位掩码（见 ``get_provider_key_status``）。
@@ -18,7 +18,7 @@ import json
 from typing import Any, Dict, Optional, Set, cast
 
 # 走独立 AES-GCM 加密凭据槽的新增供应商（不落入明文 user_provider_keys:{uid} JSON）。
-_ENCRYPTED_PROVIDERS = ("xai", "openai")
+_ENCRYPTED_PROVIDERS = ("xai", "openai", "gemini", "anthropic")
 _ENCRYPTED_PROVIDER_SET = frozenset(_ENCRYPTED_PROVIDERS)
 
 

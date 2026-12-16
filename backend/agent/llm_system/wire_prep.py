@@ -27,7 +27,7 @@ from agent.llm_system.image_prep import image_url_to_base64_data_uri
 # 门控恒以 market_id_of 剥 owner 后判定：运行时传进来的多是 owner 命名空间全 id
 # （flops_official:flops/qwen2.5-vl、steven:kimicode/k3），裸 startswith 会漏判。
 # 前缀级"只吃 base64 视觉"的供应商：前缀下所有视觉模型均只接受 data URI（拒绝远程 HTTPS 直链）。
-_BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/")
+_BASE64_ONLY_IMAGE_MARKET_PREFIXES = ("kimicode/", "flops/", "flopslocal/", "gemini/", "anthropic/")
 # 精确 market_id 级例外：DeepSeek V4.1-Flash 仅吃 base64；保留退役 vision-exp
 # 兼容 id，确保旧会话 / 旧 allowlist 的图片请求仍可回退。
 # 优云智算 Coding Plan 转发的同名 DeepSeek 视觉模型实测（2026-09-15，真实 key）同样只吃
@@ -189,17 +189,47 @@ def _remap_native_history(
     history: NativeHistory, ids: List[Tuple[str, str]], new_fingerprint: str,
 ) -> Optional[NativeHistory]:
     """Rename slots in compatible native history, preserving other native items."""
-    native_ids = [str(item.get("call_id") or "").strip()
-                  for item in history.items if item.get("type") == "function_call"]
-    if native_ids != [old for old, _ in ids]:
-        return None
-    replacements = iter(new for _, new in ids)
-    items = [
-        {**item, "call_id": next(replacements)}
-        if item.get("type") == "function_call" else item
-        for item in history.items
+    expected_old = [old for old, _ in ids]
+    # 1) OpenAI Responses (`type == "function_call"`, key `"call_id"`)
+    responses_ids = [
+        str(item.get("call_id") or "").strip()
+        for item in history.items if item.get("type") == "function_call"
     ]
-    return NativeHistory(items, new_fingerprint)
+    if responses_ids == expected_old:
+        replacements = iter(new for _, new in ids)
+        items = [
+            {**item, "call_id": next(replacements)}
+            if item.get("type") == "function_call" else item
+            for item in history.items
+        ]
+        return NativeHistory(items, new_fingerprint)
+    # 2) Anthropic Messages (`type == "tool_use"`, key `"id"`)
+    anthropic_ids = [
+        str(item.get("id") or "").strip()
+        for item in history.items if item.get("type") == "tool_use"
+    ]
+    if anthropic_ids == expected_old:
+        replacements = iter(new for _, new in ids)
+        items = [
+            {**item, "id": next(replacements)}
+            if item.get("type") == "tool_use" else item
+            for item in history.items
+        ]
+        return NativeHistory(items, new_fingerprint)
+    # 3) Google Gemini (`"functionCall"` dict with key `"id"`)
+    gemini_ids = [
+        str(cast(Dict[str, Any], item["functionCall"]).get("id") or "").strip()
+        for item in history.items if isinstance(item.get("functionCall"), dict)
+    ]
+    if gemini_ids == expected_old:
+        replacements = iter(new for _, new in ids)
+        items = [
+            {**item, "functionCall": {**cast(Dict[str, Any], item["functionCall"]), "id": next(replacements)}}
+            if isinstance(item.get("functionCall"), dict) else item
+            for item in history.items
+        ]
+        return NativeHistory(items, new_fingerprint)
+    return None
 
 
 def attach_wire_native_history(

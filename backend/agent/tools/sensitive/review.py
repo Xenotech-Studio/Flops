@@ -43,8 +43,8 @@ from agent.llm_system.auxiliary_model import (
     temperature_kwargs as _temperature_kwargs,
     auxiliary_task_litellm_bundle as _auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
+    uses_custom_backend_for_auxiliary as _uses_custom_backend_for_auxiliary,
 )
-from agent.llm_system import openai_responses as _openai_responses
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from agent.llm_system.model_config import get_user_selected_model
 
@@ -552,7 +552,7 @@ def review_sensitive_local_command(
         parsed: Optional[Dict[str, Any]] = None
         _MAX_INSPECTOR_TURNS = 3
         for _attempt in range(_MAX_INSPECTOR_TURNS):
-            if _openai_responses.is_openai_market_id(_bundle.logical_model_id):
+            if _uses_custom_backend_for_auxiliary(_bundle.logical_model_id):
                 check_response = cast(
                     "ModelResponse",
                     _auxiliary_completion(

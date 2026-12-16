@@ -612,7 +612,7 @@ async def _build_wire_request(
         **stream_kw,
         **thinking_kw,
     }
-    if any(channel in (model or "") for channel in (":codex/", ":openai/")):
+    if any(channel in (model or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/")):
         from agent.llm_system.model_identity import owner_of
 
         if owner_of(model) != uid:

@@ -56,6 +56,17 @@ DECLARED_VISION_MARKET_IDS = frozenset({
     "openai/gpt-6.2-sol",
     "openai/gpt-6.1-terra",
     "openai/gpt-6-luna",
+    "gemini/gemini-4-carbon",
+    "gemini/gemini-4-neon",
+    "gemini/gemini-4-hydrogen",
+    "gemini/gemini-3.8-flash",
+    "gemini/gemini-3.5-flash-lite",
+    "anthropic/claude-opus-5-5",
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-haiku-5-5",
+    "anthropic/claude-opus-4-8",
+    "anthropic/claude-sonnet-4-6",
+    "anthropic/claude-haiku-4-5",
 })
 
 
@@ -103,8 +114,8 @@ def normalize_vision_caps_stored(d: Dict[str, Any], model_id: str = "") -> Dict[
         iu_entry = cast(Dict[str, Any], out["image_understanding"])
         if not iu_entry.get("last_run_id") and iu_entry.get("updated_at") is None:
             iu_entry["supports"] = True
-    if mid.startswith(("siwc/", "codex/", "openai/")):
-        # SIWC, Codex, and OpenAI direct API declare fixed efforts only, no adaptive contract.
+    if mid.startswith(("siwc/", "codex/", "openai/", "gemini/gemini-4", "gemini/gemini-3")):
+        # SIWC, Codex, OpenAI direct, and Gemini 3/4 declare fixed thinking levels only, no adaptive toggle.
         # Synthesize unsupported on read, without rewriting old test records.
         out["thinking_adaptive"] = {
             "supports": False, "updated_at": None, "last_run_id": None, "unsupported": True,

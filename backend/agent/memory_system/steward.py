@@ -48,8 +48,8 @@ from agent.llm_system.auxiliary_model import (
     auxiliary_completion,  # pyright: ignore[reportUnknownVariableType]
     temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
+    uses_custom_backend_for_auxiliary,
 )
-from agent.llm_system import openai_responses
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
 from agent.llm_system import auxiliary_observation, request_capture
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
@@ -422,7 +422,7 @@ def _complete_steward(
         model=logical_model, step=step,
     ):
         model, route = get_litellm_model_and_kwargs(logical_model)
-        if completion is None and openai_responses.is_openai_market_id(logical_model):
+        if completion is None and uses_custom_backend_for_auxiliary(logical_model):
             return cast(
                 "ModelResponse",
                 auxiliary_completion(

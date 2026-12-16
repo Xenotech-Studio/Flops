@@ -110,7 +110,7 @@ async def set_provider_key(request: Dict[str, Any], user_id: str = Depends(get_c
         raise HTTPException(status_code=400, detail="api_key must be a string")
     if provider == "xai" and request.get("purpose", "x_research") != "x_research":
         raise HTTPException(400, "该配置仅用于 X 信息研究。")
-    if provider in ("xai", "openai") and (len(api_key) > 4096 or any(c in api_key for c in "\r\n")):
+    if provider in ("xai", "openai", "gemini", "anthropic") and (len(api_key) > 4096 or any(c in api_key for c in "\r\n")):
         raise HTTPException(400, "API Key 格式无效。")
     was_configured = user_provider_keys.has_user_provider_key(user_id, provider)
     try:
@@ -147,7 +147,7 @@ async def test_provider_key(request: Dict[str, Any], user_id: str = Depends(get_
         if request.get("mode", "auth_only") != "auth_only" or len(key) > 4096 or any(c in key for c in "\r\n"):
             raise HTTPException(400, "xAI 仅支持 auth_only 密钥检查，请检查输入。")
         return await xai_auth.check_api_key(key)
-    if provider == "openai" and (len(key) > 4096 or any(c in key for c in "\r\n")):
+    if provider in ("openai", "gemini", "anthropic") and (len(key) > 4096 or any(c in key for c in "\r\n")):
         raise HTTPException(400, "API Key 格式无效。")
     ok, message = await asyncio.to_thread(test_provider_api_key, provider, key)
     return {"ok": ok, "message": message}

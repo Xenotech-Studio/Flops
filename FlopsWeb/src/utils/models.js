@@ -40,6 +40,8 @@ export function modelSupportsVision(capabilitiesMap, modelId) {
 const KNOWN_MARKET_PROVIDERS = new Set([
   'openrouter',
   'openai',
+  'gemini',
+  'anthropic',
   'minimax',
   'dashscope',
   'deepseek',

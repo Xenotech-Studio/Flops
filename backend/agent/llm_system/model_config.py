@@ -79,6 +79,24 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "OpenAI · GPT-6.2 Sol": "openai/gpt-6.2-sol",
     "OpenAI · GPT-6.1 Terra": "openai/gpt-6.1-terra",
     "OpenAI · GPT-6 Luna": "openai/gpt-6-luna",
+    # --- Google Gemini 官方 API（纯 BYOK：用户自配 Google AI Studio Gemini Developer API Key，后台默认不设共享 key）---
+    # 官方文档（ai.google.dev/gemini-api/docs/models，2026-12 核对）：均支持文本/图片多模态输入、
+    # 原生 function calling 与 thinkingConfig.thinkingLevel；独立于 OpenRouter 及 Vertex AI。
+    # 不收入自 2026-12-01 起已下架并自动改路由至 gemini-3.8-flash 的 gemini-2.5-pro。
+    "Gemini · Gemini 4 Carbon": "gemini/gemini-4-carbon",
+    "Gemini · Gemini 4 Neon": "gemini/gemini-4-neon",
+    "Gemini · Gemini 4 Hydrogen": "gemini/gemini-4-hydrogen",
+    "Gemini · Gemini 3.8 Flash": "gemini/gemini-3.8-flash",
+    "Gemini · Gemini 3.5 Flash-Lite": "gemini/gemini-3.5-flash-lite",
+    # --- Anthropic Claude 官方 API（纯 BYOK：用户自配 Anthropic Console API Key，后台默认不设共享 key）---
+    # 官方文档（platform.claude.com / docs.anthropic.com，2026-12 核对）：直连原生 /v1/messages，
+    # 支持多模态图片输入、原生工具调用、自适应思考与提示词缓存；独立于 OpenRouter。
+    "Claude · Claude Opus 5.5": "anthropic/claude-opus-5-5",
+    "Claude · Claude Sonnet 5.5": "anthropic/claude-sonnet-5-5",
+    "Claude · Claude Haiku 5.5": "anthropic/claude-haiku-5-5",
+    "Claude · Claude Opus 4.8": "anthropic/claude-opus-4-8",
+    "Claude · Claude Sonnet 4.6": "anthropic/claude-sonnet-4-6",
+    "Claude · Claude Haiku 4.5": "anthropic/claude-haiku-4-5",
     # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
     "MiniMax M2.5": "minimax/MiniMax-M2.5",
     "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
@@ -321,6 +339,22 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     "openai/gpt-6.2-sol": {"input": 2.00, "output": 10.00},
     "openai/gpt-6.1-terra": {"input": 1.00, "output": 5.00},
     "openai/gpt-6-luna": {"input": 0.10, "output": 0.50},
+    # Google Gemini 官方 API（$/M，Paid 档标准报价，ai.google.dev/gemini-api/docs/pricing 2026-12 核对；
+    # 思考 token 计入输出计费，gemini-3.8-flash $0.75/$3.75 为截至 2026-12-31 的推广价、2027-01-01 起 $1.50/$7.50，
+    # 长上下文分档/缓存/Batch 折扣另计，以官方账单为准）
+    "gemini/gemini-4-carbon": {"input": 4.00, "output": 20.00},
+    "gemini/gemini-4-neon": {"input": 3.00, "output": 15.00},
+    "gemini/gemini-4-hydrogen": {"input": 1.50, "output": 7.50},
+    "gemini/gemini-3.8-flash": {"input": 0.75, "output": 3.75},
+    "gemini/gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50},
+    # Anthropic Claude 官方 API（$/M，标准首档报价，platform.claude.com 2026-12 核对；
+    # Haiku 5.5 超过 100K 输入为 $0.50/$2.50，Prompt Caching / Batch 折扣另计，以官方账单为准）
+    "anthropic/claude-opus-5-5": {"input": 4.00, "output": 20.00},
+    "anthropic/claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
+    "anthropic/claude-haiku-5-5": {"input": 0.10, "output": 0.50},
+    "anthropic/claude-opus-4-8": {"input": 5.00, "output": 25.00},
+    "anthropic/claude-sonnet-4-6": {"input": 3.00, "output": 15.00},
+    "anthropic/claude-haiku-4-5": {"input": 1.00, "output": 5.00},
     # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
     "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
     "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
@@ -520,6 +554,20 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     "openai/gpt-6.2-sol": 922_000,
     "openai/gpt-6.1-terra": 922_000,
     "openai/gpt-6-luna": 922_000,
+    # --- Google Gemini 官方 API（ai.google.dev 2026-12：Gemini 4 为统一 1,048,576 窗口共享输入/思考/输出，
+    # 扣留 65,536 默认输出余量取 983,040；Gemini 3.x 输入与输出预算分离，最大输入 1,048,576）---
+    "gemini/gemini-4-carbon": 983_040,
+    "gemini/gemini-4-neon": 983_040,
+    "gemini/gemini-4-hydrogen": 983_040,
+    "gemini/gemini-3.8-flash": 1_048_576,
+    "gemini/gemini-3.5-flash-lite": 1_048_576,
+    # --- Anthropic Claude 官方 API（platform.claude.com 2026-12：5.5 / 4.8 / Sonnet 4.6 原生 1M 窗口；Haiku 4.5 为 200K）---
+    "anthropic/claude-opus-5-5": 1_000_000,
+    "anthropic/claude-sonnet-5-5": 1_000_000,
+    "anthropic/claude-haiku-5-5": 1_000_000,
+    "anthropic/claude-opus-4-8": 1_000_000,
+    "anthropic/claude-sonnet-4-6": 1_000_000,
+    "anthropic/claude-haiku-4-5": 200_000,
     # --- DashScope 直连（model_info.max_input_tokens，权威）---
     "dashscope/qwen-plus": 997_952,
     "dashscope/qwen3.6-plus": 991_808,
@@ -635,6 +683,10 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     "dashscope/qwen3.7": 991_808,
     "dashscope/qwen3.8": 991_808,
     "minimax/MiniMax-M3": 1_000_000,
+    "gemini/gemini-4": 983_040,
+    "gemini/gemini-3": 1_048_576,
+    "gemini/gemini-2.5": 1_048_576,
+    "anthropic/claude-": 200_000,
     # flops/ 全族兜底：任何未单列的本地 tag（含量化后缀变体 qwen3.5:27b-instruct-q4_K_M 等）
     # 都按节点默认窗口算，而不是回退 litellm→200K（本地模型绝无 200K，那是**高估 → 必超限**）。
     # 优先级在节点上报之后，节点报了真值就用真值。
@@ -958,6 +1010,8 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("xai", "Grok / xAI"),
     ("openrouter", "OpenRouter"),
     ("openai", "OpenAI 官方 API"),
+    ("gemini", "Google Gemini 官方 API"),
+    ("anthropic", "Anthropic Claude 官方 API"),
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
     ("deepseek", "DeepSeek 官方 API"),
@@ -1391,7 +1445,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
                 if isinstance(parsed, dict):
                     capabilities_map[mid] = (
                         normalize_vision_caps_stored(cast(Dict[str, Any], parsed), mid)
-                        if (siwc_tokens.is_siwc_market_id(mid) or mid.startswith("openai/"))
+                        if (
+                            siwc_tokens.is_siwc_market_id(mid)
+                            or mid.startswith(("openai/", "gemini/", "anthropic/"))
+                        )
                         else parsed
                     )
     except Exception:

@@ -53,8 +53,8 @@ from agent.llm_system.auxiliary_model import (
     auxiliary_completion,  # pyright: ignore[reportUnknownVariableType]
     temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
+    uses_custom_backend_for_auxiliary,
 )
-from agent.llm_system import openai_responses
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
@@ -556,7 +556,7 @@ def run_dream_sync(
             _msgs = maybe_apply_dashscope_context_cache(
                 cast(List[Mapping[str, Any]], msg_list), logical_model
             )
-            if openai_responses.is_openai_market_id(logical_model):
+            if uses_custom_backend_for_auxiliary(logical_model):
                 response = cast(
                     "ModelResponse",
                     auxiliary_completion(

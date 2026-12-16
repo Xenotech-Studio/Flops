@@ -26,8 +26,8 @@ from agent.llm_system.auxiliary_model import (
     auxiliary_task_litellm_bundle,
     get_auxiliary_model_id,
     temperature_kwargs,
+    uses_custom_backend_for_auxiliary,
 )
-from agent.llm_system import openai_responses
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
 from infra.paths import LOGS_DIR
 
@@ -301,7 +301,7 @@ def _suggest_conversation_summary_with_reason(
             "max_tokens": 500, "timeout": _LLM_TIMEOUT_SECONDS,
             **temperature_kwargs(litellm_model, 0), **kwargs,
         }
-        if openai_responses.is_openai_market_id(bundle.logical_model_id):
+        if uses_custom_backend_for_auxiliary(bundle.logical_model_id):
             response = auxiliary_completion(
                 bundle.logical_model_id,
                 messages=completion_args["messages"],

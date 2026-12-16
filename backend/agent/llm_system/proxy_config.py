@@ -162,6 +162,10 @@ LLM_DIRECT_PREFIXES = (
     "openai/",  # OpenAI 官方 API（纯 BYOK）：固定走 openai_responses（Responses-only），出网由
     #             responses_backend 自己的 httpx 显式带 proxy=get_proxy_url() 且 trust_env=False；
     #             同 siwc/，列在此处避免往进程 env 注入 HTTP(S)_PROXY 污染并发调用。
+    "gemini/",  # Google AI Studio Gemini Developer API（纯 BYOK）：固定走 gemini_native 原生 REST，
+    #             出网由自身 httpx 显式带 proxy=get_proxy_url() 且 trust_env=False，不污染进程 env。
+    "anthropic/",  # Anthropic Claude 官方 Messages API（纯 BYOK）：固定走 anthropic_messages 原生 REST，
+    #                出网由自身 httpx 显式带 proxy=get_proxy_url() 且 trust_env=False，不污染进程 env。
     "flops/",  # Flops 资源节点网关 flops.xenotech.studio（自家域名，经本机 nginx）：直连 200、走 Clash 即 SSL eof，必须直连
 )
 

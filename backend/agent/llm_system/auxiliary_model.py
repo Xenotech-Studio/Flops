@@ -23,9 +23,11 @@ from typing import Any, Dict, Literal, NamedTuple, Tuple
 
 from agent.llm_system.model_identity import OFFICIAL_OWNER, market_id_of, split_owner, with_same_owner
 from agent.llm_system import (
+    anthropic_messages,
     codex_catalog,
     codex_stream,
     deepseek_responses,
+    gemini_native,
     openai_responses,
     responses_backend,
     siwc_stream,
@@ -110,6 +112,12 @@ DEEPSEEK_AUXILIARY_MODEL = "deepseek/deepseek-flash"
 # OpenAI 官方 API（纯 BYOK）：web_read 等走 auxiliary_completion（带 Responses + 代理）的轻量辅助，
 # 选用同供应商最低价档 GPT-6 Luna（$0.10/$0.50 per M），避免消耗旗舰额度；不用于直调 litellm 的无代理辅助路径。
 OPENAI_AUXILIARY_MODEL = "openai/gpt-6-luna"
+# Google Gemini 官方 API（纯 BYOK）：轻量辅助任务选用 Flash-Lite（$0.30/$2.50，支持 thinkingLevel=minimal），
+# 复用用户自己的 Gemini API Key，不消耗旗舰 Carbon/Neon 额度，且不回落后台其他渠道。
+GEMINI_AUXILIARY_MODEL = "gemini/gemini-3.5-flash-lite"
+# Anthropic Claude 官方 API（纯 BYOK）：轻量辅助任务选用 Haiku 5.5（$0.10/$0.50 ≤100K），
+# 复用用户自己的 Anthropic API Key，不回落后台其他渠道。
+ANTHROPIC_AUXILIARY_MODEL = "anthropic/claude-haiku-5-5"
 # 百炼订阅：用白名单里的 flash 档做小快辅助
 BAILIANPLAN_AUXILIARY_MODEL = "bailianplan/qwen3.6-flash"
 # 智谱 BigModel：GLM-5.3-Flash 为该家最便宜的低延迟档（约旗舰十分之一价），与主模型同 key
@@ -235,7 +243,7 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _SUANLI_API_KEY or ""
     if mid.startswith("compshare/"):
         return _COMPSHARE_API_KEY or ""
-    if mid.startswith("openai/"):
+    if mid.startswith(("openai/", "gemini/", "anthropic/")):
         # 纯 BYOK：默认不设后台共享 key，且严禁回落到 _LITELLM_OPENROUTER_API_KEY。
         return ""
     return _LITELLM_OPENROUTER_API_KEY or ""
@@ -334,6 +342,10 @@ def get_provider_from_model(model_id: str) -> str:
         return "openrouter"
     if mid.startswith("openai/"):
         return "openai"
+    if mid.startswith("gemini/"):
+        return "gemini"
+    if mid.startswith("anthropic/"):
+        return "anthropic"
     if mid.startswith("minimax/"):
         return "minimax"
     if mid.startswith("dashscope/"):
@@ -474,7 +486,28 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
             "api_base": openai_responses.OPENAI_API_BASE,
             responses_backend.FLOPS_BACKEND_KWARG: openai_responses.OPENAI_BACKEND,
         })
+    if gemini_native.is_gemini_market_id(mid):
+        return (mid, {
+            "api_key": api_key,
+            "api_base": gemini_native.GEMINI_API_BASE,
+            responses_backend.FLOPS_BACKEND_KWARG: gemini_native.GEMINI_BACKEND,
+        })
+    if anthropic_messages.is_anthropic_market_id(mid):
+        return (mid, {
+            "api_key": api_key,
+            "api_base": anthropic_messages.ANTHROPIC_API_BASE,
+            responses_backend.FLOPS_BACKEND_KWARG: anthropic_messages.ANTHROPIC_BACKEND,
+        })
     return (mid, {"api_key": api_key})
+
+
+def uses_custom_backend_for_auxiliary(model_id: str) -> bool:
+    """该逻辑模型是否必须经 :func:`auxiliary_completion` 走自定义原生后端（而非裸调 litellm）。"""
+    return (
+        openai_responses.is_openai_market_id(model_id)
+        or gemini_native.is_gemini_market_id(model_id)
+        or anthropic_messages.is_anthropic_market_id(model_id)
+    )
 
 
 def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str:
@@ -519,6 +552,10 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return COMPSHARE_AUXILIARY_MODEL
         if provider == "openai":
             return OPENAI_AUXILIARY_MODEL
+        if provider == "gemini":
+            return GEMINI_AUXILIARY_MODEL
+        if provider == "anthropic":
+            return ANTHROPIC_AUXILIARY_MODEL
         return mid
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -542,6 +579,10 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return COMPSHARE_AUXILIARY_MODEL
         if provider == "openai":
             return OPENAI_AUXILIARY_MODEL
+        if provider == "gemini":
+            return GEMINI_AUXILIARY_MODEL
+        if provider == "anthropic":
+            return ANTHROPIC_AUXILIARY_MODEL
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -565,6 +606,10 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return COMPSHARE_AUXILIARY_MODEL
     if provider == "openai":
         return OPENAI_AUXILIARY_MODEL
+    if provider == "gemini":
+        return GEMINI_AUXILIARY_MODEL
+    if provider == "anthropic":
+        return ANTHROPIC_AUXILIARY_MODEL
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -620,6 +665,32 @@ def auxiliary_completion(logical_model_id: str | None, **kwargs: Any) -> Any:
         from agent.llm_system.thinking_config import supported_strengths_for_model
         strengths = supported_strengths_for_model(logical_model_id)
         request["reasoning_effort"] = "none" if "disabled" in strengths else "low"
+    elif (
+        gemini_native.is_gemini_market_id(logical_model_id)
+        and "reasoning_effort" not in request
+        and "thinkingConfig" not in request
+        and "thinkingConfig" not in (request.get("extra_body") or {})
+    ):
+        from agent.llm_system.thinking_config import supported_strengths_for_model
+        strengths = supported_strengths_for_model(logical_model_id)
+        request["reasoning_effort"] = (
+            "minimal" if "minimal" in strengths
+            else "none" if "disabled" in strengths
+            else "low"
+        )
+    elif (
+        anthropic_messages.is_anthropic_market_id(logical_model_id)
+        and "thinking" not in request
+        and "reasoning_effort" not in request
+        and "output_config" not in request
+    ):
+        from agent.llm_system.thinking_config import supported_strengths_for_model
+        strengths = supported_strengths_for_model(logical_model_id)
+        if "disabled" in strengths:
+            request["thinking"] = {"type": "disabled"}
+        else:
+            request["thinking"] = {"type": "adaptive", "display": "summarized"}
+            request["output_config"] = {"effort": "low"}
     backend = responses_backend.backend_for_completion_kwargs(request)
     request.pop(responses_backend.FLOPS_BACKEND_KWARG, None)
     if backend is None:
@@ -687,6 +758,8 @@ def auxiliary_task_litellm_bundle(
 _PROVIDER_TEST_MODEL = {
     "openrouter": "openrouter/qwen/qwen-plus",
     "openai": "openai/gpt-6-luna",
+    "gemini": "gemini/gemini-3.5-flash-lite",
+    "anthropic": "anthropic/claude-haiku-5-5",
     "minimax": "minimax/MiniMax-M2.1-highspeed",
     "dashscope": "dashscope/qwen-turbo",
     "deepseek": "deepseek/deepseek-flash",
@@ -714,18 +787,25 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
     litellm_model, kwargs = get_litellm_model_and_kwargs(market)  # bare → 含 api_base / 模型改写
     kwargs = dict(kwargs)
     kwargs["api_key"] = key  # 用用户提供的 key 覆盖后台 key
-    if p == "openai":
+    if p in ("openai", "gemini", "anthropic"):
         backend = responses_backend.backend_for_completion_kwargs(kwargs)
         if backend is None:
-            return (False, "OpenAI Responses 后端未注册")
+            return (False, f"{p} 原生后端未注册")
         try:
             probe_request: Dict[str, Any] = {
                 "model": litellm_model,
                 "messages": [{"role": "user", "content": "hi"}],
-                "reasoning_effort": "none",
-                "max_output_tokens": 16,
+                "max_output_tokens": 32 if p == "anthropic" else 16,
                 **kwargs,
             }
+            if p == "openai":
+                probe_request["reasoning_effort"] = "none"
+            elif p == "gemini":
+                # gemini-3.5-flash-lite 使用 thinkingLevel=minimal（已弃用 thinkingBudget: 0）
+                probe_request["reasoning_effort"] = "minimal"
+            else:
+                # claude-haiku-5-5 官方支持 thinking.type=disabled，避免探活被思考消耗完 max_tokens
+                probe_request["thinking"] = {"type": "disabled"}
             body, token = responses_backend.chat_body_from_completion_kwargs(probe_request, backend)
             probe_cfg = replace(backend, read_timeout=float(timeout))
             asyncio.run(responses_backend.collect_chat_completion(body, token, probe_cfg))
@@ -751,6 +831,7 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
 
 
 __all__ = [
+    "ANTHROPIC_AUXILIARY_MODEL",
     "AuxiliaryPurpose",
     "AuxiliaryTaskLitellmBundle",
     "BAILIANPLAN_API_BASE",
@@ -764,6 +845,7 @@ __all__ = [
     "COMPSHARE_CODING_API_BASE",
     "COMPSHARE_CODING_AUXILIARY_MODEL",
     "DEEPSEEK_AUXILIARY_MODEL",
+    "GEMINI_AUXILIARY_MODEL",
     "MINIMAX_AUXILIARY_MODEL",
     "OPENAI_AUXILIARY_MODEL",
     "QWEN_AUXILIARY_MODEL",
@@ -780,6 +862,7 @@ __all__ = [
     "get_litellm_model_and_kwargs",
     "get_provider_from_model",
     "test_provider_api_key",
+    "uses_custom_backend_for_auxiliary",
 ]
 
 
@@ -799,7 +882,7 @@ __all__ = [
 # openai/moonshotai/kimi-k3（或 suanli/kimi/kimi-k3）自然命中 kimi-k3；
 # deepseek/deepseek-v4-flash 末段不命中锁温度规则。
 _TEMPERATURE_LOCKED = re.compile(
-    r"^(gpt-[56]|o\d($|[-.])|k3($|[-.])|kimi-k3($|[-.])|kimi-k2\.7-code(-highspeed)?($|[-.]))"
+    r"^(gpt-[56]|o\d($|[-.])|k3($|[-.])|kimi-k3($|[-.])|kimi-k2\.7-code(-highspeed)?($|[-.])|claude-(opus|sonnet|haiku|fable)-5($|[-.])|claude-(opus|sonnet)-4[-.](7|8)($|[-.]))"
 )
 # GLM 系：智谱 BigModel 的 temperature 取值区间是**开区间** (0, 1)，0 不可取
 # （官方 OpenAI 兼容文档："do_sample = False（temperature = 0）在 OpenAI 调用中不适用"）。

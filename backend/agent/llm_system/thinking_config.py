@@ -191,25 +191,43 @@ def _detect_thinking_profile(model_id: str) -> str:
             return "thinking_enabled_block"
         return "effort_default"
 
-    # Claude（含直连 anthropic 网关 / openrouter 路由）
+    # Claude（含直连 anthropic 官方 API / openrouter 路由）
     is_claude = (
         "anthropic/" in mid
         or "claude-" in mid
     )
     if is_claude:
-        # 4.6+ 才有原生 adaptive；4.5 / 3.7 走 effort 让 litellm 翻译为 enabled+budget_tokens
+        # Claude 5.5 直连：Haiku 5.5 支持 disabled（effort <= high），Opus/Sonnet 5.5 强制自适应思考
+        if mid.startswith("anthropic/") and "haiku.5" in norm:
+            return "claude_adaptive_xhigh"
+        if mid.startswith("anthropic/") and any(
+            p in norm for p in ("opus.5", "sonnet.5", "fable.5")
+        ):
+            return "claude_5_adaptive"
+        # Claude Opus 4.8 直连支持 adaptive + low/medium/high/xhigh/max + disabled
+        if mid.startswith("anthropic/") and "opus.4.8" in norm:
+            return "claude_adaptive_xhigh"
+        # 4.6+ 才有原生 adaptive；4.5 / 3.7 走 effort / budget_tokens
         if any(p in norm for p in (
-            "opus.4.6", "opus.4.7", "opus.4.8",
-            "sonnet.4.6", "sonnet.4.7", "sonnet.4.8",
-            "haiku.4.6", "haiku.4.7",
+            "opus.4.6", "opus.4.7", "opus.4.8", "opus.5",
+            "sonnet.4.6", "sonnet.4.7", "sonnet.4.8", "sonnet.5",
+            "haiku.4.6", "haiku.4.7", "haiku.5",
             "mythos",
         )):
             return "claude_adaptive"
+        if mid.startswith("anthropic/"):
+            return "claude_45_budget"
         return "effort_default"
 
     # Gemini
-    if "google/gemini" in mid or mid.startswith("gemini/"):
-        if "gemini.2.5" in norm or "gemini.3" in norm:
+    if mid.startswith("gemini/"):
+        if "gemini.4" in norm or "gemini.3" in norm:
+            return "gemini_direct_level"
+        if "gemini.2.5" in norm:
+            return "gemini_dynamic"
+        return "no_thinking_support"
+    if "google/gemini" in mid:
+        if "gemini.2.5" in norm or "gemini.3" in norm or "gemini.4" in norm:
             return "gemini_dynamic"
         return "no_thinking_support"
 
@@ -331,9 +349,30 @@ def _openai_direct_supported_strengths(market_lower: str) -> list[str]:
     return ["low", "medium", "high"]
 # 各家"档位 → token budget"映射（仅对原生支持 budget 控制的供应商有意义）
 _GEMINI_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
+_CLAUDE_LEGACY_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
 _DASHSCOPE_BUDGET = {"low": 2048, "medium": 8192, "high": 16384}
 # OR 上 reasoning.max_tokens 通用映射（Claude on OR、Gemini on OR 都吃 max_tokens）
 _OR_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
+
+
+def _gemini_direct_supported_strengths(market_lower: str) -> list[str]:
+    inner = market_lower[len("gemini/"):] if market_lower.startswith("gemini/") else market_lower
+    if "flash-lite" in inner:
+        # Gemini 3.5 Flash-Lite 使用 thinkingLevel（minimal/low/medium/high，默认 minimal），
+        # 官方已弃用 thinkingBudget: 0，不暴露 disabled。
+        return ["minimal", "low", "medium", "high"]
+    if inner.startswith(("gemini-4-neon", "gemini-4-hydrogen")):
+        return ["low", "medium", "high", "xhigh"]
+    return ["low", "medium", "high"]
+
+
+def _gemini_direct_default_strength(market_lower: str) -> str:
+    inner = market_lower[len("gemini/"):] if market_lower.startswith("gemini/") else market_lower
+    if "flash-lite" in inner:
+        return "minimal"
+    if inner.startswith(("gemini-4-neon", "gemini-4-hydrogen")):
+        return "high"
+    return "medium"
 
 
 def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
@@ -357,8 +396,10 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     if intent in (None, "", "skip"):
         return {}
 
+    from agent.llm_system.model_identity import market_id_of
+
     profile = _detect_thinking_profile(model_id)
-    mid = str(model_id or "").strip().lower()
+    mid = market_id_of(str(model_id or "").strip()).lower()
 
     if profile in ("siwc_catalog", "codex_catalog"):
         from agent.llm_system import siwc_tokens, codex_catalog
@@ -449,27 +490,64 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
         return {}
 
     # ---- 直连 Anthropic：用原生 thinking 块 ----
-    # 注意：litellm 的 Anthropic provider 不会把 extra_body 展开到请求体顶层——而是把 extra_body
-    # 整个当成一个字面字段塞进去（实测请求体里出现 {"extra_body": {"thinking": ...}}），上游收
-    # 到不认的 key 直接丢，模型按默认行为继续 think。所以 thinking / output_config 必须作为
-    # **顶层 litellm kwarg** 下发，litellm Anthropic 才会把它们放到 Anthropic Messages API 顶层。
-    if profile == "claude_adaptive":
+    # 注意：直连 anthropic/* 经 anthropic_messages.py 原生 /v1/messages 发出，同时也兼容顶层 kwarg 约定。
+    if profile == "claude_5_adaptive":
+        if intent == "off":
+            # Claude 5.5 拒绝 thinking.type=disabled，退回最低 effort
+            return {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "low"}}
+        if intent == "adaptive":
+            return {"thinking": {"type": "adaptive", "display": "summarized"}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": level}}
+
+    if profile in ("claude_adaptive", "claude_adaptive_xhigh"):
         if intent == "off":
             return {"thinking": {"type": "disabled"}}
         if intent == "adaptive":
-            return {"thinking": {"type": "adaptive"}}
+            return {"thinking": {"type": "adaptive", "display": "summarized"}}
         level = intent.split(":", 1)[1] if ":" in intent else "medium"
-        return {"thinking": {"type": "adaptive"}, "output_config": {"effort": level}}
+        return {"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": level}}
 
-    # ---- Gemini 直连（非 OR）：thinkingConfig ----
-    if profile == "gemini_dynamic":
+    if profile == "claude_45_budget":
         if intent == "off":
+            return {"thinking": {"type": "disabled"}}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {"thinking": {"type": "enabled", "budget_tokens": _CLAUDE_LEGACY_BUDGET.get(level, 8192)}}
+
+    # ---- Gemini 4 / 3.x 直连：原生 thinkingConfig.thinkingLevel（已弃用 thinkingBudget） ----
+    if profile == "gemini_direct_level":
+        market_lower = mid
+        if intent == "off":
+            if "flash-lite" in market_lower:
+                return {"extra_body": {"thinkingConfig": {"thinkingLevel": "minimal"}}}
+            return {"extra_body": {"thinkingConfig": {"thinkingLevel": "low", "includeThoughts": True}}}
+        if intent == "adaptive":
+            default_lvl = _gemini_direct_default_strength(market_lower)
+            if default_lvl == "minimal":
+                return {"extra_body": {"thinkingConfig": {"thinkingLevel": "minimal"}}}
+            return {"extra_body": {"thinkingConfig": {"thinkingLevel": default_lvl, "includeThoughts": True}}}
+        level = intent.split(":", 1)[1] if ":" in intent else _gemini_direct_default_strength(market_lower)
+        allowed = set(_gemini_direct_supported_strengths(market_lower))
+        if level not in allowed:
+            level = _gemini_direct_default_strength(market_lower)
+        if level == "minimal":
+            return {"extra_body": {"thinkingConfig": {"thinkingLevel": "minimal"}}}
+        return {"extra_body": {"thinkingConfig": {"thinkingLevel": level, "includeThoughts": True}}}
+
+    # ---- Gemini 2.5 直连（非 OR）：thinkingConfig.thinkingBudget ----
+    if profile == "gemini_dynamic":
+        from agent.llm_system.model_identity import market_id_of
+        market_lower = market_id_of(str(model_id or "").strip()).lower()
+        if intent == "off":
+            if "gemini-2.5-pro" in market_lower:
+                # Gemini 2.5 Pro 不可完全关闭思考（budget=0 会 400）
+                return {"extra_body": {"thinkingConfig": {"thinkingBudget": 1024, "includeThoughts": True}}}
             return {"extra_body": {"thinkingConfig": {"thinkingBudget": 0}}}
         if intent == "adaptive":
-            return {"extra_body": {"thinkingConfig": {"thinkingBudget": -1}}}
+            return {"extra_body": {"thinkingConfig": {"thinkingBudget": -1, "includeThoughts": True}}}
         level = intent.split(":", 1)[1] if ":" in intent else "medium"
         return {
-            "extra_body": {"thinkingConfig": {"thinkingBudget": _GEMINI_BUDGET.get(level, 8192)}}
+            "extra_body": {"thinkingConfig": {"thinkingBudget": _GEMINI_BUDGET.get(level, 8192), "includeThoughts": True}}
         }
 
     # ---- DashScope 直连 Qwen3：enable_thinking ----
@@ -573,11 +651,15 @@ def default_thinking_strength_for_model(
             _th = cast(Dict[str, Any], _th)
             if _th.get("last_run_id") and not _th.get("supports"):
                 return None
-    if profile in ("claude_adaptive", "gemini_dynamic"):
+    if profile in ("claude_adaptive", "claude_adaptive_xhigh", "claude_5_adaptive", "gemini_dynamic"):
         return "adaptive"
+    if profile == "gemini_direct_level":
+        from agent.llm_system.model_identity import market_id_of
+
+        return _gemini_direct_default_strength(market_id_of(str(model_id or "").strip()).lower())
     if profile in ("thinking_enabled_block", "dashscope_qwen3_on"):
         return "enabled"
-    if profile in ("effort_default", "openai_direct_effort"):
+    if profile in ("effort_default", "openai_direct_effort", "claude_45_budget"):
         return "medium"
     return None
 
@@ -655,7 +737,9 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
       - no_thinking_support → []
       - effort_default（OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama）→ low/medium/high + disabled
     """
-    mid = str(model_id or "").strip().lower()
+    from agent.llm_system.model_identity import market_id_of
+
+    mid = market_id_of(str(model_id or "").strip()).lower()
     profile = _detect_thinking_profile(model_id)
     if profile in ("siwc_catalog", "codex_catalog"):
         from agent.llm_system import siwc_tokens, codex_catalog
@@ -694,9 +778,23 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
             # 走 OR 的 reasoning.enabled=true（medium effort），大概率"接近自适应"。
             return ["adaptive"]
         return []
+    if profile == "claude_5_adaptive":
+        return ["adaptive", "low", "medium", "high", "xhigh", "max"]
+    if profile == "claude_adaptive_xhigh":
+        return ["adaptive", "low", "medium", "high", "xhigh", "max", "disabled"]
     if profile == "claude_adaptive":
         return ["adaptive", "low", "medium", "high", "disabled"]
+    if profile == "claude_45_budget":
+        return ["low", "medium", "high", "disabled"]
+    if profile == "gemini_direct_level":
+        from agent.llm_system.model_identity import market_id_of
+
+        return _gemini_direct_supported_strengths(market_id_of(str(model_id or "").strip()).lower())
     if profile == "gemini_dynamic":
+        from agent.llm_system.model_identity import market_id_of
+        market_lower = market_id_of(str(model_id or "").strip()).lower()
+        if "gemini-2.5-pro" in market_lower:
+            return ["adaptive", "low", "medium", "high"]
         return ["adaptive", "low", "medium", "high", "disabled"]
     if profile == "dashscope_qwen3_on":
         return ["enabled", "disabled"]

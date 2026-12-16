@@ -87,21 +87,23 @@ def safe_parameters(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """Explicit allowlist for UI/debug previews: no URLs, headers, keys or OAuth data."""
     out: dict[str, Any] = {}
     choices = {
-        "flops_backend": {"siwc", "codex", "openai", "deepseek", "zhipu-coding"},
+        "flops_backend": {"siwc", "codex", "openai", "gemini", "anthropic", "deepseek", "zhipu-coding"},
         "reasoning_effort": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
         "reasoning_summary": {"auto", "concise", "detailed"},
         "type": {"enabled", "disabled", "adaptive"},
+        "display": {"summarized", "omitted", "updates"},
+        "thinkingLevel": {"minimal", "low", "medium", "high", "xhigh"},
         "effort": {"none", "low", "medium", "high", "xhigh", "max"},
     }
     for key, value in kwargs.items():
         if key in choices and isinstance(value, str) and value in choices[key]:
             out[key] = value
-        elif key in ("temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens", "siwc_output_limit", "budget_tokens"):
+        elif key in ("temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens", "siwc_output_limit", "budget_tokens", "thinkingBudget"):
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 out[key] = value
-        elif key in ("stream", "enable_thinking", "enabled", "include_usage") and isinstance(value, bool):
+        elif key in ("stream", "enable_thinking", "enabled", "include_usage", "includeThoughts") and isinstance(value, bool):
             out[key] = value
-        elif key in ("thinking", "reasoning", "extra_body", "output_config", "stream_options") and isinstance(value, dict):
+        elif key in ("thinking", "thinkingConfig", "reasoning", "extra_body", "output_config", "stream_options") and isinstance(value, dict):
             out[key] = safe_parameters(cast(dict[str, Any], value))
     return out
 
