@@ -1298,3 +1298,52 @@ html[data-theme='dark'] .inbox-bg-task {
   border-color: var(--color-accent, #2563eb);
   color: var(--color-accent, #2563eb);
 }
+
+.sidebar-legacy-archive-btn--danger {
+  border-color: var(--color-danger, #dc2626);
+  color: var(--color-danger, #dc2626);
+}
+
+.sidebar-legacy-archive-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: calc(100% - 16px);
+  margin: 8px;
+  padding: 6px 8px;
+  border: 1px dashed var(--color-border-strong, rgba(128, 128, 128, 0.3));
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sidebar-legacy-archive-entry:hover {
+  background: var(--sidebar-list-hover, rgba(128, 128, 128, 0.1));
+  color: var(--color-text-body);
+}
+
+.sidebar-legacy-archive-entry-cta {
+  color: var(--color-accent, #2563eb);
+  flex-shrink: 0;
+}
+
+.sidebar-legacy-archive-confirm {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--color-danger, #dc2626);
+  background: color-mix(in srgb, var(--color-danger, #dc2626) 8%, var(--color-bg, transparent));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-legacy-archive-confirm-text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-text-body);
+}

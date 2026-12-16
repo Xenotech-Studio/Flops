@@ -2,19 +2,22 @@
  * Account-scoped conversation archive sync engine (FlopsWeb).
  *
  * Protocol guarantees:
- * - Strict snapshot validation (`conversation_ids: string[]`, `seq: int >= 0`, `epoch?: string`).
+ * - Strict snapshot validation (`conversation_ids: string[]`, `seq: int >= 0`, `epoch?: non-empty string`).
  * - Real SSE connection identity (`connectionId`) tracks first-valid-frame detection per transport
  *   connection; malformed frames never consume the marker and duplicate `inbox_snapshot` frames on
  *   the same connection never reset it.
  * - Suspected rollback (`seq < serverFrame.seq` on a connection's first valid frame) or `epoch`
  *   change NEVER rolls back directly from an SSE frame: it triggers a fresh post-frame confirmation
- *   `GET` recording the snapshot `frameRevision` at request start. If a newer frame advances
- *   `frameRevision` while that confirmation `GET` is in flight, the stale `GET` result is discarded
- *   (and re-confirmed with a fresh `GET` if rollback/epoch ambiguity remains).
- * - In-flight `PUT` across normal reconnects is never dropped. If `PUT` succeeds on the current
- *   matching epoch with a newer `seq` (or same epoch without rollback), it is adopted directly;
- *   otherwise (cross-epoch or post-rollback older/equal `seq`) the optimistic state is kept pending
- *   while confirmation `GET` runs with automatic retry, resolving only after confirmation succeeds.
+ *   `GET` recording `frameRevision` at start. If a newer frame advances `frameRevision` while that
+ *   confirmation `GET` is in flight, the stale `GET` result is discarded (and re-queried if
+ *   rollback/epoch ambiguity remains).
+ * - Internal read results distinguish genuine authoritative responses (`applied`) from superseded,
+ *   discarded, aborted, unsupported, or failed reads — a superseded read whose replacement fails
+ *   (e.g. 503) NEVER falls back to cached `serverFrame`.
+ * - Post-PUT confirmation verifies BOTH operation version (`epoch === putFrame.epoch && seq >= putFrame.seq`)
+ *   AND target membership (`conversation_ids.includes(id) === archived`). On failure or conflict it
+ *   keeps retrying and, if retries exhaust, explicitly rejects with `confirmationPending: true` while
+ *   preserving unconfirmed projection in `unconfirmedOps` (never falsely resolving or navigating).
  */
 
 const UNSUPPORTED_STATUSES = new Set([404, 405, 501]);
@@ -73,6 +76,13 @@ export function createArchiveHttpError(status, message) {
   return err;
 }
 
+function isFrameConfirmedForOp(frame, op) {
+  if (!frame || !op?.putFrame) return false;
+  if (frame.epoch !== op.putFrame.epoch) return false;
+  if (frame.seq < op.putFrame.seq) return false;
+  return frame.conversation_ids.includes(op.id) === op.archived;
+}
+
 export function createConversationArchiveSync({
   request,
   onChange,
@@ -91,7 +101,7 @@ export function createConversationArchiveSync({
   let frameRevision = 0;
   let lastAcceptedMeta = { source: null, connectionId: null };
   let latestRead = 0;
-  let latestRefreshPromise = null;
+  let latestRefreshRun = null;
   let rollbackConfirmMinReadId = 0;
   let retryWake = null;
   const seenConnectionIds = new Set();
@@ -123,13 +133,13 @@ export function createConversationArchiveSync({
     });
 
   const pruneSatisfiedUnconfirmedOps = () => {
-    if (!serverFrame || unconfirmedOps.length === 0) return;
-    unconfirmedOps = unconfirmedOps.filter(
-      (op) => !(op.putFrame && serverFrame.epoch === op.putFrame.epoch && serverFrame.seq >= op.putFrame.seq),
-    );
+    if (!serverFrame || unconfirmedOps.length === 0) return false;
+    const before = unconfirmedOps.length;
+    unconfirmedOps = unconfirmedOps.filter((op) => !isFrameConfirmedForOp(serverFrame, op));
     if (unconfirmedOps.length === 0) {
       pendingConfirmTrigger = null;
     }
+    return unconfirmedOps.length !== before;
   };
 
   const emit = () => {
@@ -183,9 +193,6 @@ export function createConversationArchiveSync({
     if (confirmTrigger.forceReconfirm) return true;
     if (confirmTrigger.epoch !== serverFrame.epoch) return true;
     if (confirmTrigger.seq < serverFrame.seq) {
-      // If the newer frame that superseded this confirmation GET came from the SAME SSE
-      // connection that sent the lower-seq first frame, that connection has already progressed
-      // forward past the stale frame and no rollback occurred.
       const sameSseConnProgressed =
         lastAcceptedMeta.source === 'sse' &&
         confirmTrigger.connectionId !== undefined &&
@@ -196,13 +203,18 @@ export function createConversationArchiveSync({
     return false;
   };
 
-  const refresh = ({
+  /**
+   * Internal structured refresh returning `{ status, frame, error }` so callers can cleanly
+   * distinguish a genuine authoritative response (`applied`) from `superseded`, `discarded`,
+   * `failed`, `unsupported`, or `aborted` without ever mistaking cached `serverFrame` for fresh truth.
+   */
+  const refreshInternal = ({
     silentOnError = false,
     confirmRollback = false,
     confirmTrigger = null,
     confirmAttempt = 0,
   } = {}) => {
-    if (disposed) return Promise.resolve(null);
+    if (disposed) return Promise.resolve({ status: 'aborted', frame: null, error: null });
     const effectiveConfirmRollback = confirmRollback || Boolean(pendingConfirmTrigger);
     const effectiveTrigger = confirmTrigger || pendingConfirmTrigger;
     const readId = ++latestRead;
@@ -211,15 +223,17 @@ export function createConversationArchiveSync({
     }
     const startRollbackGen = rollbackGen;
     const startFrameRevision = frameRevision;
+
     const run = (async () => {
       try {
         const raw = await request(undefined, { signal: abortController?.signal });
-        if (disposed) return null;
+        if (disposed) return { status: 'aborted', frame: null, error: null };
         if (!validArchiveFrame(raw)) {
           const err = new Error('归档接口返回了无效数据，请重试。');
           if (!silentOnError) onError?.(err);
-          throw err;
+          return { status: 'failed', frame: null, error: err };
         }
+        const normalizedRaw = normalizeArchiveFrame(raw);
         const isLatestRead = readId === latestRead;
         const canConfirmRollback =
           rollbackConfirmMinReadId > 0 &&
@@ -227,15 +241,17 @@ export function createConversationArchiveSync({
           isLatestRead;
         const frameAdvancedDuringRead = frameRevision !== startFrameRevision;
 
-        // If a newer read is already in flight, wait for the superseding read to land.
-        if (!isLatestRead && latestRefreshPromise && latestRefreshPromise !== run) {
-          return await latestRefreshPromise.catch(() => serverFrame);
+        // If a newer read is in flight, follow its real outcome (never fall back to cached serverFrame!).
+        if (!isLatestRead) {
+          if (latestRefreshRun && latestRefreshRun !== run) {
+            return await latestRefreshRun;
+          }
+          // The newer read already finished before we returned: never fabricate authoritative truth.
+          return { status: 'superseded', frame: null, error: null };
         }
 
-        // Finding 1: If a newer frame advanced serverFrame while this GET was in flight
-        // (e.g. GET seq=5 -> delayed SSE seq=4 triggers confirm GET -> SSE seq=6 arrives ->
-        // confirm GET returns seq=5), discard this stale GET result so it can NEVER roll back
-        // the newer frame. If rollback/epoch ambiguity still remains, trigger a fresh GET.
+        // If a newer frame advanced serverFrame while this GET was in flight, discard this stale GET
+        // so it can NEVER roll back the newer frame; re-query if rollback/epoch ambiguity remains.
         if (frameAdvancedDuringRead) {
           if (canConfirmRollback) {
             rollbackConfirmMinReadId = 0;
@@ -245,69 +261,75 @@ export function createConversationArchiveSync({
             confirmAttempt < MAX_RECONFIRM_ATTEMPTS &&
             shouldReconfirmAfterDiscard(effectiveTrigger)
           ) {
-            return await refresh({
+            return await refreshInternal({
               silentOnError,
               confirmRollback: true,
               confirmTrigger: effectiveTrigger,
               confirmAttempt: confirmAttempt + 1,
             });
           }
-          // Non-rollback reads started after the latest rollback can still advance strictly forward on the same epoch.
           if (
             !effectiveConfirmRollback &&
             startRollbackGen === rollbackGen &&
             serverFrame &&
-            raw.epoch === serverFrame.epoch &&
-            raw.seq > serverFrame.seq
+            normalizedRaw.epoch === serverFrame.epoch &&
+            normalizedRaw.seq > serverFrame.seq
           ) {
-            accept(raw, { allowRollback: false, source: 'get' });
+            accept(normalizedRaw, { allowRollback: false, source: 'get' });
+            return { status: 'applied', frame: serverFrame, error: null };
           }
-          return serverFrame;
+          return { status: 'discarded', frame: null, error: null };
         }
 
         if (canConfirmRollback) {
           rollbackConfirmMinReadId = 0;
         }
-        const changedEpoch = Boolean(serverFrame && serverFrame.epoch !== raw.epoch);
-        // An older GET started before a newer read cannot decide an epoch switch or rollback.
-        if ((changedEpoch || (serverFrame && raw.seq < serverFrame.seq)) && !isLatestRead) {
-          return serverFrame;
-        }
-        // An older GET started before an already-confirmed rollback cannot overwrite post-rollback state.
+        const changedEpoch = Boolean(serverFrame && serverFrame.epoch !== normalizedRaw.epoch);
         if (startRollbackGen !== rollbackGen && !canConfirmRollback) {
-          return serverFrame;
+          return { status: 'discarded', frame: null, error: null };
         }
         const allowRollback = canConfirmRollback || (changedEpoch && isLatestRead);
-        if (allowRollback && unconfirmedOps.length > 0) {
-          unconfirmedOps = [];
-          pendingConfirmTrigger = null;
+        const applied = accept(normalizedRaw, { allowRollback, source: 'get' });
+        if (!applied) {
+          // Even if normalizedRaw matched current serverFrame (seq === serverFrame.seq, same epoch),
+          // this GET was a genuine authoritative latest read; re-check unconfirmedOps against it.
+          const pruned = pruneSatisfiedUnconfirmedOps();
+          if (pruned) emit();
         }
-        const applied = accept(raw, { allowRollback, source: 'get' });
-        if (!applied && allowRollback && unconfirmedOps.length === 0) {
-          // Even when frame matched serverFrame (no-op accept), emit if unconfirmedOps were cleared.
-          emit();
-        }
-        return serverFrame;
+        return { status: 'applied', frame: normalizedRaw, error: null };
       } catch (error) {
-        if (disposed || error?.name === 'AbortError') return null;
+        if (disposed || error?.name === 'AbortError') {
+          return { status: 'aborted', frame: null, error };
+        }
         if (isArchiveUnsupportedStatus(error?.status)) {
           if (!serverFrame) {
             supported = false;
             unsupported = true;
             emit();
           }
-          return null;
+          return { status: 'unsupported', frame: null, error };
         }
         if (!silentOnError) onError?.(error);
-        throw error;
+        return { status: 'failed', frame: null, error };
       } finally {
-        if (latestRefreshPromise === run) {
-          latestRefreshPromise = null;
+        if (latestRefreshRun === run) {
+          latestRefreshRun = null;
         }
       }
     })();
-    latestRefreshPromise = run;
+    latestRefreshRun = run;
     return run;
+  };
+
+  const refresh = async (opts = {}) => {
+    const res = await refreshInternal(opts);
+    if (res.status === 'failed') {
+      throw res.error;
+    }
+    if (res.status === 'unsupported' || res.status === 'aborted') {
+      return null;
+    }
+    return serverFrame;
   };
 
   const receive = (rawFrame, options = {}) => {
@@ -331,11 +353,11 @@ export function createConversationArchiveSync({
       return;
     }
     if (rawFrame.epoch !== serverFrame.epoch) {
-      void refresh({
+      void refreshInternal({
         silentOnError: true,
         confirmRollback: true,
         confirmTrigger: { epoch: rawFrame.epoch, seq: rawFrame.seq, connectionId: connId },
-      }).catch(() => {});
+      });
       return;
     }
     if (rawFrame.seq > serverFrame.seq) {
@@ -343,13 +365,11 @@ export function createConversationArchiveSync({
       return;
     }
     if (rawFrame.seq < serverFrame.seq && isFirstValidOnConn) {
-      // Never roll back directly from a potentially delayed SSE first frame;
-      // confirm via a fresh GET started after this frame arrived.
-      void refresh({
+      void refreshInternal({
         silentOnError: true,
         confirmRollback: true,
         confirmTrigger: { epoch: rawFrame.epoch, seq: rawFrame.seq, connectionId: connId },
-      }).catch(() => {});
+      });
     }
   };
 
@@ -362,28 +382,37 @@ export function createConversationArchiveSync({
 
     for (let attempt = 0; attempt <= retries.length; attempt += 1) {
       if (disposed) return { confirmed: false, error: null };
-      if (serverFrame && serverFrame.epoch === putFrame.epoch && serverFrame.seq >= putFrame.seq) {
+      if (isFrameConfirmedForOp(serverFrame, current)) {
         return { confirmed: true, error: null };
       }
-      try {
-        const confirmedFrame = await refresh({
-          silentOnError: true,
-          confirmRollback: true,
-          confirmTrigger: {
-            epoch: putFrame.epoch,
-            seq: putFrame.seq,
-            forceReconfirm: true,
-          },
-        });
-        if (disposed) return { confirmed: false, error: null };
-        if (confirmedFrame && validArchiveFrame(confirmedFrame)) {
+
+      const res = await refreshInternal({
+        silentOnError: true,
+        confirmRollback: true,
+        confirmTrigger: {
+          epoch: putFrame.epoch,
+          seq: putFrame.seq,
+          forceReconfirm: true,
+        },
+      });
+      if (disposed || res.status === 'aborted') {
+        return { confirmed: false, error: res.error };
+      }
+      if (res.status === 'applied') {
+        if (isFrameConfirmedForOp(res.frame, current)) {
           return { confirmed: true, error: null };
         }
-        lastErr = new Error('归档状态确认失败，请稍后重试');
-      } catch (err) {
-        if (disposed || err?.name === 'AbortError') return { confirmed: false, error: err };
-        lastErr = err;
+        const conflictErr = new Error('归档状态与服务端最新快照不一致，请稍后重试');
+        conflictErr.confirmationConflict = true;
+        lastErr = conflictErr;
+      } else if (res.status === 'failed') {
+        lastErr = res.error;
+      } else if (isFrameConfirmedForOp(serverFrame, current)) {
+        return { confirmed: true, error: null };
+      } else {
+        lastErr = res.error || new Error('归档状态确认被中断，请稍后重试');
       }
+
       if (attempt < retries.length && !disposed) {
         await sleepForRetry(retries[attempt]);
       }
@@ -414,9 +443,9 @@ export function createConversationArchiveSync({
 
           const sameEpoch = !serverFrame || serverFrame.epoch === putFrame.epoch;
           const rollbackHappenedDuringPut = rollbackGen !== opRollbackGen;
-          // Finding 2: Adopt PUT response directly when current epoch matches and either
-          // no rollback happened during PUT or PUT's seq is strictly newer than serverFrame.
+          const putMatchesDesired = putFrame.conversation_ids.includes(current.id) === current.archived;
           const canAdoptDirectly =
+            putMatchesDesired &&
             sameEpoch &&
             (!rollbackHappenedDuringPut || !serverFrame || putFrame.seq > serverFrame.seq);
 
@@ -426,8 +455,6 @@ export function createConversationArchiveSync({
             emit();
             current.resolve(serverFrame);
           } else {
-            // Cross-epoch or post-rollback older/equal seq: keep optimistic state in pending,
-            // retry confirmation GET on transient errors (e.g. 503), and ONLY resolve on success.
             const { confirmed, error: confirmErr } = await confirmPutAfterResponse(current);
             if (disposed) break;
             if (confirmed) {
@@ -435,8 +462,8 @@ export function createConversationArchiveSync({
               emit();
               current.resolve(serverFrame);
             } else {
-              // Confirmation exhausted retries: keep optimistic state projected as unconfirmed
-              // (never withdraw optimistically or falsely resolve success / trigger navigation).
+              // Confirmation failed or conflicted after retries: preserve unconfirmed optimistic
+              // projection (never silently drop it or falsely resolve success / allow navigation).
               if (pending[0] === current) pending.shift();
               unconfirmedOps = [
                 ...unconfirmedOps.filter((op) => op.id !== current.id),
@@ -466,11 +493,7 @@ export function createConversationArchiveSync({
           current.reject(error);
           const status = error?.status;
           if (error?.name !== 'AbortError' && status !== 400 && status !== 404 && status !== 422) {
-            try {
-              await refresh({ silentOnError: true });
-            } catch {
-              /* already surfaced error above */
-            }
+            await refreshInternal({ silentOnError: true });
           }
         }
       }
@@ -503,7 +526,6 @@ export function createConversationArchiveSync({
         err.archiveUnsupported = true;
         return Promise.reject(err);
       }
-      // Replacing any previous unconfirmed projection for the same id with the new user intent.
       if (unconfirmedOps.some((op) => op.id === sid)) {
         unconfirmedOps = unconfirmedOps.filter((op) => op.id !== sid);
       }

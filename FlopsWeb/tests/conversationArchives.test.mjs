@@ -894,7 +894,9 @@ test('R2 Finding 3: cold start reconciles persisted observedServerIds without re
     );
     const ConversationList = listMod.exports.default;
 
-    const tree = listHarness.render(ConversationList, {
+    // Render real ConversationList.jsx in NORMAL view -> privacy check:
+    // ONLY compact count + entry rendered; ZERO legacy conversation titles or actions!
+    const listProps = {
       activeConversationId: 'c-active',
       archivedIds: s2Api.archivedIds,
       syncedArchivedIds: s2Api.syncedArchivedIds,
@@ -905,20 +907,59 @@ test('R2 Finding 3: cold start reconciles persisted observedServerIds without re
       onSetConversationArchived: s2Api.setConversationArchived,
       onSyncLegacyArchive: s2Api.syncLegacyArchiveToServer,
       onDismissLegacyArchive: s2Api.dismissLegacyArchive,
-    });
+      onSyncAllLegacyArchives: s2Api.syncAllLegacyArchivesToServer,
+      onDismissAllLegacyArchives: s2Api.dismissAllLegacyArchives,
+    };
+    let tree = listHarness.render(ConversationList, listProps);
 
-    const panel = collectElements(tree, (el) => el.props?.['data-legacy-archive-panel'] === 'true')[0];
-    assert.ok(panel, 'explicit legacy local archive conflict panel must render');
+    // Restored-on-Mobile item is back in active list!
+    assert.ok(textOf(tree).includes('Restored On Mobile'));
+    // R3 Finding 2: Normal view MUST NOT expose legacy archived titles or action buttons!
+    assert.equal(textOf(tree).includes('Old Browser Only'), false, 'normal sidebar MUST NOT leak legacy archived title');
+    assert.equal(collectElements(tree, (el) => el.props?.['data-legacy-archive-panel'] === 'true').length, 0);
+    const entryBtn = collectElements(tree, (el) => el.props?.['data-legacy-archive-entry'] === 'true')[0];
+    assert.ok(entryBtn, 'normal sidebar renders privacy-safe pending count entry');
+    assert.ok(textOf(entryBtn).includes('1'));
+
+    // User actively clicks entry -> switches into archived view -> NOW shows full conflict panel!
+    entryBtn.props.onClick();
+    tree = listHarness.render(ConversationList, listProps);
+
+    let panel = collectElements(tree, (el) => el.props?.['data-legacy-archive-panel'] === 'true')[0];
+    assert.ok(panel, 'explicit legacy local archive conflict panel renders inside archived view');
     assert.ok(textOf(panel).includes('本机旧归档（未同步'));
     assert.ok(textOf(panel).includes('Old Browser Only'));
-    // Restored-on-Mobile item is back in active list, NOT in legacy panel!
     assert.equal(textOf(panel).includes('Restored On Mobile'), false);
-    assert.ok(textOf(tree).includes('Restored On Mobile'));
+    // Restore copy explicitly states browser-only scope!
+    assert.ok(textOf(panel).includes('仅在此浏览器恢复到列表'));
+    assert.ok(textOf(panel).includes('全部仅在此浏览器恢复到列表'));
 
-    // User explicitly chooses "同步归档" -> sends PUT { archived: true } and clears legacyPendingIds
-    const syncBtn = collectElements(panel, (el) => el.type === 'button' && textOf(el).includes('同步归档'))[0];
-    assert.ok(syncBtn);
-    await syncBtn.props.onClick();
+    // Clicking "全部同步到账号" MUST NOT immediately fire PUT; requires explicit confirmation!
+    const syncAllBtn = collectElements(panel, (el) => el.type === 'button' && textOf(el).trim() === '全部同步到账号')[0];
+    assert.ok(syncAllBtn);
+    syncAllBtn.props.onClick();
+    assert.equal(putCalls.length, 0, 'clicking 全部同步到账号 MUST NOT fire PUT before confirmation');
+
+    tree = listHarness.render(ConversationList, listProps);
+    panel = collectElements(tree, (el) => el.props?.['data-legacy-archive-panel'] === 'true')[0];
+    const confirmBox = collectElements(panel, (el) => el.props?.['data-legacy-sync-all-confirm'] === 'true')[0];
+    assert.ok(confirmBox, 'explicit confirmation warning must appear for 全部同步到账号');
+    assert.ok(textOf(confirmBox).includes('其他设备已恢复'));
+
+    // Clicking "取消" closes confirm dialog with ZERO PUT!
+    const cancelBtn = collectElements(confirmBox, (el) => el.type === 'button' && textOf(el).trim() === '取消')[0];
+    cancelBtn.props.onClick();
+    assert.equal(putCalls.length, 0);
+    tree = listHarness.render(ConversationList, listProps);
+    assert.equal(collectElements(tree, (el) => el.props?.['data-legacy-sync-all-confirm'] === 'true').length, 0);
+
+    // Re-open confirm and explicitly click "确认全部同步到账号" -> sends PUT and clears legacyPendingIds
+    const syncAllBtn2 = collectElements(tree, (el) => el.type === 'button' && textOf(el).trim() === '全部同步到账号')[0];
+    syncAllBtn2.props.onClick();
+    tree = listHarness.render(ConversationList, listProps);
+    const confirmGoBtn = collectElements(tree, (el) => el.type === 'button' && textOf(el).trim() === '确认全部同步到账号')[0];
+    assert.ok(confirmGoBtn);
+    await confirmGoBtn.props.onClick();
     await flushMicrotasks();
     s2Api = h2.render(m2.exports.useConversationArchives, props1);
     assert.deepEqual(putCalls, [{ id: 'c-unobserved-local', archived: true }]);
@@ -1383,6 +1424,138 @@ test('R2 Finding 2: Real ConversationList + createConversationArchiveSync does N
 
     sync.dispose();
     harness.unmount();
+
+    // R3 Finding 1 real component sequence: e1/5 -> PUT e2/2 -> confirm GET superseded by refresh ->
+    // confirm GET returns e2/2, refresh returns 503 (and retry 503) -> MUST NOT navigate & target stays unconfirmed!
+    const nav2 = [];
+    let latestState2 = { archiveIds: [], archivedIds: new Set(), unconfirmedIds: new Set(), supported: false };
+    let r3Reads = 0;
+    let resolveConfirmGet2 = null;
+    let rejectSupersedingGet3 = null;
+    const sync2 = createConversationArchiveSync({
+      request: async (change) => {
+        if (!change) {
+          r3Reads += 1;
+          if (r3Reads === 1) return { conversation_ids: [], epoch: 'e1', seq: 5 };
+          if (r3Reads === 2) {
+            return new Promise((resolve) => {
+              resolveConfirmGet2 = () => resolve({ conversation_ids: ['c1'], epoch: 'e2', seq: 2 });
+            });
+          }
+          if (r3Reads === 3) {
+            return new Promise((_, reject) => {
+              rejectSupersedingGet3 = () => reject(createArchiveHttpError(503, 'Service Unavailable'));
+            });
+          }
+          throw createArchiveHttpError(503, 'Service Unavailable');
+        }
+        return { conversation_ids: ['c1'], epoch: 'e2', seq: 2 };
+      },
+      onChange: (st) => { latestState2 = st; },
+      onError: () => {},
+      confirmRetryDelaysMs: [5],
+    });
+    await sync2.start();
+
+    const harness2 = createHookHarness();
+    const mod2 = { exports: {} };
+    new Function('require', 'module', 'exports', 'React', built.outputFiles[0].text)(
+      (spec) => {
+        if (spec === 'react') return { __esModule: true, default: harness2.ReactMock, ...harness2.ReactMock };
+        if (spec === 'react-dom') return { createPortal: (n) => n };
+        if (spec === 'react-router-dom') return { useNavigate: () => (to) => nav2.push(to) };
+        if (spec === '@tanstack/react-virtual') {
+          return {
+            useVirtualizer: ({ count }) => ({
+              getTotalSize: () => count * 44,
+              getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+              measureElement: () => {},
+            }),
+          };
+        }
+        if (spec === 'lucide-react') return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+        if (spec === '../userSystem/app/index.js') return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: 'Bearer t1' }), user: { id: 'u1' } }) };
+        if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+        if (spec === '../utils/sidebarSnapshotCache.js') {
+          return {
+            readSidebarSnapshot: () => ({
+              conversations: [
+                { id: 'c1', title: 'First', updated_at: '2026-12-15T10:00:00Z' },
+                { id: 'c2', title: 'Second', updated_at: '2026-12-15T09:00:00Z' },
+              ],
+              projects: [],
+              foldersByProject: {},
+            }),
+            writeSidebarConversations: () => {},
+            writeSidebarProjects: () => {},
+            writeSidebarFoldersByProject: () => {},
+            conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+            projectListFingerprint: () => 'p',
+            foldersByProjectFingerprint: () => 'f',
+          };
+        }
+        if (spec === '../utils/flowtaskSidebarStorage.js') {
+          return {
+            getExpandedFlowtaskProjectIds: () => new Set(),
+            setExpandedFlowtaskProjectIds: () => {},
+            getProjectArchivedExpandedIds: () => new Set(),
+            setProjectArchivedExpandedIds: () => {},
+            getGlobalArchivedSectionExpanded: () => false,
+            setGlobalArchivedSectionExpanded: () => {},
+            getExpandedFlowtaskFolderIds: () => new Set(),
+            setExpandedFlowtaskFolderIds: () => {},
+          };
+        }
+        if (spec === '../utils/convTitleDecrypt.js') return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+        if (spec === '../utils/subagentAccessEvents.js') return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+        if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+        if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+        if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+        if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+        if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+        if (spec === '../utils/conversationTimeSort.js') return { filterAndSortArchivedByUpdatedAtDesc: () => [] };
+        if (spec === './sidebarRowsModel.js') {
+          return {
+            buildSidebarRows: ({ conversations }) =>
+              (conversations || []).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+          };
+        }
+        return { __esModule: true, default: Dummy };
+      },
+      mod2,
+      mod2.exports,
+      harness2.ReactMock,
+    );
+    const List2 = mod2.exports.default;
+    const tree2 = harness2.render(List2, {
+      activeConversationId: 'c1',
+      archivedIds: latestState2.archivedIds,
+      archiveSupported: true,
+      canArchive: true,
+      onSetConversationArchived: (id, archived) => sync2.setArchived(id, archived),
+    });
+    const archBtn2 = collectElements(tree2, (el) => el.type === 'button' && el.props['aria-label'] === '归档')[0];
+    archBtn2.props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+    assert.equal(r3Reads, 2);
+
+    // Supersede confirm GET #2 with another refresh (#3)
+    const ext = sync2.refresh({ silentOnError: true }).catch(() => null);
+    await flushMicrotasks();
+    assert.equal(r3Reads, 3);
+
+    resolveConfirmGet2?.();
+    await flushMicrotasks();
+    rejectSupersedingGet3?.();
+    await ext;
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.deepEqual(nav2, [], 'R3 Finding 1: MUST NOT navigate when superseding refresh 503 fails confirmation');
+    assert.ok(latestState2.archivedIds.has('c1'), 'R3 Finding 1: target MUST NOT vanish from archiveIds');
+    assert.ok(latestState2.unconfirmedIds.has('c1'), 'R3 Finding 1: target MUST stay in unconfirmedIds');
+
+    sync2.dispose();
+    harness2.unmount();
   } finally {
     globalThis.window = origWindow;
     globalThis.document = origDoc;

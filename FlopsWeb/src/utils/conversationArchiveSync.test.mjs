@@ -527,3 +527,111 @@ test('R2 Finding 2C: cross-epoch PUT succeeds (e2 seq=2) and ALL confirm GET ret
   assert.deepEqual(c.last().archiveIds, ['mine']);
   assert.equal(c.last().unconfirmedIds.size, 0);
 });
+
+test('R3 Finding 1A: e1/5 -> PUT e2/2 -> confirm GET superseded by refresh -> confirm GET returns e2/2, refresh 503 -> MUST NOT complete with cached e1/5 or drop target', async () => {
+  // Sub-case 1: retries keep returning 503 -> rejects (never false success), target stays projected & unconfirmed!
+  const confirmGet2 = deferred();
+  const supersedingGet3 = deferred();
+  let reads = 0;
+  const c1 = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame([], 5, 'e1'));
+        if (reads === 2) return confirmGet2.promise;
+        if (reads === 3) return supersedingGet3.promise;
+        return Promise.reject(createArchiveHttpError(503, 'Service Unavailable'));
+      }
+      return Promise.resolve(frame(['target'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [5] },
+  );
+
+  await c1.sync.start();
+  assert.deepEqual(c1.last().archiveIds, []);
+
+  let settled1 = null;
+  const putP1 = c1.sync.setArchived('target', true).then(
+    () => { settled1 = 'resolved'; },
+    (err) => { settled1 = err; },
+  );
+  await flush();
+  assert.equal(reads, 2);
+
+  // Another refresh supersedes confirm GET #2 while #2 is in flight!
+  const extRefresh = c1.sync.refresh({ silentOnError: true }).catch((e) => e);
+  await flush();
+  assert.equal(reads, 3);
+
+  // Confirm GET #2 returns 200 e2/2 ['target'], then superseding GET #3 fails with 503!
+  confirmGet2.resolve(frame(['target'], 2, 'e2'));
+  await flush();
+  supersedingGet3.reject(createArchiveHttpError(503, 'Service Unavailable'));
+  await extRefresh;
+  await putP1;
+
+  assert.notEqual(settled1, 'resolved', 'MUST NOT falsely resolve PUT using cached e1/5');
+  assert.equal(settled1?.confirmationPending, true);
+  assert.equal(settled1?.status, 503);
+  assert.ok(c1.last().archiveIds.includes('target'), 'target MUST NOT disappear');
+  assert.ok(c1.last().unconfirmedIds.has('target'), 'target MUST stay in unconfirmedIds');
+  assert.ok(reads >= 4, 'must have retried confirmation after superseded 503');
+
+  // Sub-case 2: retry GET #4 returns authoritative 200 e2/2 ['target'] -> resolves cleanly!
+  const g2 = deferred();
+  const g3 = deferred();
+  let r2 = 0;
+  const c2 = makeClient(
+    (change) => {
+      if (!change) {
+        r2 += 1;
+        if (r2 === 1) return Promise.resolve(frame([], 5, 'e1'));
+        if (r2 === 2) return g2.promise;
+        if (r2 === 3) return g3.promise;
+        return Promise.resolve(frame(['target'], 2, 'e2'));
+      }
+      return Promise.resolve(frame(['target'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [5] },
+  );
+  await c2.sync.start();
+  const putP2 = c2.sync.setArchived('target', true);
+  await flush();
+  const ext2 = c2.sync.refresh({ silentOnError: true }).catch(() => null);
+  await flush();
+  g2.resolve(frame(['target'], 2, 'e2'));
+  await flush();
+  g3.reject(createArchiveHttpError(503, 'Service Unavailable'));
+  await ext2;
+  await putP2;
+  assert.equal(r2, 4);
+  assert.equal(c2.last().epoch, 'e2');
+  assert.equal(c2.last().seq, 2);
+  assert.deepEqual(c2.last().archiveIds, ['target']);
+  assert.equal(c2.last().unconfirmedIds.size, 0);
+});
+
+test('R3 Finding 1B: authoritative confirm GET without target (conflict) MUST NOT report success or lose unconfirmed state', async () => {
+  let reads = 0;
+  const c = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame([], 5, 'e1'));
+        // Authoritative response on e2/2 (or e2/3) missing target!
+        return Promise.resolve(frame([], 2, 'e2'));
+      }
+      return Promise.resolve(frame(['target'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2] },
+  );
+
+  await c.sync.start();
+  await assert.rejects(
+    () => c.sync.setArchived('target', true),
+    (err) => err.confirmationPending === true && err.confirmationConflict === true,
+  );
+  assert.ok(reads >= 3, 'must retry on conflict before rejecting');
+  assert.ok(c.last().archiveIds.includes('target'), 'unconfirmed target projection MUST NOT be lost');
+  assert.ok(c.last().unconfirmedIds.has('target'));
+});

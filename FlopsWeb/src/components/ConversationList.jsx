@@ -235,6 +235,11 @@ export default function ConversationList({
    */
   const [listViewState, setListViewState] = useState(() => ({ accountKey, view: 'active' }));
   const listView = listViewState.accountKey === accountKey ? listViewState.view : 'active';
+  const [legacySyncAllConfirmState, setLegacySyncAllConfirmState] = useState({ accountKey: '', open: false });
+  const legacySyncAllConfirmOpen =
+    listView === 'archived' &&
+    legacySyncAllConfirmState.accountKey === accountKey &&
+    legacySyncAllConfirmState.open;
   const setListView = useCallback((nextView) => {
     const key = activeAccountKeyRef.current;
     setListViewState((prev) => {
@@ -242,6 +247,7 @@ export default function ConversationList({
       const resolved = typeof nextView === 'function' ? nextView(cur) : nextView;
       return { accountKey: key, view: resolved };
     });
+    setLegacySyncAllConfirmState({ accountKey: key, open: false });
   }, []);
   /** 侧栏「进行中」：来自 GET /conversations 的 chat_v2_running + /conversations/inbox/stream SSE */
   const [runningBucket, setRunningBucket] = useState(() => ({ accountKey, value: EMPTY_OBJECT }));
@@ -2812,7 +2818,23 @@ export default function ConversationList({
           </div>
         ) : null}
         {listBody}
-        {legacyPendingConversations.length > 0 ? (
+        {legacyPendingConversations.length > 0 && listView === 'active' ? (
+          <button
+            type="button"
+            className="sidebar-legacy-archive-entry"
+            data-legacy-archive-entry="true"
+            onClick={() => {
+              setListView('archived');
+              void onRefreshArchivesRef.current?.();
+            }}
+          >
+            <span className="sidebar-legacy-archive-entry-label">
+              本机旧归档待处理（{legacyPendingConversations.length}）
+            </span>
+            <span className="sidebar-legacy-archive-entry-cta">去已归档查看</span>
+          </button>
+        ) : null}
+        {legacyPendingConversations.length > 0 && listView === 'archived' ? (
           <section
             className="sidebar-legacy-archive-panel"
             role="region"
@@ -2831,7 +2853,9 @@ export default function ConversationList({
                   <button
                     type="button"
                     className="sidebar-legacy-archive-btn sidebar-legacy-archive-btn--primary"
-                    onClick={() => { void onSyncAllLegacyArchives(); }}
+                    onClick={() => {
+                      setLegacySyncAllConfirmState({ accountKey, open: true });
+                    }}
                   >
                     全部同步到账号
                   </button>
@@ -2840,11 +2864,47 @@ export default function ConversationList({
                   <button
                     type="button"
                     className="sidebar-legacy-archive-btn"
-                    onClick={() => { onDismissAllLegacyArchives(); }}
+                    onClick={() => {
+                      setLegacySyncAllConfirmState({ accountKey, open: false });
+                      onDismissAllLegacyArchives();
+                    }}
                   >
-                    全部恢复到列表
+                    全部仅在此浏览器恢复到列表
                   </button>
                 ) : null}
+              </div>
+            ) : null}
+            {legacySyncAllConfirmOpen && onSyncAllLegacyArchives ? (
+              <div
+                className="sidebar-legacy-archive-confirm"
+                role="alertdialog"
+                aria-label="确认全部同步到账号"
+                data-legacy-sync-all-confirm="true"
+              >
+                <p className="sidebar-legacy-archive-confirm-text">
+                  全部同步到账号可能会把你在其他设备已恢复的对话重新归档，确认将这 {legacyPendingConversations.length} 条本机旧归档全部同步到账号？
+                </p>
+                <div className="sidebar-legacy-archive-batch">
+                  <button
+                    type="button"
+                    className="sidebar-legacy-archive-btn sidebar-legacy-archive-btn--danger"
+                    onClick={() => {
+                      setLegacySyncAllConfirmState({ accountKey, open: false });
+                      void onSyncAllLegacyArchives();
+                    }}
+                  >
+                    确认全部同步到账号
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-legacy-archive-btn"
+                    onClick={() => {
+                      setLegacySyncAllConfirmState({ accountKey, open: false });
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
               </div>
             ) : null}
             <div className="sidebar-legacy-archive-list">
@@ -2878,9 +2938,9 @@ export default function ConversationList({
                         type="button"
                         className="sidebar-legacy-archive-btn"
                         onClick={() => { onDismissLegacyArchive(conv.id); }}
-                        aria-label={`恢复旧归档 ${conv.title || conv.id}`}
+                        aria-label={`仅在此浏览器恢复到列表 ${conv.title || conv.id}`}
                       >
-                        恢复
+                        仅在此浏览器恢复到列表
                       </button>
                     ) : null}
                   </div>
