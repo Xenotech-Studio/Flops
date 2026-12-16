@@ -23,7 +23,11 @@ import {
 import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
 import { FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
 import { providerKeyLabel } from '../utils/models.js';
-import { buildAllowlistCatalogModel } from './settingsAllowlistModel.js';
+import {
+  buildAllowlistCatalogModel,
+  computeNextProviderAllowlistKeys,
+  providerKeysFromConfigResponse,
+} from './settingsAllowlistModel.js';
 import { useAuthContext } from '../userSystem/app/index.js';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import AccountMenu from '../components/AccountMenu';
@@ -181,48 +185,6 @@ function localCalendarToday(timeZone, now = new Date()) {
 
 function normalizeComparableText(v) {
   return String(v ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-}
-
-/** 顺序与合法 key 以服务端 `allowlist_provider_catalog` 为准 */
-function normalizeAllowlistProviderKeys(arr, catalog) {
-  const orderKeys = Array.isArray(catalog) ? catalog.map((e) => e && e.key).filter(Boolean) : [];
-  const labelToKey = Object.fromEntries(
-    (Array.isArray(catalog) ? catalog : [])
-      .filter((e) => e && e.label)
-      .map((e) => [String(e.label), e.key]),
-  );
-  const keySet = new Set(orderKeys);
-  const seen = new Set();
-  for (const x of Array.isArray(arr) ? arr : []) {
-    const s = String(x).trim();
-    if (!s) continue;
-    let k = null;
-    if (keySet.size) {
-      if (keySet.has(s)) k = s;
-      else if (keySet.has(s.toLowerCase())) k = s.toLowerCase();
-      else k = labelToKey[s] || null;
-    } else {
-      k = s;
-    }
-    if (k && (!keySet.size || keySet.has(k)) && !seen.has(k)) seen.add(k);
-  }
-  if (seen.size === 0) {
-    return orderKeys.length ? orderKeys.slice() : [];
-  }
-  return orderKeys.length ? orderKeys.filter((k) => seen.has(k)) : Array.from(seen);
-}
-
-function providerKeysFromConfigResponse(res) {
-  const cat = res?.allowlist_provider_catalog;
-  const raw = Array.isArray(res?.allowlist_provider_keys)
-    ? res.allowlist_provider_keys
-    : Array.isArray(res?.allowlist_provider_labels)
-      ? res.allowlist_provider_labels
-      : null;
-  if (raw == null) {
-    return normalizeAllowlistProviderKeys([], cat);
-  }
-  return normalizeAllowlistProviderKeys(raw, cat);
 }
 
 function notifyModelsConfigChanged() {
@@ -881,6 +843,12 @@ export default function Settings({ onClose }) {
             res?.model_capabilities && typeof res.model_capabilities === 'object'
               ? res.model_capabilities
               : {},
+          model_provider_keys:
+            res?.model_provider_keys &&
+            typeof res.model_provider_keys === 'object' &&
+            !Array.isArray(res.model_provider_keys)
+              ? res.model_provider_keys
+              : {},
           model_thinking_strengths:
             res?.model_thinking_strengths && typeof res.model_thinking_strengths === 'object'
               ? res.model_thinking_strengths
@@ -930,13 +898,9 @@ export default function Settings({ onClose }) {
   const handleAllowlistProviderKeyToggle = useCallback(
     async (providerKey, currentlyChecked) => {
       const prevProv = allowlistProviderKeys;
-      const next = currentlyChecked
-        ? prevProv.filter((p) => p !== providerKey)
-        : [...prevProv, providerKey];
-      if (next.length === 0) return;
       const cat = modelConfigForSettings?.allowlist_provider_catalog;
-      const orderKeys = Array.isArray(cat) ? cat.map((e) => e && e.key).filter(Boolean) : [];
-      const ordered = orderKeys.length ? orderKeys.filter((k) => next.includes(k)) : [...next];
+      const ordered = computeNextProviderAllowlistKeys(prevProv, providerKey, currentlyChecked, cat);
+      if (!ordered) return;
       setAllowlistProviderKeys(ordered);
       setAllowlistSaveError('');
       try {
@@ -964,6 +928,12 @@ export default function Settings({ onClose }) {
                 allowlist_ids: res?.allowlist_ids ?? prev.allowlist_ids,
                 all_models: res?.all_models ?? prev.all_models,
                 model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+                model_provider_keys:
+                  res?.model_provider_keys &&
+                  typeof res.model_provider_keys === 'object' &&
+                  !Array.isArray(res.model_provider_keys)
+                    ? res.model_provider_keys
+                    : prev.model_provider_keys,
               }
             : prev,
         );
@@ -1012,6 +982,12 @@ export default function Settings({ onClose }) {
                 allowlist_ids: res?.allowlist_ids ?? nextIds,
                 all_models: res?.all_models ?? prev.all_models,
                 model_price_reference: res?.model_price_reference ?? prev.model_price_reference,
+                model_provider_keys:
+                  res?.model_provider_keys &&
+                  typeof res.model_provider_keys === 'object' &&
+                  !Array.isArray(res.model_provider_keys)
+                    ? res.model_provider_keys
+                    : prev.model_provider_keys,
                 ...(prov ? { allowlist_provider_keys: prov } : {}),
                 ...(Array.isArray(res?.allowlist_provider_catalog)
                   ? { allowlist_provider_catalog: res.allowlist_provider_catalog }
@@ -2560,10 +2536,14 @@ export default function Settings({ onClose }) {
                             modelConfigForSettings.provider_key_status || {},
                           );
                           const siwcConnectedInModal = !!(modelConfigForSettings.siwc || {}).connected;
-                          const modalByok = (Array.isArray(cat)
-                            ? cat.map((e) => e && e.key).filter(Boolean)
-                            : []
-                          ).filter(
+                          const modalByok = [
+                            ...new Set([
+                              ...(Array.isArray(cat) ? cat.map((e) => e && e.key).filter(Boolean) : []),
+                              ...(allowlistCatalogModel?.byokProviderKeySet
+                                ? Array.from(allowlistCatalogModel.byokProviderKeySet)
+                                : []),
+                            ]),
+                          ].filter(
                             (k) =>
                               k !== 'official' &&
                               k !== 'flops' &&

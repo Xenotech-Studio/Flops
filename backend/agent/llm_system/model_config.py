@@ -1001,9 +1001,28 @@ def _normalize_provider_allowlist_token(raw: object) -> str | None:
     return None
 
 
+def _specialist_provider_keys() -> Set[str]:
+    """从 PROVIDER_ALLOWLIST_CATALOG 动态识别非聊天专项供应商（声明了 purposes，如 xai）。"""
+    out: Set[str] = set()
+    for entry in PROVIDER_ALLOWLIST_CATALOG:
+        key = str(entry.get("key") or "").strip()
+        purposes = entry.get("purposes")
+        if key and isinstance(purposes, list) and len(cast(List[Any], purposes)) > 0:
+            out.add(key)
+    return out
+
+
 def _get_allowlist_provider_key(model_id: str) -> str:
-    """从 owner 限定 id 推断供应商 allowlist key（与路由前缀一致），用于与用户 allowlist 求交。
-    资源节点 flops/ 归 "flops"；官方套餐（flops_official owner）归 "official"；其余按 market 路由段。"""
+    """从 owner 限定 id 推断供应商 allowlist key（服务端单一真相源），用于 allowlist 求交与客户端分类下发。
+
+    规则：
+    1. 资源节点 ``flops/`` → ``"flops"``；
+    2. 官方套餐（``flops_official`` owner）→ ``"official"``；
+    3. 动态订阅渠道（Codex / SIWC）→ ``"codex"`` / ``"siwc"``；
+    4. 其余按 market 路由首段（``<prefix>/...``）命中服务端已注册供应商表（兼容已停用的 ``bailianplan``）→ ``prefix``；
+       排除合成键（``official`` / ``flops`` / ``other``）与声明了 ``purposes`` 的非聊天专项供应商（如 ``xai``）；
+    5. 兜底 → ``"other"``。
+    """
     if not model_id or not isinstance(model_id, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：Redis / 请求体来的历史 id
         return "other"
     owner, mid = split_owner(str(model_id).strip())
@@ -1011,39 +1030,38 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "flops"
     if owner == OFFICIAL_OWNER:
         return "official"
-    if mid.startswith("openrouter/"):
-        return "openrouter"
-    if mid.startswith("openai/"):
-        return "openai"
-    if mid.startswith("minimax/"):
-        return "minimax"
-    if mid.startswith("dashscope/"):
-        return "dashscope"
-    if mid.startswith("deepseek/"):
-        return "deepseek"
-    if mid.startswith("boundlessai/"):
-        return "boundlessai"
-    if mid.startswith("bailianplan/"):
-        return "bailianplan"
-    if mid.startswith("kimicode/"):
-        return "kimicode"
-    if mid.startswith("zhipu-coding/"):
-        return "zhipu-coding"
-    if mid.startswith("zhipu/"):
-        return "zhipu"
-    if mid.startswith("compshare-coding/"):
-        return "compshare-coding"
-    if mid.startswith("suanli-guochan/"):
-        return "suanli-guochan"
-    if mid.startswith("suanli/"):
-        return "suanli"
-    if mid.startswith("compshare/"):
-        return "compshare"
     if codex_catalog.is_codex_market_id(mid):
         return "codex"
     if siwc_tokens.is_siwc_market_id(mid):
         return "siwc"
+    slash = mid.find("/")
+    if slash > 0:
+        prefix = mid[:slash]
+        if (
+            prefix not in ("official", "flops", "other")
+            and prefix not in _specialist_provider_keys()
+            and (prefix in _PROVIDER_ALLOWLIST_KEY_SET or prefix == "bailianplan")
+        ):
+            return prefix
     return "other"
+
+
+def get_model_provider_key(model_id: str) -> str:
+    """公开入口：返回单个模型 ID 的权威供应商分类 key（与 ``_get_allowlist_provider_key`` 一致）。"""
+    return _get_allowlist_provider_key(model_id)
+
+
+def build_model_provider_keys_map(model_ids: Iterable[str]) -> Dict[str, str]:
+    """按完整 logical model_id（保留 owner）构建服务端权威 ``{model_id: provider_key}`` 映射表。"""
+    out: Dict[str, str] = {}
+    for raw_id in model_ids:
+        if not isinstance(raw_id, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 防御性校验
+            continue
+        mid = raw_id.strip()
+        if not mid or mid in out:
+            continue
+        out[mid] = _get_allowlist_provider_key(mid)
+    return out
 
 
 def _get_user_provider_allowlist_key(user_id: str) -> str:
@@ -1422,11 +1440,28 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             _modes = []
         if _modes:
             speed_modes_map[_mid] = _modes
+    online_flops_ids = get_flops_online_model_ids()
+    new_package_models = get_new_package_models(user_id)
+    default_model = _preferred_default_model(enabled_list)
+    # 服务端权威「完整 model_id → 供应商分类 key」表：Web / Desktop 优先消费此表，
+    # 避免新接入供应商时各端硬编码前缀遗漏导致模型落入「其他」。保留 owner 区分 official vs BYOK。
+    provider_map_source_ids: List[str] = [
+        *unique_catalog_mids,
+        *enabled_map.values(),
+        *allowlist_ids,
+        *new_package_models,
+        *online_flops_ids,
+    ]
+    if selected:
+        provider_map_source_ids.append(selected)
+    if default_model:
+        provider_map_source_ids.append(default_model)
+    model_provider_keys_map = build_model_provider_keys_map(provider_map_source_ids)
     return {
         "available_models": enabled_map,
         "all_models": catalog,
         "allowlist_ids": allowlist_ids,
-        "new_package_models": get_new_package_models(user_id),
+        "new_package_models": new_package_models,
         "allowlist_provider_keys": provider_allowlist,
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
@@ -1434,7 +1469,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "siwc": siwc_status,
         "codex": {"connected": codex_catalog.has_connection(user_id)},
         "official_subscription": official_block,
-        "flops_online_model_ids": get_flops_online_model_ids(),
+        "flops_online_model_ids": online_flops_ids,
         "model_price_reference": MODEL_PRICE_REFERENCE,
         "model_thinking_strengths": thinking_strengths_map,
         "model_speed_modes": speed_modes_map,
@@ -1445,9 +1480,10 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             for mid in catalog.values() if siwc_tokens.is_siwc_market_id(market_id_of(mid))
         },
         "model_capabilities": capabilities_map,
+        "model_provider_keys": model_provider_keys_map,
         "selected_model": selected,
         "selected_model_label": selected_label,
-        "default_model": _preferred_default_model(enabled_list),
+        "default_model": default_model,
     }
 
 

@@ -17,6 +17,7 @@ from agent.llm_system.model_config import (
     KNOWN_ALLOWLIST_PROVIDER_KEYS,
     ensure_byok_provider_allowlisted,
     get_model_config_payload,
+    get_model_provider_key,
     set_user_selected_model,
     set_conversation_model,
     set_user_allowlist,
@@ -56,6 +57,9 @@ async def set_model_config(request: Dict[str, Any], user_id: str = Depends(get_c
     if conversation_id:
         selected = set_conversation_model(user_id, conversation_id, model_name)
         payload = get_model_config_payload(user_id)
+        provider_map = payload.get("model_provider_keys")
+        if isinstance(provider_map, dict) and selected and selected not in provider_map:
+            cast(Dict[str, str], provider_map)[selected] = get_model_provider_key(selected)
         payload["message"] = f"Conversation model updated to {selected}"
         payload["conversation_id"] = conversation_id
         payload["conversation_model"] = selected

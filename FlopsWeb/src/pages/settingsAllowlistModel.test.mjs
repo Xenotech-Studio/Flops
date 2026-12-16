@@ -9,7 +9,11 @@ import {
   ownerOf,
   providerKeyLabel,
 } from '../utils/models.js';
-import { buildAllowlistCatalogModel } from './settingsAllowlistModel.js';
+import {
+  buildAllowlistCatalogModel,
+  computeNextProviderAllowlistKeys,
+  providerKeysFromConfigResponse,
+} from './settingsAllowlistModel.js';
 
 function legacyGetAllowlistProviderKey(modelId) {
   if (!modelId || typeof modelId !== 'string') return 'other';
@@ -286,4 +290,175 @@ test('OpenAI official API BYOK groups under openai, distinct from openrouter/siw
   assert.ok(configured.visibleKeys.includes('openai'));
   assert.ok(configured.byokProviderKeySet.has('openai'));
   assert.equal(configured.providerLabelsByKey.get('openai'), 'OpenAI 官方 API');
+});
+
+test('server-authoritative model_provider_keys classifies brand-new providers without client prefix hardcoding', () => {
+  const newServerCfg = {
+    all_models: {
+      '订阅 · Nova 9': `${OFFICIAL_OWNER}:acmecloud/nova-9`,
+      'Acme · Nova 9': 'alice:acmecloud/nova-9',
+      'Acme · Alias Without Prefix': 'alice:custom-acme-alias',
+      '本地节点 · Qwen': 'flops/qwen3.5:35b',
+      'ChatGPT · Sol': 'alice:siwc/gpt-6.1-sol',
+      'Codex · Astra': 'alice:codex/gpt-6.2-astra',
+    },
+    model_provider_keys: {
+      [`${OFFICIAL_OWNER}:acmecloud/nova-9`]: 'official',
+      'alice:acmecloud/nova-9': 'acmecloud',
+      'alice:custom-acme-alias': 'acmecloud',
+      'flops/qwen3.5:35b': 'flops',
+      'alice:siwc/gpt-6.1-sol': 'siwc',
+      'alice:codex/gpt-6.2-astra': 'codex',
+    },
+    allowlist_provider_catalog: [
+      { key: 'official', label: '股东订阅' },
+      { key: 'acmecloud', label: 'Acme Cloud 官方 API' },
+      { key: 'siwc', label: 'ChatGPT 订阅' },
+      { key: 'codex', label: 'Codex 订阅' },
+      { key: 'flops', label: 'Flops Resource Node' },
+      { key: 'other', label: '其他' },
+    ],
+    provider_key_status: { acmecloud: { configured: true, hint: '••••9000' } },
+    siwc: { connected: true },
+    codex: { connected: true },
+  };
+
+  // Without server context, unknown prefix falls back to 'other'; WITH server context, authoritative map wins.
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:acmecloud/nova-9'), 'other');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:acmecloud/nova-9', newServerCfg), 'acmecloud');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:custom-acme-alias', newServerCfg), 'acmecloud');
+  assert.equal(getAllowlistProviderKeyFromModelId(`${OFFICIAL_OWNER}:acmecloud/nova-9`, newServerCfg), 'official');
+  assert.equal(getAllowlistProviderKeyFromModelId('flops/qwen3.5:35b', newServerCfg), 'flops');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:siwc/gpt-6.1-sol', newServerCfg), 'siwc');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:codex/gpt-6.2-astra', newServerCfg), 'codex');
+  // Direct plain map argument also works.
+  assert.equal(
+    getAllowlistProviderKeyFromModelId('alice:acmecloud/nova-9', newServerCfg.model_provider_keys),
+    'acmecloud',
+  );
+
+  // Full Web Settings allowlist model groups brand-new provider under 'acmecloud', NOT 'other'.
+  const built = buildAllowlistCatalogModel(newServerCfg);
+  assert.equal(built.groups.other, undefined);
+  assert.equal(built.groups.acmecloud.length, 2);
+  assert.equal(built.groups.official.length, 1);
+  assert.equal(built.groups.flops.length, 1);
+  assert.equal(built.groups.siwc.length, 1);
+  assert.equal(built.groups.codex.length, 1);
+  assert.ok(built.visibleKeys.includes('acmecloud'));
+  assert.ok(built.byokProviderKeySet.has('acmecloud'));
+  assert.equal(built.providerLabelsByKey.get('acmecloud'), 'Acme Cloud 官方 API');
+
+  // Even when a provider is mapped in model_provider_keys but omitted from allowlist_provider_catalog, Web preserves it.
+  const omittedCatalogCfg = {
+    all_models: { 'Mystery 1': 'alice:mystery/m1' },
+    model_provider_keys: { 'alice:mystery/m1': 'mystery' },
+    allowlist_provider_catalog: [{ key: 'official', label: '订阅' }],
+    provider_key_status: { mystery: { configured: true, hint: '••••1111' } },
+  };
+  const builtOmitted = buildAllowlistCatalogModel(omittedCatalogCfg);
+  assert.equal(builtOmitted.groups.mystery.length, 1);
+  assert.ok(builtOmitted.visibleKeys.includes('mystery'));
+  assert.ok(builtOmitted.byokProviderKeySet.has('mystery'));
+});
+
+test('old server without model_provider_keys falls back cleanly via allowlist_provider_catalog without spoofing synthetic/specialist keys', () => {
+  const oldServerCfg = {
+    all_models: {
+      '订阅 · Nova': `${OFFICIAL_OWNER}:novavendor/m1`,
+      'Nova 1': 'alice:novavendor/m1',
+      'Spoof Official': 'alice:official/fake',
+      'Spoof Specialist': 'alice:xai/grok-4.7',
+      'Node': 'flops/qwen3.5:35b',
+    },
+    // No model_provider_keys field (legacy server)
+    allowlist_provider_catalog: [
+      { key: 'official', label: '订阅' },
+      { key: 'novavendor', label: 'Nova Vendor' },
+      { key: 'xai', label: 'xAI', purposes: ['x_research'] },
+      { key: 'flops', label: 'Flops Resource Node' },
+      { key: 'other', label: '其他' },
+    ],
+    provider_key_status: { novavendor: { configured: true } },
+  };
+
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:novavendor/m1', oldServerCfg), 'novavendor');
+  assert.equal(getAllowlistProviderKeyFromModelId(`${OFFICIAL_OWNER}:novavendor/m1`, oldServerCfg), 'official');
+  assert.equal(getAllowlistProviderKeyFromModelId('flops/qwen3.5:35b', oldServerCfg), 'flops');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:official/fake', oldServerCfg), 'other');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:xai/grok-4.7', oldServerCfg), 'other');
+
+  const groups = groupModelsByProvider(oldServerCfg.all_models, oldServerCfg);
+  assert.equal(groups.novavendor.length, 1);
+  assert.equal(groups.official.length, 1);
+  assert.equal(groups.flops.length, 1);
+  assert.equal(groups.other.length, 2);
+
+  const built = buildAllowlistCatalogModel(oldServerCfg);
+  assert.ok(built.visibleKeys.includes('novavendor'));
+  assert.equal(built.groups.novavendor.length, 1);
+});
+
+test('Web Settings providerKeysFromConfigResponse & computeNextProviderAllowlistKeys preserve catalog-omitted providers', () => {
+  const omittedCfg = {
+    all_models: {
+      'Official 1': `${OFFICIAL_OWNER}:deepseek/deepseek-v4-pro`,
+      'Mystery 1': 'alice:mystery/m1',
+    },
+    model_provider_keys: {
+      [`${OFFICIAL_OWNER}:deepseek/deepseek-v4-pro`]: 'official',
+      'alice:mystery/m1': 'mystery',
+    },
+    allowlist_provider_catalog: [{ key: 'official', label: '订阅' }],
+    allowlist_provider_keys: ['official', 'mystery'],
+    provider_key_status: { mystery: { configured: true, hint: '••••1111' } },
+  };
+
+  // Loading config keeps 'mystery' enabled instead of dropping it to vendor-off.
+  const loadedKeys = providerKeysFromConfigResponse(omittedCfg);
+  assert.deepEqual(loadedKeys, ['official', 'mystery']);
+
+  // Toggling 'mystery' OFF then back ON keeps 'mystery' in the outgoing POST /api/models/provider_allowlist body.
+  const afterUncheck = computeNextProviderAllowlistKeys(
+    loadedKeys,
+    'mystery',
+    true,
+    omittedCfg.allowlist_provider_catalog,
+  );
+  assert.deepEqual(afterUncheck, ['official']);
+
+  const afterRecheck = computeNextProviderAllowlistKeys(
+    afterUncheck,
+    'mystery',
+    false,
+    omittedCfg.allowlist_provider_catalog,
+  );
+  assert.deepEqual(afterRecheck, ['official', 'mystery']);
+
+  // Removing the last remaining provider is blocked (returns null).
+  assert.equal(
+    computeNextProviderAllowlistKeys(['official'], 'official', true, omittedCfg.allowlist_provider_catalog),
+    null,
+  );
+
+  // Explicit empty allowlist_provider_keys array from server is preserved honestly.
+  assert.deepEqual(
+    providerKeysFromConfigResponse({
+      allowlist_provider_catalog: [{ key: 'official', label: '订阅' }],
+      allowlist_provider_keys: [],
+    }),
+    [],
+  );
+
+  // Legacy server returning only allowlist_provider_labels falls back via catalog label mapping.
+  assert.deepEqual(
+    providerKeysFromConfigResponse({
+      allowlist_provider_catalog: [
+        { key: 'official', label: '订阅' },
+        { key: 'openai', label: 'OpenAI 官方 API' },
+      ],
+      allowlist_provider_labels: ['OpenAI 官方 API'],
+    }),
+    ['openai'],
+  );
 });
