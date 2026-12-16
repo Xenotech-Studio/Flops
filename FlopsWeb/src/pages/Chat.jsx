@@ -107,6 +107,10 @@ import {
   buildUnifiedSlashOptions,
   detectDirectSubagentCommand,
   isDirectSubagentQueueItem,
+  useRealtimeCall,
+  RealtimeCallButton,
+  RealtimeCallPanel,
+  RealtimeCallFloatingBar,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -114,7 +118,11 @@ import {
 } from '../utils/subagentAccessEvents.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
-import { VoiceAudioSubscriber } from '../utils/voiceSynthesis.js';
+import {
+  VoiceAudioSubscriber,
+  acquireVoiceMicGuard,
+  releaseVoiceMicGuard,
+} from '../utils/voiceSynthesis.js';
 import { getVoiceDeviceId } from '../utils/ttsDevicePreference.js';
 import VoiceToggleButton from '../components/VoiceToggleButton.jsx';
 import ThemeToggleButton from '../components/ThemeToggleButton.jsx';
@@ -889,6 +897,77 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   // 同步镜像，供 inbox SSE 回调等无依赖闭包里读最新值
   const conversationRef = useRef(null);
   conversationRef.current = conversation;
+
+  const getRealtimeFetchInit = useCallback((baseInit = {}) => ({
+    ...baseInit,
+    headers: getAuthHeadersRef.current ? getAuthHeadersRef.current() : { 'Content-Type': 'application/json' },
+    credentials: 'include',
+  }), []);
+
+  const resolveRealtimeCallKeys = useCallback(async ({
+    conversationId: targetCid,
+    encrypted: isEnc,
+    boundAgentId,
+  }) => {
+    if (!isEnc && !boundAgentId) return null;
+    const pub = await getTransportPubkey();
+    let kConvBytes = null;
+    let kConvWire = null;
+    let kAgentWire = null;
+    if (isEnc) {
+      kConvBytes = getCachedKConv(targetCid);
+      if (!kConvBytes) {
+        const err = new Error('Encrypted conversation key K_conv is not unlocked');
+        err.code = 'k_conv_required_or_invalid';
+        throw err;
+      }
+      kConvWire = wrapKConvForWire(kConvBytes, pub);
+    }
+    if (boundAgentId) {
+      const convForAgent =
+        conversationRef.current && String(conversationRef.current.id) === String(targetCid)
+          ? conversationRef.current
+          : null;
+      const kAgent = _resolveKAgentForSend(convForAgent, boundAgentId);
+      if (kAgent) {
+        kAgentWire = wrapKAgentForWire(kAgent, pub);
+      }
+    }
+    return { kConvBytes, kConvWire, kAgentWire };
+  }, []);
+
+  const handleRealtimeReloadConversation = useCallback(async (targetCid) => {
+    const cid = String(targetCid || '').trim();
+    if (!cid) return;
+    if (String(conversationIdRef.current || '') === cid) {
+      const refetch = refetchConversationCanonicalRef.current;
+      if (typeof refetch === 'function') {
+        await refetch(cid);
+      }
+    } else if (loadedConversationIdRef.current === cid) {
+      loadedConversationIdRef.current = null;
+    }
+  }, []);
+
+  const handleRealtimeNavigateConversation = useCallback((targetCid) => {
+    const cid = String(targetCid || '').trim();
+    if (!cid) return;
+    navigate(`/c/${encodeURIComponent(cid)}`);
+  }, [navigate]);
+
+  const realtimeCall = useRealtimeCall({
+    authenticated: Boolean(authenticated),
+    userId: user?.id || user?.user_id || '',
+    viewingConversationId: conversationId || null,
+    viewingConversation: conversation,
+    apiBase: API_BASE,
+    getFetchInit: getRealtimeFetchInit,
+    resolveCallKeys: resolveRealtimeCallKeys,
+    acquireMicGuard: acquireVoiceMicGuard,
+    releaseMicGuard: releaseVoiceMicGuard,
+    onReloadConversation: handleRealtimeReloadConversation,
+    onNavigateToConversation: handleRealtimeNavigateConversation,
+  });
   /**
    * 上下文环真投影缓存（E2E 会话）：server 只读 GET 无 K_conv 解不开密文，返回
    * {plaintext_available:false}；唯独 chat_stream（有 K_conv，在真明文上算）经 SSE 下发真值。
@@ -10189,6 +10268,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             </div>
           </div>
           <div className="header-actions">
+            {conversationId ? (
+              <RealtimeCallButton
+                disabled={!authenticated || !conversationId}
+                isCallLive={realtimeCall.isCallLive}
+                isBoundToViewingConversation={realtimeCall.isBoundToViewingConversation}
+                panelOpen={realtimeCall.panelOpen}
+                elapsedSeconds={realtimeCall.elapsedSeconds}
+                boundConversationTitle={realtimeCall.boundConversationTitle}
+                onClick={realtimeCall.openOrFocusCall}
+              />
+            ) : null}
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
@@ -10608,6 +10698,51 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 </div>
               ) : null}
               <div className="chat-body-main__stack">
+              <RealtimeCallFloatingBar
+                isCallLive={realtimeCall.isCallLive}
+                isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+                boundConversationId={realtimeCall.boundConversationId}
+                boundConversationTitle={realtimeCall.boundConversationTitle}
+                callState={realtimeCall.callState}
+                elapsedSeconds={realtimeCall.elapsedSeconds}
+                onReturnToCall={realtimeCall.returnToBoundConversation}
+                onToggleMute={realtimeCall.toggleMute}
+                onEndCall={realtimeCall.endCall}
+              />
+              <RealtimeCallPanel
+                conversationId={conversationId || null}
+                conversationTitle={conversation?.title || ''}
+                conversationModelId={effectiveSelectedModel || ''}
+                conversationModelLabel={selectedModelLabel || ''}
+                encrypted={Boolean(conversation?.encrypted || conversation?.is_encrypted)}
+                normalTurnActive={Boolean(streaming)}
+                panelOpen={realtimeCall.panelOpen}
+                statusLoading={realtimeCall.statusLoading}
+                statusSnapshot={realtimeCall.statusSnapshot}
+                statusError={realtimeCall.statusError}
+                remoteStopNotice={realtimeCall.remoteStopNotice}
+                selectedProvider={realtimeCall.selectedProvider}
+                selectedModel={realtimeCall.selectedModel}
+                selectedVoice={realtimeCall.selectedVoice}
+                callState={realtimeCall.callState}
+                isCallLive={realtimeCall.isCallLive}
+                isViewingBoundConversation={realtimeCall.isViewingBoundConversation}
+                elapsedSeconds={realtimeCall.elapsedSeconds}
+                onSelectProvider={realtimeCall.setSelectedProvider}
+                onSelectModel={realtimeCall.setSelectedModel}
+                onSelectVoice={realtimeCall.setSelectedVoice}
+                onRefreshStatus={realtimeCall.refreshStatus}
+                onStartCall={realtimeCall.startCall}
+                onEndCall={realtimeCall.endCall}
+                onEndRemoteCall={realtimeCall.endRemoteCall}
+                onToggleMute={realtimeCall.toggleMute}
+                onInterrupt={realtimeCall.interrupt}
+                onSendText={realtimeCall.sendText}
+                onUnlockAudio={realtimeCall.unlockAudioPlayback}
+                onClearError={realtimeCall.clearError}
+                onClosePanel={() => realtimeCall.setPanelOpen(false)}
+                onOpenProviderSettings={() => handleOpenModelSettings('add-provider')}
+              />
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
               <ConversationAgentLabelContext.Provider value={composerAgentLabel}>
