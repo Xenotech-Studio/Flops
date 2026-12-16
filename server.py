@@ -16087,21 +16087,75 @@ def _default_cwd_for_device(
     return ws_root
 
 
+def _direct_subagent_http_error(status_code: int, detail: str, code: str) -> HTTPException:
+    """Build backwards-compatible HTTPException (string detail + machine code header)."""
+    return HTTPException(
+        status_code=status_code,
+        detail=detail,
+        headers={"X-Flops-Direct-Subagent-Code": code},
+    )
+
+
+def _load_previous_turn_messages_for_direct_resume(
+    user_id: str,
+    conversation_id: str,
+    *,
+    k_conv: Optional[bytes] = None,
+    prior_messages: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Load (and decrypt in-memory when needed) conversation messages up to the previous turn.
+
+    Returns ``(messages, error_code)``; fails closed with ``conversation_locked`` when
+    an encrypted conversation has no ``k_conv`` available.
+    """
+    if prior_messages is not None:
+        return [dict(m) for m in prior_messages], None
+    if not conversation_id:
+        return [], None
+    encrypted = _is_conversation_encrypted(user_id, conversation_id)
+    if encrypted and k_conv is None:
+        return [], "conversation_locked"
+    raw_tail = hybrid_store.get_conv_messages(conversation_id, tail_limit=64)
+    has_real_user = any(
+        m.get("role") == "user"
+        and not m.get("isMeta")
+        and m.get("kind") != "task_event"
+        for m in raw_tail
+    )
+    if not has_real_user and len(raw_tail) >= 64:
+        raw_tail = hybrid_store.get_conv_messages(conversation_id)
+    if not encrypted:
+        return list(raw_tail), None
+    assert k_conv is not None
+    from agent.conversation_system import message_crypto as _mc
+    decrypted: List[Dict[str, Any]] = []
+    for m in raw_tail:
+        try:
+            decrypted.append(_mc.decrypt_message_for_use(m, k_conv))
+        except Exception:
+            return [], "conversation_locked"
+    return decrypted, None
+
+
 def _resolve_direct_subagent_at_admission(
     request: Dict[str, Any],
     raw_message: Any,
     attachments: List[Dict[str, Any]],
     user_id: str,
     conversation_id: str,
+    *,
+    k_conv: Optional[bytes] = None,
+    prior_messages: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Validate and resolve direct slash subagent routing (/codex, /cc, /cursor, /agy).
 
     Returns normalized ``direct_subagent`` spec dict when this message is a direct
     subagent command, or ``None`` for ordinary chat messages. Raises ``HTTPException``
-    (400/403) on incomplete/invalid commands or unauthorized devices/sessions so an
-    incomplete command NEVER silently falls back to the main LLM.
+    (400/403) on incomplete/invalid commands, non-resumable auto-resume, or unauthorized
+    devices/sessions so an incomplete command NEVER silently falls back to the main LLM.
     """
     from agent.tools.direct_subagent import (
+        extract_previous_turn_direct_subagent_target,
         parse_plain_text_direct_subagent,
         raw_message_has_media_or_attachments,
         validate_direct_subagent_payload,
@@ -16114,55 +16168,111 @@ def _resolve_direct_subagent_at_admission(
     if raw_structured is not None:
         spec, err = validate_direct_subagent_payload(raw_structured, has_attachments=has_media)
         if err or spec is None:
-            raise HTTPException(status_code=400, detail=err or "invalid direct_subagent payload")
+            raise _direct_subagent_http_error(400, err or "invalid direct_subagent payload", "invalid_payload")
     else:
         draft, err = parse_plain_text_direct_subagent(raw_message, has_attachments=has_media)
         if err:
-            raise HTTPException(status_code=400, detail=err)
+            raise _direct_subagent_http_error(400, err, "incomplete_command")
         if draft is None:
             return None
-        selector = str(draft.pop("device_selector", "") or "").strip()
-        resolved = _resolve_executor_id(user_id, selector)
-        resolved_id = str(resolved.get("device_id") or "").strip() if resolved.get("ok") else ""
-        if not resolved_id:
-            reason = str(resolved.get("reason") or "")
-            if reason == "ambiguous":
-                cand_raw = resolved.get("candidates")
-                cand_list: List[Any] = cast(List[Any], cand_raw) if isinstance(cand_raw, list) else []
-                names = "、".join(
-                    (
-                        f"{cast(Dict[str, Any], c).get('device_name') or cast(Dict[str, Any], c).get('device_id')}"
-                        f"({str(cast(Dict[str, Any], c).get('device_id') or '')[:10]})"
+        if draft.get("mode") != "auto_resume":
+            selector = str(draft.pop("device_selector", "") or "").strip()
+            resolved = _resolve_executor_id(user_id, selector)
+            resolved_id = str(resolved.get("device_id") or "").strip() if resolved.get("ok") else ""
+            if not resolved_id:
+                reason = str(resolved.get("reason") or "")
+                if reason == "ambiguous":
+                    cand_raw = resolved.get("candidates")
+                    cand_list: List[Any] = cast(List[Any], cand_raw) if isinstance(cand_raw, list) else []
+                    names = "、".join(
+                        (
+                            f"{cast(Dict[str, Any], c).get('device_name') or cast(Dict[str, Any], c).get('device_id')}"
+                            f"({str(cast(Dict[str, Any], c).get('device_id') or '')[:10]})"
+                        )
+                        if isinstance(c, dict)
+                        else str(c)
+                        for c in cand_list[:5]
                     )
-                    if isinstance(c, dict)
-                    else str(c)
-                    for c in cand_list[:5]
+                    raise _direct_subagent_http_error(
+                        400,
+                        f"设备名 @{selector} 匹配到多台设备（{names}），请按 Tab 补全明确选择。",
+                        "device_ambiguous",
+                    )
+                raise _direct_subagent_http_error(
+                    400,
+                    f"未找到可访问的设备 @{selector}，请按 Tab 补全选择在线设备。",
+                    "device_not_found",
                 )
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"设备名 @{selector} 匹配到多台设备（{names}），请按 Tab 补全明确选择。",
-                )
-            raise HTTPException(
-                status_code=400,
-                detail=f"未找到可访问的设备 @{selector}，请按 Tab 补全选择在线设备。",
-            )
-        draft["device_id"] = resolved_id
+            draft["device_id"] = resolved_id
         spec, err2 = validate_direct_subagent_payload(draft, has_attachments=has_media)
         if err2 or spec is None:
-            raise HTTPException(status_code=400, detail=err2 or "invalid direct_subagent payload")
+            raise _direct_subagent_http_error(400, err2 or "invalid direct_subagent payload", "invalid_payload")
+
+    is_auto_resume = spec.get("mode") == "auto_resume"
+    if is_auto_resume:
+        prev_msgs, load_err = _load_previous_turn_messages_for_direct_resume(
+            user_id,
+            conversation_id,
+            k_conv=k_conv,
+            prior_messages=prior_messages,
+        )
+        if load_err == "conversation_locked":
+            raise _direct_subagent_http_error(
+                400,
+                "当前加密对话未解锁，无法读取上一轮会话上下文，请解锁或选择目标 @设备 与 @会话/@new。",
+                "conversation_locked",
+            )
+        prev_target = extract_previous_turn_direct_subagent_target(prev_msgs, str(spec["agent_type"]))
+        if not prev_target.get("ok"):
+            raise _direct_subagent_http_error(
+                400,
+                str(prev_target.get("reason") or "上一轮未调用同类 Coding Agent，请选择目标 @设备 与 @会话/@new。"),
+                str(prev_target.get("code") or "no_previous_turn_session"),
+            )
+        spec["mode"] = "continue"
+        spec["device_id"] = str(prev_target["device_id"])
+        spec["session_id"] = str(prev_target["session_id"])
+        spec["auto_resumed"] = True
+        if prev_target.get("cwd") and not spec.get("cwd"):
+            spec["cwd"] = str(prev_target["cwd"])
+        if prev_target.get("device_name_snapshot") and not spec.get("device_name_snapshot"):
+            spec["device_name_snapshot"] = str(prev_target["device_name_snapshot"])
+        if prev_target.get("session_title_snapshot") and not spec.get("session_title_snapshot"):
+            spec["session_title_snapshot"] = str(prev_target["session_title_snapshot"])
 
     device_id = str(spec["device_id"])
     ref = _xref(user_id, device_id)
     if _xshare.is_shared_id(device_id) and not ref.shared:
-        raise HTTPException(status_code=403, detail="无权访问该共享设备或授权已撤销。")
+        raise _direct_subagent_http_error(403, "无权访问该共享设备或授权已撤销。", "device_unauthorized")
     device = _load_accessible_device_record(user_id, device_id)
     if device is None:
-        raise HTTPException(status_code=403, detail="设备不存在或无权访问。")
+        raise _direct_subagent_http_error(403, "设备不存在或无权访问。", "device_unauthorized")
 
     if not spec.get("device_name_snapshot"):
         dn = str(device.get("device_name") or "").strip()
         if dn:
             spec["device_name_snapshot"] = dn[:256]
+
+    if is_auto_resume:
+        dev_label = str(spec.get("device_name_snapshot") or device_id)
+        if not bool(device.get("online")):
+            raise _direct_subagent_http_error(
+                400,
+                f"上一轮使用的设备 @{dev_label} 当前离线，无法自动续接；请选择其他在线 @设备 或 @new。",
+                "device_offline",
+            )
+        req_cap = f"executor.{spec['agent_type']}.agent"
+        raw_caps: Any = device.get("capabilities")
+        dev_caps: List[str] = []
+        if isinstance(raw_caps, list):
+            caps_items: List[Any] = raw_caps  # pyright: ignore[reportUnknownVariableType]
+            dev_caps = [str(c) for c in caps_items]
+        if req_cap not in dev_caps:
+            raise _direct_subagent_http_error(
+                400,
+                f"上一轮设备 @{dev_label} 当前未启用 {spec['agent_type']} 能力，请选择其他 @设备 或 @new。",
+                "device_unsupported",
+            )
 
     # Strict shared-device policy: never allow grantees to continue owner-private native
     # sessions, switch agent_type, or operate outside the shared device's workspace_root.
@@ -16172,37 +16282,42 @@ def _resolve_direct_subagent_at_admission(
             sid = str(spec.get("session_id") or "").strip()
             rec = get_subagent_session(redis_client_user, user_id, sid) if sid else None
             if not rec or str(rec.get("device_id") or "").strip() != device_id:
-                raise HTTPException(
-                    status_code=403,
-                    detail="共享设备仅允许续接你在该设备上创建的会话。",
+                raise _direct_subagent_http_error(
+                    403,
+                    "共享设备仅允许续接你在该设备上创建的会话。",
+                    "shared_session_forbidden",
                 )
             rec_kind = str(rec.get("kind") or "").strip().lower()
             if rec_kind and rec_kind != str(spec.get("agent_type") or "").strip().lower():
-                raise HTTPException(
-                    status_code=403,
-                    detail="共享设备会话类型不匹配，不允许跨 Coding Agent 续接。",
+                raise _direct_subagent_http_error(
+                    403,
+                    "共享设备会话类型不匹配，不允许跨 Coding Agent 续接。",
+                    "shared_session_kind_mismatch",
                 )
             if spec.get("cwd"):
                 if not _path_within_workspace_root(str(spec["cwd"]), ws_root):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="共享设备续接会话不允许超出该设备的工作区目录（workspace_root）。",
+                    raise _direct_subagent_http_error(
+                        403,
+                        "共享设备续接会话不允许超出该设备的工作区目录（workspace_root）。",
+                        "shared_cwd_outside_workspace",
                     )
             elif rec.get("cwd") and _path_within_workspace_root(str(rec["cwd"]), ws_root):
                 spec["cwd"] = str(rec["cwd"])
             elif ws_root:
                 spec["cwd"] = ws_root
             else:
-                raise HTTPException(
-                    status_code=403,
-                    detail="共享设备未配置工作区目录（workspace_root），拒绝续接。",
+                raise _direct_subagent_http_error(
+                    403,
+                    "共享设备未配置工作区目录（workspace_root），拒绝续接。",
+                    "shared_cwd_missing",
                 )
         elif spec["mode"] == "start":
             if spec.get("cwd"):
                 if not _path_within_workspace_root(str(spec["cwd"]), ws_root):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="共享设备新建会话不允许超出该设备的工作区目录（workspace_root）。",
+                    raise _direct_subagent_http_error(
+                        403,
+                        "共享设备新建会话不允许超出该设备的工作区目录（workspace_root）。",
+                        "shared_cwd_outside_workspace",
                     )
             elif ws_root:
                 spec["cwd"] = ws_root
@@ -16215,6 +16330,15 @@ def _resolve_direct_subagent_at_admission(
             rec = get_subagent_session(redis_client_user, user_id, str(spec.get("session_id") or ""))
             if rec and str(rec.get("device_id") or "").strip() == device_id and rec.get("cwd"):
                 spec["cwd"] = str(rec["cwd"])
+            elif is_auto_resume:
+                # For auto-resume on non-shared devices, verify cwd is known (from tool result or registry)
+                # or allow executor's own known-cwd check when session was registered.
+                if rec and str(rec.get("device_id") or "").strip() != device_id:
+                    raise _direct_subagent_http_error(
+                        400,
+                        "上一轮会话归属设备已变化，无法自动续接，请重新选择 @设备 与 @会话。",
+                        "device_mismatch",
+                    )
 
     return spec
 
@@ -20413,9 +20537,13 @@ async def _enqueue_send_message_internal(
     flops_refs = _extract_flops_refs_from_request_body(request)
     if not _client_chat_message_nonempty(message) and not flops_refs and request.get("direct_subagent") is None:
         raise HTTPException(status_code=400, detail="message is required")
+    kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
+    if kconv is not None and not from_chat_stream:
+        await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
     direct_subagent_spec = await asyncio.to_thread(
         _resolve_direct_subagent_at_admission,
         request, raw_request_message, attachments, user_id, conversation_id,
+        k_conv=kconv,
     )
     if direct_subagent_spec is not None and not _client_chat_message_nonempty(message):
         # Construct readable fallback display message only if caller sent structured-only body.
@@ -20425,10 +20553,8 @@ async def _enqueue_send_message_internal(
             if direct_subagent_spec["mode"] == "start"
             else (direct_subagent_spec.get("session_title_snapshot") or direct_subagent_spec.get("session_id") or "")
         )
-        message = f"{direct_subagent_spec['command']} @{_ds_dev} @{_ds_sess}\n{direct_subagent_spec['prompt']}"
-    kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
-    if kconv is not None and not from_chat_stream:
-        await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
+        _ds_bg = " --background" if direct_subagent_spec.get("background") is True else ""
+        message = f"{direct_subagent_spec['command']}{_ds_bg} @{_ds_dev} @{_ds_sess}\n{direct_subagent_spec['prompt']}"
     flops_refs, _ = await asyncio.to_thread(
         _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
         kconv, flops_refs, ref_credentials,
@@ -21939,6 +22065,26 @@ async def _chat_stream(
             _regen_direct_spec: Optional[Dict[str, Any]] = None
             _regen_edited_text = _req.raw_client_message is not None or _req.body.get("direct_subagent") is not None
             if _regen_edited_text:
+                def _slice_prior_messages_before_regen_turn() -> List[Dict[str, Any]]:
+                    msgs = list(session.messages)
+                    try:
+                        if _req.regenerate_user_message_id:
+                            cut = session.index_of(_req.regenerate_user_message_id)
+                            return msgs[:cut]
+                        if _req.regenerate_reply_message_id:
+                            r_idx = session.index_of(_req.regenerate_reply_message_id)
+                            for i in range(r_idx - 1, -1, -1):
+                                if session.is_user_turn(msgs[i]):
+                                    return msgs[:i]
+                            return []
+                        turns = session.user_turns()
+                        if not turns:
+                            return []
+                        aui = _req.after_user_index
+                        target_pos = turns[aui] if (aui is not None and 0 <= aui < len(turns)) else turns[-1]
+                        return msgs[:target_pos]
+                    except Exception:
+                        return msgs
                 _regen_direct_spec = await asyncio.to_thread(
                     _resolve_direct_subagent_at_admission,
                     _req.body,
@@ -21946,6 +22092,7 @@ async def _chat_stream(
                     list(_req.attachments or []),
                     user_id,
                     conversation_id,
+                    prior_messages=_slice_prior_messages_before_regen_turn(),
                 )
             # 重答 = 会话实体操作直写：回复 ID 从完整历史解析回合；user 精确 ID 优先，兼容旧框架序号（rewind_to_user_turn，
             # 越界回退最后一轮），事件精确锚保留本条、删除其后全部（含相邻元消息）。

@@ -55,6 +55,8 @@ import TtsVoiceSettings from '../components/TtsVoiceSettings.jsx';
 import { getTransportPubkey } from '../userSystem/index.js';
 // 客户端消息加密原语已从 userSystem 搬到 chat-ui(K_agent / AES primitive)。
 import {
+  DIRECT_SUBAGENT_MODE_BUILDER,
+  DIRECT_SUBAGENT_MODE_INLINE,
   MID_GEN_SEND_MODE_ENTER_QUEUE,
   MID_GEN_SEND_MODE_ENTER_INTERJECT,
   MID_GEN_SEND_MODE_BOTH_INTERJECT,
@@ -343,6 +345,8 @@ export default function Settings({ onClose }) {
     setHideShortThinking,
     midGenerationSendMode,
     setMidGenerationSendMode,
+    directSubagentComposerMode,
+    setDirectSubagentComposerMode,
     usageCurrencyDisplay,
     setUsageCurrencyDisplay,
     colorThemeMode,
@@ -2180,6 +2184,34 @@ export default function Settings({ onClose }) {
                       onChange={() => setMidGenerationSendMode(MID_GEN_SEND_MODE_BOTH_INTERJECT)}
                     />
                     <span>Enter 与 {midGenerationModifierLabel()} 都立即穿插（不使用快捷键送入待发区）</span>
+                  </label>
+                </fieldset>
+              </section>
+
+              <section className="settings-card">
+                <h2 className="settings-card-title">Coding Agent 斜杠直调输入方式</h2>
+                <p className="settings-card-desc">
+                  控制输入 /codex、/cc、/cursor、/agy 时的交互方式（仅保存在当前浏览器，切换时保留当前草稿与附件）。两种模式共用统一的 / 建议列表、上一轮同类会话自动续接、默认前台执行与 --background 后台参数。
+                </p>
+                <fieldset className="settings-currency-fieldset">
+                  <legend className="settings-currency-legend">仅本机偏好</legend>
+                  <label className="settings-currency-option">
+                    <input
+                      type="radio"
+                      name="direct-subagent-composer-mode-web"
+                      checked={directSubagentComposerMode === DIRECT_SUBAGENT_MODE_BUILDER}
+                      onChange={() => setDirectSubagentComposerMode(DIRECT_SUBAGENT_MODE_BUILDER)}
+                    />
+                    <span>输入框上方构建条（默认）</span>
+                  </label>
+                  <label className="settings-currency-option">
+                    <input
+                      type="radio"
+                      name="direct-subagent-composer-mode-web"
+                      checked={directSubagentComposerMode === DIRECT_SUBAGENT_MODE_INLINE}
+                      onChange={() => setDirectSubagentComposerMode(DIRECT_SUBAGENT_MODE_INLINE)}
+                    />
+                    <span>输入框内联补全与胶囊</span>
                   </label>
                 </fieldset>
               </section>

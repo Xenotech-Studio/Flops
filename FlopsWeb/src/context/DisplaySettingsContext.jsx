@@ -21,6 +21,9 @@ import {
 import {
   DEFAULT_MID_GEN_SEND_MODE,
   normalizeMidGenerationSendMode,
+  readLocalDirectSubagentComposerMode,
+  writeLocalDirectSubagentComposerMode,
+  subscribeLocalDirectSubagentComposerMode,
 } from '../flops-chat-ui';
 
 const DisplaySettingsContext = createContext(null);
@@ -50,6 +53,9 @@ export function DisplaySettingsProvider({ children }) {
   const [usageCurrencyDisplay, setUsageCurrencyDisplayState] = useState(() => normalizeUsageCurrencyMode());
   const [colorThemeMode, setColorThemeModeState] = useState(() => readStoredColorThemeMode());
   const [ttsAutoplay, setTtsAutoplayState] = useState(() => readLocalTtsEnabled());
+  const [directSubagentComposerMode, setDirectSubagentComposerModeState] = useState(
+    () => readLocalDirectSubagentComposerMode(),
+  );
   const identity = String(token || '');
   const [timeZoneRecord, setTimeZoneRecord] = useState({ identity: '', value: DEFAULT_TIME_ZONE });
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -71,6 +77,7 @@ export function DisplaySettingsProvider({ children }) {
       setUsageCurrencyDisplayState(normalizeUsageCurrencyMode());
       setColorThemeModeState(readStoredColorThemeMode());
       setTtsAutoplayState(readLocalTtsEnabled());
+      setDirectSubagentComposerModeState(readLocalDirectSubagentComposerMode());
       setTimeZoneRecord({ identity: '', value: DEFAULT_TIME_ZONE });
       setPrefsLoaded(true);
       return;
@@ -246,9 +253,18 @@ export function DisplaySettingsProvider({ children }) {
     setTtsAutoplayState(enabled);
   }), []);
 
+  useEffect(() => subscribeLocalDirectSubagentComposerMode((mode) => {
+    setDirectSubagentComposerModeState(mode);
+  }), []);
+
   const setTtsAutoplay = useCallback((value) => {
     const next = writeLocalTtsEnabled(value);
     setTtsAutoplayState(next);
+  }, []);
+
+  const setDirectSubagentComposerMode = useCallback((value) => {
+    const next = writeLocalDirectSubagentComposerMode(value);
+    setDirectSubagentComposerModeState(next);
   }, []);
 
   const setTimeZone = useCallback(
@@ -305,6 +321,8 @@ export function DisplaySettingsProvider({ children }) {
       resolvedColorTheme,
       ttsAutoplay,
       setTtsAutoplay,
+      directSubagentComposerMode,
+      setDirectSubagentComposerMode,
       timeZone,
       setTimeZone,
       prefsLoaded,
@@ -324,6 +342,8 @@ export function DisplaySettingsProvider({ children }) {
       resolvedColorTheme,
       ttsAutoplay,
       setTtsAutoplay,
+      directSubagentComposerMode,
+      setDirectSubagentComposerMode,
       timeZone,
       setTimeZone,
       prefsLoaded,

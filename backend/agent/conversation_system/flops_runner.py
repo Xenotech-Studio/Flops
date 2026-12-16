@@ -3467,6 +3467,7 @@ class FlopsRunner(Runner):
         fn_name, fn_args = build_direct_subagent_tool_call(spec, client_msg_id=client_msg_id)
         agent_type = str(spec.get("agent_type") or "")
         mode = str(spec.get("mode") or "start")
+        is_background = spec.get("background") is True or str(spec.get("execution_mode") or "").strip().lower() == "background"
         run_id = self.chat_run_id or self.request_id
         call_identity = new_call_identity(
             run_id, self.step + 1, getattr(self, "llm_call_identity", None),
@@ -3475,6 +3476,7 @@ class FlopsRunner(Runner):
             identity=call_identity,
             agent_type=agent_type,
             mode=mode,
+            background=is_background,
         )
         tc_id = f"call_{uuid.uuid4().hex[:12]}{DIRECT_SUBAGENT_CALL_ID_SUFFIX}"
         tc: Dict[str, Any] = {

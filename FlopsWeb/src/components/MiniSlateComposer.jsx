@@ -44,7 +44,7 @@ let composerDropInstanceSeq = 1;
  * Shift+Enter 在当前段落里插入一个新段落（block）；Enter 触发 onSend。
  */
 
-const PILL_TYPES = new Set(['ref-pill', 'skill-pill']);
+const PILL_TYPES = new Set(['ref-pill', 'skill-pill', 'direct-subagent-pill']);
 
 const EMPTY_VALUE = [
   { type: 'paragraph', children: [{ text: '' }] },
@@ -87,6 +87,12 @@ function walkParagraph(paraNode, out) {
     } else if (Element.isElement(child)) {
       if (child.type === 'skill-pill') {
         out.push(`/${String(child.slug || '').trim()}\n`);
+      } else if (child.type === 'direct-subagent-pill') {
+        const cmd = String(child.command || '').trim();
+        const bg = child.background ? ' --background' : '';
+        const dev = String(child.device_token || child.device_name || child.device_id || '').trim();
+        const sess = child.mode === 'start' ? 'new' : String(child.session_id || 'session').trim();
+        out.push(`${cmd}${bg} @${dev} @${sess}\n`);
       } else if (child.type === 'ref-pill') {
         if (!isPendingRef(child)) out.push(String(child.mention || ''));
       }
@@ -145,6 +151,82 @@ function extractRefKeys(editor) {
     }
   }
   return out;
+}
+
+function extractDirectSubagentPill(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const first = value[0];
+  if (!Element.isElement(first)) return null;
+  for (const child of first.children || []) {
+    if (Element.isElement(child) && child.type === 'direct-subagent-pill') {
+      return {
+        command: String(child.command || ''),
+        agent_type: String(child.agent_type || ''),
+        device_id: String(child.device_id || ''),
+        device_name: String(child.device_name || child.device_id || ''),
+        device_display_label: String(child.device_display_label || child.device_name || child.device_id || ''),
+        device_shared: Boolean(child.device_shared),
+        device_token: String(child.device_token || child.device_id || ''),
+        mode: child.mode === 'continue' ? 'continue' : 'start',
+        session_id: String(child.session_id || ''),
+        session_title: child.session_title || null,
+        session_label: String(child.session_label || (child.mode === 'start' ? '@new' : '')),
+        cwd: String(child.cwd || ''),
+        background: Boolean(child.background),
+      };
+    }
+    if (Text.isText(child)) {
+      if ((child.text || '').length > 0) return null;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractDirectSubagentPrompt(editor) {
+  const value = editor.children;
+  if (!Array.isArray(value) || value.length === 0) return '';
+  const out = [];
+  let sawPill = false;
+  for (let pIdx = 0; pIdx < value.length; pIdx += 1) {
+    const para = value[pIdx];
+    if (!Element.isElement(para)) continue;
+    if (pIdx > 0) out.push('\n');
+    for (const child of para.children || []) {
+      if (!sawPill && pIdx === 0 && Element.isElement(child) && child.type === 'direct-subagent-pill') {
+        sawPill = true;
+        continue;
+      }
+      if (!sawPill && pIdx === 0) continue;
+      if (Text.isText(child)) {
+        out.push(child.text || '');
+      } else if (Element.isElement(child) && child.type === 'ref-pill') {
+        if (!isPendingRef(child)) out.push(String(child.mention || ''));
+      }
+    }
+  }
+  return sawPill ? out.join('') : '';
+}
+
+function getFirstParagraphCaretOffset(editor) {
+  const sel = editor.selection;
+  if (!sel || !Range.isCollapsed(sel)) return null;
+  const pt = sel.focus;
+  if (!Array.isArray(pt?.path) || pt.path[0] !== 0) return null;
+  const first = editor.children?.[0];
+  if (!Element.isElement(first)) return null;
+  let offset = 0;
+  for (let i = 0; i < (first.children || []).length; i += 1) {
+    const child = first.children[i];
+    if (!Text.isText(child)) return null;
+    if (pt.path.length === 2 && pt.path[1] === i) {
+      return offset + pt.offset;
+    }
+    offset += (child.text || '').length;
+  }
+  return null;
 }
 
 /** 取编辑器首段开头连续的纯文本前缀（首段在第一个 element 之前的 text 字符串拼接） */
@@ -276,6 +358,104 @@ function clearSkillPill(editor) {
       return;
     }
   }
+}
+
+function replaceFirstParagraphRange(editor, startOffset, endOffset, replacementText) {
+  const first = editor.children?.[0];
+  if (!Element.isElement(first)) return;
+  const leading = getLeadingPlainTextOfFirstParagraph(editor);
+  const s = Math.max(0, Math.min(Number(startOffset) || 0, leading.length));
+  const e = Math.max(s, Math.min(Number(endOffset) || 0, leading.length));
+  const rep = typeof replacementText === 'string' ? replacementText : '';
+  Editor.withoutNormalizing(editor, () => {
+    if (e > s) {
+      Transforms.delete(editor, {
+        at: {
+          anchor: { path: [0, 0], offset: s },
+          focus: { path: [0, 0], offset: e },
+        },
+      });
+    }
+    if (rep) {
+      Transforms.insertText(editor, rep, { at: { path: [0, 0], offset: s } });
+    }
+    Transforms.select(editor, { path: [0, 0], offset: s + rep.length });
+  });
+}
+
+function collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, opts = {}) {
+  if (!pillData || !pillData.command || !pillData.device_id) return;
+  const pillNode = {
+    type: 'direct-subagent-pill',
+    command: String(pillData.command || ''),
+    agent_type: String(pillData.agent_type || ''),
+    device_id: String(pillData.device_id || ''),
+    device_name: String(pillData.device_name || pillData.device_id || ''),
+    device_display_label: String(pillData.device_display_label || pillData.device_name || pillData.device_id || ''),
+    device_shared: Boolean(pillData.device_shared),
+    device_token: String(pillData.device_token || pillData.device_id || ''),
+    mode: pillData.mode === 'continue' ? 'continue' : 'start',
+    session_id: String(pillData.session_id || ''),
+    session_title: pillData.session_title || null,
+    session_label: String(pillData.session_label || (pillData.mode === 'start' ? '@new' : '')),
+    cwd: String(pillData.cwd || ''),
+    background: Boolean(pillData.background),
+    children: [{ text: '' }],
+  };
+
+  Editor.withoutNormalizing(editor, () => {
+    let existingPath = null;
+    for (const [node, path] of Node.children(editor, [0])) {
+      if (Element.isElement(node) && (node.type === 'direct-subagent-pill' || node.type === 'skill-pill')) {
+        existingPath = path;
+        break;
+      }
+    }
+    if (existingPath && opts?.replacePillOnly) {
+      Transforms.setNodes(editor, pillNode, { at: existingPath });
+      return;
+    }
+    if (existingPath) {
+      Transforms.removeNodes(editor, { at: existingPath });
+    }
+    const leading = getLeadingPlainTextOfFirstParagraph(editor);
+    const removeLen = Math.max(0, Math.min(Number(prefixEndOffset) || 0, leading.length));
+    if (removeLen > 0) {
+      Transforms.delete(editor, {
+        at: {
+          anchor: { path: [0, 0], offset: 0 },
+          focus: { path: [0, 0], offset: removeLen },
+        },
+      });
+    }
+    Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
+    const start = Editor.start(editor, [0]);
+    Transforms.select(editor, start);
+    Transforms.move(editor);
+  });
+}
+
+function unwrapDirectSubagentPillToText(editor, replacementText = '', opts = {}) {
+  let pillPath = null;
+  for (const [node, path] of Node.children(editor, [0])) {
+    if (Element.isElement(node) && node.type === 'direct-subagent-pill') {
+      pillPath = path;
+      break;
+    }
+  }
+  if (!pillPath) return;
+  const rep = typeof replacementText === 'string' ? replacementText : '';
+  Editor.withoutNormalizing(editor, () => {
+    Transforms.removeNodes(editor, { at: pillPath });
+    if (rep) {
+      Transforms.insertText(editor, rep, { at: { path: [0, 0], offset: 0 } });
+      Transforms.select(editor, { path: [0, 0], offset: rep.length });
+    } else if (opts?.keepPrompt) {
+      Transforms.select(editor, Editor.end(editor, []));
+    } else {
+      Transforms.select(editor, Editor.start(editor, [0]));
+    }
+  });
 }
 
 function removeRefByKey(editor, key) {
@@ -473,12 +653,61 @@ const SkillPillElement = (props) => {
   );
 };
 
+const DirectSubagentPillElement = (props) => {
+  const { attributes, children, element } = props;
+  const devLabel = element.device_display_label || element.device_name || element.device_id || '';
+  const sessLabel = element.session_label || (element.mode === 'start' ? '@new' : `@${element.session_id || ''}`);
+  const titleParts = [
+    element.command,
+    devLabel ? `@${devLabel}` : '',
+    sessLabel,
+    element.background ? '--background（后台异步）' : '前台执行',
+    element.device_id ? `device_id: ${element.device_id}` : '',
+    element.cwd ? `cwd: ${element.cwd}` : '',
+  ].filter(Boolean);
+  return (
+    <span {...attributes}>
+      <span
+        contentEditable={false}
+        className="composer-direct-token"
+        data-direct-subagent-pill="true"
+        data-direct-command={element.command || ''}
+        data-direct-device-id={element.device_id || ''}
+        data-direct-mode={element.mode || 'start'}
+        data-direct-background={element.background ? 'true' : 'false'}
+        title={titleParts.join(' · ')}
+        style={{ userSelect: 'none' }}
+      >
+        <span className="composer-direct-token__cmd">{element.command}</span>
+        {devLabel ? (
+          <>
+            <span className="composer-direct-token__sep" aria-hidden="true">·</span>
+            <span className="composer-direct-token__device">@{devLabel}</span>
+          </>
+        ) : null}
+        {sessLabel ? (
+          <>
+            <span className="composer-direct-token__sep" aria-hidden="true">·</span>
+            <span className="composer-direct-token__session">{sessLabel}</span>
+          </>
+        ) : null}
+        {element.background ? (
+          <span className="composer-direct-token__bg">--background</span>
+        ) : null}
+      </span>
+      {children}
+    </span>
+  );
+};
+
 const RefPillElement = ComposerRefPill;
 
 function renderElement(props) {
   switch (props.element.type) {
     case 'skill-pill':
       return <SkillPillElement {...props} />;
+    case 'direct-subagent-pill':
+      return <DirectSubagentPillElement {...props} />;
     case 'ref-pill':
       return <RefPillElement {...props} />;
     default:
@@ -774,6 +1003,9 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     if (typeof onChange !== 'function') return;
     const text = extractTextFromValue(editor.children);
     const skillSlug = extractSkillSlug(editor);
+    const directSubagentPill = extractDirectSubagentPill(editor);
+    const directSubagentPrompt = directSubagentPill ? extractDirectSubagentPrompt(editor) : '';
+    const firstParagraphCaretOffset = getFirstParagraphCaretOffset(editor);
     const refKeys = extractRefKeys(editor);
     let isMultiline;
     if (empty) {
@@ -792,7 +1024,17 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       isMultiline = Boolean(measured);
     }
     lastReportedMultilineRef.current = isMultiline;
-    onChange({ text, skillSlug, refKeys, pendingRefCount: pendingRefCount(editor), isMultiline, isEmpty: empty });
+    onChange({
+      text,
+      skillSlug,
+      directSubagentPill,
+      directSubagentPrompt,
+      firstParagraphCaretOffset,
+      refKeys,
+      pendingRefCount: pendingRefCount(editor),
+      isMultiline,
+      isEmpty: empty,
+    });
   }, [editor, onChange, refLifecycle]);
   changeRef.current = reportChange;
 
@@ -815,6 +1057,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       isEmpty: () => isEditorEmpty(editor),
       getText: () => extractTextFromValue(editor.children),
       getSkillSlug: () => extractSkillSlug(editor),
+      getDirectSubagentPill: () => extractDirectSubagentPill(editor),
+      getDirectSubagentPrompt: () => extractDirectSubagentPrompt(editor),
       getRefKeys: () => extractRefKeys(editor),
       hasPendingRefs: () => pendingRefCount(editor) > 0,
       beginRefPill: refLifecycle.begin,
@@ -845,6 +1089,40 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       clearSkillPill: () => {
         pendingLayoutMeasureRef.current = true;
         clearSkillPill(editor);
+        reportChange();
+      },
+      replaceFirstParagraphRange: (startOffset, endOffset, replacementText) => {
+        pendingLayoutMeasureRef.current = true;
+        replaceFirstParagraphRange(editor, startOffset, endOffset, replacementText);
+        reportChange();
+      },
+      collapsePrefixToDirectSubagentPill: (prefixEndOffset, pillData, opts) => {
+        pendingLayoutMeasureRef.current = true;
+        collapsePrefixToDirectSubagentPill(editor, prefixEndOffset, pillData, opts);
+        reportChange();
+      },
+      unwrapDirectSubagentPillToText: (replacementText, opts) => {
+        pendingLayoutMeasureRef.current = true;
+        unwrapDirectSubagentPillToText(editor, replacementText, opts);
+        reportChange();
+      },
+      setTextWithFirstParagraphCaret: (text, caretOffset) => {
+        const str = typeof text === 'string' ? text : '';
+        const lines = str.length === 0 ? [''] : str.split('\n');
+        const paras = lines.map((line) => ({
+          type: 'paragraph',
+          children: [{ text: line }],
+        }));
+        isMultilineRef.current = null;
+        pendingLayoutMeasureRef.current = true;
+        replaceEditorChildren(editor, paras);
+        const maxOff = (lines[0] || '').length;
+        const clamped = Math.max(0, Math.min(Number(caretOffset) || 0, maxOff));
+        try {
+          Transforms.select(editor, { path: [0, 0], offset: clamped });
+        } catch {
+          /* ignore */
+        }
         reportChange();
       },
       /** 开始一段语音听写:在当前光标处建立锚点(选区展开时先收拢到末端) */

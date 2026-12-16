@@ -104,6 +104,7 @@ import {
   DIRECT_SUBAGENT_SOURCE,
   DirectSubagentComposerBar,
   useDirectSubagentComposer,
+  buildUnifiedSlashOptions,
   detectDirectSubagentCommand,
   isDirectSubagentQueueItem,
 } from '../flops-chat-ui';
@@ -915,6 +916,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     ttsAutoplay,
     setTtsAutoplay,
     midGenerationSendMode,
+    directSubagentComposerMode,
   } = useDisplaySettings();
   /** 始终为当前路由对话 id，供流式回调判断「是否仍应对该会话更新 UI」 */
   const conversationIdRef = useRef(conversationId);
@@ -6767,10 +6769,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const directSubagentCheck =
       isContinueAgent || isOverride
         ? { intercept: false }
-        : directSubagentRef.current?.prepareSubmission({
+        : (await directSubagentRef.current?.prepareSubmissionAsync?.({
             rawPrompt: editorText,
             hasAttachments: filesSnapshot.length > 0,
-          }) || { intercept: false };
+          })) || { intercept: false };
     if (directSubagentCheck.intercept && !directSubagentCheck.ok) {
       return;
     }
@@ -7602,7 +7604,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
         if (!response.ok) {
           const failure = await response.clone().json().catch(() => ({}));
-          if (failure.detail?.message) throw new Error(failure.detail.message);
+          const detailMsg =
+            failure.detail?.message ||
+            (typeof failure.detail === 'string' && failure.detail.trim() ? failure.detail.trim() : '');
+          if (detailMsg) {
+            const detailErr = new Error(detailMsg);
+            detailErr.status = response.status;
+            throw detailErr;
+          }
           if (response.status === 409) {
             throw new Error('该对话已有进行中的回复，请等待结束或刷新页面恢复');
           }
@@ -7637,6 +7646,23 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         await new Promise((resolve) => setTimeout(resolve, CHAT_V2_RECONNECT_DELAY_MS));
       }
     } catch (error) {
+      const recoveryCtx = directSubagentCheck?.recoveryContext;
+      const errStatus = Number(error?.status || 0);
+      if (
+        recoveryCtx &&
+        !inputAccepted &&
+        error?.name !== 'AbortError' &&
+        (errStatus === 400 || errStatus === 403)
+      ) {
+        setDirectInputs((current) => current.filter((item) => item.id !== clientMessageId));
+        directSubagentRef.current?.recoverAutoResumeToComposer?.({
+          command: recoveryCtx.command,
+          background: Boolean(recoveryCtx.background),
+          rawPrompt: recoveryCtx.rawPrompt,
+          errorMessage: error?.message || String(error),
+        });
+        return;
+      }
       if (!isContinueAgent && !inputAccepted) setDirectInputs(current => current.map(item => item.id === clientMessageId
         ? { ...item, pending: false, local_pending: true } : item));
       if (error?.name === 'AbortError' || streamAc.signal.aborted || conversationIdRef.current !== streamConvId) {
@@ -7816,8 +7842,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
   }, [getAuthHeaders, slashMenuLoading, slashMenuSkills.length]);
 
-  /* slash 选择：把 /query 文本前缀替换为 skill-pill inline 节点 */
-  const handleSlashSelect = useCallback((skill) => {
+  /* slash 选择：Skill 转为 skill-pill，直调命令交给 directSubagent */
+  const handleSlashSelect = useCallback((item) => {
+    if (!item) return;
+    if (item.kind === 'direct_command') {
+      setSlashMenuOpen(false);
+      setSlashQuery('');
+      directSubagentRef.current?.selectCommand?.(item.commandSpec);
+      return;
+    }
+    const skill = item.skill || item;
     const slug = String(skill?.slug || '').trim();
     if (!slug) return;
     composerRef.current?.insertSkillPillFromSlash(slug);
@@ -7862,15 +7896,34 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [getAuthHeaders]);
 
   const directSubagent = useDirectSubagentComposer({
+    mode: directSubagentComposerMode,
     fetchDevices: fetchDirectDevices,
     fetchCodingSessions: fetchDirectCodingSessions,
     defaultExecutorId: conversation?.session_default_device_id || '',
     conversationId: conversationId || '',
+    messages,
     composerText: composerSnapshot.text || '',
+    composerPill: composerSnapshot.directSubagentPill || null,
+    composerPrompt: composerSnapshot.directSubagentPrompt || '',
+    composerCaretOffset:
+      typeof composerSnapshot.firstParagraphCaretOffset === 'number'
+        ? composerSnapshot.firstParagraphCaretOffset
+        : null,
     clearComposerText: () => composerRef.current?.clear(),
+    replaceLeadingRange: (startOffset, endOffset, replacementText) => {
+      composerRef.current?.replaceFirstParagraphRange?.(startOffset, endOffset, replacementText);
+    },
+    collapsePrefixToPill: (prefixEndOffset, pillData, opts) => {
+      composerRef.current?.collapsePrefixToDirectSubagentPill?.(prefixEndOffset, pillData, opts);
+    },
+    unwrapPillToText: (replacementText, opts) => {
+      composerRef.current?.unwrapDirectSubagentPillToText?.(replacementText, opts);
+    },
+    setTextWithCaret: (text, caretOffset) => {
+      composerRef.current?.setTextWithFirstParagraphCaret?.(text, caretOffset);
+    },
     focusComposer: () => composerRef.current?.focus(),
     disabled: !composerCanAct,
-    hasMatchingSkills: Boolean(slashMenuOpen && slashMenuFiltered.length > 0),
   });
   const directSubagentRef = useRef(directSubagent);
   directSubagentRef.current = directSubagent;
@@ -8009,7 +8062,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleComposerSnapshotChange = useCallback(
     (snap) => {
       setComposerSnapshot(snap);
-      if (snap.skillSlug) {
+      if (snap.skillSlug || snap.directSubagentPill) {
         if (slashMenuOpen) setSlashMenuOpen(false);
         return;
       }
@@ -8889,10 +8942,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
     const dsQueueCheck = isOverride
       ? { intercept: false }
-      : directSubagentRef.current?.prepareSubmission({
+      : (await directSubagentRef.current?.prepareSubmissionAsync?.({
           rawPrompt: rawEditorText,
           hasAttachments: !isOverride && pendingAttachments.length > 0,
-        }) || { intercept: false };
+        })) || { intercept: false };
     if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
     const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
     if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
@@ -9425,16 +9478,11 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /** Web 试点：在摘要覆盖边界插入非消息 UI（依赖 GET 会话中的 context_summaries / active） */
   /** 会话级上下文：输入框下方右侧环形进度（hover 详情，可点时跳转摘要） */
-  /* slash 技能过滤列表 */
-  const slashMenuFiltered = useMemo(() => {
-    const q = slashQuery.toLowerCase().trim();
-    if (!q) return slashMenuSkills;
-    return slashMenuSkills.filter(
-      (s) =>
-        s.slug.toLowerCase().includes(q) ||
-        (s._label || '').toLowerCase().includes(q),
-    );
-  }, [slashMenuSkills, slashQuery]);
+  /* 统一 slash 过滤列表（Skill + /codex /cc /cursor /agy，保留 Skill 优先级） */
+  const slashMenuFiltered = useMemo(
+    () => buildUnifiedSlashOptions(slashMenuSkills, slashQuery),
+    [slashMenuSkills, slashQuery],
+  );
   /* ref 供 keydown 同步读取（闭包问题） */
   const slashMenuFilteredRef = useRef(slashMenuFiltered);
   slashMenuFilteredRef.current = slashMenuFiltered;
@@ -10732,37 +10780,64 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                        * 资源引用 chip 不再单独占行：所有引用以 inline pill 形式直接出现在
                        * MiniSlateComposer 的输入文字里（Backspace 即可整体删除）。
                        */}
-                      {/* slash 技能选择菜单（直调模式/菜单打开时让位给 DirectSubagentComposerBar） */}
+                      {/* 统一 slash 选择菜单（Skill + /codex /cc /cursor /agy） */}
                       {slashMenuOpen && !directSubagent.menuOpen && !directSubagent.hasSelection && (
-                        <div className="slash-skill-menu" role="listbox" aria-label="选择技能" ref={slashMenuRef}>
-                          {slashMenuLoading && slashMenuSkills.length === 0 ? (
+                        <div className="slash-skill-menu" role="listbox" aria-label="选择技能或直调命令" ref={slashMenuRef}>
+                          {slashMenuLoading && slashMenuFiltered.length === 0 ? (
                             <div className="slash-skill-menu__loading">加载中…</div>
                           ) : slashMenuFiltered.length === 0 ? (
-                            <div className="slash-skill-menu__empty">无匹配技能</div>
+                            <div className="slash-skill-menu__empty">无匹配项</div>
                           ) : (
-                            slashMenuFiltered.map((skill, idx) => (
-                              <button
-                                key={skill.slug}
-                                type="button"
-                                role="option"
-                                aria-selected={idx === slashMenuActiveIdx}
-                                className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? ' is-active' : ''}`}
-                                onMouseDown={(e) => {
-                                  /* 用 mousedown 而非 click，防止 textarea blur 先触发 */
-                                  e.preventDefault();
-                                  handleSlashSelect(skill);
-                                }}
-                                onMouseEnter={() => setSlashMenuActiveIdx(idx)}
-                              >
-                                <span className="slash-skill-menu__slug">/{skill.slug}</span>
-                                {skill._isNative && (
-                                  <span className="slash-skill-menu__badge">内置</span>
-                                )}
-                                {skill._label && skill._label !== skill.slug && (
-                                  <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
-                                )}
-                              </button>
-                            ))
+                            slashMenuFiltered.map((item, idx) => {
+                              if (item.kind === 'direct_command') {
+                                const cmd = item.commandSpec;
+                                return (
+                                  <button
+                                    key={item.key}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={idx === slashMenuActiveIdx}
+                                    data-slash-kind="direct_command"
+                                    data-slash-command={cmd.command}
+                                    className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? ' is-active' : ''}`}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      handleSlashSelect(item);
+                                    }}
+                                    onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                                  >
+                                    <span className="slash-skill-menu__slug">{cmd.command}</span>
+                                    <span className="slash-skill-menu__badge slash-skill-menu__badge--direct">{cmd.label}</span>
+                                    <span className="slash-skill-menu__desc">{cmd.description}</span>
+                                  </button>
+                                );
+                              }
+                              const skill = item.skill;
+                              return (
+                                <button
+                                  key={item.key}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={idx === slashMenuActiveIdx}
+                                  data-slash-kind="skill"
+                                  className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? ' is-active' : ''}`}
+                                  onMouseDown={(e) => {
+                                    /* 用 mousedown 而非 click，防止 textarea blur 先触发 */
+                                    e.preventDefault();
+                                    handleSlashSelect(item);
+                                  }}
+                                  onMouseEnter={() => setSlashMenuActiveIdx(idx)}
+                                >
+                                  <span className="slash-skill-menu__slug">/{skill.slug}</span>
+                                  {skill._isNative && (
+                                    <span className="slash-skill-menu__badge">内置</span>
+                                  )}
+                                  {skill._label && skill._label !== skill.slug && (
+                                    <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
+                                  )}
+                                </button>
+                              );
+                            })
                           )}
                         </div>
                       )}

@@ -82,10 +82,27 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
     fn, args = build_direct_subagent_tool_call(spec, client_msg_id="cmid-1")
     assert fn == "subagent_start"
     assert args["prompt"] == raw_prompt
-    assert args["track"] == "notify"
+    assert args["track"] == "sync"  # default is foreground!
     assert "title" not in args  # never fabricate a fake title!
     assert "__direct_subagent_allow_untitled" not in args  # canonical history stays clean
     assert "__wake_on_done" not in args
+
+    # Explicit background=True selects track="notify"
+    spec_bg, err_bg = validate_direct_subagent_payload(
+        {
+            "command": "/codex",
+            "agent_type": "codex",
+            "device_id": "dev_mac_1",
+            "mode": "start",
+            "background": True,
+            "prompt": raw_prompt,
+        }
+    )
+    assert err_bg is None and spec_bg is not None
+    assert spec_bg["background"] is True
+    assert spec_bg["execution_mode"] == "background"
+    _, args_bg = build_direct_subagent_tool_call(spec_bg, client_msg_id="cmid-2")
+    assert args_bg["track"] == "notify"
 
     # Empty / whitespace-only prompt rejected
     _, err_empty = validate_direct_subagent_payload(
@@ -104,14 +121,52 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
     for incomplete in (
         "/codex",
         "/cc   ",
+        "/codex --background",
+        "/codex --background   ",
         "/cursor @my-mac",
+        "/cursor @my-mac missing_at_session",
         "/agy @my-mac @new",
+        "/agy @my-mac @new --background",
         "/codex @my-mac @new   \n\t ",
-        "/cc hello without at-mentions",
     ):
         draft, perr = parse_plain_text_direct_subagent(incomplete)
         assert draft is None
         assert perr is not None, f"incomplete command must error, not fall back: {incomplete!r}"
+
+    # Plain-text auto-resume shortcut (`/codex <prompt>` & `/codex --background <prompt>`)
+    auto_fg, auto_fg_err = parse_plain_text_direct_subagent("/codex   keep leading spaces\nline2")
+    assert auto_fg_err is None and auto_fg is not None
+    assert auto_fg["mode"] == "auto_resume"
+    assert auto_fg["background"] is False
+    assert auto_fg["prompt"] == "  keep leading spaces\nline2"
+
+    auto_bg, auto_bg_err = parse_plain_text_direct_subagent("/cc --background fix flaky test")
+    assert auto_bg_err is None and auto_bg is not None
+    assert auto_bg["mode"] == "auto_resume"
+    assert auto_bg["background"] is True
+    assert auto_bg["prompt"] == "fix flaky test"
+
+    # `--background` INSIDE prompt body must NEVER be swallowed!
+    body_flag, body_flag_err = parse_plain_text_direct_subagent("/codex explain --background flag")
+    assert body_flag_err is None and body_flag is not None
+    assert body_flag["background"] is False
+    assert body_flag["prompt"] == "explain --background flag"
+
+    body_flag2, body_flag2_err = parse_plain_text_direct_subagent("/codex @Mac1 @new explain --background flag")
+    assert body_flag2_err is None and body_flag2 is not None
+    assert body_flag2["background"] is False
+    assert body_flag2["prompt"] == "explain --background flag"
+
+    # Both flag positions before prompt body work
+    bg_pos1, bg_pos1_err = parse_plain_text_direct_subagent("/codex --background @Mac1 @new run suite")
+    assert bg_pos1_err is None and bg_pos1 is not None
+    assert bg_pos1["background"] is True
+    assert bg_pos1["prompt"] == "run suite"
+
+    bg_pos2, bg_pos2_err = parse_plain_text_direct_subagent("/codex @Mac1 @new --background run suite")
+    assert bg_pos2_err is None and bg_pos2 is not None
+    assert bg_pos2["background"] is True
+    assert bg_pos2["prompt"] == "run suite"
 
     # Plain-text complete command preserves indentation after single separator
     draft_ok, perr_ok = parse_plain_text_direct_subagent("/cc @Mac1 @new\n  keep indent\nline2")
@@ -480,20 +535,20 @@ def test_e2e_zero_llm_direct_start_continue_verbatim_and_quiet_completion(direct
                 call = direct_e2e.dispatched[0]
                 assert call["tool_name"] == expected_tool
                 assert call["arguments"]["prompt"] == exact_prompt  # verbatim!
-                assert call["arguments"]["background"] is True
+                assert not call["arguments"].get("background")  # default is foreground (track=sync)!
                 assert "title" not in call["arguments"]  # never fabricate fake title!
                 assert "_subagent_title_v1" not in call["arguments"]
                 assert any(e.get("type") == "tool_call_ready" for e in events)
                 assert any(e.get("type") == "tool_result" for e in events)
 
-            # 2) Direct continue on an existing AGY session + simulate async completion -> card persisted, ZERO LLM wakeup!
+            # 2) Direct continue on an existing AGY session with --background + simulate async completion -> card persisted, ZERO LLM wakeup!
             direct_e2e.dispatched.clear()
             cont_prompt = "Continue AGY task verbatim\n  second line"
             status, _, raw_err = await _post_chat_v2_stream(
                 client,
                 cid,
                 {
-                    "message": f"/agy @我的 MacBook @agy-existing-1\n{cont_prompt}",
+                    "message": f"/agy --background @我的 MacBook @agy-existing-1\n{cont_prompt}",
                     "direct_subagent": {
                         "version": 1,
                         "command": "/agy",
@@ -503,6 +558,7 @@ def test_e2e_zero_llm_direct_start_continue_verbatim_and_quiet_completion(direct
                         "mode": "continue",
                         "session_id": "agy-existing-1",
                         "cwd": "/Users/me/Work/subproj",
+                        "background": True,
                         "prompt": cont_prompt,
                     },
                 },
@@ -512,6 +568,7 @@ def test_e2e_zero_llm_direct_start_continue_verbatim_and_quiet_completion(direct
             assert len(direct_e2e.dispatched) == 1
             agy_call = direct_e2e.dispatched[0]
             assert agy_call["tool_name"] == "local_agy_agent"
+            assert agy_call["arguments"]["background"] is True
             assert agy_call["arguments"]["resume_session_id"] == "agy-existing-1"
             assert agy_call["arguments"]["cwd"] == "/Users/me/Work/subproj"
             assert agy_call["arguments"]["prompt"] == cont_prompt
@@ -628,6 +685,7 @@ def test_e2e_encrypted_conversation_zero_plaintext_and_forbid_inject(direct_e2e:
                         "device_id": dev_id,
                         "device_name_snapshot": "EncMac",
                         "mode": "start",
+                        "background": True,
                         "prompt": secret_text,
                     },
                 },
@@ -1369,6 +1427,7 @@ def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quie
                             "device_id": dev_id,
                             "device_name_snapshot": "RealWSMac",
                             "mode": "start",
+                            "background": True,
                             "cwd": secret_cwd,
                             "prompt": secret_prompt,
                         },
@@ -1617,3 +1676,221 @@ def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quie
 
 
 
+def test_e2e_previous_turn_auto_resume_foreground_background_and_guards(direct_e2e: Any) -> None:
+    """Verify strict previous-turn same-agent auto-resume, default foreground vs --background,
+    no cross-turn or cross-agent leakage, offline/unauthorized rejection, and encrypted resume."""
+
+    async def _run() -> None:
+        server = direct_e2e.server
+        dev_codex = f"dev_codex_{uuid.uuid4().hex[:8]}"
+        dev_cc = f"dev_cc_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, direct_e2e.uid_owner, dev_codex, "CodexMac", workspace_root="/Users/me/RepoA")
+        _register_fake_device(server, direct_e2e.uid_owner, dev_cc, "ClaudeMac", workspace_root="/Users/me/RepoB")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "AutoResume Test"})).json()["id"]
+
+            # 1) Empty conversation: `/codex fix bug` MUST reject (no previous turn), NEVER call LLM or start task!
+            direct_e2e.dispatched.clear()
+            r_empty = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"message": "/codex fix bug"},
+                headers={"X-Flops-Device-Id": "test-auto"},
+            )
+            assert r_empty.status_code == 400
+            assert r_empty.headers.get("X-Flops-Direct-Subagent-Code") == "no_previous_turn_session"
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 0
+
+            # 2) Explicit foreground `/codex @CodexMac @new` creates a Codex session on dev_codex
+            st1, events1, err1 = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/codex @CodexMac @new\nstart codex work",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_codex,
+                        "device_name_snapshot": "CodexMac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoA",
+                        "prompt": "start codex work",
+                    },
+                },
+            )
+            assert st1 == 200, err1
+            assert len(direct_e2e.dispatched) == 1
+            assert not direct_e2e.dispatched[0]["arguments"].get("background")
+            assert any(e.get("type") == "tool_result" for e in events1)
+            conv_after_1 = (await client.get(f"/api/conversations/{cid}")).json()
+            tool_msgs_1 = [m for m in conv_after_1["messages"] if m.get("role") == "tool"]
+            assert len(tool_msgs_1) == 1
+            codex_sid = json.loads(tool_msgs_1[0]["content"])["session_id"]
+            assert codex_sid
+
+            # 3) Immediately following turn: `/codex   follow up with --background in body`
+            #    MUST auto-resume (dev_codex, codex_sid) in FOREGROUND with verbatim prompt!
+            direct_e2e.dispatched.clear()
+            verbatim_body = "  follow up with --background in body\n  line 2"
+            st2, events2, err2 = await _post_chat_v2_stream(
+                client,
+                cid,
+                {"message": f"/codex {verbatim_body}"},
+            )
+            assert st2 == 200, err2
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 1
+            c2 = direct_e2e.dispatched[0]
+            assert c2["tool_name"] == "local_codex_agent"
+            assert c2["device_id"] == dev_codex
+            assert c2["arguments"]["resume_session_id"] == codex_sid
+            assert c2["arguments"]["prompt"] == verbatim_body
+            assert not c2["arguments"].get("background")
+            assert any(e.get("type") == "tool_result" for e in events2)
+
+            # 4) Immediately following turn with explicit `--background`:
+            #    `/codex --background run slow suite` -> auto-resumes in BACKGROUND (`track="notify"`)!
+            direct_e2e.dispatched.clear()
+            st3, _, err3 = await _post_chat_v2_stream(
+                client,
+                cid,
+                {"message": "/codex --background run slow suite"},
+            )
+            assert st3 == 200, err3
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 1
+            c3 = direct_e2e.dispatched[0]
+            assert c3["tool_name"] == "local_codex_agent"
+            assert c3["device_id"] == dev_codex
+            assert c3["arguments"]["resume_session_id"] == codex_sid
+            assert c3["arguments"]["prompt"] == "run slow suite"
+            assert c3["arguments"]["background"] is True
+
+            # 5) Previous turn was Codex -> `/cc try wrong agent` MUST reject (`previous_turn_wrong_agent`)!
+            direct_e2e.dispatched.clear()
+            r_wrong = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"message": "/cc try wrong agent"},
+                headers={"X-Flops-Device-Id": "test-auto"},
+            )
+            assert r_wrong.status_code == 400
+            assert r_wrong.headers.get("X-Flops-Direct-Subagent-Code") == "previous_turn_wrong_agent"
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 0
+
+            # 6) Previous turn's Codex device goes OFFLINE -> `/codex next step` MUST reject (`device_offline`)!
+            _register_fake_device(server, direct_e2e.uid_owner, dev_codex, "CodexMac", online=False, workspace_root="/Users/me/RepoA")
+            r_offline = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"message": "/codex next step"},
+                headers={"X-Flops-Device-Id": "test-auto"},
+            )
+            assert r_offline.status_code == 400
+            assert r_offline.headers.get("X-Flops-Direct-Subagent-Code") == "device_offline"
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 0
+            _register_fake_device(server, direct_e2e.uid_owner, dev_codex, "CodexMac", online=True, workspace_root="/Users/me/RepoA")
+
+            # 7) Insert an ordinary LLM turn (NOT calling Codex) -> Turn N+1 `/codex ...` MUST NOT scan older turns!
+            direct_e2e.llm.allow_calls = True
+            st_llm, _, err_llm = await _post_chat_v2_stream(
+                client,
+                cid,
+                {"message": "normal chat question without codex"},
+            )
+            assert st_llm == 200, err_llm
+            direct_e2e.llm.allow_calls = False
+            direct_e2e.llm.requests.clear()
+            direct_e2e.dispatched.clear()
+
+            r_stale = await client.post(
+                f"/api/conversations/{cid}/chat_v2",
+                json={"message": "/codex must not jump across normal turn"},
+                headers={"X-Flops-Device-Id": "test-auto"},
+            )
+            assert r_stale.status_code == 400
+            assert r_stale.headers.get("X-Flops-Direct-Subagent-Code") == "no_previous_turn_session"
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 0
+
+            # 8) Encrypted conversation previous-turn auto-resume:
+            #    works with k_conv_wire (zero plaintext at rest) and fails closed without k_conv_wire!
+            k_conv = os.urandom(32)
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+            pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+            k_conv_wire = base64.b64encode(
+                pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            ).decode("ascii")
+            k_conv_blob = base64.b64encode(aes_gcm_encrypt(k_conv, os.urandom(32))).decode("ascii")
+            enc_cid = (
+                await client.post(
+                    "/api/conversations",
+                    json={"title": "[encrypted]", "encrypted": True, "k_conv_blob": k_conv_blob},
+                )
+            ).json()["id"]
+
+            direct_e2e.dispatched.clear()
+            st_enc1, _, err_enc1 = await _post_chat_v2_stream(
+                client,
+                enc_cid,
+                {
+                    "message": "/codex @CodexMac @new\nSECRET_ENC_TURN_1",
+                    "k_conv_wire": k_conv_wire,
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_codex,
+                        "device_name_snapshot": "CodexMac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoA",
+                        "prompt": "SECRET_ENC_TURN_1",
+                    },
+                },
+            )
+            assert st_enc1 == 200, err_enc1
+            assert len(direct_e2e.dispatched) == 1
+
+            # Without k_conv_wire -> fails closed (HTTP 400, zero LLM/dispatch)
+            r_locked = await client.post(
+                f"/api/conversations/{enc_cid}/chat_v2",
+                json={"message": "/codex SECRET_ENC_TURN_2"},
+                headers={"X-Flops-Device-Id": "test-auto"},
+            )
+            assert r_locked.status_code == 400
+            assert len(direct_e2e.dispatched) == 1
+            r_locked_sq = await client.post(
+                f"/api/conversations/{enc_cid}/send_queue",
+                json={"message": "/codex SECRET_ENC_TURN_2"},
+                headers={"X-Flops-Device-Id": "test-auto"},
+            )
+            assert r_locked_sq.status_code == 400
+            assert len(direct_e2e.dispatched) == 1
+
+            # With k_conv_wire -> decrypts previous turn in-memory, resumes exact session, zero plaintext in SQLite!
+            direct_e2e.dispatched.clear()
+            st_enc2, _, err_enc2 = await _post_chat_v2_stream(
+                client,
+                enc_cid,
+                {
+                    "message": "/codex SECRET_ENC_TURN_2",
+                    "k_conv_wire": k_conv_wire,
+                },
+            )
+            assert st_enc2 == 200, err_enc2
+            assert len(direct_e2e.llm.requests) == 0
+            assert len(direct_e2e.dispatched) == 1
+            assert direct_e2e.dispatched[0]["device_id"] == dev_codex
+            assert direct_e2e.dispatched[0]["arguments"]["prompt"] == "SECRET_ENC_TURN_2"
+            assert not direct_e2e.dispatched[0]["arguments"].get("background")
+            conn = get_conn()
+            enc_rows = conn.execute("SELECT * FROM messages WHERE conversation_id=?", (enc_cid,)).fetchall()
+            enc_blob = json.dumps([dict(row) for row in enc_rows], ensure_ascii=False, default=str)
+            assert "SECRET_ENC_TURN_1" not in enc_blob
+            assert "SECRET_ENC_TURN_2" not in enc_blob
+
+    asyncio.run(_run())
