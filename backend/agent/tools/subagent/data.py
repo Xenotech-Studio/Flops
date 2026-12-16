@@ -207,7 +207,12 @@ def record_codex_receipt(
         raise ValueError(f"{kind} receipt lacks routing/turn identity")
     status = str(data.get("execution_status") or "running")
     finished = finished or status in ("completed", "failed", "interrupted")
-    ok = status == "completed" and data.get("agent_ok") is not False and data.get("ok") is not False
+    ok = (
+        status == "completed"
+        and data.get("agent_ok") is not False
+        and data.get("ok") is not False
+        and not (isinstance(data.get("terminal_error"), dict) and bool(data.get("terminal_error")))
+    )
     state = ("done" if ok else "failed") if finished else "running"
     now = datetime.now(timezone.utc).isoformat()
     quota = sanitize_codex_subscription_quota(data.get("subscription_quota")) if kind == "codex" else None
@@ -254,7 +259,7 @@ def record_codex_receipt(
             sensitive["title"] = str(data.get("title") or "")
         if data.get("title_source"):
             sensitive["title_source"] = data.get("title_source")
-        for _k in ("terminal_error", "model_discovery", "pending_question"):
+        for _k in ("error_code", "terminal_error", "model_discovery", "pending_question"):
             if data.get(_k):
                 sensitive[_k] = data[_k]
         if k_conv is not None and len(k_conv) == 32 and sensitive:
@@ -271,7 +276,7 @@ def record_codex_receipt(
             "title": str(data.get("title") or ""),
             "title_source": data.get("title_source"),
             **({"device_name": _dev_name} if _dev_name else {}),
-            **{k: data[k] for k in ("terminal_error", "model_discovery", "pending_question") if k in data},
+            **{k: data[k] for k in ("error_code", "terminal_error", "model_discovery", "pending_question") if data.get(k)},
         })
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()
     notification["notification_id"] = notice_id
