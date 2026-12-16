@@ -7655,6 +7655,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         (errStatus === 400 || errStatus === 403)
       ) {
         setDirectInputs((current) => current.filter((item) => item.id !== clientMessageId));
+        durableRecord?.outbox?.discard?.(durableRecord.scope, clientMessageId);
         directSubagentRef.current?.recoverAutoResumeToComposer?.({
           command: recoveryCtx.command,
           background: Boolean(recoveryCtx.background),
@@ -7955,7 +7956,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           setSlashMenuOpen(false);
           return;
         }
-        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+        if (
+          (e.key === 'Tab' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) ||
+          (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey)
+        ) {
           /* Tab / Enter（无修饰键）= 选中当前高亮项；preventDefault 同时阻止 composer 默认的 Enter→send */
           e.preventDefault();
           const skill = slashMenuFilteredRef.current[slashMenuActiveIdx];
@@ -9026,13 +9030,32 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      if (!res.ok) { const failure = await res.json().catch(() => ({})); throw new Error(failure.detail?.message || failure.detail || `enqueue ${res.status}`); }
+      if (!res.ok) {
+        const failure = await res.json().catch(() => ({}));
+        const err = new Error(failure.detail?.message || failure.detail || `enqueue ${res.status}`);
+        err.status = res.status;
+        err.directSubagentCode = res.headers?.get?.('X-Flops-Direct-Subagent-Code') || '';
+        throw err;
+      }
       const data = await res.json();
       durableRecord.outbox.acknowledge(durableRecord.scope, tempId, data);
       setSendQueue((q) =>
         q.map((it) => (it.id === tempId ? { id: data.id, content: outbound, text: queuedText, metadata: optimisticMeta } : it)),
       );
     } catch (e) {
+      const errStatus = Number(e?.status || 0);
+      const recoveryCtx = dsQueueCheck?.recoveryContext;
+      if (recoveryCtx && (errStatus === 400 || errStatus === 403)) {
+        durableRecord?.outbox?.discard?.(durableRecord.scope, tempId);
+        setSendQueue((q) => q.filter((it) => it.id !== tempId));
+        directSubagentRef.current?.recoverAutoResumeToComposer?.({
+          command: recoveryCtx.command,
+          background: Boolean(recoveryCtx.background),
+          rawPrompt: recoveryCtx.rawPrompt,
+          errorMessage: e?.message || String(e),
+        });
+        return;
+      }
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       window.alert(e?.message || '入队失败，请重试');
       console.warn('[send_queue] enqueue failed:', e?.message || e);

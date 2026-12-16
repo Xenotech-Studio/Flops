@@ -1894,3 +1894,270 @@ def test_e2e_previous_turn_auto_resume_foreground_background_and_guards(direct_e
             assert "SECRET_ENC_TURN_2" not in enc_blob
 
     asyncio.run(_run())
+
+
+def test_e2e_no_go_regressions_send_queue_boundaries_bypass_and_escape(direct_e2e: Any) -> None:
+    """Adversarial regressions covering every NO-GO finding:
+    1. `send_queue` pending prior item blocks cross-turn auto_resume (`pending_queue_blocks_auto_resume`).
+    2. `task_event` (`arrival="trigger"`) acts as an independent turn boundary (never jumps back to Turn 1).
+    3. Mid-turn user `arrival="injection"` stays inside the same turn (parity with frontend `rawMessagesToLocal`).
+    4. Client-smuggled `mode="continue", auto_resumed=True` NEVER bypasses server authoritative admission
+       (rejected on empty conversation and on offline device).
+    5. Failed `subagent_continue` with `delivery.status="not_delivered"` / `session_not_found` is NOT resumable.
+    6. `--` end-of-options escape works after `@device @session` without leaking `-- ` into prompt.
+    """
+    from agent.conversation_system.store import append_conversation_messages
+    from agent.tools.direct_subagent import (
+        extract_previous_turn_direct_subagent_target,
+        parse_plain_text_direct_subagent,
+        validate_direct_subagent_payload,
+    )
+
+    server = direct_e2e.server
+    uid = direct_e2e.uid_owner
+    direct_e2e.active_uid[0] = uid
+    direct_e2e.dispatched.clear()
+    direct_e2e.llm.requests.clear()
+
+    # Unit check: `--` escape after `@device @session`
+    esc_draft, esc_err = parse_plain_text_direct_subagent("/codex @Mac @new -- --background keep_this")
+    assert esc_err is None and esc_draft is not None
+    assert esc_draft["background"] is False
+    assert esc_draft["prompt"] == "--background keep_this"
+
+    # Unit check: `auto_resumed=True` forces `mode="auto_resume"` and strips client-chosen IDs
+    norm_spec, norm_err = validate_direct_subagent_payload(
+        {
+            "version": 1,
+            "command": "/codex",
+            "agent_type": "codex",
+            "mode": "continue",
+            "auto_resumed": True,
+            "device_id": "forged_dev",
+            "session_id": "forged_sid",
+            "cwd": "/forged",
+            "prompt": "do not bypass",
+        },
+        has_attachments=False,
+    )
+    assert norm_err is None and norm_spec is not None
+    assert norm_spec["mode"] == "auto_resume"
+    assert norm_spec.get("auto_resumed") is True
+    assert "device_id" not in norm_spec and "session_id" not in norm_spec and "cwd" not in norm_spec
+
+    # Unit check: undelivered failed `subagent_continue` is NOT resumable
+    failed_cont_msgs = [
+        {"role": "user", "content": "/codex @Mac @bad_sid retry"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "tc_bad_cont",
+                    "function": {
+                        "name": "subagent_continue",
+                        "arguments": json.dumps({"agent_type": "codex", "device_id": "dev_1", "session_id": "bad_sid"}),
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tc_bad_cont",
+            "content": json.dumps({
+                "ok": False,
+                "success": False,
+                "agent_type": "codex",
+                "device_id": "dev_1",
+                "error": "session_not_found",
+                "delivery": {"status": "not_delivered"},
+            }),
+        },
+    ]
+    res_fc = extract_previous_turn_direct_subagent_target(failed_cont_msgs, "codex")
+    assert res_fc["ok"] is False
+    assert res_fc["code"] == "previous_turn_no_session_id"
+
+    dev_online = f"dev_ng_on_{uuid.uuid4().hex[:6]}"
+    dev_offline = f"dev_ng_off_{uuid.uuid4().hex[:6]}"
+    _register_fake_device(server, uid, dev_online, "NGOnlineMac", online=True, workspace_root="/Users/me/RepoA")
+    _register_fake_device(server, uid, dev_offline, "NGOfflineMac", online=False, workspace_root="/Users/me/RepoA")
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) Smuggled `mode="continue", auto_resumed=True` on EMPTY conversation + offline device -> MUST 400!
+            cid_empty = (await client.post("/api/conversations", json={"title": "EmptyBypass"})).json()["id"]
+            r_bypass = await client.post(
+                f"/api/conversations/{cid_empty}/chat_v2",
+                json={
+                    "message": "/codex @NGOfflineMac @fake-sid\ntry bypass",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "mode": "continue",
+                        "auto_resumed": True,
+                        "device_id": dev_offline,
+                        "session_id": "fake-sid",
+                        "prompt": "try bypass",
+                    },
+                },
+                headers={"X-Flops-Device-Id": "test-ng"},
+            )
+            assert r_bypass.status_code == 400, r_bypass.text
+            assert r_bypass.headers.get("X-Flops-Direct-Subagent-Code") == "no_previous_turn_session"
+            assert len(direct_e2e.dispatched) == 0
+            assert len(direct_e2e.llm.requests) == 0
+
+            # 2) Turn 1 Codex -> `send_queue` Turn 2 normal chat -> `send_queue` Turn 3 `/codex follow up` MUST 400!
+            cid_sq = (await client.post("/api/conversations", json={"title": "SendQueueCrossTurn"})).json()["id"]
+            st1, _, err1 = await _post_chat_v2_stream(
+                client,
+                cid_sq,
+                {
+                    "message": "/codex @NGOnlineMac @new\nturn 1",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_online,
+                        "device_name_snapshot": "NGOnlineMac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoA",
+                        "prompt": "turn 1",
+                    },
+                },
+            )
+            assert st1 == 200, err1
+            assert len(direct_e2e.dispatched) == 1
+
+            # Enqueue Turn 2 normal chat without draining (simulate queued ahead item directly in _inbound)
+            await asyncio.to_thread(
+                server._durable_input.receive,
+                uid,
+                cid_sq,
+                "queued_normal_turn_2",
+                {"role": "user", "content": "normal chat turn 2", "metadata": {}, "arrival": "trigger"},
+                None,
+            )
+            r_sq_cross = await client.post(
+                f"/api/conversations/{cid_sq}/send_queue",
+                json={"message": "/codex follow up after queued normal chat"},
+                headers={"X-Flops-Device-Id": "test-ng"},
+            )
+            assert r_sq_cross.status_code == 400, r_sq_cross.text
+            assert r_sq_cross.headers.get("X-Flops-Direct-Subagent-Code") == "pending_queue_blocks_auto_resume"
+            assert len(direct_e2e.llm.requests) == 0
+
+            # 3) Turn 1 Codex -> mid-turn `arrival="injection"` stays inside Turn 1 -> auto_resume SUCCEEDS!
+            cid_inj = (await client.post("/api/conversations", json={"title": "InjectionParity"})).json()["id"]
+            st_i1, _, err_i1 = await _post_chat_v2_stream(
+                client,
+                cid_inj,
+                {
+                    "message": "/codex @NGOnlineMac @new\nstart for inj",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_online,
+                        "device_name_snapshot": "NGOnlineMac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoA",
+                        "prompt": "start for inj",
+                    },
+                },
+            )
+            assert st_i1 == 200, err_i1
+            append_conversation_messages(
+                server.redis_client_user,
+                f"conversation:{uid}:{cid_inj}",
+                [
+                    {"role": "user", "content": "quick side note", "arrival": "injection"},
+                    {"role": "assistant", "content": "Noted."},
+                ],
+            )
+            direct_e2e.dispatched.clear()
+            st_i2, _, err_i2 = await _post_chat_v2_stream(
+                client,
+                cid_inj,
+                {"message": "/codex continue after injection"},
+            )
+            assert st_i2 == 200, err_i2
+            assert len(direct_e2e.dispatched) == 1
+            assert direct_e2e.dispatched[0]["tool_name"] == "local_codex_agent"
+            assert bool(direct_e2e.dispatched[0]["arguments"].get("resume_session_id"))
+            assert direct_e2e.dispatched[0]["arguments"]["prompt"] == "continue after injection"
+
+            # 4) Autonomous background `task_event` (`arrival="trigger"`) + assistant reply IS a turn boundary -> MUST 400!
+            append_conversation_messages(
+                server.redis_client_user,
+                f"conversation:{uid}:{cid_inj}",
+                [
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "background task finished",
+                    },
+                    {"role": "assistant", "content": "Here is the autonomous summary."},
+                ],
+            )
+            direct_e2e.dispatched.clear()
+            r_after_trigger = await client.post(
+                f"/api/conversations/{cid_inj}/chat_v2",
+                json={"message": "/codex should not cross trigger boundary"},
+                headers={"X-Flops-Device-Id": "test-ng"},
+            )
+            assert r_after_trigger.status_code == 400, r_after_trigger.text
+            assert r_after_trigger.headers.get("X-Flops-Direct-Subagent-Code") == "no_previous_turn_session"
+            assert len(direct_e2e.dispatched) == 0
+            assert len(direct_e2e.llm.requests) == 0
+
+            # 5) Turn 1 Codex on device that then goes offline: smuggled `mode="continue", auto_resumed=True` -> MUST 400 `device_offline`!
+            cid_off = (await client.post("/api/conversations", json={"title": "OfflineSmuggle"})).json()["id"]
+            st_o1, _, err_o1 = await _post_chat_v2_stream(
+                client,
+                cid_off,
+                {
+                    "message": "/codex @NGOnlineMac @new\nstart before offline",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_online,
+                        "device_name_snapshot": "NGOnlineMac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoA",
+                        "prompt": "start before offline",
+                    },
+                },
+            )
+            assert st_o1 == 200, err_o1
+            _register_fake_device(server, uid, dev_online, "NGOnlineMac", online=False, workspace_root="/Users/me/RepoA")
+            direct_e2e.dispatched.clear()
+            r_off_smuggle = await client.post(
+                f"/api/conversations/{cid_off}/chat_v2",
+                json={
+                    "message": "/codex @NGOnlineMac @sid\nsmuggled offline",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "mode": "continue",
+                        "auto_resumed": True,
+                        "device_id": dev_online,
+                        "session_id": "any-sid",
+                        "prompt": "smuggled offline",
+                    },
+                },
+                headers={"X-Flops-Device-Id": "test-ng"},
+            )
+            assert r_off_smuggle.status_code == 400, r_off_smuggle.text
+            assert r_off_smuggle.headers.get("X-Flops-Direct-Subagent-Code") == "device_offline"
+            assert len(direct_e2e.dispatched) == 0
+            assert len(direct_e2e.llm.requests) == 0
+
+    asyncio.run(_run())

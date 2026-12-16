@@ -187,15 +187,21 @@ def validate_direct_subagent_payload(
         return None, bg_err
 
     mode = str(data.get("mode") or "").strip().lower()
+    auto_resumed = data.get("auto_resumed") is True
     if mode not in ("start", "continue", "auto_resume"):
         return None, "请继续选择该设备上的已有 @会话 或 @new。"
+    # Security invariant: any client claiming `auto_resumed=True` MUST go through
+    # server-authoritative previous-turn + online + capability + authorization resolution,
+    # NEVER bypassing admission by smuggling `mode="continue"` with client-chosen IDs.
+    if auto_resumed:
+        mode = "auto_resume"
 
-    device_id = str(data.get("device_id") or "").strip()
+    device_id = "" if mode == "auto_resume" else str(data.get("device_id") or "").strip()
     if mode != "auto_resume":
         if not device_id or len(device_id) > 256 or any(ord(ch) < 32 for ch in device_id):
             return None, "请先通过 Tab 补全选择目标 @设备名。"
 
-    session_id = str(data.get("session_id") or "").strip()
+    session_id = "" if mode == "auto_resume" else str(data.get("session_id") or "").strip()
     if mode == "continue":
         if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
             return None, "续接已有会话需要合法的 session_id，请通过 Tab 补全重新选择会话。"
@@ -207,7 +213,7 @@ def validate_direct_subagent_payload(
     if not isinstance(raw_prompt, str) or not raw_prompt.strip():
         return None, "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。"
 
-    cwd_raw = data.get("cwd")
+    cwd_raw = None if mode == "auto_resume" else data.get("cwd")
     cwd: Optional[str] = None
     if cwd_raw is not None:
         if not isinstance(cwd_raw, str):
@@ -231,6 +237,8 @@ def validate_direct_subagent_payload(
         ),
         "prompt": raw_prompt,
     }
+    if mode == "auto_resume":
+        spec["auto_resumed"] = True
     if device_id:
         spec["device_id"] = device_id
     if mode == "continue":
@@ -238,12 +246,13 @@ def validate_direct_subagent_payload(
     if cwd:
         spec["cwd"] = cwd
 
-    dev_snap = _sanitize_snapshot(data.get("device_name_snapshot"))
-    if dev_snap:
-        spec["device_name_snapshot"] = dev_snap
-    sess_snap = _sanitize_snapshot(data.get("session_title_snapshot"))
-    if sess_snap:
-        spec["session_title_snapshot"] = sess_snap
+    if mode != "auto_resume":
+        dev_snap = _sanitize_snapshot(data.get("device_name_snapshot"))
+        if dev_snap:
+            spec["device_name_snapshot"] = dev_snap
+        sess_snap = _sanitize_snapshot(data.get("session_title_snapshot"))
+        if sess_snap:
+            spec["session_title_snapshot"] = sess_snap
     return spec, None
 
 
@@ -369,21 +378,47 @@ def parse_plain_text_direct_subagent(
                     None,
                     f"会话标识 @{session_token} 格式非法：请按 Tab 补全选择该设备上的具体会话或 @new。",
                 )
-            # Optional --background / --bg right after @session before body begins.
-            if sess_sep in (" ", "\t") and not background:
+            # Optional `--background` / `--bg` and/or `--` end-of-options sentinel right after `@session`.
+            if sess_sep in (" ", "\t"):
                 _, trimmed_after_sess = _consume_leading_hspaces(raw_prompt)
                 post_m = _LEADING_TOKEN_RE.match(trimmed_after_sess)
-                if post_m and post_m.group("token").lower() in DIRECT_SUBAGENT_BACKGROUND_FLAGS:
-                    background = True
-                    post_sep = post_m.group("sep") or ""
-                    post_rest = post_m.group("rest") or ""
-                    if not post_sep or not post_rest.strip():
-                        return (
-                            None,
-                            "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
-                        )
-                    raw_prompt = post_rest
-                    sess_sep = post_sep
+                if post_m:
+                    post_tok = post_m.group("token")
+                    post_tok_lower = post_tok.lower()
+                    if post_tok == "--":
+                        post_sep = post_m.group("sep") or ""
+                        post_rest = post_m.group("rest") or ""
+                        if not post_sep or not post_rest.strip():
+                            return (
+                                None,
+                                "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                            )
+                        raw_prompt = post_rest
+                        sess_sep = post_sep
+                    elif not background and post_tok_lower in DIRECT_SUBAGENT_BACKGROUND_FLAGS:
+                        background = True
+                        post_sep = post_m.group("sep") or ""
+                        post_rest = post_m.group("rest") or ""
+                        if not post_sep or not post_rest.strip():
+                            return (
+                                None,
+                                "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                            )
+                        raw_prompt = post_rest
+                        sess_sep = post_sep
+                        if sess_sep in (" ", "\t"):
+                            _, after_bg_trim = _consume_leading_hspaces(raw_prompt)
+                            esc2_m = _LEADING_TOKEN_RE.match(after_bg_trim)
+                            if esc2_m and esc2_m.group("token") == "--":
+                                esc2_sep = esc2_m.group("sep") or ""
+                                esc2_rest = esc2_m.group("rest") or ""
+                                if not esc2_sep or not esc2_rest.strip():
+                                    return (
+                                        None,
+                                        "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                                    )
+                                raw_prompt = esc2_rest
+                                sess_sep = esc2_sep
 
             if not sess_sep or not isinstance(raw_prompt, str) or not raw_prompt.strip():
                 return (
@@ -454,22 +489,43 @@ def _parse_json_object(raw: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _is_meta_or_task_event(msg: Dict[str, Any]) -> bool:
-    return bool(msg.get("isMeta") or msg.get("kind") == "task_event")
+def is_direct_subagent_turn_boundary(msg: Dict[str, Any]) -> bool:
+    """Canonical standalone turn boundary aligned with ``_is_standalone_user_turn`` and
+    ``FlopsSession.rewind_to_reply`` / Web ``rawMessagesToLocal`` / Mobile ``regenerateRequest``:
+
+    - Standalone user turn: ``role == "user"``, not ``isMeta``, not ``kind == "task_event"``,
+      and ``arrival != "injection"`` (mid-turn user injections stay inside the active turn).
+    - Standalone non-injection background event turn: ``kind == "task_event"`` (or local
+      ``role == "task_event"``) with ``arrival != "injection"`` (e.g. ``arrival == "trigger"``).
+    """
+    role = msg.get("role")
+    arrival = msg.get("arrival")
+    if arrival == "injection":
+        return False
+    if role == "task_event" or (role == "user" and msg.get("kind") == "task_event"):
+        return True
+    if role == "user" and not msg.get("isMeta"):
+        return True
+    return False
 
 
 def extract_previous_turn_direct_subagent_target(
     messages: Sequence[Dict[str, Any]],
     agent_type: str,
 ) -> Dict[str, Any]:
-    """Inspect STRICTLY the immediately preceding real user turn to locate a resumable
+    """Inspect STRICTLY the immediately preceding standalone turn to locate a resumable
     same-agent Coding Agent session.
 
     Invariants:
-    - Never scans older turns prior to the last real user message.
+    - Never scans older turns prior to the latest standalone turn boundary (user turn or
+      non-injection ``task_event`` trigger turn).
+    - Mid-turn ``arrival == "injection"`` user messages remain part of the same turn
+      (matching ``FlopsSession.is_user_turn`` and Web/Desktop ``rawMessagesToLocal``).
     - Never guesses session/device from free-form text; relies solely on structured
       ``subagent_start`` / ``subagent_continue`` tool calls & tool result JSON.
     - Never mistakes a different ``agent_type`` (e.g. ``claude`` for ``codex``).
+    - Rejects undelivered failed calls (``delivery.status == "not_delivered"``) for BOTH
+      ``subagent_start`` and ``subagent_continue``.
     - Refuses ambiguous turns where multiple distinct sessions of ``agent_type`` ran.
     """
     target_agent = str(agent_type or "").strip().lower()
@@ -479,20 +535,20 @@ def extract_previous_turn_direct_subagent_target(
     if not messages:
         return {"ok": False, "code": "no_previous_turn_session", "reason": "当前对话尚无上一轮记录。"}
 
-    # Locate the immediately preceding real user message (ignoring isMeta / task_event).
-    last_user_idx = -1
+    # Locate the immediately preceding standalone turn boundary (standalone user OR non-injection task_event).
+    last_turn_idx = -1
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
         if not isinstance(msg, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
             continue
-        if msg.get("role") == "user" and not _is_meta_or_task_event(msg):
-            last_user_idx = i
+        if is_direct_subagent_turn_boundary(msg):
+            last_turn_idx = i
             break
 
-    if last_user_idx < 0:
+    if last_turn_idx < 0:
         return {"ok": False, "code": "no_previous_turn_session", "reason": "当前对话尚无上一轮记录。"}
 
-    turn_msgs = [m for m in messages[last_user_idx:] if isinstance(m, dict)]  # pyright: ignore[reportUnnecessaryIsInstance]
+    turn_msgs = [m for m in messages[last_turn_idx:] if isinstance(m, dict)]  # pyright: ignore[reportUnnecessaryIsInstance]
 
     # Map tool_call_id -> parsed tool result dict within this turn only.
     tool_results_by_id: Dict[str, Dict[str, Any]] = {}
@@ -553,8 +609,8 @@ def extract_previous_turn_direct_subagent_target(
                 continue
 
             same_agent_attempted = True
-            # Require a real tool result when present; reject hard pre-delivery failures
-            # unless a valid session_id was already created/confirmed.
+            # Reject undelivered failed calls for BOTH subagent_start AND subagent_continue
+            # (e.g., offline device, session_not_found, rejected delivery).
             if res_obj is not None:
                 res_failed = res_obj.get("success") is False or res_obj.get("ok") is False
                 delivery_raw = res_obj.get("delivery")
@@ -563,7 +619,13 @@ def extract_previous_turn_direct_subagent_target(
                     if isinstance(delivery_raw, dict)
                     else ""
                 )
-                if res_failed and delivery_status == "not_delivered" and fn_name == "subagent_start":
+                err_code = str(res_obj.get("error_code") or "").strip().lower()
+                err_text = str(res_obj.get("error") or "").strip().lower()
+                if res_failed and (
+                    delivery_status == "not_delivered"
+                    or err_code == "session_not_found"
+                    or err_text == "session_not_found"
+                ):
                     continue
             sid = str(
                 (res_obj or {}).get("session_id")
@@ -572,7 +634,7 @@ def extract_previous_turn_direct_subagent_target(
             ).strip()
             if not sid or not _SESSION_ID_RE.fullmatch(sid):
                 continue
-            # For failed subagent_start with no accepted delivery and no real session, skip.
+            # For failed subagent_start with no confirmed session_id in result, skip.
             if res_obj is not None and (res_obj.get("success") is False or res_obj.get("ok") is False):
                 if fn_name == "subagent_start" and not str(res_obj.get("session_id") or "").strip():
                     continue

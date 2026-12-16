@@ -16115,14 +16115,11 @@ def _load_previous_turn_messages_for_direct_resume(
     encrypted = _is_conversation_encrypted(user_id, conversation_id)
     if encrypted and k_conv is None:
         return [], "conversation_locked"
+    from agent.tools.direct_subagent import is_direct_subagent_turn_boundary
+
     raw_tail = hybrid_store.get_conv_messages(conversation_id, tail_limit=64)
-    has_real_user = any(
-        m.get("role") == "user"
-        and not m.get("isMeta")
-        and m.get("kind") != "task_event"
-        for m in raw_tail
-    )
-    if not has_real_user and len(raw_tail) >= 64:
+    has_turn_boundary = any(is_direct_subagent_turn_boundary(m) for m in raw_tail)
+    if not has_turn_boundary and len(raw_tail) >= 64:
         raw_tail = hybrid_store.get_conv_messages(conversation_id)
     if not encrypted:
         return list(raw_tail), None
@@ -16146,6 +16143,9 @@ def _resolve_direct_subagent_at_admission(
     *,
     k_conv: Optional[bytes] = None,
     prior_messages: Optional[List[Dict[str, Any]]] = None,
+    check_pending_queue: bool = False,
+    client_msg_id: str = "",
+    has_active_run: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Validate and resolve direct slash subagent routing (/codex, /cc, /cursor, /agy).
 
@@ -16208,8 +16208,33 @@ def _resolve_direct_subagent_at_admission(
         if err2 or spec is None:
             raise _direct_subagent_http_error(400, err2 or "invalid direct_subagent payload", "invalid_payload")
 
-    is_auto_resume = spec.get("mode") == "auto_resume"
+    is_auto_resume = spec.get("mode") == "auto_resume" or spec.get("auto_resumed") is True
     if is_auto_resume:
+        if check_pending_queue and conversation_id:
+            existing_rec = (
+                _inbound.get(user_id, conversation_id, client_msg_id)
+                if client_msg_id
+                else None
+            )
+            is_idempotent_replay = bool(existing_rec and existing_rec.get("state") != "cancelled")
+            if not is_idempotent_replay:
+                pending_ahead = [
+                    p
+                    for p in _inbound.pending(user_id, conversation_id)
+                    if not client_msg_id or str(p.get("client_msg_id") or "") != client_msg_id
+                ]
+                if pending_ahead:
+                    raise _direct_subagent_http_error(
+                        400,
+                        "待发队列中已有未执行的消息，无法判断下一轮是否仍为同类会话；请显式指定 @设备 与 @会话/@new，或等待队列执行完毕后再续接。",
+                        "pending_queue_blocks_auto_resume",
+                    )
+                if has_active_run:
+                    raise _direct_subagent_http_error(
+                        400,
+                        "当前回复尚未结束，无法预先确定上一轮可续接的会话；请显式指定 @设备 与 @会话/@new，或等待本轮结束后再续接。",
+                        "active_run_blocks_auto_resume",
+                    )
         prev_msgs, load_err = _load_previous_turn_messages_for_direct_resume(
             user_id,
             conversation_id,
@@ -20540,10 +20565,18 @@ async def _enqueue_send_message_internal(
     kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
     if kconv is not None and not from_chat_stream:
         await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
+    _req_cmid = str(request.get("client_msg_id") or "").strip()
+    _has_active_run = (
+        not from_chat_stream
+        and (await runtime.active_run_async(conversation_id, owner_id=user_id)) is not None
+    )
     direct_subagent_spec = await asyncio.to_thread(
         _resolve_direct_subagent_at_admission,
         request, raw_request_message, attachments, user_id, conversation_id,
         k_conv=kconv,
+        check_pending_queue=True,
+        client_msg_id=_req_cmid,
+        has_active_run=_has_active_run,
     )
     if direct_subagent_spec is not None and not _client_chat_message_nonempty(message):
         # Construct readable fallback display message only if caller sent structured-only body.
