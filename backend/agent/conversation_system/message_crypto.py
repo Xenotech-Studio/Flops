@@ -64,6 +64,7 @@ SUBAGENT_DONE_SENSITIVE_EVENT_FIELDS: tuple[str, ...] = (
     "summary",
     "title",
     "title_source",
+    "device_name",
     "terminal_error",
     "pending_question",
     "prompt_preview",

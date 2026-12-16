@@ -3646,3 +3646,422 @@ def test_e2e_new_session_required_title_spaces_fingerprint_encryption_and_upgrad
             assert secret_body not in raw_blob
 
     asyncio.run(_run())
+
+
+def test_e2e_subagent_done_auto_resume_producers_persistence_encryption_permissions_and_guards(
+    direct_e2e: Any,
+) -> None:
+    """Real notification chain + FastAPI E2E for resuming from same-agent `subagent_done` trigger turns:
+    1. Real `_subagent_cli_task_finished_push` (AGY) and `record_codex_receipt` (Codex) emit authoritative
+       `device_id` (+ plaintext-only `device_name`, stripped on encrypted conversations).
+    2. Persisted `subagent_done` (`arrival='trigger'`) + assistant summary allows `/agy <prompt>` auto-resume
+       with 0 LLM calls, verbatim prompt, and latest live device name (after rename!).
+    3. Encrypted conversation: `title`/`summary`/`device_name` stay 0-plaintext in SQLite/Redis while
+       `device_id`/`session_id` survive in `task_event_json`; unlocked `/agy <prompt>` resumes cleanly,
+       and locked encrypted conversation refuses with 400 `conversation_locked`.
+    4. Shared device `subagent_done` preserves composite `dev@shared:owner` ID, succeeds while authorized,
+       and immediately rejects with 403 `device_unauthorized` once access is revoked.
+    5. Strict refusals (0 LLM calls, never guesses/fabricates):
+       - Legacy `subagent_done` missing `device_id` -> 400 `previous_turn_no_session_id`
+       - Wrong agent (`codex` or `flops`) `subagent_done` when sending `/agy` -> 400 `previous_turn_wrong_agent`
+       - Non-`subagent_done` `task_event` (`wechat_message`) after AGY -> 400 `no_previous_turn_session`
+       - Ordinary user turn after `subagent_done(agy)` -> 400 `no_previous_turn_session`
+       - Contiguous batch of 2 distinct AGY `subagent_done` triggers -> 400 `previous_turn_ambiguous`
+       - Undelivered failed `subagent_done` (`agent_ok=False`, `delivery.status='not_delivered'`) -> 400 `previous_turn_no_session_id`
+    """
+    server = direct_e2e.server
+    r = server.redis_client_user
+    uid = direct_e2e.uid_owner
+    direct_e2e.active_uid[0] = uid
+    llm = direct_e2e.llm
+    dispatches = direct_e2e.dispatched
+
+    from agent.conversation_system.message_crypto import encrypt_message_for_storage
+    from agent.conversation_system.task_events import drain_pending_task_events, render_task_events_as_messages
+    from agent.tools.subagent.data import record_codex_receipt
+
+    dev_agy = f"dev_done_agy_{uuid.uuid4().hex[:8]}"
+    _register_fake_device(
+        server,
+        uid,
+        dev_agy,
+        "OldMacName",
+        capabilities=["executor.agy.agent", "executor.codex.agent", "executor.subagent.title.v1"],
+        workspace_root="/Users/me/AgyRepo",
+    )
+
+    def _seed_conv_msgs(cid: str, msgs: List[Dict[str, Any]], owner_uid: Optional[str] = None) -> None:
+        base_idx = len(server.hybrid_store.get_conv_messages(cid))
+        target_uid = owner_uid or str(direct_e2e.active_uid[0] or uid)
+        for offset, m in enumerate(msgs):
+            rec = dict(m)
+            rec["conversation_id"] = cid
+            rec["user_id"] = target_uid
+            rec["_msg_id"] = str(rec.get("_msg_id") or f"m-{uuid.uuid4().hex[:12]}")
+            rec["_msg_index"] = base_idx + offset
+            server.hybrid_store.save_message(rec)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) Real AGY `_subagent_cli_task_finished_push` -> Redis pending_task_events -> SQLite persistence
+            cid_agy = (await client.post("/api/conversations", json={"title": "AGY Done Conv"})).json()["id"]
+            sid_agy = f"agy-done-{uuid.uuid4().hex[:8]}"
+            tid_agy = f"task-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(
+                r,
+                uid,
+                sid_agy,
+                {
+                    "kind": "agy",
+                    "session_id": sid_agy,
+                    "device_id": dev_agy,
+                    "cwd": "/Users/me/AgyRepo",
+                    "spawner_conversation_id": cid_agy,
+                    "title": "排查 OAuth 回调",
+                },
+            )
+            server._subagent_cli_task_finished_push(
+                uid,
+                tid_agy,
+                {
+                    "kind": "agy",
+                    "session_id": sid_agy,
+                    "device_id": dev_agy,
+                    "track": "notify",
+                    "spawner_conversation_id": cid_agy,
+                },
+                {
+                    "status": "done",
+                    "exit_code": 0,
+                    "agent_ok": True,
+                    "title": "排查 OAuth 回调",
+                    "result_text": "已定位回调状态丢失问题。",
+                },
+            )
+            drained = drain_pending_task_events(r, uid, cid_agy, consume=True)
+            assert len(drained) == 1
+            assert drained[0]["kind"] == "subagent_done"
+            assert drained[0]["subagent_kind"] == "agy"
+            assert drained[0]["session_id"] == sid_agy
+            assert drained[0]["device_id"] == dev_agy
+            assert drained[0]["device_name"] == "OldMacName"
+
+            te_msgs = render_task_events_as_messages(drained, arrival="trigger")
+            _seed_conv_msgs(
+                cid_agy,
+                [
+                    {"role": "user", "content": "帮我启动 AGY 排查 OAuth"},
+                    {"role": "assistant", "content": "已派发后台 AGY 任务。"},
+                    *te_msgs,
+                    {"role": "assistant", "content": "AGY 已完成排查，结论见上。"},
+                ],
+            )
+
+            # Rename live device BEFORE auto-resume -> backend MUST use latest live device name!
+            _register_fake_device(
+                server,
+                uid,
+                dev_agy,
+                "RenamedMacPro",
+                capabilities=["executor.agy.agent", "executor.codex.agent", "executor.subagent.title.v1"],
+                workspace_root="/Users/me/AgyRepo",
+            )
+            llm_before = len(llm.requests)
+            disp_before = len(dispatches)
+            verbatim_prompt = "  继续修完回调测试\n不要改无关文件  "
+            st1, _, err1 = await _post_chat_v2_stream(
+                client,
+                cid_agy,
+                {"message": f"/agy {verbatim_prompt}"},
+            )
+            assert st1 == 200, err1
+            assert len(llm.requests) == llm_before, "Direct auto-resume from subagent_done MUST call 0 LLM!"
+            assert len(dispatches) == disp_before + 1
+            assert dispatches[-1]["tool_name"] == "local_agy_agent"
+            assert dispatches[-1]["device_id"] == dev_agy
+            assert dispatches[-1]["arguments"]["resume_session_id"] == sid_agy
+            assert dispatches[-1]["arguments"]["prompt"] == verbatim_prompt
+            # Persisted user message metadata reflects latest live device name (RenamedMacPro, not OldMacName)
+            reloaded = server.hybrid_store.get_conv_messages(cid_agy)
+            last_user = [m for m in reloaded if m.get("role") == "user" and not m.get("isMeta")][-1]
+            assert last_user["metadata"]["direct_subagent"]["device_name_snapshot"] == "RenamedMacPro"
+
+            # 2) Real Codex `record_codex_receipt` emits authoritative `device_id` & allows `/codex` resume
+            cid_codex = (await client.post("/api/conversations", json={"title": "Codex Done Conv"})).json()["id"]
+            sid_codex = f"codex-done-{uuid.uuid4().hex[:8]}"
+            tid_codex = f"task-c-{uuid.uuid4().hex[:8]}"
+            record_codex_receipt(
+                r,
+                uid,
+                dev_agy,
+                cid_codex,
+                {
+                    "session_id": sid_codex,
+                    "turn_id": "turn-1",
+                    "task_id": tid_codex,
+                    "execution_status": "completed",
+                    "agent_ok": True,
+                    "ok": True,
+                    "subagent_track": "notify",
+                    "background": True,
+                    "title": "修 Codex 单测",
+                    "device_name": "RenamedMacPro",
+                    "cwd": "/Users/me/AgyRepo",
+                    "result_text": "tests green",
+                },
+                finished=True,
+            )
+            drained_c = drain_pending_task_events(r, uid, cid_codex, consume=True)
+            assert len(drained_c) == 1
+            assert drained_c[0]["device_id"] == dev_agy
+            assert drained_c[0]["session_id"] == sid_codex
+            assert drained_c[0]["device_name"] == "RenamedMacPro"
+            _seed_conv_msgs(
+                cid_codex,
+                [*render_task_events_as_messages(drained_c, arrival="trigger"), {"role": "assistant", "content": "done"}],
+            )
+            # Wrong agent `/agy` on Codex `subagent_done` -> 400 previous_turn_wrong_agent!
+            st_wrong, _, err_wrong = await _post_chat_v2_stream(client, cid_codex, {"message": "/agy wrong agent"})
+            assert st_wrong == 400 and "codex" in err_wrong.decode("utf-8", errors="ignore").lower()
+            # Same agent `/codex` -> 200 resumes exact Codex session!
+            st_c_ok, _, err_c_ok = await _post_chat_v2_stream(client, cid_codex, {"message": "/codex next step"})
+            assert st_c_ok == 200, err_c_ok
+            assert dispatches[-1]["arguments"].get("resume_session_id") == sid_codex
+
+            # 3) Encrypted conversation: `subagent_done` carries `device_id` + `session_id` cleanly,
+            #    while title / summary / device_name are ZERO plaintext in SQLite & Redis!
+            import base64
+            import os
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+            from flops_agent.crypto.aes import aes_gcm_encrypt
+
+            pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+            k_conv = os.urandom(32)
+            wire = base64.b64encode(
+                pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            ).decode("ascii")
+            k_conv_blob = base64.b64encode(aes_gcm_encrypt(k_conv, os.urandom(32))).decode("ascii")
+            cid_enc = (
+                await client.post(
+                    "/api/conversations",
+                    json={"title": "Enc Done Conv", "encrypted": True, "k_conv_blob": k_conv_blob},
+                )
+            ).json()["id"]
+            sid_enc = f"agy-enc-{uuid.uuid4().hex[:8]}"
+            tid_enc = f"task-e-{uuid.uuid4().hex[:8]}"
+            secret_title = "SECRET_DONE_TITLE_991"
+            secret_summary = "SECRET_DONE_SUMMARY_882"
+            secret_dev_name = "SECRET_DEVNAME_773"
+            _register_fake_device(
+                server,
+                uid,
+                dev_agy,
+                secret_dev_name,
+                capabilities=["executor.agy.agent", "executor.subagent.title.v1"],
+                workspace_root="/Users/me/AgyRepo",
+            )
+            upsert_subagent_session(
+                r,
+                uid,
+                sid_enc,
+                {"kind": "agy", "session_id": sid_enc, "device_id": dev_agy, "spawner_conversation_id": cid_enc, "spawner_encrypted": True},
+            )
+            server._subagent_cli_task_finished_push(
+                uid,
+                tid_enc,
+                {"kind": "agy", "session_id": sid_enc, "device_id": dev_agy, "track": "notify", "spawner_conversation_id": cid_enc, "spawner_encrypted": True},
+                {"status": "done", "exit_code": 0, "agent_ok": True, "title": secret_title, "result_text": secret_summary, "k_conv_wire": wire},
+            )
+            drained_enc = drain_pending_task_events(r, uid, cid_enc, consume=True)
+            assert len(drained_enc) == 1
+            assert drained_enc[0]["device_id"] == dev_agy
+            assert drained_enc[0]["session_id"] == sid_enc
+            assert "device_name" not in drained_enc[0]
+            assert secret_title not in json.dumps(drained_enc[0], ensure_ascii=False)
+            assert secret_dev_name not in json.dumps(drained_enc[0], ensure_ascii=False)
+
+            enc_te_msg = encrypt_message_for_storage(
+                {**render_task_events_as_messages(drained_enc, arrival="trigger")[0], "task_event": {**drained_enc[0], "device_name": secret_dev_name}},
+                k_conv,
+            )
+            assert "device_name" not in enc_te_msg["task_event"]
+            _seed_conv_msgs(cid_enc, [enc_te_msg])
+            conn = get_conn()
+            raw_enc_rows = conn.execute("SELECT * FROM messages WHERE conversation_id=?", (cid_enc,)).fetchall()
+            raw_enc_blob = json.dumps([dict(row) for row in raw_enc_rows], ensure_ascii=False)
+            assert secret_title not in raw_enc_blob
+            assert secret_summary not in raw_enc_blob
+            assert secret_dev_name not in raw_enc_blob
+
+            # Locked encrypted conversation (no k_conv_wire) -> 400 conversation_locked!
+            st_locked, _, _ = await _post_chat_v2_stream(client, cid_enc, {"message": "/agy locked try"})
+            assert st_locked == 400
+            # Unlocked encrypted conversation -> 200 auto-resumes exact AGY session!
+            st_enc_ok, _, err_enc_ok = await _post_chat_v2_stream(
+                client,
+                cid_enc,
+                {"message": "/agy encrypted followup", "k_conv_wire": wire},
+            )
+            assert st_enc_ok == 200, err_enc_ok
+            assert dispatches[-1]["arguments"]["resume_session_id"] == sid_enc
+
+            # 4) Shared device permission & revocation check (grantee using owner's shared device)
+            shared_raw_dev = f"shared_dev_{uuid.uuid4().hex[:8]}"
+            _register_fake_device(
+                server,
+                direct_e2e.uid_owner,
+                shared_raw_dev,
+                "LabMac",
+                capabilities=["executor.agy.agent", "executor.subagent.title.v1"],
+                workspace_root="/srv/shared",
+            )
+            _xshare.grant(r, direct_e2e.uid_owner, shared_raw_dev, direct_e2e.uid_grantee)
+            shared_comp_dev = _xshare.compose_shared_id(direct_e2e.uid_owner, shared_raw_dev)
+            grantee_uid = direct_e2e.uid_grantee
+            direct_e2e.active_uid[0] = grantee_uid
+
+            cid_sh = (await client.post("/api/conversations", json={"title": "Shared Done Conv"})).json()["id"]
+            sid_sh = f"agy-sh-{uuid.uuid4().hex[:8]}"
+            upsert_subagent_session(
+                r,
+                grantee_uid,
+                sid_sh,
+                {"kind": "agy", "session_id": sid_sh, "device_id": shared_comp_dev, "cwd": "/srv/shared", "spawner_conversation_id": cid_sh},
+            )
+            server._subagent_cli_task_finished_push(
+                grantee_uid,
+                f"task-sh-{uuid.uuid4().hex[:8]}",
+                {"kind": "agy", "session_id": sid_sh, "device_id": shared_comp_dev, "track": "notify", "spawner_conversation_id": cid_sh},
+                {"status": "done", "exit_code": 0, "agent_ok": True, "device_id": shared_raw_dev, "title": "共享任务", "result_text": "ok"},
+            )
+            drained_sh = drain_pending_task_events(r, grantee_uid, cid_sh, consume=True)
+            assert drained_sh[0]["device_id"] == shared_comp_dev, "Shared composite device_id MUST NOT be overwritten by raw owner device_id!"
+            _seed_conv_msgs(
+                cid_sh,
+                [*render_task_events_as_messages(drained_sh, arrival="trigger"), {"role": "assistant", "content": "done"}],
+            )
+            st_sh_ok, _, err_sh_ok = await _post_chat_v2_stream(client, cid_sh, {"message": "/agy shared followup"})
+            assert st_sh_ok == 200, err_sh_ok
+            assert dispatches[-1]["device_id"] == shared_comp_dev
+            # Revoke shared device access -> MUST return 403 immediately!
+            _xshare.revoke(r, direct_e2e.uid_owner, shared_raw_dev, grantee_uid)
+            _seed_conv_msgs(
+                cid_sh,
+                [*render_task_events_as_messages(drained_sh, arrival="trigger"), {"role": "assistant", "content": "done"}],
+            )
+            st_sh_revoked, _, _ = await _post_chat_v2_stream(client, cid_sh, {"message": "/agy after revoke"})
+            assert st_sh_revoked == 403
+            direct_e2e.active_uid[0] = uid
+
+            # 5) Strict refusal matrix (unit + FastAPI admission):
+            # 5a. Legacy subagent_done missing device_id -> 400 (NEVER fabricates!)
+            cid_legacy = (await client.post("/api/conversations", json={"title": "Legacy Done"})).json()["id"]
+            _seed_conv_msgs(
+                cid_legacy,
+                [
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "done",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "agy", "session_id": "agy-old-1", "status": "done", "agent_ok": True},
+                    },
+                    {"role": "assistant", "content": "summary"},
+                ],
+            )
+            st_leg, _, _ = await _post_chat_v2_stream(client, cid_legacy, {"message": "/agy legacy try"})
+            assert st_leg == 400
+
+            # 5b. Non-subagent_done event (wechat_message) after AGY -> 400 (NEVER crosses other events!)
+            cid_other = (await client.post("/api/conversations", json={"title": "Other Event"})).json()["id"]
+            _seed_conv_msgs(
+                cid_other,
+                [
+                    *te_msgs,
+                    {"role": "assistant", "content": "agy done"},
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "wechat msg",
+                        "task_event": {"kind": "wechat_message", "sender": "alice"},
+                    },
+                    {"role": "assistant", "content": "got wechat"},
+                ],
+            )
+            st_other, _, _ = await _post_chat_v2_stream(client, cid_other, {"message": "/agy cross wechat"})
+            assert st_other == 400
+
+            # 5c. Ordinary user turn after subagent_done(agy) -> 400 (NEVER crosses ordinary chat!)
+            cid_ord = (await client.post("/api/conversations", json={"title": "Ordinary After Done"})).json()["id"]
+            _seed_conv_msgs(
+                cid_ord,
+                [
+                    *te_msgs,
+                    {"role": "assistant", "content": "agy done"},
+                    {"role": "user", "content": "今天天气怎么样"},
+                    {"role": "assistant", "content": "晴天"},
+                ],
+            )
+            st_ord, _, _ = await _post_chat_v2_stream(client, cid_ord, {"message": "/agy cross ordinary"})
+            assert st_ord == 400
+
+            # 5d. Contiguous batch of 2 distinct AGY subagent_done triggers -> 400 previous_turn_ambiguous!
+            cid_amb = (await client.post("/api/conversations", json={"title": "Ambiguous Batch"})).json()["id"]
+            _seed_conv_msgs(
+                cid_amb,
+                [
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "done 1",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "agy", "session_id": "agy-s1", "device_id": dev_agy, "status": "done", "agent_ok": True},
+                    },
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "done 2",
+                        "task_event": {"kind": "subagent_done", "subagent_kind": "agy", "session_id": "agy-s2", "device_id": dev_agy, "status": "done", "agent_ok": True},
+                    },
+                    {"role": "assistant", "content": "both done"},
+                ],
+            )
+            st_amb, _, err_amb = await _post_chat_v2_stream(client, cid_amb, {"message": "/agy ambiguous"})
+            assert st_amb == 400 and "多个" in err_amb.decode("utf-8", errors="ignore")
+
+            # 5e. Undelivered failed subagent_done -> 400!
+            cid_fail = (await client.post("/api/conversations", json={"title": "Undelivered Done"})).json()["id"]
+            _seed_conv_msgs(
+                cid_fail,
+                [
+                    {
+                        "role": "user",
+                        "isMeta": True,
+                        "kind": "task_event",
+                        "arrival": "trigger",
+                        "content": "failed",
+                        "task_event": {
+                            "kind": "subagent_done",
+                            "subagent_kind": "agy",
+                            "session_id": "agy-bad-1",
+                            "device_id": dev_agy,
+                            "status": "failed",
+                            "agent_ok": False,
+                            "delivery": {"status": "not_delivered"},
+                        },
+                    },
+                ],
+            )
+            st_fail, _, _ = await _post_chat_v2_stream(client, cid_fail, {"message": "/agy failed"})
+            assert st_fail == 400
+            assert len(llm.requests) == llm_before, "NO rejected direct command may EVER fall back to main LLM!"
+
+    asyncio.run(_run())

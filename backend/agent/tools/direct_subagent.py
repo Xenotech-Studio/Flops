@@ -697,6 +697,19 @@ def is_direct_subagent_turn_boundary(msg: Dict[str, Any]) -> bool:
     return False
 
 
+def _is_subagent_done_trigger_boundary(msg: Dict[str, Any]) -> bool:
+    """True when ``msg`` is a standalone (non-injection) ``subagent_done`` task_event turn boundary."""
+    if msg.get("arrival") == "injection":
+        return False
+    role = msg.get("role")
+    if not (role == "task_event" or (role == "user" and msg.get("kind") == "task_event")):
+        return False
+    te = msg.get("task_event")
+    if not isinstance(te, dict):
+        return False
+    return str(cast(Dict[str, Any], te).get("kind") or "").strip().lower() == "subagent_done"
+
+
 def extract_previous_turn_direct_subagent_target(
     messages: Sequence[Dict[str, Any]],
     agent_type: str,
@@ -707,13 +720,20 @@ def extract_previous_turn_direct_subagent_target(
     Invariants:
     - Never scans older turns prior to the latest standalone turn boundary (user turn or
       non-injection ``task_event`` trigger turn).
+    - When the immediately preceding standalone turn boundary is a ``subagent_done``
+      completion notification (or contiguous batch of ``subagent_done`` trigger notifications),
+      its authoritative ``(device_id, session_id)`` is accepted ONLY for the matching
+      ``subagent_kind == agent_type`` (never crosses ordinary turns or non-``subagent_done``
+      events, never fabricates missing ``device_id``/``session_id``, and refuses ambiguous
+      multi-session batches).
     - Mid-turn ``arrival == "injection"`` user messages remain part of the same turn
       (matching ``FlopsSession.is_user_turn`` and Web/Desktop ``rawMessagesToLocal``).
     - Never guesses session/device from free-form text; relies solely on structured
-      ``subagent_start`` / ``subagent_continue`` tool calls & tool result JSON.
+      ``subagent_start`` / ``subagent_continue`` tool calls & tool result JSON or
+      structured ``subagent_done`` task_event metadata.
     - Never mistakes a different ``agent_type`` (e.g. ``claude`` for ``codex``).
     - Rejects undelivered failed calls (``delivery.status == "not_delivered"``) for BOTH
-      ``subagent_start`` and ``subagent_continue``.
+      ``subagent_start`` / ``subagent_continue`` and ``subagent_done``.
     - Refuses ambiguous turns where multiple distinct sessions of ``agent_type`` ran.
     """
     target_agent = str(agent_type or "").strip().lower()
@@ -735,6 +755,18 @@ def extract_previous_turn_direct_subagent_target(
 
     if last_turn_idx < 0:
         return {"ok": False, "code": "no_previous_turn_session", "reason": "当前对话尚无上一轮记录。"}
+
+    # If the latest turn boundary is a standalone `subagent_done` trigger notification,
+    # include any immediately contiguous `subagent_done` trigger notifications that arrived
+    # in the same trigger batch (so multiple simultaneous same-agent completions are properly
+    # detected as ambiguous rather than silently picking the last one).
+    if _is_subagent_done_trigger_boundary(messages[last_turn_idx]):
+        while last_turn_idx > 0:
+            prev_m = messages[last_turn_idx - 1]
+            if isinstance(prev_m, dict) and _is_subagent_done_trigger_boundary(prev_m):  # pyright: ignore[reportUnnecessaryIsInstance]
+                last_turn_idx -= 1
+            else:
+                break
 
     turn_msgs = [m for m in messages[last_turn_idx:] if isinstance(m, dict)]  # pyright: ignore[reportUnnecessaryIsInstance]
 
@@ -761,7 +793,60 @@ def extract_previous_turn_direct_subagent_target(
 
     other_agents: List[str] = []
     same_agent_attempted = False
+    incomplete_done_sids: List[str] = []
     candidates_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    # 1) Inspect contiguous leading `subagent_done` trigger notification(s) for this turn ONLY.
+    for m in turn_msgs:
+        if not _is_subagent_done_trigger_boundary(m):
+            break
+        te = cast(Dict[str, Any], m.get("task_event"))
+        done_agent = str(te.get("subagent_kind") or "").strip().lower()
+        if not done_agent:
+            continue
+        if done_agent != target_agent:
+            if done_agent not in other_agents:
+                other_agents.append(done_agent)
+            continue
+        same_agent_attempted = True
+        done_failed = te.get("agent_ok") is False or str(te.get("status") or "").strip().lower() == "failed"
+        delivery_raw = te.get("delivery")
+        delivery_status = (
+            str(cast(Dict[str, Any], delivery_raw).get("status") or "").strip().lower()
+            if isinstance(delivery_raw, dict)
+            else ""
+        )
+        term_err_raw = te.get("terminal_error")
+        term_err_code = (
+            str(cast(Dict[str, Any], term_err_raw).get("code") or "").strip().lower()
+            if isinstance(term_err_raw, dict)
+            else ""
+        )
+        err_code = str(te.get("error_code") or term_err_code or "").strip().lower()
+        if done_failed and (delivery_status == "not_delivered" or err_code == "session_not_found"):
+            continue
+        sid = str(te.get("session_id") or "").strip()
+        dev_id = str(te.get("device_id") or "").strip()
+        if not sid or not _SESSION_ID_RE.fullmatch(sid) or not dev_id:
+            incomplete_done_sids.append(sid)
+            continue
+        dev_name = _sanitize_snapshot(te.get("device_name"))
+        title = _sanitize_snapshot(te.get("title"))
+        key = (dev_id, sid)
+        existing = candidates_by_key.get(key)
+        if existing is None:
+            candidates_by_key[key] = {
+                "device_id": dev_id,
+                "session_id": sid,
+                "cwd": "",
+                "device_name_snapshot": dev_name,
+                "session_title_snapshot": title,
+            }
+        else:
+            if dev_name and not existing.get("device_name_snapshot"):
+                existing["device_name_snapshot"] = dev_name
+            if title and not existing.get("session_title_snapshot"):
+                existing["session_title_snapshot"] = title
 
     for m in turn_msgs:
         if m.get("role") != "assistant":
@@ -893,15 +978,17 @@ def extract_previous_turn_direct_subagent_target(
                 if title and not existing.get("session_title_snapshot"):
                     existing["session_title_snapshot"] = title
 
-    if len(candidates_by_key) == 1:
+    resolved_sids = {k[1] for k in candidates_by_key}
+    has_unresolved_other_done = any((not s) or (s not in resolved_sids) for s in incomplete_done_sids)
+    if len(candidates_by_key) == 1 and not has_unresolved_other_done:
         only = next(iter(candidates_by_key.values()))
         return {"ok": True, **only}
 
-    if len(candidates_by_key) > 1:
+    if len(candidates_by_key) > 1 or (len(candidates_by_key) >= 1 and has_unresolved_other_done):
         return {
             "ok": False,
             "code": "previous_turn_ambiguous",
-            "reason": f"上一轮同时调用了多个 {target_agent} 会话，无法自动判断续接哪一个，请明确选择 @设备 与 @会话。",
+            "reason": f"上一轮同时涉及多个 {target_agent} 会话，无法自动判断续接哪一个，请明确选择 @设备 与 @会话。",
             "candidates": list(candidates_by_key.values()),
         }
 
