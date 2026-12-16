@@ -141,6 +141,9 @@ export default function ConversationList({
   onDismissAllLegacyArchives,
   onArchiveFrame,
   onRefreshArchives,
+  onCheckUnknownArchiveOp,
+  onRetryUnknownArchiveOp,
+  onDismissUnknownArchiveOp,
   onConversationDeleted,
   onOwnedConversationIdsChange,
 }) {
@@ -165,6 +168,12 @@ export default function ConversationList({
   onArchiveFrameRef.current = onArchiveFrame;
   const onRefreshArchivesRef = useRef(onRefreshArchives);
   onRefreshArchivesRef.current = onRefreshArchives;
+  const onCheckUnknownArchiveOpRef = useRef(onCheckUnknownArchiveOp);
+  onCheckUnknownArchiveOpRef.current = onCheckUnknownArchiveOp;
+  const onRetryUnknownArchiveOpRef = useRef(onRetryUnknownArchiveOp);
+  onRetryUnknownArchiveOpRef.current = onRetryUnknownArchiveOp;
+  const onDismissUnknownArchiveOpRef = useRef(onDismissUnknownArchiveOp);
+  onDismissUnknownArchiveOpRef.current = onDismissUnknownArchiveOp;
   const onConversationDeletedRef = useRef(onConversationDeleted);
   onConversationDeletedRef.current = onConversationDeleted;
   const onOwnedConversationIdsChangeRef = useRef(onOwnedConversationIdsChange);
@@ -1250,22 +1259,7 @@ export default function ConversationList({
       const wasActive = String(conversationId || '') === sid;
       const targetPath = neighborId != null ? `/c/${neighborId}` : '/';
 
-      const preferInstant =
-        typeof window !== 'undefined' &&
-        Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
-
-      if (!preferInstant) {
-        clearArchivingOut();
-        archivingOutIdRef.current = sid;
-        setArchivingOutId(sid);
-        if (typeof window !== 'undefined') {
-          archivingOutTimerRef.current = window.setTimeout(() => {
-            clearArchivingOut(sid);
-          }, ARCHIVE_OUT_FALLBACK_MS);
-        }
-      }
-
-      // 归档当前对话必须在服务端/本地归档确认成功后再导航，避免失败时提前把用户跳离当前对话。
+      // 非乐观：等待服务端/本地归档确认成功后再改变列表与导航，避免失败或超时前提前隐藏/跳离当前对话。
       void Promise.resolve(onSetConversationArchived(sid, true))
         .then(() => {
           if (activeAccountKeyRef.current !== capturedKey) return;
@@ -2168,18 +2162,48 @@ export default function ConversationList({
         })}
         {unconfirmedArchiveIds.has(String(conv.id)) ? (
           <span className="conversation-archive-unconfirmed" data-archive-unconfirmed-badge="true">
-            <span>待确认</span>
-            {onRefreshArchives ? (
+            <span>结果未知</span>
+            {onCheckUnknownArchiveOp || onRefreshArchives ? (
               <button
                 type="button"
                 className="conversation-archive-reconcile-btn"
-                aria-label="重新对账归档状态"
+                aria-label="查询归档操作状态"
                 onClick={(ev) => {
                   ev.stopPropagation();
-                  void onRefreshArchivesRef.current?.();
+                  if (onCheckUnknownArchiveOpRef.current) {
+                    void onCheckUnknownArchiveOpRef.current(conv.id);
+                  } else {
+                    void onRefreshArchivesRef.current?.();
+                  }
                 }}
               >
-                对账
+                查询状态
+              </button>
+            ) : null}
+            {onRetryUnknownArchiveOp ? (
+              <button
+                type="button"
+                className="conversation-archive-reconcile-btn"
+                aria-label="重试归档操作"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  void Promise.resolve(onRetryUnknownArchiveOpRef.current?.(conv.id)).catch(() => {});
+                }}
+              >
+                重试
+              </button>
+            ) : null}
+            {onDismissUnknownArchiveOp ? (
+              <button
+                type="button"
+                className="conversation-archive-reconcile-btn"
+                aria-label="忽略未知状态提示"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onDismissUnknownArchiveOpRef.current?.(conv.id);
+                }}
+              >
+                忽略
               </button>
             ) : null}
           </span>

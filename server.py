@@ -13216,9 +13216,24 @@ async def _inbox_sse_broadcast_line(user_id: str, line: str) -> None:
             pass
 
 
+def _validate_archive_op_id(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=422, detail="Invalid op_id")
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > 128:
+        raise HTTPException(status_code=422, detail="Invalid op_id")
+    return trimmed
+
+
 @app.get("/api/user/conversation-archives")
-async def get_conversation_archives(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
-    return await asyncio.to_thread(conversation_archives.snapshot, user_id)
+async def get_conversation_archives(
+    op_id: Optional[str] = None,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    normalized_op_id = _validate_archive_op_id(op_id)
+    return await asyncio.to_thread(conversation_archives.snapshot, user_id, normalized_op_id)
 
 
 @app.put("/api/user/conversation-archives/{conversation_id}")
@@ -13230,12 +13245,23 @@ async def put_conversation_archive(
     archived = body.get("archived")
     if not isinstance(archived, bool) or not conversation_id.strip() or len(conversation_id) > 200:
         raise HTTPException(status_code=422, detail="Invalid archive operation")
-    changed = await asyncio.to_thread(conversation_archives.set_archived, user_id, conversation_id, archived)
-    if changed is None:
+    normalized_op_id = _validate_archive_op_id(body.get("op_id"))
+    try:
+        result = await asyncio.to_thread(
+            conversation_archives.set_archived_with_snapshot,
+            user_id,
+            conversation_id,
+            archived,
+            normalized_op_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if result is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    changed, snap = result
     if changed:
         await asyncio.to_thread(archive_events.publish, redis_client_user, user_id)
-    return await asyncio.to_thread(conversation_archives.snapshot, user_id)
+    return snap
 
 
 @app.get("/api/user/conversation-pins")
