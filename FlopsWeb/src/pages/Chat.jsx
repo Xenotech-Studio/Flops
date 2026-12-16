@@ -2258,6 +2258,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     dismissAllLegacyArchives,
     refreshArchives,
     applyArchiveFrame,
+    clearDeletedConversationArchive,
   } = useConversationArchives({
     authenticated,
     userId: user?.id,
@@ -9978,6 +9979,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onDismissAllLegacyArchives={dismissAllLegacyArchives}
           onArchiveFrame={applyArchiveFrame}
           onRefreshArchives={refreshArchives}
+          onConversationDeleted={clearDeletedConversationArchive}
           onOwnedConversationIdsChange={handleOwnedConversationIdsChange}
         />
         <AccountMenu

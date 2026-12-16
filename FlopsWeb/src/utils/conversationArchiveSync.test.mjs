@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  UNCONFIRMED_ARCHIVE_STORAGE_PREFIX,
   createArchiveHttpError,
   createConversationArchiveSync,
   projectArchiveIds,
+  readPersistedUnconfirmedArchives,
   validArchiveFrame,
 } from './conversationArchiveSync.js';
 
@@ -880,4 +882,262 @@ test('R5 Blocker: e1/5 [target] -> unarchive PUT e2/2 [] -> confirm GET returns 
       err.message.includes('服务端') &&
       !err.message.includes('其他设备'),
   );
+});
+
+function makeMemoryStorage() {
+  const map = new Map();
+  return {
+    map,
+    getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      map.set(String(k), String(v));
+    },
+    removeItem(k) {
+      map.delete(String(k));
+    },
+  };
+}
+
+test('R6 Unified Invariant: zero brief exposure on every emit, persisted cold-start & account round-trip, 422/500 failure preservation, queued opposite ops, and explicit unlock/delete cleanup', async () => {
+  const storage = makeMemoryStorage();
+  const u1Scope = 'https://flops.example.test|/api|u1';
+  const u2Scope = 'https://flops.example.test|/api|u2';
+  const storageKeyU1 = `${UNCONFIRMED_ARCHIVE_STORAGE_PREFIX}${u1Scope}`;
+
+  // --- Part A: ZERO brief exposure on EVERY SINGLE emit (before PUT returns AND during accept(e3/0)) ---
+  let releasePut = null;
+  let releaseGet = null;
+  let getCount = 0;
+  let serverMode = 'e3-empty';
+  const c1 = makeClient(
+    (change) => {
+      if (!change) {
+        getCount += 1;
+        if (getCount === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        if (serverMode === 'e3-empty') {
+          return new Promise((resolve) => {
+            releaseGet = () => resolve(frame([], 0, 'e3'));
+          });
+        }
+        return Promise.resolve(frame([], 2, 'e2'));
+      }
+      return new Promise((resolve) => {
+        releasePut = () => resolve(frame([], 2, 'e2'));
+      });
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1Scope, storage },
+  );
+
+  await c1.sync.start();
+  assert.deepEqual(c1.last().archiveIds, ['target']);
+
+  const beforeUnarchiveIdx = c1.states.length;
+  const unarchivePromise = c1.sync.setArchived('target', false);
+  // Immediately after user initiates unarchive (BEFORE PUT resolves!): MUST stay hidden!
+  assert.ok(c1.states.length > beforeUnarchiveIdx, 'enqueue emitted');
+  assert.deepEqual(c1.last().archiveIds, ['target'], 'BEFORE PUT returns: target MUST remain hidden');
+
+  // Release PUT (returns e2/2 []) -> starts confirm GET #1 (held)
+  releasePut();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.ok(releaseGet, 'confirm GET #1 started');
+  assert.deepEqual(c1.last().archiveIds, ['target'], 'while confirm GET #1 in flight: target MUST remain hidden');
+
+  // Release confirm GET #1 returning foreign empty epoch e3/0 [] -> accept(e3/0) emits!
+  const rg1 = releaseGet;
+  releaseGet = null;
+  rg1();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(releaseGet, 'confirm GET #2 (retry) started');
+  assert.equal(c1.last().epoch, 'e3', 'foreign empty epoch e3/0 accepted');
+  assert.deepEqual(c1.last().archiveIds, ['target'], 'during accept(e3/0): target MUST remain hidden');
+
+  // Release confirm GET #2 returning e3/0 [] -> retries exhaust -> rejects confirmationPending
+  const rg2 = releaseGet;
+  releaseGet = null;
+  rg2();
+  await assert.rejects(
+    () => unarchivePromise,
+    (err) => err.confirmationPending === true && !err.authoritativeConflict,
+  );
+
+  // Assert EVERY SINGLE emit from enqueue through exhaustion kept 'target' hidden!
+  const allInFlightEmits = c1.states.slice(beforeUnarchiveIdx);
+  assert.ok(allInFlightEmits.length >= 3);
+  for (let i = 0; i < allInFlightEmits.length; i += 1) {
+    assert.ok(
+      allInFlightEmits[i].archiveIds.includes('target'),
+      `emit #${i} MUST NOT briefly expose target (got ${JSON.stringify(allInFlightEmits[i].archiveIds)})`,
+    );
+  }
+  assert.ok(c1.last().unconfirmedIds.has('target'));
+
+  // --- Part B: Persisted minimal record survives dispose(), zero leak to u2, frame-0 restore on u1 ---
+  const rawStored = storage.getItem(storageKeyU1);
+  assert.ok(rawStored, 'minimal unconfirmed record persisted for u1');
+  const parsedStored = JSON.parse(rawStored);
+  assert.equal(parsedStored.length, 1);
+  assert.deepEqual(Object.keys(parsedStored[0]).sort(), ['archived', 'epoch', 'id', 'keepHidden', 'seq']);
+  assert.equal(parsedStored[0].id, 'target');
+  assert.equal(parsedStored[0].keepHidden, true);
+
+  c1.sync.dispose();
+  assert.ok(storage.getItem(storageKeyU1), 'dispose MUST NOT wipe persisted protection');
+
+  // Switch to u2 sharing same storage -> ZERO leak!
+  const c2 = makeClient(
+    () => Promise.resolve(frame([], 1, 'eu2')),
+    { accountScopeKey: u2Scope, storage },
+  );
+  await c2.sync.start();
+  assert.deepEqual(c2.last().archiveIds, []);
+  assert.equal(c2.last().unconfirmedIds.size, 0);
+  c2.sync.dispose();
+
+  // Re-enter u1 with a SLOW initial GET -> frame-0 protection restores BEFORE GET resolves!
+  let releaseReentryGet = null;
+  let reentryMode = 'e3-empty';
+  let nextPutMode = '422';
+  const c1Re = makeClient(
+    (change) => {
+      if (!change) {
+        if (reentryMode === 'hold-first') {
+          return new Promise((resolve) => {
+            releaseReentryGet = () => resolve(frame([], 0, 'e3'));
+          });
+        }
+        if (reentryMode === 'e3-empty') return Promise.resolve(frame([], 0, 'e3'));
+        if (reentryMode === 'e2-conflict') return Promise.resolve(frame(['target'], 3, 'e2'));
+        if (reentryMode === 'e2-confirmed') return Promise.resolve(frame([], 2, 'e2'));
+        return Promise.resolve(frame([], 0, 'e3'));
+      }
+      if (nextPutMode === '422') return Promise.reject(createArchiveHttpError(422, 'Validation failed'));
+      if (nextPutMode === '500') return Promise.reject(createArchiveHttpError(500, 'Server error'));
+      if (nextPutMode === 'e3-archive-ok') return Promise.resolve(frame(['target'], 1, 'e3'));
+      return Promise.resolve(frame([], 1, 'e3'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1Scope, storage },
+  );
+  reentryMode = 'hold-first';
+  const reentryStartPromise = c1Re.sync.start();
+  // Synchronous frame-0 emit BEFORE initial GET finishes!
+  assert.ok(c1Re.states.length >= 1, 'frame-0 hydrated emit fired synchronously in start()');
+  assert.deepEqual(c1Re.last().archiveIds, ['target'], 'frame-0 restores hidden protection before GET');
+  assert.ok(c1Re.last().unconfirmedIds.has('target'), 'frame-0 restores unconfirmedIds before GET');
+
+  reentryMode = 'e3-empty';
+  releaseReentryGet();
+  await reentryStartPromise;
+  assert.deepEqual(c1Re.last().archiveIds, ['target'], 'still protected after e3/0 GET');
+  assert.ok(c1Re.last().unconfirmedIds.has('target'));
+
+  // --- Part C: New queued operation failing with 422 or 500 MUST NEVER drop existing guard ---
+  nextPutMode = '422';
+  await assert.rejects(() => c1Re.sync.setArchived('target', false), (e) => e.status === 422);
+  assert.deepEqual(c1Re.last().archiveIds, ['target'], 'failed 422 unarchive MUST keep existing protection');
+  assert.ok(c1Re.last().unconfirmedIds.has('target'));
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 1);
+
+  await assert.rejects(() => c1Re.sync.setArchived('target', true), (e) => e.status === 422);
+  assert.deepEqual(c1Re.last().archiveIds, ['target'], 'failed 422 archive MUST keep existing protection');
+  assert.ok(c1Re.last().unconfirmedIds.has('target'));
+
+  nextPutMode = '500';
+  await assert.rejects(() => c1Re.sync.setArchived('target', false), (e) => e.status === 500);
+  assert.deepEqual(c1Re.last().archiveIds, ['target'], 'failed 500 MUST keep existing protection');
+  assert.ok(c1Re.last().unconfirmedIds.has('target'));
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 1);
+
+  // --- Part D1: Queued opposite ops: op1(unarchive 422 fail) + op2(archive e3/1 ok) -> unlocks cleanly ---
+  let queuedCall = 0;
+  const cQ1 = makeClient(
+    (change) => {
+      if (!change) return Promise.resolve(frame([], 0, 'e3'));
+      queuedCall += 1;
+      if (queuedCall === 1) return Promise.reject(createArchiveHttpError(422, 'bad'));
+      return Promise.resolve(frame(['target'], 1, 'e3'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1Scope, storage },
+  );
+  c1Re.sync.dispose();
+  await cQ1.sync.start();
+  assert.deepEqual(cQ1.last().archiveIds, ['target']);
+  const pFail = cQ1.sync.setArchived('target', false);
+  const pOk = cQ1.sync.setArchived('target', true);
+  await assert.rejects(() => pFail, (e) => e.status === 422);
+  await pOk;
+  assert.deepEqual(cQ1.last().archiveIds, ['target']);
+  assert.equal(cQ1.last().unconfirmedIds.size, 0, 'explicit success unlocks persisted guard');
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0, 'storage cleaned on unlock');
+  cQ1.sync.dispose();
+
+  // --- Part D2: e1/5 [] (not hidden) -> op1(archive ok e1/6) + op2(unarchive PUT e2/2, confirm e3/0) -> op2 dynamically protects! ---
+  let rD2 = 0;
+  let wD2 = 0;
+  const cD2 = makeClient(
+    (change) => {
+      if (!change) {
+        rD2 += 1;
+        return rD2 === 1 ? Promise.resolve(frame([], 5, 'e1')) : Promise.resolve(frame([], 0, 'e3'));
+      }
+      wD2 += 1;
+      return wD2 === 1 ? Promise.resolve(frame(['target'], 6, 'e1')) : Promise.resolve(frame([], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1Scope, storage },
+  );
+  await cD2.sync.start();
+  const d2p1 = cD2.sync.setArchived('target', true);
+  const d2p2 = cD2.sync.setArchived('target', false);
+  await d2p1;
+  await assert.rejects(() => d2p2, (e) => e.confirmationPending === true);
+  assert.deepEqual(cD2.last().archiveIds, ['target'], 'op2 picked up post-op1 hidden state in drain()');
+  assert.ok(cD2.last().unconfirmedIds.has('target'));
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 1);
+
+  // --- Part E1: Authoritative conflict (e2/3 [target]) unlocks & cleans persisted storage ---
+  const cConflictUnlock = makeClient(
+    () => Promise.resolve(frame(['target'], 3, 'e2')),
+    { accountScopeKey: u1Scope, storage },
+  );
+  cD2.sync.dispose();
+  await cConflictUnlock.sync.start();
+  assert.deepEqual(cConflictUnlock.last().archiveIds, ['target']);
+  assert.equal(cConflictUnlock.last().unconfirmedIds.size, 0, 'authoritative conflict e2/3 unlocks guard');
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0);
+  cConflictUnlock.sync.dispose();
+
+  // --- Part E2: Delete cleanup (clearConversation) unlocks & cleans persisted storage ---
+  storage.setItem(
+    storageKeyU1,
+    JSON.stringify([{ id: 'target', archived: false, epoch: 'e2', seq: 2, keepHidden: true }]),
+  );
+  const cDel = makeClient(
+    () => Promise.resolve(frame([], 0, 'e3')),
+    { accountScopeKey: u1Scope, storage },
+  );
+  await cDel.sync.start();
+  assert.ok(cDel.last().unconfirmedIds.has('target'));
+  assert.deepEqual(cDel.last().archiveIds, ['target']);
+  cDel.sync.clearConversation('target');
+  assert.equal(cDel.last().unconfirmedIds.size, 0, 'delete cleanup unlocks guard');
+  assert.deepEqual(cDel.last().archiveIds, []);
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0, 'delete cleanup removes persisted entry');
+  cDel.sync.dispose();
+
+  // --- Part E3: Explicit confirmation (e2/2 []) unlocks & cleans persisted storage ---
+  storage.setItem(
+    storageKeyU1,
+    JSON.stringify([{ id: 'target', archived: false, epoch: 'e2', seq: 2, keepHidden: true }]),
+  );
+  const cConfirmUnlock = makeClient(
+    () => Promise.resolve(frame([], 2, 'e2')),
+    { accountScopeKey: u1Scope, storage },
+  );
+  await cConfirmUnlock.sync.start();
+  assert.equal(cConfirmUnlock.last().unconfirmedIds.size, 0, 'authoritative e2/2 confirms & unlocks guard');
+  assert.deepEqual(cConfirmUnlock.last().archiveIds, []);
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0);
+  cConfirmUnlock.sync.dispose();
 });

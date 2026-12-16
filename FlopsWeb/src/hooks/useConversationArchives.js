@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createArchiveHttpError,
   createConversationArchiveSync,
+  readPersistedUnconfirmedArchives,
+  removePersistedUnconfirmedArchive,
 } from '../utils/conversationArchiveSync.js';
 import {
   computeArchivePartitions,
@@ -130,6 +132,7 @@ export function useConversationArchives({
     activeOverlayRef.current = initialPersistedOverlay;
 
     const sync = createConversationArchiveSync({
+      accountScopeKey: accountKey,
       request: async (change, { signal } = {}) => {
         const headers = { ...(getAuthHeadersRef.current?.() || {}) };
         if (change) headers['Content-Type'] = 'application/json';
@@ -189,7 +192,9 @@ export function useConversationArchives({
           supported: next.supported,
           unsupported: next.unsupported,
         });
-        setErrorState(null);
+        if (!next.unconfirmedIds || next.unconfirmedIds.size === 0) {
+          setErrorState((prev) => (prev && prev.accountKey === accountKey ? null : prev));
+        }
       },
       onError: (err) => {
         if (cancelled || err?.disposed) return;
@@ -244,16 +249,49 @@ export function useConversationArchives({
   const archiveSupported = Boolean(activeServerSnapshot?.supported);
   const archiveUnsupported = Boolean(activeServerSnapshot?.unsupported);
 
+  // Frame-0 synchronous hydration of persisted unconfirmed guards for this (account + server)
+  // before the effect's sync.start() / initial GET settles. Never reads when accountKey is empty.
+  const hydratedUnconfirmedOps = useMemo(
+    () => (accountKey ? readPersistedUnconfirmedArchives(accountKey) : EMPTY_IDS),
+    [accountKey],
+  );
+  const hydratedHiddenArchiveIds = useMemo(() => {
+    if (hydratedUnconfirmedOps.length === 0) return EMPTY_IDS;
+    const ids = [];
+    for (let i = 0; i < hydratedUnconfirmedOps.length; i += 1) {
+      if (hydratedUnconfirmedOps[i].keepHidden) ids.push(hydratedUnconfirmedOps[i].id);
+    }
+    return ids.length > 0 ? ids : EMPTY_IDS;
+  }, [hydratedUnconfirmedOps]);
+  const hydratedHiddenIdSet = useMemo(
+    () => (hydratedHiddenArchiveIds.length > 0 ? new Set(hydratedHiddenArchiveIds) : EMPTY_SET),
+    [hydratedHiddenArchiveIds],
+  );
+  const hydratedUnconfirmedIdSet = useMemo(
+    () =>
+      hydratedUnconfirmedOps.length > 0
+        ? new Set(hydratedUnconfirmedOps.map((op) => op.id))
+        : EMPTY_SET,
+    [hydratedUnconfirmedOps],
+  );
+
   const serverSnapshotRef = useRef(activeServerSnapshot);
   useEffect(() => {
     serverSnapshotRef.current = activeServerSnapshot;
   }, [activeServerSnapshot]);
 
+  const projectedServerArchivedIds = activeServerSnapshot
+    ? activeServerSnapshot.archivedIds
+    : hydratedHiddenIdSet;
+  const unconfirmedArchiveIds = activeServerSnapshot
+    ? activeServerSnapshot.unconfirmedIds
+    : hydratedUnconfirmedIdSet;
+
   const partitions = useMemo(
     () =>
       computeArchivePartitions({
         accountScopeKey: accountKey,
-        serverArchivedIds: activeServerSnapshot?.archivedIds,
+        serverArchivedIds: projectedServerArchivedIds,
         archiveSupported,
         ownedConversationIds,
         legacyRawIds,
@@ -261,7 +299,7 @@ export function useConversationArchives({
       }),
     [
       accountKey,
-      activeServerSnapshot?.archivedIds,
+      projectedServerArchivedIds,
       archiveSupported,
       ownedConversationIds,
       legacyRawIds,
@@ -275,7 +313,7 @@ export function useConversationArchives({
     if (!accountKey || effectiveArchivedIds.size === 0) return EMPTY_IDS;
     const ordered = [];
     const seen = new Set();
-    const serverList = activeServerSnapshot?.archiveIds || EMPTY_IDS;
+    const serverList = activeServerSnapshot?.archiveIds || hydratedHiddenArchiveIds;
     for (let i = 0; i < serverList.length; i += 1) {
       const id = serverList[i];
       if (effectiveArchivedIds.has(id) && !seen.has(id)) {
@@ -290,7 +328,7 @@ export function useConversationArchives({
       }
     }
     return ordered;
-  }, [accountKey, activeServerSnapshot?.archiveIds, effectiveArchivedIds]);
+  }, [accountKey, activeServerSnapshot?.archiveIds, hydratedHiddenArchiveIds, effectiveArchivedIds]);
 
   const setConversationArchived = useCallback(
     async (id, archived) => {
@@ -336,7 +374,7 @@ export function useConversationArchives({
       }
 
       // Restore (archived === false)
-      const isInServer = Boolean(snap?.archivedIds?.has(sid));
+      const isInServer = Boolean(snap?.archivedIds?.has(sid) || snap?.unconfirmedIds?.has(sid));
       if (isInServer && snap?.supported) {
         const res = await entry.sync.setArchived(sid, false);
         if (
@@ -413,11 +451,32 @@ export function useConversationArchives({
     entry.sync.receive(frame, { connectionId: meta?.connectionId });
   }, []);
 
+  const clearDeletedConversationArchive = useCallback(
+    (id) => {
+      const sid = String(id ?? '').trim();
+      if (!sid || !accountKey) return;
+      const entry = syncEntryRef.current;
+      if (entry && entry.accountKey === accountKey) {
+        entry.sync.clearConversation(sid);
+      } else {
+        removePersistedUnconfirmedArchive(accountKey, sid);
+      }
+      if (legacyRawIdsRef.current.has(sid) || activeOverlayRef.current.localArchivedIds.has(sid)) {
+        const nextOverlay = recordAccountLegacyRestore(accountKey, sid, activeOverlayRef.current);
+        activeOverlayRef.current = nextOverlay;
+        setOverlayState({ accountKey, overlay: nextOverlay });
+      }
+    },
+    [accountKey],
+  );
+
   const clearArchiveError = useCallback(() => setErrorState(null), []);
 
   const archiveError = errorState && errorState.accountKey === accountKey ? errorState.message : '';
   const canArchive = Boolean(accountKey && (archiveSupported || archiveUnsupported));
-  const canOpenArchivedView = Boolean(accountKey && (canArchive || effectiveArchivedIds.size > 0));
+  const canOpenArchivedView = Boolean(
+    accountKey && (canArchive || effectiveArchivedIds.size > 0 || unconfirmedArchiveIds.size > 0),
+  );
 
   return {
     accountKey,
@@ -425,8 +484,8 @@ export function useConversationArchives({
     archivedIds: effectiveArchivedIds,
     syncedArchivedIds,
     legacyPendingIds,
-    unconfirmedArchiveIds: activeServerSnapshot?.unconfirmedIds || EMPTY_SET,
-    serverArchivedIds: activeServerSnapshot ? activeServerSnapshot.archivedIds : EMPTY_SET,
+    unconfirmedArchiveIds,
+    serverArchivedIds: activeServerSnapshot ? activeServerSnapshot.archivedIds : hydratedHiddenIdSet,
     archiveSupported,
     archiveUnsupported,
     canArchive,
@@ -442,5 +501,6 @@ export function useConversationArchives({
     dismissAllLegacyArchives,
     refreshArchives,
     applyArchiveFrame,
+    clearDeletedConversationArchive,
   };
 }

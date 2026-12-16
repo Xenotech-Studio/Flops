@@ -141,6 +141,7 @@ export default function ConversationList({
   onDismissAllLegacyArchives,
   onArchiveFrame,
   onRefreshArchives,
+  onConversationDeleted,
   onOwnedConversationIdsChange,
 }) {
   const navigate = useNavigate();
@@ -164,6 +165,8 @@ export default function ConversationList({
   onArchiveFrameRef.current = onArchiveFrame;
   const onRefreshArchivesRef = useRef(onRefreshArchives);
   onRefreshArchivesRef.current = onRefreshArchives;
+  const onConversationDeletedRef = useRef(onConversationDeleted);
+  onConversationDeletedRef.current = onConversationDeleted;
   const onOwnedConversationIdsChangeRef = useRef(onOwnedConversationIdsChange);
   onOwnedConversationIdsChangeRef.current = onOwnedConversationIdsChange;
   const onConsumeExpandArchivedRequestRef = useRef(onConsumeExpandArchivedRequest);
@@ -1183,6 +1186,7 @@ export default function ConversationList({
         }
         setConversations((prev) => prev.filter((c) => String(c.id) !== sid), capturedKey);
         clearArchivingOut(sid);
+        onConversationDeletedRef.current?.(sid);
         void onRefreshArchivesRef.current?.();
         setUnarchiveInIds((prev) => {
           if (!prev.has(sid)) return prev;

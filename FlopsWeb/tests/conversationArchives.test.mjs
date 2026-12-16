@@ -2072,3 +2072,347 @@ test('R4 Findings 1 & 3: Real ConversationList blocks navigation on same-epoch S
     globalThis.fetch = origFetch;
   }
 });
+
+test('R6 Unified Invariant: real Web useConversationArchives + ConversationList cold-start frame-0 persistence, account round-trip (u1->u2->u1), 422 retry preservation, and delete cleanup', async () => {
+  const hookBuilt = await esbuild.build({
+    entryPoints: [path.resolve(process.cwd(), 'src/hooks/useConversationArchives.js')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    external: ['react'],
+  });
+  const listBuilt = await esbuild.build({
+    entryPoints: [path.resolve(process.cwd(), 'src/components/ConversationList.jsx')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    jsx: 'transform',
+    jsxFactory: 'React.createElement',
+    jsxFragment: 'React.Fragment',
+    external: [
+      'react', 'react-dom', 'react-router-dom', '@tanstack/react-virtual', 'lucide-react',
+      '../userSystem/app/index.js', '../context/DisplaySettingsContext.jsx',
+      '../utils/sidebarSnapshotCache.js', '../utils/flowtaskSidebarStorage.js',
+      '../utils/convTitleDecrypt.js', '../utils/subagentAccessEvents.js',
+      '../flops-chat-ui', '../flops-chat-ui/backgroundTasks.js',
+      '../flops-chat-ui/UsageHoverTooltip.jsx', '../utils/clientInstance.js',
+      '../utils/userTime.js', '../utils/conversationTimeSort.js',
+      './FlowtaskCreateProjectModal.jsx', './FlowtaskCreateFolderModal.jsx',
+      './sidebarRowsModel.js',
+    ],
+    plugins: [{
+      name: 'ignore-css',
+      setup(build) {
+        build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
+      },
+    }],
+  });
+
+  const lsMap = new Map();
+  const mockLocalStorage = {
+    getItem(k) { return lsMap.has(k) ? lsMap.get(k) : null; },
+    setItem(k, v) { lsMap.set(String(k), String(v)); },
+    removeItem(k) { lsMap.delete(String(k)); },
+  };
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  const origConfirm = globalThis.confirm;
+
+  globalThis.confirm = () => true;
+  globalThis.window = {
+    location: { origin: 'https://flops.example.test' },
+    localStorage: mockLocalStorage,
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 0, 5)),
+    clearTimeout: (id) => clearTimeout(id),
+    matchMedia: () => ({ matches: true }),
+    open() {},
+  };
+  globalThis.document = {
+    visibilityState: 'visible',
+    body: {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let u1Mode = 'initial-e1';
+  let holdNextU1Get = false;
+  let releaseU1Get = null;
+  let currentUser = { id: 'u1' };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    const auth = String(init.headers?.Authorization || '');
+    const isU2 = auth.includes('u2');
+
+    if (u.endsWith('/api/user/conversation-archives') && method === 'GET') {
+      if (isU2) {
+        return { ok: true, status: 200, json: async () => ({ conversation_ids: [], epoch: 'eu2', seq: 1 }) };
+      }
+      if (holdNextU1Get) {
+        holdNextU1Get = false;
+        await new Promise((resolve) => { releaseU1Get = resolve; });
+      }
+      if (u1Mode === 'initial-e1') {
+        return { ok: true, status: 200, json: async () => ({ conversation_ids: ['c1'], epoch: 'e1', seq: 5 }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ conversation_ids: [], epoch: 'e3', seq: 0 }) };
+    }
+    if (u.includes('/api/user/conversation-archives/') && method === 'PUT') {
+      if (u1Mode === 'put-422') {
+        return { ok: false, status: 422, json: async () => ({ detail: 'Unprocessable' }) };
+      }
+      u1Mode = 'e3-empty';
+      return { ok: true, status: 200, json: async () => ({ conversation_ids: [], epoch: 'e2', seq: 2 }) };
+    }
+    if (u.includes('/api/conversations/') && method === 'DELETE') {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (u.endsWith('/api/conversations') && method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: 'c1', title: 'Secret Archived', updated_at: '2026-12-15T10:00:00Z' },
+          { id: 'c2', title: 'Normal Active', updated_at: '2026-12-15T09:00:00Z' },
+        ],
+      };
+    }
+    if (u.includes('/api/flowtask/')) return { ok: true, status: 200, json: async () => [] };
+    if (u.includes('/api/conversations/inbox/stream')) return new Promise(() => {});
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const h1 = createHookHarness();
+    const m1 = { exports: {} };
+    new Function('require', 'module', 'exports', hookBuilt.outputFiles[0].text)(
+      (spec) => (spec === 'react' ? h1.ReactMock : {}),
+      m1,
+      m1.exports,
+    );
+    const { useConversationArchives, buildWebArchiveAccountKey } = m1.exports;
+    const u1Key = buildWebArchiveAccountKey({ authenticated: true, userId: 'u1' });
+    const u1PersistKey = `flops_archive_unconfirmed_v1:${u1Key}`;
+
+    const u1Props = {
+      authenticated: true,
+      userId: 'u1',
+      getAuthHeaders: () => ({ Authorization: 'Bearer u1' }),
+      ownedConversationIds: new Set(['c1', 'c2']),
+    };
+    const u2Props = {
+      authenticated: true,
+      userId: 'u2',
+      getAuthHeaders: () => ({ Authorization: 'Bearer u2' }),
+      ownedConversationIds: new Set(['u2-c1']),
+    };
+
+    // 1. Mount u1 -> initial e1/5 [c1] -> unarchive hits e2/2 + confirm GET e3/0 -> rejects confirmationPending
+    let api = h1.render(useConversationArchives, u1Props);
+    await flushMicrotasks();
+    api = h1.render(useConversationArchives, u1Props);
+    assert.ok(api.archivedIds.has('c1'));
+
+    await assert.rejects(
+      () => api.setConversationArchived('c1', false),
+      (err) => err.confirmationPending === true && !err.authoritativeConflict,
+    );
+    api = h1.render(useConversationArchives, u1Props);
+    assert.ok(api.archivedIds.has('c1'), 'u1 keeps c1 hidden after e3/0 exhaustion');
+    assert.ok(api.unconfirmedArchiveIds.has('c1'), 'u1 marks c1 unconfirmed');
+    assert.ok(lsMap.has(u1PersistKey), 'minimal unconfirmed guard persisted for u1');
+
+    // 2. Switch u1 -> u2: frame 0 MUST NOT leak u1's guard!
+    api = h1.render(useConversationArchives, u2Props);
+    assert.equal(api.archivedIds.size, 0, 'u2 frame-0 has ZERO archived leak from u1');
+    assert.equal(api.unconfirmedArchiveIds.size, 0, 'u2 frame-0 has ZERO unconfirmed leak from u1');
+    await flushMicrotasks();
+    api = h1.render(useConversationArchives, u2Props);
+    assert.equal(api.archivedIds.size, 0);
+    assert.equal(api.unconfirmedArchiveIds.size, 0);
+
+    // 3. Cold-start / re-mount fresh hook instance for u1 with SLOW GET -> frame 0 SYNCHRONOUSLY restores protection!
+    h1.unmount();
+    holdNextU1Get = true;
+    const hCold = createHookHarness();
+    const mCold = { exports: {} };
+    new Function('require', 'module', 'exports', hookBuilt.outputFiles[0].text)(
+      (spec) => (spec === 'react' ? hCold.ReactMock : {}),
+      mCold,
+      mCold.exports,
+    );
+    // Synchronous frame 0 BEFORE GET finishes!
+    let coldApi = hCold.render(mCold.exports.useConversationArchives, u1Props);
+    assert.ok(coldApi.archivedIds.has('c1'), 'cold-start frame-0 synchronously hides c1 BEFORE GET resolves');
+    assert.ok(coldApi.unconfirmedArchiveIds.has('c1'), 'cold-start frame-0 synchronously exposes unconfirmedArchiveIds');
+    assert.equal(coldApi.canOpenArchivedView, true, 'archived view entry accessible on frame 0');
+
+    // Release slow GET returning e3/0 [] -> protection still held!
+    assert.ok(releaseU1Get, 'cold-start GET started');
+    releaseU1Get();
+    await flushMicrotasks();
+    coldApi = hCold.render(mCold.exports.useConversationArchives, u1Props);
+    assert.ok(coldApi.archivedIds.has('c1'));
+    assert.ok(coldApi.unconfirmedArchiveIds.has('c1'));
+
+    // 4. Queued retry fails 422 -> MUST preserve persisted protection!
+    u1Mode = 'put-422';
+    await assert.rejects(() => coldApi.setConversationArchived('c1', false), (e) => e.status === 422);
+    coldApi = hCold.render(mCold.exports.useConversationArchives, u1Props);
+    assert.ok(coldApi.archivedIds.has('c1'), '422 failure preserves hidden guard');
+    assert.ok(coldApi.unconfirmedArchiveIds.has('c1'), '422 failure preserves unconfirmed guard');
+    assert.ok(lsMap.has(u1PersistKey), '422 failure preserves persisted storage record');
+
+    // 5. Real ConversationList: c1 stays hidden in active view, shows 待确认 badge in archived view,
+    //    and real delete via handleDeleteConversation triggers onConversationDeleted -> cleans persisted guard!
+    const hList = createHookHarness();
+    const mList = { exports: {} };
+    const Dummy = () => null;
+    new Function('require', 'module', 'exports', 'React', listBuilt.outputFiles[0].text)(
+      (spec) => {
+        if (spec === 'react') return hList.ReactMock;
+        if (spec === 'react-dom') return { createPortal: (node) => node };
+        if (spec === 'react-router-dom') return { useNavigate: () => () => {} };
+        if (spec === '@tanstack/react-virtual') {
+          return {
+            useVirtualizer: ({ count }) => ({
+              getTotalSize: () => count * 44,
+              getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+              measureElement: () => {},
+            }),
+          };
+        }
+        if (spec === 'lucide-react') return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+        if (spec === '../userSystem/app/index.js') return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: `Bearer ${currentUser.id}` }), user: currentUser }) };
+        if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+        if (spec === '../utils/sidebarSnapshotCache.js') {
+          return {
+            readSidebarSnapshot: () => ({
+              conversations: [
+                { id: 'c1', title: 'Secret Archived', updated_at: '2026-12-15T10:00:00Z' },
+                { id: 'c2', title: 'Normal Active', updated_at: '2026-12-15T09:00:00Z' },
+              ],
+              projects: [],
+              foldersByProject: {},
+            }),
+            writeSidebarConversations: () => {},
+            writeSidebarProjects: () => {},
+            writeSidebarFoldersByProject: () => {},
+            conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+            projectListFingerprint: () => 'p',
+            foldersByProjectFingerprint: () => 'f',
+          };
+        }
+        if (spec === '../utils/flowtaskSidebarStorage.js') {
+          return {
+            getExpandedFlowtaskProjectIds: () => new Set(),
+            setExpandedFlowtaskProjectIds: () => {},
+            getProjectArchivedExpandedIds: () => new Set(),
+            setProjectArchivedExpandedIds: () => {},
+            getGlobalArchivedSectionExpanded: () => false,
+            setGlobalArchivedSectionExpanded: () => {},
+            getExpandedFlowtaskFolderIds: () => new Set(),
+            setExpandedFlowtaskFolderIds: () => {},
+          };
+        }
+        if (spec === '../utils/convTitleDecrypt.js') return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+        if (spec === '../utils/subagentAccessEvents.js') return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+        if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+        if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+        if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+        if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+        if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+        if (spec === '../utils/conversationTimeSort.js') {
+          return { filterAndSortArchivedByUpdatedAtDesc: (list, ids) => (list || []).filter((c) => ids.has(String(c.id))) };
+        }
+        if (spec === './sidebarRowsModel.js') {
+          return {
+            buildSidebarRows: ({ conversations, archivedIds }) =>
+              (conversations || []).filter((c) => !archivedIds.has(String(c.id))).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+          };
+        }
+        return { __esModule: true, default: Dummy };
+      },
+      mList,
+      mList.exports,
+      hList.ReactMock,
+    );
+    const ListComp = mList.exports.default;
+    // Active view: c1 MUST NOT appear in active rows, c2 has real delete button
+    const deletedIds = [];
+    const activeTree = hList.render(ListComp, {
+      activeConversationId: 'c2',
+      archivedIds: coldApi.archivedIds,
+      syncedArchivedIds: coldApi.syncedArchivedIds,
+      unconfirmedArchiveIds: coldApi.unconfirmedArchiveIds,
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      onRefreshArchives: coldApi.refreshArchives,
+      onConversationDeleted: (id) => {
+        deletedIds.push(id);
+        coldApi.clearDeletedConversationArchive(id);
+      },
+      onSetConversationArchived: coldApi.setConversationArchived,
+    });
+    assert.equal(textOf(activeTree).includes('Secret Archived'), false, 'c1 hidden in active view');
+    const delBtn = collectElements(activeTree, (el) => el.type === 'button' && el.props?.['aria-label'] === '删除对话')[0];
+    assert.ok(delBtn, 'delete button rendered on active row');
+    await delBtn.props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+    assert.deepEqual(deletedIds, ['c2'], 'ConversationList handleDeleteConversation invokes onConversationDeleted');
+
+    // Archived view: c1 renders item-level 待确认 badge + 对账 button
+    hList.render(ListComp, {
+      activeConversationId: 'c2',
+      archivedIds: coldApi.archivedIds,
+      syncedArchivedIds: coldApi.syncedArchivedIds,
+      unconfirmedArchiveIds: coldApi.unconfirmedArchiveIds,
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      expandArchivedRequest: { id: 1, accountKey: u1Key },
+      onConsumeExpandArchivedRequest: () => {},
+      onRefreshArchives: coldApi.refreshArchives,
+      onConversationDeleted: coldApi.clearDeletedConversationArchive,
+      onSetConversationArchived: coldApi.setConversationArchived,
+    });
+    const archivedTree = hList.render(ListComp, {
+      activeConversationId: 'c2',
+      archivedIds: coldApi.archivedIds,
+      syncedArchivedIds: coldApi.syncedArchivedIds,
+      unconfirmedArchiveIds: coldApi.unconfirmedArchiveIds,
+      archiveSupported: true,
+      canArchive: true,
+      canOpenArchivedView: true,
+      onRefreshArchives: coldApi.refreshArchives,
+      onConversationDeleted: coldApi.clearDeletedConversationArchive,
+      onSetConversationArchived: coldApi.setConversationArchived,
+    });
+    const badge = collectElements(archivedTree, (el) => el.props?.['data-archive-unconfirmed-badge'] === 'true')[0];
+    assert.ok(badge && textOf(badge).includes('待确认'), 'archived view renders 待确认 badge on c1');
+
+    // Deleting c1 clears persisted guard & unconfirmedArchiveIds immediately!
+    coldApi.clearDeletedConversationArchive('c1');
+    await flushMicrotasks();
+    coldApi = hCold.render(mCold.exports.useConversationArchives, u1Props);
+    assert.equal(coldApi.unconfirmedArchiveIds.size, 0, 'delete cleared unconfirmedArchiveIds');
+    assert.equal(coldApi.archivedIds.has('c1'), false, 'delete cleared hidden guard');
+    assert.equal(lsMap.has(u1PersistKey), false, 'delete removed persisted storage entry');
+
+    hList.unmount();
+    hCold.unmount();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+    globalThis.confirm = origConfirm;
+  }
+});
