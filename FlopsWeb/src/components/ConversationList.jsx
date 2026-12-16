@@ -16,7 +16,6 @@ import {
   SUBAGENT_CHILD_SPAWNED_EVENT,
 } from '../utils/subagentAccessEvents.js';
 import { autoMintPreMintChildren, base64ToBytes } from '../flops-chat-ui';
-import { getArchivedConversationIds, setArchivedConversationIds } from '../utils/conversationArchiveStorage.js';
 import {
   readSidebarSnapshot,
   writeSidebarConversations,
@@ -56,6 +55,8 @@ import { buildSidebarRows } from './sidebarRowsModel.js';
 import './ConversationList.css';
 
 const API_BASE = '/api';
+const EMPTY_ARCHIVED_IDS = new Set();
+const ARCHIVE_OUT_FALLBACK_MS = 480;
 
 /** 在新标签页打开对话（当前页不跳转）；路径与路由 /c/:id 一致 */
 function openConversationInNewBrowserTab(conversationId) {
@@ -110,6 +111,13 @@ export default function ConversationList({
   onConversationRun,
   onConversationHistoryChanged,
   onBackgroundTasks,
+  archivedIds = EMPTY_ARCHIVED_IDS,
+  archiveSupported = false,
+  archiveError = '',
+  onClearArchiveError,
+  onSetConversationArchived,
+  onArchiveFrame,
+  onRefreshArchives,
 }) {
   const navigate = useNavigate();
   // 由 Chat 透传：进入 /settings/* 时也保持稳定，避免侧栏 active 高亮闪一下、
@@ -126,6 +134,10 @@ export default function ConversationList({
   onInboxUnreadSnapshotRef.current = onInboxUnreadSnapshot;
   const onActiveConversationInboxStateRef = useRef(onActiveConversationInboxState);
   onActiveConversationInboxStateRef.current = onActiveConversationInboxState;
+  const onArchiveFrameRef = useRef(onArchiveFrame);
+  onArchiveFrameRef.current = onArchiveFrame;
+  const onRefreshArchivesRef = useRef(onRefreshArchives);
+  onRefreshArchivesRef.current = onRefreshArchives;
   const { authenticated, getAuthHeaders, user } = useAuthContext();
   const { timeZone } = useDisplaySettings();
   const userIdForCache = user?.id ? String(user.id) : null;
@@ -152,8 +164,6 @@ export default function ConversationList({
    * 不能拿它当输入。
    */
   const conversationsRawRef = useRef(initialSidebarSnapshot?.conversations || []);
-  /** 仅 Web 端 localStorage：会话级归档状态 */
-  const [archivedIds, setArchivedIds] = useState(() => getArchivedConversationIds());
   /**
    * 主侧栏 vs 「仅已归档」筛选（账户菜单入口）：二选一全表替换，不滚到底部展开折叠区。
    * @type {'active' | 'archived'}
@@ -241,12 +251,14 @@ export default function ConversationList({
     return !(Array.isArray(cached) && cached.length > 0);
   });
   const scrollParentRef = useRef(null);
-  /** 正在播放「收进归档」动画的对话 id；真正写入 archivedIds 在动画结束后 */
+  /** 正在播放「收进归档」动画的对话 id；动画期间暂留活跃列表展示淡出，服务端 PUT 已立即发出 */
   const [archivingOutId, setArchivingOutId] = useState(null);
   const archivingOutIdRef = useRef(null);
+  const archivingOutTimerRef = useRef(null);
   /** 刚从归档恢复到列表、待播放入场动画的对话 id */
   const [unarchiveInIds, setUnarchiveInIds] = useState(() => new Set());
   const listScrollLayoutIdleTimerRef = useRef(null);
+  const fetchedMissingArchiveIdsRef = useRef(new Set());
 
   /** FlowTask 项目（来自 GET /api/flowtask/projects，含个人项目） */
   const [projects, setProjects] = useState(() => {
@@ -506,6 +518,7 @@ export default function ConversationList({
           throw new Error(`inbox stream HTTP ${res.status}`);
         }
         attempt = 0; // 成功握上就重置 backoff
+        let seenArchiveOnConn = false;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -523,6 +536,18 @@ export default function ConversationList({
             if (!raw) continue;
             try {
               const msg = JSON.parse(raw);
+              if (msg.type === 'inbox_snapshot') {
+                seenArchiveOnConn = false;
+              }
+              if (msg.type === 'conversation_archives') {
+                const firstOnConnection = !seenArchiveOnConn;
+                seenArchiveOnConn = true;
+                try {
+                  onArchiveFrameRef.current?.(msg, firstOnConnection);
+                } catch {
+                  /* ignore */
+                }
+              }
               if (msg.type === 'inbox_snapshot' && msg.running && typeof msg.running === 'object') {
                 setChatV2RunningByConv(
                   Object.fromEntries(Object.entries(msg.running).filter(([, v]) => v === true)),
@@ -679,22 +704,48 @@ export default function ConversationList({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authenticated]);
+  }, [authenticated, userIdForCache]);
 
-  const persistArchived = useCallback((nextSet) => {
-    setArchivedConversationIds(nextSet);
-    setArchivedIds(nextSet);
+  const clearArchivingOut = useCallback((expectedId = null) => {
+    if (expectedId != null && archivingOutIdRef.current !== expectedId) return;
+    if (archivingOutTimerRef.current != null) {
+      clearTimeout(archivingOutTimerRef.current);
+      archivingOutTimerRef.current = null;
+    }
+    archivingOutIdRef.current = null;
+    setArchivingOutId(null);
   }, []);
 
-  const commitArchiveId = useCallback((sid) => {
-    setArchivedIds((prev) => {
-      if (prev.has(sid)) return prev;
-      const next = new Set(prev);
-      next.add(sid);
-      setArchivedConversationIds(next);
-      return next;
-    });
-  }, []);
+  /** 账号切换 / 登出时清理归档视图与过渡动画状态 */
+  useEffect(() => {
+    clearArchivingOut();
+    setUnarchiveInIds(new Set());
+    setListView('active');
+    fetchedMissingArchiveIdsRef.current = new Set();
+  }, [authenticated, userIdForCache, clearArchivingOut]);
+
+  /** 服务端不支持归档时自动退出「仅已归档」筛选视图 */
+  useEffect(() => {
+    if (!archiveSupported && listView === 'archived') {
+      setListView('active');
+    }
+  }, [archiveSupported, listView]);
+
+  /** 别端新建并归档的会话可能尚未出现在本地 conversations：按需静默拉一次列表对齐卡片 */
+  useEffect(() => {
+    if (!authenticated || !archivedIds || archivedIds.size === 0) return;
+    const known = new Set(conversations.map((c) => String(c.id)));
+    const missing = [];
+    for (const id of archivedIds) {
+      const sid = String(id);
+      if (!known.has(sid) && !fetchedMissingArchiveIdsRef.current.has(sid)) {
+        missing.push(sid);
+      }
+    }
+    if (missing.length === 0) return;
+    missing.forEach((sid) => fetchedMissingArchiveIdsRef.current.add(sid));
+    void loadConversationsRef.current?.({ silent: true });
+  }, [authenticated, archivedIds, conversations]);
 
   /** 当前路由会话所在项目 / 文件夹 -> 自动展开（不滚动） */
   useEffect(() => {
@@ -728,11 +779,11 @@ export default function ConversationList({
 
   useEffect(() => {
     return () => {
-      const id = archivingOutIdRef.current;
-      if (!id) return;
-      const next = new Set(getArchivedConversationIds());
-      next.add(id);
-      setArchivedConversationIds(next);
+      if (archivingOutTimerRef.current != null) {
+        clearTimeout(archivingOutTimerRef.current);
+        archivingOutTimerRef.current = null;
+      }
+      archivingOutIdRef.current = null;
     };
   }, []);
 
@@ -880,13 +931,8 @@ export default function ConversationList({
       });
       if (response.ok) {
         setConversations((prev) => prev.filter((c) => c.id !== id));
-        persistArchived(
-          (() => {
-          const next = new Set(archivedIds);
-          next.delete(String(id));
-          return next;
-          })(),
-        );
+        clearArchivingOut(String(id));
+        void onRefreshArchivesRef.current?.();
         setUnarchiveInIds((prev) => {
           const sid = String(id);
           if (!prev.has(sid)) return prev;
@@ -917,6 +963,7 @@ export default function ConversationList({
   const handleArchiveConversation = useCallback(
     (e, id) => {
       e.stopPropagation();
+      if (!archiveSupported || !onSetConversationArchived) return;
       const sid = String(id);
       if (archivingOutIdRef.current === sid) return;
 
@@ -942,28 +989,38 @@ export default function ConversationList({
         typeof window !== 'undefined' &&
         Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
-      if (preferInstant) {
-      persistArchived(new Set([...archivedIds, sid]));
-      if (conversationId === sid) {
-          if (neighborId != null) navigate(`/c/${neighborId}`);
-          else navigate('/');
+      if (!preferInstant) {
+        clearArchivingOut();
+        archivingOutIdRef.current = sid;
+        setArchivingOutId(sid);
+        if (typeof window !== 'undefined') {
+          archivingOutTimerRef.current = window.setTimeout(() => {
+            clearArchivingOut(sid);
+          }, ARCHIVE_OUT_FALLBACK_MS);
         }
-        return;
       }
-
-      const prevAnim = archivingOutIdRef.current;
-      if (prevAnim && prevAnim !== sid) {
-        commitArchiveId(prevAnim);
-      }
-      archivingOutIdRef.current = sid;
-      setArchivingOutId(sid);
 
       if (conversationId === sid) {
         if (neighborId != null) navigate(`/c/${neighborId}`);
         else navigate('/');
       }
+
+      void Promise.resolve(onSetConversationArchived(sid, true)).catch((err) => {
+        clearArchivingOut(sid);
+        if (!err?.disposed) {
+          console.error('归档对话失败:', err);
+        }
+      });
     },
-    [archivedIds, commitArchiveId, conversationId, conversations, navigate, persistArchived],
+    [
+      archiveSupported,
+      archivedIds,
+      clearArchivingOut,
+      conversationId,
+      conversations,
+      navigate,
+      onSetConversationArchived,
+    ],
   );
 
   const handleArchiveOutAnimationEnd = useCallback(
@@ -971,21 +1028,17 @@ export default function ConversationList({
       if (e.target !== e.currentTarget) return;
       if (e.animationName !== ARCHIVE_OUT_ANIMATION_NAME) return;
       const sid = String(convId);
-      if (archivingOutIdRef.current !== sid) return;
-      archivingOutIdRef.current = null;
-      setArchivingOutId(null);
-      commitArchiveId(sid);
+      clearArchivingOut(sid);
     },
-    [commitArchiveId],
+    [clearArchivingOut],
   );
 
   const handleUnarchiveConversation = useCallback(
     (e, id) => {
       e.stopPropagation();
+      if (!archiveSupported || !onSetConversationArchived) return;
       const sid = String(id);
-      const next = new Set(archivedIds);
-      next.delete(sid);
-      persistArchived(next);
+      clearArchivingOut(sid);
 
       const preferInstant =
         typeof window !== 'undefined' &&
@@ -997,8 +1050,20 @@ export default function ConversationList({
           return n;
         });
       }
+
+      void Promise.resolve(onSetConversationArchived(sid, false)).catch((err) => {
+        setUnarchiveInIds((prev) => {
+          if (!prev.has(sid)) return prev;
+          const n = new Set(prev);
+          n.delete(sid);
+          return n;
+        });
+        if (!err?.disposed) {
+          console.error('取消归档失败:', err);
+        }
+      });
     },
-    [archivedIds, persistArchived],
+    [archiveSupported, clearArchivingOut, onSetConversationArchived],
   );
 
   const handleUnarchiveInAnimationEnd = useCallback((e, convId) => {
@@ -1834,25 +1899,27 @@ export default function ConversationList({
         })}
       </div>
       {archived ? (
-        <span className="conversation-item-action-slot conversation-item-action-slot--unarchive">
-          <UsageHoverTooltip
-            content="取消归档"
-            placement="below"
-            align="end"
-            showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
-            className="conversation-item-action-tooltip-trigger"
-            panelClassName="conversation-list-icon-tooltip-panel"
-          >
-            <button
-              type="button"
-              className="unarchive-button"
-              aria-label="取消归档"
-              onClick={(e) => handleUnarchiveConversation(e, conv.id)}
+        archiveSupported ? (
+          <span className="conversation-item-action-slot conversation-item-action-slot--unarchive">
+            <UsageHoverTooltip
+              content="取消归档"
+              placement="below"
+              align="end"
+              showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
+              className="conversation-item-action-tooltip-trigger"
+              panelClassName="conversation-list-icon-tooltip-panel"
             >
-              <ArchiveRestore size={15} strokeWidth={2} />
-            </button>
-          </UsageHoverTooltip>
-        </span>
+              <button
+                type="button"
+                className="unarchive-button"
+                aria-label="取消归档"
+                onClick={(e) => handleUnarchiveConversation(e, conv.id)}
+              >
+                <ArchiveRestore size={15} strokeWidth={2} />
+              </button>
+            </UsageHoverTooltip>
+          </span>
+        ) : null
       ) : (
         <>
           {onContinueConversation ? (
@@ -1881,25 +1948,27 @@ export default function ConversationList({
               </UsageHoverTooltip>
             </span>
           ) : null}
-          <span className="conversation-item-action-slot conversation-item-action-slot--archive">
-            <UsageHoverTooltip
-              content="归档"
-              placement="below"
-              align="end"
-              showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
-              className="conversation-item-action-tooltip-trigger"
-              panelClassName="conversation-list-icon-tooltip-panel"
-            >
-              <button
-                type="button"
-                className="archive-button"
-                aria-label="归档"
-                onClick={(e) => handleArchiveConversation(e, conv.id)}
+          {archiveSupported ? (
+            <span className="conversation-item-action-slot conversation-item-action-slot--archive">
+              <UsageHoverTooltip
+                content="归档"
+                placement="below"
+                align="end"
+                showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
+                className="conversation-item-action-tooltip-trigger"
+                panelClassName="conversation-list-icon-tooltip-panel"
               >
-                <Archive size={15} strokeWidth={2} />
-              </button>
-            </UsageHoverTooltip>
-          </span>
+                <button
+                  type="button"
+                  className="archive-button"
+                  aria-label="归档"
+                  onClick={(e) => handleArchiveConversation(e, conv.id)}
+                >
+                  <Archive size={15} strokeWidth={2} />
+                </button>
+              </UsageHoverTooltip>
+            </span>
+          ) : null}
           <span className="conversation-item-action-slot conversation-item-action-slot--delete">
             <UsageHoverTooltip
               content="删除"
@@ -1924,6 +1993,14 @@ export default function ConversationList({
     </div>
   );
 
+  /** 归档退场动画播放期间暂留活跃列表，避免乐观更新立刻卸载行打断淡出动画 */
+  const displayArchivedIds = useMemo(() => {
+    if (!archivingOutId || !archivedIds.has(archivingOutId)) return archivedIds;
+    const next = new Set(archivedIds);
+    next.delete(archivingOutId);
+    return next;
+  }, [archivedIds, archivingOutId]);
+
   const archivedConversationsSorted = useMemo(
     () => filterAndSortArchivedByUpdatedAtDesc(conversations, archivedIds, userInstantEpoch),
     [conversations, archivedIds],
@@ -1932,8 +2009,10 @@ export default function ConversationList({
   /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
   useEffect(() => {
     if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
+    if (!archiveSupported) return;
     setListView('archived');
-  }, [expandArchivedSignal]);
+    void onRefreshArchivesRef.current?.();
+  }, [expandArchivedSignal, archiveSupported]);
 
   /** 切换主栏 / 已归档时回到列表顶部，避免保留旧滚动位置 */
   useEffect(() => {
@@ -1945,7 +2024,7 @@ export default function ConversationList({
       buildSidebarRows({
         projects,
         conversations,
-        archivedIds,
+        archivedIds: displayArchivedIds,
         expandedProjectIds,
         projectArchivedExpandedIds,
         globalArchivedExpanded,
@@ -1955,7 +2034,7 @@ export default function ConversationList({
     [
       projects,
       conversations,
-      archivedIds,
+      displayArchivedIds,
       expandedProjectIds,
       projectArchivedExpandedIds,
       globalArchivedExpanded,
@@ -2445,6 +2524,17 @@ export default function ConversationList({
             FlowTask 项目暂不可用
           </div>
         ) : null}
+        {archiveError ? (
+          <div
+            className="sidebar-projects-error"
+            role="alert"
+            onClick={() => onClearArchiveError?.()}
+            title="点击关闭提示"
+            style={{ cursor: onClearArchiveError ? 'pointer' : undefined }}
+          >
+            {archiveError}
+          </div>
+        ) : null}
         {listBody}
       </div>
       <FlowtaskCreateProjectModal
@@ -2506,21 +2596,7 @@ export default function ConversationList({
                 </button>
               ) : null}
               {rowContextMenu.archived ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="tool-card-context-menu-item"
-                  onClick={(e) => {
-                    const id = rowContextMenu.conv.id;
-                    setRowContextMenu(null);
-                    handleUnarchiveConversation(e, id);
-                  }}
-                >
-                  <ArchiveRestore size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
-                  取消归档
-                </button>
-              ) : (
-                <>
+                archiveSupported ? (
                   <button
                     type="button"
                     role="menuitem"
@@ -2528,12 +2604,30 @@ export default function ConversationList({
                     onClick={(e) => {
                       const id = rowContextMenu.conv.id;
                       setRowContextMenu(null);
-                      handleArchiveConversation(e, id);
+                      handleUnarchiveConversation(e, id);
                     }}
                   >
-                    <Archive size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
-                    归档
+                    <ArchiveRestore size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                    取消归档
                   </button>
+                ) : null
+              ) : (
+                <>
+                  {archiveSupported ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="tool-card-context-menu-item"
+                      onClick={(e) => {
+                        const id = rowContextMenu.conv.id;
+                        setRowContextMenu(null);
+                        handleArchiveConversation(e, id);
+                      }}
+                    >
+                      <Archive size={14} strokeWidth={2} aria-hidden style={{ marginRight: 8, flexShrink: 0 }} />
+                      归档
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"

@@ -221,6 +221,7 @@ import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
 import { useThinkingStrength } from '../hooks/useThinkingStrength.js';
 import { useSpeedPreference } from '../hooks/useSpeedPreference.js';
+import { useConversationArchives } from '../hooks/useConversationArchives.js';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
@@ -2203,6 +2204,19 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
   /** 底栏账户菜单「已归档的对话」：递增以切换侧栏为「仅已归档」筛选视图 */
   const [expandArchivedSeq, setExpandArchivedSeq] = useState(0);
+  const {
+    archivedIds: archivedConversationIds,
+    archiveSupported,
+    archiveError,
+    clearArchiveError,
+    setConversationArchived,
+    refreshArchives,
+    applyArchiveFrame,
+  } = useConversationArchives({
+    authenticated,
+    userId: user?.id,
+    getAuthHeaders,
+  });
   const conversationSidebarResizeStartX = useRef(0);
   const conversationSidebarResizeStartWidth = useRef(0);
   const conversationSidebarWidthRef = useRef(conversationSidebarWidth);
@@ -9878,13 +9892,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onConversationRun={handleInboxConversationRun}
           onConversationHistoryChanged={(cid) => handleInboxConversationRun(cid, false)}
           onBackgroundTasks={setBackgroundTasksByConversation}
+          archivedIds={archivedConversationIds}
+          archiveSupported={archiveSupported}
+          archiveError={archiveError}
+          onClearArchiveError={clearArchiveError}
+          onSetConversationArchived={setConversationArchived}
+          onArchiveFrame={applyArchiveFrame}
+          onRefreshArchives={refreshArchives}
         />
         <AccountMenu
           user={user}
           onLogout={logout}
           variant="sidebar"
           className="chat-sidebar-account-menu"
-          onOpenArchivedConversations={() => setExpandArchivedSeq((n) => n + 1)}
+          onOpenArchivedConversations={
+            archiveSupported ? () => setExpandArchivedSeq((n) => n + 1) : undefined
+          }
         />
         <div
           className="conversation-list-resize-handle"
@@ -9993,6 +10016,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             projectId={routeFlowtaskProjectId}
             getAuthHeaders={getAuthHeaders}
             onNewChat={handleNewChat}
+            archivedIds={archivedConversationIds}
           />
         ) : (
           <>
@@ -10091,6 +10115,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               hasKUser={(() => {
                 try { return Boolean(window.localStorage?.getItem('flops_kUser')); } catch { return false; }
               })()}
+              isArchived={Boolean(conversationId && archivedConversationIds.has(String(conversationId)))}
+              onToggleArchive={
+                archiveSupported && conversation && conversationId
+                  ? () => {
+                      const sid = String(conversationId);
+                      const nextArchived = !archivedConversationIds.has(sid);
+                      void setConversationArchived(sid, nextArchived).catch(() => {});
+                    }
+                  : undefined
+              }
               onOpenInfo={openConversationInfoFromHeader}
               onMarkUnread={
                 conversation &&
