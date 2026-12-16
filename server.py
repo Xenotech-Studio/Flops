@@ -16141,6 +16141,56 @@ def _load_previous_turn_messages_for_direct_resume(
     return decrypted, None
 
 
+def _parse_optional_client_msg_id(raw: Any) -> Optional[str]:
+    """Validate optional client_msg_id strictly without mutating/stripping.
+
+    Returns ``None`` when omitted or empty string (caller generates a fresh UUID).
+    Raises HTTP 400 for non-strings, >128 chars, or any ASCII/Unicode whitespace,
+    control, or zero-width/format characters so lookup key === persisted key === receipt key.
+    """
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="client_msg_id must be a string")
+    if not _inbound.is_valid_client_msg_id(raw):
+        raise HTTPException(
+            status_code=400,
+            detail="client_msg_id must contain 1..128 non-whitespace, non-control characters",
+        )
+    return raw
+
+
+def _extract_caller_direct_subagent_identity(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture the exact caller-supplied direct_subagent fields BEFORE server sanitization/defaults.
+
+    Stored inside ``metadata.direct_subagent`` (thus AES-GCM encrypted in encrypted conversations)
+    so idempotent replay comparison & cryptographic fingerprinting catch omitted ``cwd``, added
+    ``cwd``, and forged/conflicting ``auto_resume`` ``device_id``/``session_id``/``cwd`` as 409.
+    """
+    raw_structured = request.get("direct_subagent")
+    if not isinstance(raw_structured, dict):
+        return {"structured": False}
+    rs = cast(Dict[str, Any], raw_structured)
+
+    def _raw_str(val: Any) -> str:
+        if val is None:
+            return ""
+        return val.strip() if isinstance(val, str) else str(val)
+
+    cwd_str = _raw_str(rs.get("cwd"))
+    return {
+        "structured": True,
+        "mode": _raw_str(rs.get("mode")).lower(),
+        "auto_resumed": rs.get("auto_resumed") is True,
+        "device_id": _raw_str(rs.get("device_id")),
+        "session_id": _raw_str(rs.get("session_id")),
+        "cwd": cwd_str,
+        "cwd_present": "cwd" in rs and rs.get("cwd") is not None and bool(cwd_str),
+        "device_name_snapshot": _raw_str(rs.get("device_name_snapshot")),
+        "session_title_snapshot": _raw_str(rs.get("session_title_snapshot")),
+    }
+
+
 def _resolve_direct_subagent_idempotent_replay(
     existing_record: Dict[str, Any],
     request: Dict[str, Any],
@@ -16247,6 +16297,28 @@ def _resolve_direct_subagent_idempotent_replay(
         or incoming_spec.get("execution_mode") != existing_ds.get("execution_mode")
     ):
         raise HTTPException(409, "client_msg_id already belongs to a different message")
+
+    incoming_caller_input = _extract_caller_direct_subagent_identity(request)
+    stored_caller_input_raw: Any = existing_ds.get("_caller_input")
+    if isinstance(stored_caller_input_raw, dict):
+        if incoming_caller_input != cast(Dict[str, Any], stored_caller_input_raw):
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+    else:
+        # Legacy records created before `_caller_input` existed: inspect RAW caller fields
+        # before sanitization so omitted `cwd` or conflicting auto_resume fields still 409.
+        if isinstance(raw_structured, dict):
+            rs_legacy = cast(Dict[str, Any], raw_structured)
+            if existing_is_auto:
+                for raw_key in ("device_id", "session_id", "cwd"):
+                    raw_val = rs_legacy.get(raw_key)
+                    raw_str = raw_val.strip() if isinstance(raw_val, str) else ("" if raw_val is None else str(raw_val))
+                    if raw_str:
+                        raise HTTPException(409, "client_msg_id already belongs to a different message")
+            else:
+                raw_cwd_val = rs_legacy.get("cwd")
+                raw_cwd = raw_cwd_val.strip() if isinstance(raw_cwd_val, str) else ("" if raw_cwd_val is None else str(raw_cwd_val))
+                if raw_cwd != str(existing_ds.get("cwd") or "").strip():
+                    raise HTTPException(409, "client_msg_id already belongs to a different message")
 
     if existing_is_auto:
         for opt_key in ("device_id", "session_id", "cwd", "device_name_snapshot", "session_title_snapshot"):
@@ -20756,15 +20828,15 @@ async def _enqueue_send_message_internal(
     kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
     if kconv is not None and not from_chat_stream:
         await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
-    _req_cmid = str(request.get("client_msg_id") or "").strip()
+    _req_cmid = _parse_optional_client_msg_id(request.get("client_msg_id"))
     _existing_inbound = (
         await asyncio.to_thread(_inbound.get_record, user_id, conversation_id, _req_cmid)
-        if _req_cmid
+        if _req_cmid is not None
         else None
     )
     if _existing_inbound is not None:
-        # Idempotent same-client_msg_id replay: after auth + kconv checks above, verify
-        # decryption (fail closed 403) and match against the already-accepted record WITHOUT
+        # Idempotent same-client_msg_id replay: after auth + kconv + strict client_msg_id checks,
+        # verify decryption (fail closed 403) and match against the already-accepted record WITHOUT
         # re-querying mutable conversation history, active runs, pending queue, or live device
         # online/share state. Mismatched payloads raise 409 Conflict; matching replays flow into
         # _durable_input.receive for full HMAC/SHA-256 fingerprint verification and authentic receipt.
@@ -20782,9 +20854,11 @@ async def _enqueue_send_message_internal(
             request, raw_request_message, attachments, user_id, conversation_id,
             k_conv=kconv,
             check_pending_queue=True,
-            client_msg_id=_req_cmid,
+            client_msg_id=_req_cmid or "",
             has_active_run=_has_active_run,
         )
+        if direct_subagent_spec is not None:
+            direct_subagent_spec["_caller_input"] = _extract_caller_direct_subagent_identity(request)
     if direct_subagent_spec is not None and not _client_chat_message_nonempty(message):
         # Construct readable fallback display message only if caller sent structured-only body.
         _ds_dev = direct_subagent_spec.get("device_name_snapshot") or direct_subagent_spec["device_id"]
@@ -20817,7 +20891,12 @@ async def _enqueue_send_message_internal(
         from agent.tools.direct_subagent import DIRECT_SUBAGENT_KIND_KEY, DIRECT_SUBAGENT_METADATA_KEY, DIRECT_SUBAGENT_SOURCE
         meta[DIRECT_SUBAGENT_METADATA_KEY] = direct_subagent_spec
         meta[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
-    item_id = str(request.get("client_msg_id") or uuid.uuid4().hex)
+    item_id = _req_cmid if _req_cmid is not None else uuid.uuid4().hex
+    if _existing_inbound is not None:
+        _ex_rec_raw: Any = _existing_inbound.get("receipt")
+        _ex_cmid = str(cast(Dict[str, Any], _ex_rec_raw).get("client_msg_id") or "") if isinstance(_ex_rec_raw, dict) else ""
+        if item_id != _ex_cmid:
+            raise HTTPException(status_code=400, detail="client_msg_id mismatch")
     # Freeze the model, translated effort, and validated speed tier at acceptance,
     # before queue delay or a later UI/model change. Never silently downgrade.
     from agent.conversation_system import run_thinking as _run_thinking
@@ -21990,10 +22069,10 @@ async def _chat_stream(
                         )
                     ):
                         raise HTTPException(409, "Protected recommendation is no longer authorized")
-                    _client_mid = str(_req.body.get("client_msg_id") or "").strip()
+                    _client_mid = _parse_optional_client_msg_id(_req.body.get("client_msg_id"))
                     _existing_receipt = (
                         await asyncio.to_thread(_inbound.get, user_id, conversation_id, _client_mid)
-                        if _client_mid
+                        if _client_mid is not None
                         else None
                     )
                     if _existing_receipt is None:

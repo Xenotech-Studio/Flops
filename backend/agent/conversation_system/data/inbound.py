@@ -20,6 +20,7 @@ import hashlib
 import logging
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Generator, cast
@@ -143,11 +144,29 @@ def accept_completion(user_id: str, conversation_id: str, ref: dict[str, Any], *
     return _accept(user_id, conversation_id, mid, payload, mid, encrypted=False, completion=True, connection=connection)
 
 
+_FORBIDDEN_ID_CATEGORIES = frozenset(('Cc', 'Cf', 'Cs', 'Zl', 'Zp', 'Zs'))
+
+
+def is_valid_client_msg_id(client_msg_id: str) -> bool:
+    """Validate canonical client_msg_id for new writes/admissions.
+
+    Rejects empty, overlong (>128), non-string, ASCII/Unicode whitespace, control,
+    surrogate, and zero-width/format characters so lookup keys and persisted keys
+    can never drift or alias each other.
+    """
+    if not client_msg_id or len(client_msg_id) > 128:
+        return False
+    for ch in client_msg_id:
+        if ch.isspace() or unicodedata.category(ch) in _FORBIDDEN_ID_CATEGORIES:
+            return False
+    return True
+
+
 def _accept(user_id: str, conversation_id: str, client_msg_id: str,
             payload: dict[str, Any], fingerprint: str, *, encrypted: bool,
             completion: bool = False, connection: sqlite3.Connection | None = None) -> dict[str, Any]:
-    if not client_msg_id or len(client_msg_id) > 128:
-        raise ValueError('client_msg_id must contain 1..128 characters')
+    if not is_valid_client_msg_id(client_msg_id):
+        raise ValueError('client_msg_id must contain 1..128 non-whitespace, non-control characters')
     if encrypted and (payload.get('content') is not None or not payload.get('content_ciphertext')):
         raise ValueError('encrypted input requires ciphertext, never plaintext')
     with (nullcontext(connection) if connection is not None else write()) as conn:

@@ -2948,3 +2948,429 @@ def test_e2e_round3_auto_resume_idempotent_replay_all_paths(direct_e2e: Any) -> 
             assert r_enc_conflict.status_code == 409, r_enc_conflict.text
 
     asyncio.run(_run())
+
+
+def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e2e: Any) -> None:
+    """Round 4 P0/P1 adversarial regressions:
+    1) Non-canonical client_msg_id (ASCII spaces, tabs, newlines, NBSP/ideographic/zero-width
+       Unicode, NUL/control chars, >128 chars, non-strings) MUST be rejected with HTTP 400 on
+       BOTH /send_queue and /chat_v2 — NEVER matching stripped lookup then persisting raw ID,
+       NEVER bypassing admission/revocation, NEVER causing duplicate SQLite rows or executions.
+    2) Explicit start/continue omitting or adding `cwd` on same client_msg_id MUST return 409;
+       exact replay (including start without cwd where server defaulted cwd) MUST return 200.
+    3) auto_resume replay carrying forged/conflicting `device_id`/`session_id`/`cwd` (or
+       switching structured vs plain text) MUST return 409 (including legacy rows without
+       `_caller_input`).
+    4) Cross-path concurrency (chat_v2 + send_queue + whitespace variant + conflicting payload)
+       and encrypted conversations uphold auth/key-check order and zero plaintext leakage.
+    """
+
+    async def _run() -> None:
+        server = direct_e2e.server
+        uid_owner = direct_e2e.uid_owner
+        uid_grantee = direct_e2e.uid_grantee
+        dev_r4 = f"dev_r4_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, uid_owner, dev_r4, "R4Mac", online=True, workspace_root="/Users/me/RepoR4")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # ── Part 1: Adversarial whitespace/tab/Unicode/control client_msg_id on auto_resume ──
+            cid_ws = (await client.post("/api/conversations", json={"title": "R4Whitespace"})).json()["id"]
+            st1, _, err1 = await _post_chat_v2_stream(
+                client,
+                cid_ws,
+                {
+                    "message": "/codex @R4Mac @new\nseed r4",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_r4,
+                        "device_name_snapshot": "R4Mac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoR4",
+                        "prompt": "seed r4",
+                    },
+                },
+            )
+            assert st1 == 200, err1
+
+            direct_e2e.dispatched.clear()
+            cmid_ws = f"r4_ws_{uuid.uuid4().hex[:8]}"
+            ws_body = {"message": "/codex run once only", "client_msg_id": cmid_ws}
+            st2, _, err2 = await _post_chat_v2_stream(client, cid_ws, ws_body)
+            assert st2 == 200, err2
+            assert len(direct_e2e.dispatched) == 1
+
+            # Insert a normal turn so a brand-new auto_resume would be rejected (400).
+            orig_allow = direct_e2e.llm.allow_calls
+            direct_e2e.llm.allow_calls = True
+            try:
+                st_norm, _, err_norm = await _post_chat_v2_stream(
+                    client,
+                    cid_ws,
+                    {"message": "normal turn breaking codex streak", "client_msg_id": f"r4_norm_{uuid.uuid4().hex[:8]}"},
+                )
+                assert st_norm == 200, err_norm
+            finally:
+                direct_e2e.llm.allow_calls = orig_allow
+
+            # Exact replay -> 200, still 1 dispatch.
+            r_exact = await client.post(
+                f"/api/conversations/{cid_ws}/send_queue",
+                json=ws_body,
+                headers={"X-Flops-Device-Id": "test-r4"},
+            )
+            assert r_exact.status_code == 200, r_exact.text
+            assert r_exact.json()["receipt"]["state"] in ("delivered", "completed")
+            assert len(direct_e2e.dispatched) == 1
+
+            # Every adversarial client_msg_id variant MUST return 400 on BOTH /send_queue and /chat_v2,
+            # insert ZERO SQLite rows, and trigger ZERO extra dispatches!
+            conn = get_conn()
+            rows_before = conn.execute(
+                "SELECT client_msg_id, state FROM conversation_inbound WHERE user_id=? AND conversation_id=?",
+                (uid_owner, cid_ws),
+            ).fetchall()
+            adversarial_ids: List[Any] = [
+                cmid_ws + " ",
+                " " + cmid_ws,
+                " " + cmid_ws + " ",
+                cmid_ws + "\t",
+                "\t" + cmid_ws,
+                cmid_ws + "\n",
+                cmid_ws + "\r",
+                "   ",
+                "\t\n",
+                cmid_ws + "\u00a0",  # NBSP
+                cmid_ws + "\u3000",  # ideographic space
+                cmid_ws + "\u200b",  # ZWSP
+                cmid_ws + "\ufeff",  # BOM
+                cmid_ws + "\x00",    # NUL control
+                "a" * 129,           # > 128 chars
+                123456,              # non-string
+            ]
+            for bad_id in adversarial_ids:
+                for endpoint in ("send_queue", "chat_v2"):
+                    r_bad = await client.post(
+                        f"/api/conversations/{cid_ws}/{endpoint}",
+                        json={"message": "/codex run once only", "client_msg_id": bad_id},
+                        headers={"X-Flops-Device-Id": "test-r4"},
+                    )
+                    assert r_bad.status_code == 400, (
+                        f"Expected 400 for {endpoint} client_msg_id={bad_id!r}, got {r_bad.status_code}: {r_bad.text}"
+                    )
+            rows_after = conn.execute(
+                "SELECT client_msg_id, state FROM conversation_inbound WHERE user_id=? AND conversation_id=?",
+                (uid_owner, cid_ws),
+            ).fetchall()
+            assert len(rows_after) == len(rows_before)
+            assert len(direct_e2e.dispatched) == 1
+
+            # ── Part 2: Revoked shared device + whitespace/tab/ZWSP client_msg_id MUST 400 (zero bypass/pollution) ──
+            dev_sh_raw = f"dev_r4_sh_{uuid.uuid4().hex[:8]}"
+            _register_fake_device(server, uid_owner, dev_sh_raw, "R4SharedMac", online=True, workspace_root="/Users/owner/R4WS")
+            _xshare.grant(redis_clients.redis_client_user, uid_owner, dev_sh_raw, uid_grantee)
+            sh_dev_id = _xshare.compose_shared_id(uid_owner, dev_sh_raw)
+            direct_e2e.active_uid[0] = uid_grantee
+            try:
+                cid_sh = (await client.post("/api/conversations", json={"title": "R4SharedWS"})).json()["id"]
+                st_s1, _, err_s1 = await _post_chat_v2_stream(
+                    client,
+                    cid_sh,
+                    {
+                        "message": "/codex @R4SharedMac @new\nshared seed",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": "/codex",
+                            "agent_type": "codex",
+                            "device_id": sh_dev_id,
+                            "device_name_snapshot": "R4SharedMac",
+                            "mode": "start",
+                            "cwd": "/Users/owner/R4WS",
+                            "prompt": "shared seed",
+                        },
+                    },
+                )
+                assert st_s1 == 200, err_s1
+                direct_e2e.dispatched.clear()
+                cmid_g = f"r4_g_{uuid.uuid4().hex[:8]}"
+                st_s2, _, err_s2 = await _post_chat_v2_stream(
+                    client,
+                    cid_sh,
+                    {"message": "/codex shared work", "client_msg_id": cmid_g},
+                )
+                assert st_s2 == 200, err_s2
+                assert len(direct_e2e.dispatched) == 1
+                assert _xshare.revoke(redis_clients.redis_client_user, uid_owner, dev_sh_raw, uid_grantee) is True
+
+                sh_rows_before = conn.execute(
+                    "SELECT COUNT(*) FROM conversation_inbound WHERE user_id=? AND conversation_id=?",
+                    (uid_grantee, cid_sh),
+                ).fetchone()[0]
+                for bad_g_id in (cmid_g + "\t", cmid_g + " ", cmid_g + "\u200b"):
+                    r_g_bad = await client.post(
+                        f"/api/conversations/{cid_sh}/send_queue",
+                        json={"message": "/codex shared work", "client_msg_id": bad_g_id},
+                        headers={"X-Flops-Device-Id": "test-r4"},
+                    )
+                    assert r_g_bad.status_code == 400, r_g_bad.text
+                # Exact replay -> 200 (0 dispatch); brand new valid id -> 403 device_unauthorized
+                r_g_exact = await client.post(
+                    f"/api/conversations/{cid_sh}/send_queue",
+                    json={"message": "/codex shared work", "client_msg_id": cmid_g},
+                    headers={"X-Flops-Device-Id": "test-r4"},
+                )
+                assert r_g_exact.status_code == 200, r_g_exact.text
+                r_g_new = await client.post(
+                    f"/api/conversations/{cid_sh}/send_queue",
+                    json={"message": "/codex shared work", "client_msg_id": cmid_g + "_new"},
+                    headers={"X-Flops-Device-Id": "test-r4"},
+                )
+                assert r_g_new.status_code == 403, r_g_new.text
+                assert r_g_new.headers.get("X-Flops-Direct-Subagent-Code") == "device_unauthorized"
+                sh_rows_after = conn.execute(
+                    "SELECT COUNT(*) FROM conversation_inbound WHERE user_id=? AND conversation_id=?",
+                    (uid_grantee, cid_sh),
+                ).fetchone()[0]
+                assert sh_rows_after == sh_rows_before
+                assert len(direct_e2e.dispatched) == 1
+            finally:
+                direct_e2e.active_uid[0] = uid_owner
+
+            # ── Part 3: Explicit cwd omission/addition & auto_resume forged-field 409 conflicts (incl. legacy rows) ──
+            cid_fp = (await client.post("/api/conversations", json={"title": "R4Fingerprint"})).json()["id"]
+            cmid_start_with_cwd = f"r4_scwd_{uuid.uuid4().hex[:8]}"
+            start_with_cwd_body = {
+                "message": "/codex @R4Mac @new\nwith cwd",
+                "client_msg_id": cmid_start_with_cwd,
+                "direct_subagent": {
+                    "version": 1,
+                    "command": "/codex",
+                    "agent_type": "codex",
+                    "device_id": dev_r4,
+                    "device_name_snapshot": "R4Mac",
+                    "mode": "start",
+                    "cwd": "/Users/me/RepoR4",
+                    "prompt": "with cwd",
+                },
+            }
+            st_fp1, _, err_fp1 = await _post_chat_v2_stream(client, cid_fp, start_with_cwd_body)
+            assert st_fp1 == 200, err_fp1
+
+            # Exact replay WITH cwd -> 200
+            assert (await client.post(f"/api/conversations/{cid_fp}/send_queue", json=start_with_cwd_body)).status_code == 200
+            # Replay OMITTING cwd -> MUST be 409!
+            omitted_cwd_body = {
+                **start_with_cwd_body,
+                "direct_subagent": {k: v for k, v in start_with_cwd_body["direct_subagent"].items() if k != "cwd"},
+            }
+            r_omit_cwd = await client.post(f"/api/conversations/{cid_fp}/send_queue", json=omitted_cwd_body)
+            assert r_omit_cwd.status_code == 409, f"Expected 409 on omitted cwd, got {r_omit_cwd.status_code}: {r_omit_cwd.text}"
+            # Replay with EMPTY cwd -> MUST be 409!
+            r_empty_cwd = await client.post(
+                f"/api/conversations/{cid_fp}/send_queue",
+                json={**start_with_cwd_body, "direct_subagent": {**start_with_cwd_body["direct_subagent"], "cwd": ""}},
+            )
+            assert r_empty_cwd.status_code == 409, r_empty_cwd.text
+
+            # Explicit start WITHOUT cwd (server defaults cwd): exact replay without cwd -> 200; adding cwd -> 409!
+            cmid_start_no_cwd = f"r4_snocwd_{uuid.uuid4().hex[:8]}"
+            start_no_cwd_body = {
+                "message": "/codex @R4Mac @new\nno cwd",
+                "client_msg_id": cmid_start_no_cwd,
+                "direct_subagent": {
+                    "version": 1,
+                    "command": "/codex",
+                    "agent_type": "codex",
+                    "device_id": dev_r4,
+                    "device_name_snapshot": "R4Mac",
+                    "mode": "start",
+                    "prompt": "no cwd",
+                },
+            }
+            st_fp2, _, err_fp2 = await _post_chat_v2_stream(client, cid_fp, start_no_cwd_body)
+            assert st_fp2 == 200, err_fp2
+            assert (await client.post(f"/api/conversations/{cid_fp}/send_queue", json=start_no_cwd_body)).status_code == 200
+            r_add_cwd = await client.post(
+                f"/api/conversations/{cid_fp}/send_queue",
+                json={**start_no_cwd_body, "direct_subagent": {**start_no_cwd_body["direct_subagent"], "cwd": "/Users/me/RepoR4"}},
+            )
+            assert r_add_cwd.status_code == 409, r_add_cwd.text
+
+            # auto_resume structured replay carrying forged/conflicting device_id/session_id/cwd -> MUST be 409!
+            cmid_ar = f"r4_ar_{uuid.uuid4().hex[:8]}"
+            ar_clean_body = {
+                "message": "/codex @R4Mac @sess\nauto resume clean",
+                "client_msg_id": cmid_ar,
+                "direct_subagent": {
+                    "version": 1,
+                    "command": "/codex",
+                    "agent_type": "codex",
+                    "mode": "auto_resume",
+                    "auto_resumed": True,
+                    "background": False,
+                    "execution_mode": "foreground",
+                    "prompt": "auto resume clean",
+                    "device_name_snapshot": "R4Mac",
+                },
+            }
+            st_fp3, _, err_fp3 = await _post_chat_v2_stream(client, cid_fp, ar_clean_body)
+            assert st_fp3 == 200, err_fp3
+            assert (await client.post(f"/api/conversations/{cid_fp}/send_queue", json=ar_clean_body)).status_code == 200
+
+            for forged_patch in (
+                {"device_id": "EVIL_DEV", "session_id": "EVIL_SESS", "cwd": "/EVIL"},
+                {"device_id": dev_r4},  # even matching resolved device_id differs from original caller input!
+                {"cwd": "/Users/me/RepoR4"},
+                {"device_name_snapshot": "OtherMac"},
+            ):
+                forged_body = {
+                    **ar_clean_body,
+                    "direct_subagent": {**ar_clean_body["direct_subagent"], **forged_patch},
+                }
+                r_forged = await client.post(f"/api/conversations/{cid_fp}/send_queue", json=forged_body)
+                assert r_forged.status_code == 409, (
+                    f"Expected 409 for forged auto_resume {forged_patch}, got {r_forged.status_code}: {r_forged.text}"
+                )
+            # Switching structured -> plain text on same cmid_ar -> MUST be 409!
+            r_switch_plain = await client.post(
+                f"/api/conversations/{cid_fp}/send_queue",
+                json={"message": "/codex auto resume clean", "client_msg_id": cmid_ar},
+            )
+            assert r_switch_plain.status_code == 409, r_switch_plain.text
+
+            # Legacy row compatibility: strip `_caller_input` from stored payload in SQLite and verify
+            # BOTH omitted `cwd` (explicit) AND forged `device_id`/`cwd` (auto_resume) STILL return 409!
+            for legacy_cmid in (cmid_start_with_cwd, cmid_ar):
+                row = conn.execute(
+                    "SELECT payload FROM conversation_inbound WHERE user_id=? AND conversation_id=? AND client_msg_id=?",
+                    (uid_owner, cid_fp, legacy_cmid),
+                ).fetchone()
+                pl = json.loads(row["payload"])
+                pl["metadata"]["direct_subagent"].pop("_caller_input", None)
+                conn.execute(
+                    "UPDATE conversation_inbound SET payload=? WHERE user_id=? AND conversation_id=? AND client_msg_id=?",
+                    (json.dumps(pl, ensure_ascii=False), uid_owner, cid_fp, legacy_cmid),
+                )
+            conn.commit()
+            assert (await client.post(f"/api/conversations/{cid_fp}/send_queue", json=omitted_cwd_body)).status_code == 409
+            assert (
+                await client.post(
+                    f"/api/conversations/{cid_fp}/send_queue",
+                    json={
+                        **ar_clean_body,
+                        "direct_subagent": {**ar_clean_body["direct_subagent"], "device_id": "EVIL_DEV"},
+                    },
+                )
+            ).status_code == 409
+
+            # ── Part 4: Cross-path concurrency (chat_v2 + send_queue + whitespace variant + forged conflict) ──
+            direct_e2e.dispatched.clear()
+            cmid_x = f"r4_xconc_{uuid.uuid4().hex[:8]}"
+            x_body = {"message": "/codex cross path concurrent", "client_msg_id": cmid_x}
+            # First establish the cmid via concurrent send_queue + chat_v2 + bad whitespace + forged payload
+            res_x_sq, res_x_cv2, res_x_ws = await asyncio.gather(
+                client.post(f"/api/conversations/{cid_fp}/send_queue", json=x_body, headers={"X-Flops-Device-Id": "test-r4"}),
+                _post_chat_v2_stream(client, cid_fp, x_body),
+                client.post(f"/api/conversations/{cid_fp}/send_queue", json={"message": "/codex cross path concurrent", "client_msg_id": cmid_x + " "}, headers={"X-Flops-Device-Id": "test-r4"}),
+            )
+            assert res_x_sq.status_code == 200, res_x_sq.text
+            assert res_x_cv2[0] == 200, res_x_cv2[2]
+            assert res_x_ws.status_code == 400, res_x_ws.text
+            # Wait for drain/run to finish and assert strictly 1 execution
+            x_deadline = time.monotonic() + 5.0
+            while time.monotonic() < x_deadline:
+                if await server.runtime.active_run_async(cid_fp, owner_id=uid_owner) is None and not server._inbound.pending(uid_owner, cid_fp):
+                    break
+                await asyncio.sleep(0.05)
+            assert len(direct_e2e.dispatched) == 1
+
+            # ── Part 5: Encrypted conversation key-check order + whitespace 400 + forged 409 + zero plaintext ──
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+
+            pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+            k_conv = os.urandom(32)
+            wrong_k_conv = os.urandom(32)
+            k_wire = base64.b64encode(
+                pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))  # type: ignore[union-attr]
+            ).decode("ascii")
+            bad_wire = base64.b64encode(
+                pub.encrypt(wrong_k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))  # type: ignore[union-attr]
+            ).decode("ascii")
+            cid_e4 = (
+                await client.post(
+                    "/api/conversations",
+                    json={"title": "R4EncAdv", "encrypted": True, "k_conv_blob": base64.b64encode(os.urandom(48)).decode()},
+                )
+            ).json()["id"]
+            secret_e4 = "SECRET_R4_ADVERSARIAL_PROMPT_7711"
+            st_e4_1, _, err_e4_1 = await _post_chat_v2_stream(
+                client,
+                cid_e4,
+                {
+                    "message": "/codex @R4Mac @new\nenc r4 seed",
+                    "k_conv_wire": k_wire,
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_r4,
+                        "device_name_snapshot": "R4Mac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoR4",
+                        "prompt": "enc r4 seed",
+                    },
+                },
+            )
+            assert st_e4_1 == 200, err_e4_1
+            cmid_e4 = f"r4_enc_{uuid.uuid4().hex[:8]}"
+            e4_body = {
+                "message": f"/codex {secret_e4}",
+                "client_msg_id": cmid_e4,
+                "k_conv_wire": k_wire,
+            }
+            st_e4_2, _, err_e4_2 = await _post_chat_v2_stream(client, cid_e4, e4_body)
+            assert st_e4_2 == 200, err_e4_2
+
+            # Wrong key + whitespace ID -> 403 (key verification precedes client_msg_id check!)
+            r_e4_badkey_ws = await client.post(
+                f"/api/conversations/{cid_e4}/send_queue",
+                json={**e4_body, "k_conv_wire": bad_wire, "client_msg_id": cmid_e4 + " "},
+            )
+            assert r_e4_badkey_ws.status_code == 403, r_e4_badkey_ws.text
+            # Valid key + whitespace ID -> 400
+            r_e4_ws = await client.post(
+                f"/api/conversations/{cid_e4}/send_queue",
+                json={**e4_body, "client_msg_id": cmid_e4 + "\u200b"},
+            )
+            assert r_e4_ws.status_code == 400, r_e4_ws.text
+            # Valid key + forged auto_resume fields -> 409 & zero plaintext leak
+            r_e4_forged = await client.post(
+                f"/api/conversations/{cid_e4}/send_queue",
+                json={
+                    **e4_body,
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "mode": "auto_resume",
+                        "auto_resumed": True,
+                        "device_id": "EVIL_DEV",
+                        "prompt": secret_e4,
+                    },
+                },
+            )
+            assert r_e4_forged.status_code == 409, r_e4_forged.text
+            assert secret_e4 not in r_e4_forged.text
+            # Verify raw SQLite inbound row contains zero plaintext of secret_e4 or _caller_input
+            raw_enc_rows = conn.execute(
+                "SELECT payload FROM conversation_inbound WHERE user_id=? AND conversation_id=?",
+                (uid_owner, cid_e4),
+            ).fetchall()
+            raw_enc_blob = "\n".join(str(r["payload"]) for r in raw_enc_rows)
+            assert secret_e4 not in raw_enc_blob
+            assert "_caller_input" not in raw_enc_blob
+
+    asyncio.run(_run())
