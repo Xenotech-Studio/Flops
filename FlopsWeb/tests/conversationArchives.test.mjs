@@ -2110,6 +2110,8 @@ test('R6 Unified Invariant: real Web useConversationArchives + ConversationList 
 
   const lsMap = new Map();
   const mockLocalStorage = {
+    get length() { return lsMap.size; },
+    key(i) { return [...lsMap.keys()][i] ?? null; },
     getItem(k) { return lsMap.has(k) ? lsMap.get(k) : null; },
     setItem(k, v) { lsMap.set(String(k), String(v)); },
     removeItem(k) { lsMap.delete(String(k)); },
@@ -2199,7 +2201,7 @@ test('R6 Unified Invariant: real Web useConversationArchives + ConversationList 
     );
     const { useConversationArchives, buildWebArchiveAccountKey } = m1.exports;
     const u1Key = buildWebArchiveAccountKey({ authenticated: true, userId: 'u1' });
-    const u1PersistKey = `flops_archive_unconfirmed_v1:${u1Key}`;
+    const u1PersistKey = `flops_archive_guard_v2:${encodeURIComponent(u1Key)}:${encodeURIComponent('c1')}`;
 
     const u1Props = {
       authenticated: true,
@@ -2414,5 +2416,160 @@ test('R6 Unified Invariant: real Web useConversationArchives + ConversationList 
     globalThis.document = origDoc;
     globalThis.fetch = origFetch;
     globalThis.confirm = origConfirm;
+  }
+});
+
+test('R7 Real Web Hook + UI: mid-confirm-GET unmount rebuild restores hidden guard & 待确认 badge, storage quota failure blocks PUT & surfaces explicit banner, and multi-tab A/B + delete tombstone fencing', async () => {
+  const hookBuilt = await esbuild.build({
+    entryPoints: [path.resolve(process.cwd(), 'src/hooks/useConversationArchives.js')],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    external: ['react'],
+  });
+
+  const lsMap = new Map();
+  let failSetItem = false;
+  const storageListeners = new Set();
+  const mockLocalStorage = {
+    get length() { return lsMap.size; },
+    key(i) { return [...lsMap.keys()][i] ?? null; },
+    getItem(k) { return lsMap.has(k) ? lsMap.get(k) : null; },
+    setItem(k, v) {
+      if (failSetItem) throw new Error('QuotaExceededError');
+      const key = String(k);
+      const val = String(v);
+      const oldValue = lsMap.has(key) ? lsMap.get(key) : null;
+      lsMap.set(key, val);
+      for (const fn of [...storageListeners]) fn({ key, oldValue, newValue: val });
+    },
+    removeItem(k) {
+      const key = String(k);
+      const oldValue = lsMap.has(key) ? lsMap.get(key) : null;
+      lsMap.delete(key);
+      for (const fn of [...storageListeners]) fn({ key, oldValue, newValue: null });
+    },
+  };
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  globalThis.window = {
+    location: { origin: 'https://flops.example.test' },
+    localStorage: mockLocalStorage,
+    addEventListener(type, fn) { if (type === 'storage') storageListeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'storage') storageListeners.delete(fn); },
+  };
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+
+  let mode = 'e1';
+  let holdConfirmGet = false;
+  let releaseConfirmGet = null;
+  let putCalls = 0;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    if (u.endsWith('/api/user/conversation-archives') && method === 'GET') {
+      if (holdConfirmGet) {
+        holdConfirmGet = false;
+        await new Promise((resolve) => { releaseConfirmGet = resolve; });
+      }
+      if (mode === 'e1') return { ok: true, status: 200, json: async () => ({ conversation_ids: ['c1', 'c2'], epoch: 'e1', seq: 5 }) };
+      if (mode === 'e2-ok') return { ok: true, status: 200, json: async () => ({ conversation_ids: ['c2'], epoch: 'e2', seq: 2 }) };
+      return { ok: true, status: 200, json: async () => ({ conversation_ids: [], epoch: 'e3', seq: 0 }) };
+    }
+    if (u.includes('/api/user/conversation-archives/') && method === 'PUT') {
+      putCalls += 1;
+      mode = 'e3';
+      return { ok: true, status: 200, json: async () => ({ conversation_ids: ['c2'], epoch: 'e2', seq: 2 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const mountHook = () => {
+      const h = createHookHarness();
+      const m = { exports: {} };
+      new Function('require', 'module', 'exports', hookBuilt.outputFiles[0].text)(
+        (spec) => (spec === 'react' ? h.ReactMock : {}),
+        m,
+        m.exports,
+      );
+      return { h, useConversationArchives: m.exports.useConversationArchives };
+    };
+
+    const u1Props = {
+      authenticated: true,
+      userId: 'u1',
+      getAuthHeaders: () => ({ Authorization: 'Bearer u1' }),
+      ownedConversationIds: new Set(['c1', 'c2']),
+    };
+
+    // 1. Storage quota failure BEFORE PUT -> remote PUT NEVER fires, explicit error banner shown!
+    const tQuota = mountHook();
+    let apiQ = tQuota.h.render(tQuota.useConversationArchives, u1Props);
+    await flushMicrotasks();
+    apiQ = tQuota.h.render(tQuota.useConversationArchives, u1Props);
+    assert.ok(apiQ.archivedIds.has('c1'));
+
+    failSetItem = true;
+    await assert.rejects(() => apiQ.setConversationArchived('c1', false), (e) => e.persistenceFailed === true);
+    assert.equal(putCalls, 0, 'remote PUT MUST NOT fire when localStorage write fails');
+    apiQ = tQuota.h.render(tQuota.useConversationArchives, u1Props);
+    assert.ok(apiQ.archivedIds.has('c1'), 'c1 remains hidden');
+    assert.ok(apiQ.archiveError.includes('本地存储'), 'archiveError surfaces explicit persistence failure copy');
+    failSetItem = false;
+    tQuota.h.unmount();
+
+    // 2. Unmount AFTER PUT returned e2/2 WHILE confirm GET is held -> rebuild restores c1 hidden on frame 0!
+    mode = 'e1';
+    const tMid = mountHook();
+    let apiMid = tMid.h.render(tMid.useConversationArchives, u1Props);
+    await flushMicrotasks();
+    apiMid = tMid.h.render(tMid.useConversationArchives, u1Props);
+    holdConfirmGet = true;
+    const midP = apiMid.setConversationArchived('c1', false);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(releaseConfirmGet, 'confirm GET is held in flight');
+    // Unmount (simulates tab reload / crash mid-confirm-GET)!
+    tMid.h.unmount();
+    await assert.rejects(() => midP, (e) => e.disposed === true);
+
+    // Cold rebuild on same account against foreign e3/0 [] -> frame 0 AND post-GET keep c1 hidden & unconfirmed!
+    mode = 'e3';
+    const tRebuild = mountHook();
+    let apiRe = tRebuild.h.render(tRebuild.useConversationArchives, u1Props);
+    assert.ok(apiRe.archivedIds.has('c1'), 'rebuild frame-0 preserves c1 hidden after mid-confirm-GET unmount');
+    assert.ok(apiRe.unconfirmedArchiveIds.has('c1'), 'rebuild frame-0 marks c1 unconfirmed');
+    await flushMicrotasks();
+    apiRe = tRebuild.h.render(tRebuild.useConversationArchives, u1Props);
+    assert.ok(apiRe.archivedIds.has('c1'));
+    assert.ok(apiRe.unconfirmedArchiveIds.has('c1'));
+
+    // 3. Different serverOrigin for same userId u1 -> ZERO leak!
+    const apiOtherOrigin = tRebuild.h.render(tRebuild.useConversationArchives, {
+      ...u1Props,
+      serverOrigin: 'https://other-server.test',
+    });
+    assert.equal(apiOtherOrigin.archivedIds.size, 0, 'different server endpoint sees ZERO guards');
+    assert.equal(apiOtherOrigin.unconfirmedArchiveIds.size, 0);
+
+    // Switch back to original origin & delete via second instance -> tombstone cleans c1 cleanly!
+    apiRe = tRebuild.h.render(tRebuild.useConversationArchives, u1Props);
+    const tTab2 = mountHook();
+    const apiTab2 = tTab2.h.render(tTab2.useConversationArchives, u1Props);
+    apiTab2.clearDeletedConversationArchive('c1');
+    await flushMicrotasks();
+    apiRe = tRebuild.h.render(tRebuild.useConversationArchives, u1Props);
+    assert.equal(apiRe.unconfirmedArchiveIds.has('c1'), false, 'cross-tab delete tombstone cleared c1 in tab 1');
+
+    tTab2.h.unmount();
+    tRebuild.h.unmount();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
   }
 });

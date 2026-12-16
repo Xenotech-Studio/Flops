@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  UNCONFIRMED_ARCHIVE_STORAGE_PREFIX,
+  UNCONFIRMED_ARCHIVE_GUARD_KEY_PREFIX,
+  UNCONFIRMED_ARCHIVE_TOMBSTONE_KEY_PREFIX,
+  buildArchiveGuardItemKey,
+  buildArchiveTombstoneItemKey,
   createArchiveHttpError,
   createConversationArchiveSync,
   projectArchiveIds,
+  readDeleteTombstoneGen,
   readPersistedUnconfirmedArchives,
   validArchiveFrame,
+  writePersistedArchiveGuardItem,
 } from './conversationArchiveSync.js';
 
 const frame = (ids, seq, epoch = 'epoch-a') => ({ conversation_ids: ids, seq, epoch });
@@ -884,18 +889,48 @@ test('R5 Blocker: e1/5 [target] -> unarchive PUT e2/2 [] -> confirm GET returns 
   );
 });
 
-function makeMemoryStorage() {
+function makeMemoryStorage(eventBus = null) {
   const map = new Map();
   return {
     map,
+    get length() {
+      return map.size;
+    },
+    key(i) {
+      return [...map.keys()][i] ?? null;
+    },
     getItem(k) {
       return map.has(k) ? map.get(k) : null;
     },
     setItem(k, v) {
-      map.set(String(k), String(v));
+      const key = String(k);
+      const val = String(v);
+      const oldValue = map.has(key) ? map.get(key) : null;
+      map.set(key, val);
+      eventBus?.emitStorage({ key, oldValue, newValue: val });
     },
     removeItem(k) {
-      map.delete(String(k));
+      const key = String(k);
+      const oldValue = map.has(key) ? map.get(key) : null;
+      map.delete(key);
+      eventBus?.emitStorage({ key, oldValue, newValue: null });
+    },
+  };
+}
+
+function makeStorageEventBus() {
+  const listeners = new Set();
+  return {
+    addEventListener(type, fn) {
+      if (type === 'storage') listeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === 'storage') listeners.delete(fn);
+    },
+    emitStorage(ev, excludeFn = null) {
+      for (const fn of [...listeners]) {
+        if (fn !== excludeFn) fn(ev);
+      }
     },
   };
 }
@@ -904,7 +939,7 @@ test('R6 Unified Invariant: zero brief exposure on every emit, persisted cold-st
   const storage = makeMemoryStorage();
   const u1Scope = 'https://flops.example.test|/api|u1';
   const u2Scope = 'https://flops.example.test|/api|u2';
-  const storageKeyU1 = `${UNCONFIRMED_ARCHIVE_STORAGE_PREFIX}${u1Scope}`;
+  const storageKeyU1Target = buildArchiveGuardItemKey(u1Scope, 'target');
 
   // --- Part A: ZERO brief exposure on EVERY SINGLE emit (before PUT returns AND during accept(e3/0)) ---
   let releasePut = null;
@@ -975,16 +1010,17 @@ test('R6 Unified Invariant: zero brief exposure on every emit, persisted cold-st
   assert.ok(c1.last().unconfirmedIds.has('target'));
 
   // --- Part B: Persisted minimal record survives dispose(), zero leak to u2, frame-0 restore on u1 ---
-  const rawStored = storage.getItem(storageKeyU1);
-  assert.ok(rawStored, 'minimal unconfirmed record persisted for u1');
+  const rawStored = storage.getItem(storageKeyU1Target);
+  assert.ok(rawStored, 'minimal per-item unconfirmed record persisted for u1');
   const parsedStored = JSON.parse(rawStored);
-  assert.equal(parsedStored.length, 1);
-  assert.deepEqual(Object.keys(parsedStored[0]).sort(), ['archived', 'epoch', 'id', 'keepHidden', 'seq']);
-  assert.equal(parsedStored[0].id, 'target');
-  assert.equal(parsedStored[0].keepHidden, true);
+  assert.equal(parsedStored.v, 2);
+  assert.equal(parsedStored.id, 'target');
+  assert.equal(parsedStored.keepHidden, true);
+  assert.equal('title' in parsedStored, false);
+  assert.equal('messages' in parsedStored, false);
 
   c1.sync.dispose();
-  assert.ok(storage.getItem(storageKeyU1), 'dispose MUST NOT wipe persisted protection');
+  assert.ok(storage.getItem(storageKeyU1Target), 'dispose MUST NOT wipe persisted protection');
 
   // Switch to u2 sharing same storage -> ZERO leak!
   const c2 = makeClient(
@@ -1109,9 +1145,10 @@ test('R6 Unified Invariant: zero brief exposure on every emit, persisted cold-st
   cConflictUnlock.sync.dispose();
 
   // --- Part E2: Delete cleanup (clearConversation) unlocks & cleans persisted storage ---
-  storage.setItem(
-    storageKeyU1,
-    JSON.stringify([{ id: 'target', archived: false, epoch: 'e2', seq: 2, keepHidden: true }]),
+  writePersistedArchiveGuardItem(
+    u1Scope,
+    { id: 'target', archived: false, phase: 'unconfirmed', opId: 'op-e2', putFrame: frame([], 2, 'e2'), keepHidden: true, baseTombstoneGen: 0 },
+    storage,
   );
   const cDel = makeClient(
     () => Promise.resolve(frame([], 0, 'e3')),
@@ -1124,12 +1161,14 @@ test('R6 Unified Invariant: zero brief exposure on every emit, persisted cold-st
   assert.equal(cDel.last().unconfirmedIds.size, 0, 'delete cleanup unlocks guard');
   assert.deepEqual(cDel.last().archiveIds, []);
   assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0, 'delete cleanup removes persisted entry');
+  assert.equal(readDeleteTombstoneGen(u1Scope, 'target', storage), 1, 'delete writes monotonic tombstone');
   cDel.sync.dispose();
 
   // --- Part E3: Explicit confirmation (e2/2 []) unlocks & cleans persisted storage ---
-  storage.setItem(
-    storageKeyU1,
-    JSON.stringify([{ id: 'target', archived: false, epoch: 'e2', seq: 2, keepHidden: true }]),
+  writePersistedArchiveGuardItem(
+    u1Scope,
+    { id: 'target-confirm', archived: false, phase: 'unconfirmed', opId: 'op-e3', putFrame: frame([], 2, 'e2'), keepHidden: true, baseTombstoneGen: 0 },
+    storage,
   );
   const cConfirmUnlock = makeClient(
     () => Promise.resolve(frame([], 2, 'e2')),
@@ -1140,4 +1179,339 @@ test('R6 Unified Invariant: zero brief exposure on every emit, persisted cold-st
   assert.deepEqual(cConfirmUnlock.last().archiveIds, []);
   assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0);
   cConfirmUnlock.sync.dispose();
+});
+
+test('R7 Finding 1: Write-ahead persistence before PUT, dispose mid-PUT & mid-confirm-GET restores protection on rebuild, and storage failure blocks remote write explicitly', async () => {
+  const u1Scope = 'https://flops.example.test|/api|u1';
+  const storage = makeMemoryStorage();
+
+  // 1A. Dispose AFTER PUT returned e2/2 [] WHILE confirm GET is still in flight!
+  let releasePut = null;
+  let confirmGetStarted = false;
+  let reads = 0;
+  const c1 = makeClient(
+    (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return Promise.resolve(frame(['target'], 5, 'e1'));
+        confirmGetStarted = true;
+        return new Promise(() => {}); // held forever until dispose
+      }
+      return new Promise((resolve) => {
+        releasePut = () => resolve(frame([], 2, 'e2'));
+      });
+    },
+    { accountScopeKey: u1Scope, storage },
+  );
+  await c1.sync.start();
+  const unarchP = c1.sync.setArchived('target', false);
+  // BEFORE PUT even returns: write-ahead guard MUST already exist on disk!
+  const walBeforePut = readPersistedUnconfirmedArchives(u1Scope, storage);
+  assert.equal(walBeforePut.length, 1);
+  assert.equal(walBeforePut[0].phase, 'in_flight');
+  assert.equal(walBeforePut[0].keepHidden, true);
+
+  // Release PUT (returns e2/2 []) -> upgrades guard to phase='confirming' with epoch='e2', seq=2 BEFORE confirm GET!
+  releasePut();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(confirmGetStarted, true, 'confirm GET started');
+  const midConfirm = readPersistedUnconfirmedArchives(u1Scope, storage);
+  assert.equal(midConfirm.length, 1);
+  assert.equal(midConfirm[0].phase, 'confirming');
+  assert.equal(midConfirm[0].putFrame.epoch, 'e2');
+  assert.equal(midConfirm[0].putFrame.seq, 2);
+
+  // Dispose mid-confirm-GET!
+  c1.sync.dispose();
+  await assert.rejects(() => unarchP, (e) => e.disposed === true);
+
+  // Rebuild same account when server returns foreign empty e3/0 [] -> MUST stay hidden & unconfirmed!
+  let reMode = 'e3-empty';
+  const c1Rebuild = makeClient(
+    () => Promise.resolve(reMode === 'e3-empty' ? frame([], 0, 'e3') : frame([], 2, 'e2')),
+    { accountScopeKey: u1Scope, storage },
+  );
+  await c1Rebuild.sync.start();
+  assert.deepEqual(c1Rebuild.last().archiveIds, ['target'], 'rebuild after mid-confirm-GET dispose MUST NOT expose target');
+  assert.ok(c1Rebuild.last().unconfirmedIds.has('target'));
+
+  // Authoritative e2/2 [] unlocks cleanly!
+  reMode = 'e2-confirmed';
+  await c1Rebuild.sync.refresh();
+  assert.deepEqual(c1Rebuild.last().archiveIds, []);
+  assert.equal(c1Rebuild.last().unconfirmedIds.size, 0);
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage).length, 0);
+  c1Rebuild.sync.dispose();
+
+  // 1B. Dispose BEFORE PUT even returns (mid-PUT crash) -> rebuild protects across e3/0 and unlocks on e1/6 []!
+  const storage1B = makeMemoryStorage();
+  const cMidPut = makeClient(
+    (change) => {
+      if (!change) return Promise.resolve(frame(['target'], 5, 'e1'));
+      return new Promise(() => {}); // PUT never returns before dispose
+    },
+    { accountScopeKey: u1Scope, storage: storage1B },
+  );
+  await cMidPut.sync.start();
+  const midPutP = cMidPut.sync.setArchived('target', false);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(readPersistedUnconfirmedArchives(u1Scope, storage1B)[0]?.phase, 'in_flight');
+  cMidPut.sync.dispose();
+  await assert.rejects(() => midPutP, (e) => e.disposed === true);
+
+  let mode1B = 'e3-empty';
+  const c1BRe = makeClient(
+    () => {
+      if (mode1B === 'e3-empty') return Promise.resolve(frame([], 0, 'e3'));
+      return Promise.resolve(frame([], 6, 'e1'));
+    },
+    { accountScopeKey: u1Scope, storage: storage1B },
+  );
+  await c1BRe.sync.start();
+  assert.deepEqual(c1BRe.last().archiveIds, ['target'], 'mid-PUT WAL protects against foreign e3/0 on rebuild');
+  assert.ok(c1BRe.last().unconfirmedIds.has('target'));
+  mode1B = 'e1-6-confirmed';
+  await c1BRe.sync.refresh();
+  assert.deepEqual(c1BRe.last().archiveIds, [], 'same baseEpoch seq > baseSeq confirms mid-PUT WAL');
+  assert.equal(c1BRe.last().unconfirmedIds.size, 0);
+  c1BRe.sync.dispose();
+
+  // 1C. Storage failure (QuotaExceededError AND silent-drop storage) MUST abort BEFORE sending remote PUT!
+  let remotePutCalls = 0;
+  const quotaStorage = {
+    length: 0,
+    key: () => null,
+    getItem: () => null,
+    setItem() {
+      const err = new Error('QuotaExceededError');
+      err.name = 'QuotaExceededError';
+      throw err;
+    },
+    removeItem() {},
+  };
+  const cQuota = makeClient(
+    (change) => {
+      if (!change) return Promise.resolve(frame(['target'], 5, 'e1'));
+      remotePutCalls += 1;
+      return Promise.resolve(frame([], 6, 'e1'));
+    },
+    { accountScopeKey: u1Scope, storage: quotaStorage },
+  );
+  await cQuota.sync.start();
+  await assert.rejects(
+    () => cQuota.sync.setArchived('target', false),
+    (err) => err.persistenceFailed === true,
+  );
+  assert.equal(remotePutCalls, 0, 'remote PUT MUST NOT be called when write-ahead persistence fails');
+  assert.deepEqual(cQuota.last().archiveIds, ['target'], 'target stays safely hidden');
+  assert.ok(cQuota.errors.some((e) => e.persistenceFailed === true), 'onError reports persistence failure');
+  cQuota.sync.dispose();
+
+  // Silent-drop storage (setItem does not throw, getItem always returns null) -> caught by read-back verify!
+  const silentDropStorage = { length: 0, key: () => null, getItem: () => null, setItem() {}, removeItem() {} };
+  const cDrop = makeClient(
+    (change) => {
+      if (!change) return Promise.resolve(frame(['target'], 5, 'e1'));
+      remotePutCalls += 1;
+      return Promise.resolve(frame([], 6, 'e1'));
+    },
+    { accountScopeKey: u1Scope, storage: silentDropStorage },
+  );
+  await cDrop.sync.start();
+  await assert.rejects(
+    () => cDrop.sync.setArchived('target', false),
+    (err) => err.persistenceFailed === true,
+  );
+  assert.equal(remotePutCalls, 0, 'silent-drop storage caught before remote PUT');
+  cDrop.sync.dispose();
+
+  // Archive (archived: true) unknown with failing storage -> MUST report BOTH confirmationPending & persistenceFailed!
+  let archReads = 0;
+  const cArchFail = makeClient(
+    (change) => {
+      if (!change) {
+        archReads += 1;
+        return Promise.resolve(archReads === 1 ? frame([], 5, 'e1') : frame([], 0, 'e3'));
+      }
+      return Promise.resolve(frame(['target'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1Scope, storage: quotaStorage },
+  );
+  await cArchFail.sync.start();
+  await assert.rejects(
+    () => cArchFail.sync.setArchived('target', true),
+    (err) => err.confirmationPending === true && err.persistenceFailed === true,
+  );
+  cArchFail.sync.dispose();
+});
+
+test('R7 Findings 2 & 3: Delete tombstone fences same-instance & cross-instance late confirm/PUT; per-item keys allow concurrent A/B multi-instance guards, concurrent confirms, and strict account/endpoint isolation', async () => {
+  const u1ServerA = 'https://server-a.test|/api|u1';
+  const u1ServerB = 'https://server-b.test|/api|u1';
+  const u2ServerA = 'https://server-a.test|/api|u2';
+  const bus = makeStorageEventBus();
+  const storage = makeMemoryStorage(bus);
+
+  // --- Finding 3A: Two instances concurrently writing A and B NEVER clobber each other! ---
+  let rA = 0;
+  let rB = 0;
+  const instA = makeClient(
+    (change) => {
+      if (!change) {
+        rA += 1;
+        return Promise.resolve(rA === 1 ? frame(['A', 'B'], 5, 'e1') : frame([], 0, 'e3'));
+      }
+      return Promise.resolve(frame(['B'], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1ServerA, storage, storageEvents: bus },
+  );
+  const instB = makeClient(
+    (change) => {
+      if (!change) {
+        rB += 1;
+        return Promise.resolve(rB === 1 ? frame(['A', 'B'], 5, 'e1') : frame([], 0, 'e5'));
+      }
+      return Promise.resolve(frame(['A'], 2, 'e4'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1ServerA, storage, storageEvents: bus },
+  );
+  await Promise.all([instA.sync.start(), instB.sync.start()]);
+
+  const pA = instA.sync.setArchived('A', false);
+  const pB = instB.sync.setArchived('B', false);
+  await assert.rejects(() => pA, (e) => e.confirmationPending === true);
+  await assert.rejects(() => pB, (e) => e.confirmationPending === true);
+
+  // BOTH independent per-item keys exist in storage (zero whole-table overwrite!)
+  const persistedBoth = readPersistedUnconfirmedArchives(u1ServerA, storage).map((g) => g.id).sort();
+  assert.deepEqual(persistedBoth, ['A', 'B'], 'concurrent multi-instance writes preserve BOTH A and B');
+  assert.ok(storage.getItem(buildArchiveGuardItemKey(u1ServerA, 'A')));
+  assert.ok(storage.getItem(buildArchiveGuardItemKey(u1ServerA, 'B')));
+
+  // Cross-tab storage events synced B into instA and A into instB!
+  assert.ok(instA.last().unconfirmedIds.has('A') && instA.last().unconfirmedIds.has('B'));
+  assert.ok(instB.last().unconfirmedIds.has('A') && instB.last().unconfirmedIds.has('B'));
+
+  // Endpoint & Account isolation: same userId on server-b AND different userId on server-a see ZERO guards!
+  const instServerB = makeClient(
+    () => Promise.resolve(frame([], 1, 'esb')),
+    { accountScopeKey: u1ServerB, storage, storageEvents: bus },
+  );
+  const instU2 = makeClient(
+    () => Promise.resolve(frame([], 1, 'eu2')),
+    { accountScopeKey: u2ServerA, storage, storageEvents: bus },
+  );
+  await Promise.all([instServerB.sync.start(), instU2.sync.start()]);
+  assert.equal(instServerB.last().unconfirmedIds.size, 0, 'different server endpoint isolated');
+  assert.equal(instServerB.last().archiveIds.length, 0);
+  assert.equal(instU2.last().unconfirmedIds.size, 0, 'different user isolated');
+  assert.equal(instU2.last().archiveIds.length, 0);
+  instServerB.sync.dispose();
+  instU2.sync.dispose();
+
+  // --- Finding 3B: Concurrent confirmation of A unlocks ONLY A while preserving B! ---
+  const instConfirm1 = makeClient(
+    () => Promise.resolve(frame([], 2, 'e2')),
+    { accountScopeKey: u1ServerA, storage, storageEvents: bus },
+  );
+  const instConfirm2 = makeClient(
+    () => Promise.resolve(frame([], 2, 'e2')),
+    { accountScopeKey: u1ServerA, storage, storageEvents: bus },
+  );
+  await Promise.all([instConfirm1.sync.start(), instConfirm2.sync.start()]);
+  assert.deepEqual(readPersistedUnconfirmedArchives(u1ServerA, storage).map((g) => g.id), ['B'], 'confirming A leaves B intact');
+  assert.equal(instConfirm1.last().unconfirmedIds.has('A'), false);
+  assert.equal(instConfirm1.last().unconfirmedIds.has('B'), true);
+  assert.equal(instConfirm2.last().unconfirmedIds.has('A'), false);
+  assert.equal(instConfirm2.last().unconfirmedIds.has('B'), true);
+  instConfirm1.sync.dispose();
+  instConfirm2.sync.dispose();
+  instA.sync.dispose();
+  instB.sync.dispose();
+
+  // --- Finding 2: Delete tombstone fences cross-instance AND same-instance late confirm/PUT (even WITHOUT storage events!) ---
+  const noEventStorage = makeMemoryStorage(null); // deliberately NO cross-tab events to prove tombstone durability!
+  let releaseLateGet = null;
+  let lateReads = 0;
+  const writerInst = makeClient(
+    (change) => {
+      if (!change) {
+        lateReads += 1;
+        if (lateReads === 1) return Promise.resolve(frame(['del-target'], 5, 'e1'));
+        return new Promise((resolve) => {
+          releaseLateGet = () => resolve(frame([], 0, 'e3'));
+        });
+      }
+      return Promise.resolve(frame([], 2, 'e2'));
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1ServerA, storage: noEventStorage, storageEvents: null },
+  );
+  const deleterInst = makeClient(
+    () => Promise.resolve(frame(['del-target'], 5, 'e1')),
+    { accountScopeKey: u1ServerA, storage: noEventStorage, storageEvents: null },
+  );
+  await Promise.all([writerInst.sync.start(), deleterInst.sync.start()]);
+
+  const lateUnarchP = writerInst.sync.setArchived('del-target', false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(releaseLateGet, 'writerInst confirm GET is in flight');
+  assert.ok(noEventStorage.getItem(buildArchiveGuardItemKey(u1ServerA, 'del-target')), 'confirming guard exists before delete');
+
+  // Deleter instance deletes del-target while writerInst confirm GET is still in flight!
+  deleterInst.sync.clearConversation('del-target');
+  assert.equal(noEventStorage.getItem(buildArchiveGuardItemKey(u1ServerA, 'del-target')), null, 'delete removed guard');
+  assert.equal(readDeleteTombstoneGen(u1ServerA, 'del-target', noEventStorage), 1, 'tombstone written');
+
+  // Now writerInst's late confirm GET returns foreign e3/0 [] -> MUST NOT recreate deleted guard!
+  releaseLateGet();
+  await assert.rejects(() => lateUnarchP, (e) => e.conversationDeleted === true);
+  assert.equal(noEventStorage.getItem(buildArchiveGuardItemKey(u1ServerA, 'del-target')), null, 'late confirm MUST NOT recreate deleted guard');
+  assert.equal(readPersistedUnconfirmedArchives(u1ServerA, noEventStorage).length, 0);
+  assert.equal(writerInst.last().unconfirmedIds.has('del-target'), false);
+
+  // Late PUT race: writer2 has PUT in flight -> deleter deletes del-target-2 -> late PUT returns e2/2 -> MUST NOT write guard!
+  let releaseLatePut = null;
+  const writer2 = makeClient(
+    (change) => {
+      if (!change) return Promise.resolve(frame(['del-target-2'], 5, 'e1'));
+      return new Promise((resolve) => {
+        releaseLatePut = () => resolve(frame([], 2, 'e2'));
+      });
+    },
+    { confirmRetryDelaysMs: [2], accountScopeKey: u1ServerA, storage: noEventStorage, storageEvents: null },
+  );
+  await writer2.sync.start();
+  const latePutP = writer2.sync.setArchived('del-target-2', false);
+  await new Promise((r) => setTimeout(r, 5));
+  deleterInst.sync.clearConversation('del-target-2');
+  releaseLatePut();
+  await assert.rejects(() => latePutP, (e) => e.conversationDeleted === true);
+  assert.equal(noEventStorage.getItem(buildArchiveGuardItemKey(u1ServerA, 'del-target-2')), null, 'late PUT MUST NOT recreate deleted guard');
+
+  // Cold restart after delete: zero resurrection!
+  const restartInst = makeClient(
+    () => Promise.resolve(frame([], 0, 'e3')),
+    { accountScopeKey: u1ServerA, storage: noEventStorage, storageEvents: null },
+  );
+  await restartInst.sync.start();
+  assert.deepEqual(restartInst.last().archiveIds, []);
+  assert.equal(restartInst.last().unconfirmedIds.size, 0);
+
+  // Metadata safety audit: inspect all keys in storage -> only guard/tombstone prefixes, zero titles/messages/tokens!
+  for (const [k, v] of noEventStorage.map.entries()) {
+    assert.ok(
+      k.startsWith(UNCONFIRMED_ARCHIVE_GUARD_KEY_PREFIX) || k.startsWith(UNCONFIRMED_ARCHIVE_TOMBSTONE_KEY_PREFIX),
+      `unexpected storage key ${k}`,
+    );
+    const obj = JSON.parse(v);
+    assert.equal('title' in obj, false);
+    assert.equal('messages' in obj, false);
+    assert.equal('token' in obj, false);
+  }
+  assert.ok(noEventStorage.getItem(buildArchiveTombstoneItemKey(u1ServerA, 'del-target')));
+
+  writerInst.sync.dispose();
+  writer2.sync.dispose();
+  deleterInst.sync.dispose();
+  restartInst.sync.dispose();
 });

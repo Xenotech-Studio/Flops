@@ -193,7 +193,9 @@ export function useConversationArchives({
           unsupported: next.unsupported,
         });
         if (!next.unconfirmedIds || next.unconfirmedIds.size === 0) {
-          setErrorState((prev) => (prev && prev.accountKey === accountKey ? null : prev));
+          setErrorState((prev) =>
+            prev && prev.accountKey === accountKey && !prev.sticky ? null : prev,
+          );
         }
       },
       onError: (err) => {
@@ -202,7 +204,7 @@ export function useConversationArchives({
           err?.name === 'TimeoutError'
             ? '归档状态同步超时，请稍后重试'
             : err?.message || '归档状态同步失败';
-        setErrorState({ accountKey, message });
+        setErrorState({ accountKey, message, sticky: Boolean(err?.persistenceFailed) });
       },
     });
 
