@@ -55,7 +55,20 @@ import { buildSidebarRows } from './sidebarRowsModel.js';
 import './ConversationList.css';
 
 const API_BASE = '/api';
+
+function buildWebArchiveAccountKey({ authenticated, userId }) {
+  if (!authenticated) return '';
+  const uid = userId != null ? String(userId).trim() : '';
+  if (!uid) return '';
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : '';
+  return `${origin}|${API_BASE}|${uid}`;
+}
 const EMPTY_ARCHIVED_IDS = new Set();
+const EMPTY_ARRAY = [];
+const EMPTY_OBJECT = {};
 const ARCHIVE_OUT_FALLBACK_MS = 480;
 
 /** 在新标签页打开对话（当前页不跳转）；路径与路由 /c/:id 一致 */
@@ -113,16 +126,21 @@ export default function ConversationList({
   onBackgroundTasks,
   archivedIds = EMPTY_ARCHIVED_IDS,
   archiveSupported = false,
+  canArchive: canArchiveProp,
+  canOpenArchivedView: canOpenArchivedViewProp,
   archiveError = '',
   onClearArchiveError,
   onSetConversationArchived,
   onArchiveFrame,
   onRefreshArchives,
+  onOwnedConversationIdsChange,
 }) {
   const navigate = useNavigate();
   // 由 Chat 透传：进入 /settings/* 时也保持稳定，避免侧栏 active 高亮闪一下、
   // 依赖会话 id 的 effect 误以为切了会话。
   const conversationId = activeConversationId;
+  const activeConversationIdRef = useRef(conversationId);
+  activeConversationIdRef.current = conversationId;
   // 用 ref 持有，避免回调身份变化导致 inbox SSE effect 重订阅
   const onConversationRunRef = useRef(onConversationRun);
   onConversationRunRef.current = onConversationRun;
@@ -138,9 +156,22 @@ export default function ConversationList({
   onArchiveFrameRef.current = onArchiveFrame;
   const onRefreshArchivesRef = useRef(onRefreshArchives);
   onRefreshArchivesRef.current = onRefreshArchives;
+  const onOwnedConversationIdsChangeRef = useRef(onOwnedConversationIdsChange);
+  onOwnedConversationIdsChangeRef.current = onOwnedConversationIdsChange;
   const { authenticated, getAuthHeaders, user } = useAuthContext();
   const { timeZone } = useDisplaySettings();
-  const userIdForCache = user?.id ? String(user.id) : null;
+  const userIdForCache = authenticated && user?.id ? String(user.id) : null;
+  const accountKey = buildWebArchiveAccountKey({ authenticated, userId: user?.id });
+  const activeAccountKeyRef = useRef(accountKey);
+  activeAccountKeyRef.current = accountKey;
+  const loadConversationsAcRef = useRef(null);
+  const loadConversationsSeqRef = useRef(0);
+  const inboxConnectionSeqRef = useRef(0);
+  const canArchive = canArchiveProp !== undefined ? Boolean(canArchiveProp) : Boolean(archiveSupported);
+  const canOpenArchivedView =
+    canOpenArchivedViewProp !== undefined
+      ? Boolean(canOpenArchivedViewProp)
+      : Boolean(canArchive || (archivedIds && archivedIds.size > 0));
   /**
    * SWR seed：上次拉到的 conversations / projects / foldersByProject 在 localStorage 里有一份镜像，
    * 挂载时立刻拿来渲染，本轮 fetch 回来后再按内容指纹决定是否真 setState。
@@ -150,34 +181,109 @@ export default function ConversationList({
     () => (userIdForCache ? readSidebarSnapshot(userIdForCache) : null),
     [userIdForCache],
   );
-  const [conversations, setConversations] = useState(() => {
+  const initialSeedConversations = useMemo(() => {
     const cached = initialSidebarSnapshot?.conversations;
-    if (!Array.isArray(cached) || cached.length === 0) return [];
+    if (!Array.isArray(cached) || cached.length === 0) return EMPTY_ARRAY;
     return decryptConvListTitles(cached);
-  });
-  const conversationsFingerprintRef = useRef(
-    conversationListFingerprint(initialSidebarSnapshot?.conversations || []),
+  }, [initialSidebarSnapshot]);
+  const initialSeedProjects = useMemo(() => {
+    const cached = initialSidebarSnapshot?.projects;
+    return Array.isArray(cached) ? cached : EMPTY_ARRAY;
+  }, [initialSidebarSnapshot]);
+  const initialSeedFolders = useMemo(() => {
+    const cached = initialSidebarSnapshot?.foldersByProject;
+    return cached && typeof cached === 'object' ? cached : EMPTY_OBJECT;
+  }, [initialSidebarSnapshot]);
+
+  const [conversationsBucket, setConversationsBucket] = useState(() => ({
+    accountKey,
+    value: initialSeedConversations,
+  }));
+  const conversations = useMemo(
+    () => (conversationsBucket.accountKey === accountKey ? conversationsBucket.value : initialSeedConversations),
+    [conversationsBucket, accountKey, initialSeedConversations],
   );
+  const setConversations = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setConversationsBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : [];
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
+  const conversationsFingerprintRef = useRef({
+    accountKey,
+    fp: conversationListFingerprint(initialSidebarSnapshot?.conversations || []),
+  });
   /**
    * 服务端原始列表（密文形态）。加密子对话的钥匙是在别处（打开父对话时）才拿到的，
    * 到时候要拿这份原始数据重跑一遍解密 —— state 里那份 title 已经被换成明文/哨兵了，
    * 不能拿它当输入。
    */
-  const conversationsRawRef = useRef(initialSidebarSnapshot?.conversations || []);
+  const conversationsRawRef = useRef({
+    accountKey,
+    raw: initialSidebarSnapshot?.conversations || [],
+  });
   /**
    * 主侧栏 vs 「仅已归档」筛选（账户菜单入口）：二选一全表替换，不滚到底部展开折叠区。
    * @type {'active' | 'archived'}
    */
-  const [listView, setListView] = useState('active');
+  const [listViewState, setListViewState] = useState(() => ({ accountKey, view: 'active' }));
+  const listView = listViewState.accountKey === accountKey ? listViewState.view : 'active';
+  const setListView = useCallback((nextView) => {
+    const key = activeAccountKeyRef.current;
+    setListViewState((prev) => {
+      const cur = prev.accountKey === key ? prev.view : 'active';
+      const resolved = typeof nextView === 'function' ? nextView(cur) : nextView;
+      return { accountKey: key, view: resolved };
+    });
+  }, []);
   /** 侧栏「进行中」：来自 GET /conversations 的 chat_v2_running + /conversations/inbox/stream SSE */
-  const [chatV2RunningByConv, setChatV2RunningByConv] = useState({});
+  const [runningBucket, setRunningBucket] = useState(() => ({ accountKey, value: EMPTY_OBJECT }));
+  const chatV2RunningByConv = runningBucket.accountKey === accountKey ? runningBucket.value : EMPTY_OBJECT;
+  const setChatV2RunningByConv = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setRunningBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : {};
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
   /** chat_v2 刚结束未打开：列表对勾（打开会话 GET 后清除） */
-  const [chatV2UnreadByConv, setChatV2UnreadByConv] = useState({});
+  const [unreadBucket, setUnreadBucket] = useState(() => ({ accountKey, value: EMPTY_OBJECT }));
+  const chatV2UnreadByConv = unreadBucket.accountKey === accountKey ? unreadBucket.value : EMPTY_OBJECT;
+  const setChatV2UnreadByConv = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setUnreadBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : {};
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
   /** 等待用户结构化回应（高风险确认 / 选择题 / 批量标题授权 / 对话访问授权）：列表单槽最高优先级 */
-  const [chatV2AwaitingByConv, setChatV2AwaitingByConv] = useState({});
+  const [awaitingBucket, setAwaitingBucket] = useState(() => ({ accountKey, value: EMPTY_OBJECT }));
+  const chatV2AwaitingByConv = awaitingBucket.accountKey === accountKey ? awaitingBucket.value : EMPTY_OBJECT;
+  const setChatV2AwaitingByConv = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setAwaitingBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : {};
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
   /** 侧栏对话项右键菜单：{ conv, archived, x, y } | null */
   const [rowContextMenu, setRowContextMenu] = useState(null);
   const rowContextMenuRef = useRef(null);
+
+  useEffect(() => {
+    if (!onOwnedConversationIdsChangeRef.current) return;
+    if (!accountKey) {
+      onOwnedConversationIdsChangeRef.current('', new Set());
+      return;
+    }
+    const ids = new Set();
+    for (let i = 0; i < conversations.length; i += 1) {
+      const cid = String(conversations[i]?.id ?? '').trim();
+      if (cid) ids.add(cid);
+    }
+    onOwnedConversationIdsChangeRef.current(accountKey, ids);
+  }, [accountKey, conversations]);
 
   useEffect(() => {
     const id = String(conversationId || '').trim();
@@ -240,16 +346,30 @@ export default function ConversationList({
    * 存 task_id 集合而不是布尔：一个会话可能同时跑多个后台任务，粗粒度布尔会在其中一个结束时
    * 把整条会话的转圈误灭。
    */
-  const [bgTaskIdsByConv, setBgTaskIdsByConv] = useState({});
+  const [bgTaskBucket, setBgTaskBucket] = useState(() => ({ accountKey, value: EMPTY_OBJECT }));
+  const bgTaskIdsByConv = bgTaskBucket.accountKey === accountKey ? bgTaskBucket.value : EMPTY_OBJECT;
+  const setBgTaskIdsByConv = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setBgTaskBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : {};
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
   useEffect(() => { onBackgroundTasks?.(bgTaskIdsByConv); }, [bgTaskIdsByConv, onBackgroundTasks]);
   /**
    * 有 cache seed 时立刻渲染，不进 spinner；后台 fetch 仍走，回填同前。
    * 没 seed 时走老路径（loading=true 直到第一份 fetch 回来）。
    */
-  const [loading, setLoading] = useState(() => {
-    const cached = initialSidebarSnapshot?.conversations;
-    return !(Array.isArray(cached) && cached.length > 0);
-  });
+  const [loadingBucket, setLoadingBucket] = useState(() => ({
+    accountKey,
+    value: initialSeedConversations.length === 0,
+  }));
+  const loading = loadingBucket.accountKey === accountKey
+    ? loadingBucket.value
+    : initialSeedConversations.length === 0;
+  const setLoading = useCallback((val, targetKey = activeAccountKeyRef.current) => {
+    setLoadingBucket({ accountKey: targetKey, value: Boolean(val) });
+  }, []);
   const scrollParentRef = useRef(null);
   /** 正在播放「收进归档」动画的对话 id；动画期间暂留活跃列表展示淡出，服务端 PUT 已立即发出 */
   const [archivingOutId, setArchivingOutId] = useState(null);
@@ -261,13 +381,25 @@ export default function ConversationList({
   const fetchedMissingArchiveIdsRef = useRef(new Set());
 
   /** FlowTask 项目（来自 GET /api/flowtask/projects，含个人项目） */
-  const [projects, setProjects] = useState(() => {
-    const cached = initialSidebarSnapshot?.projects;
-    return Array.isArray(cached) ? cached : [];
-  });
-  const projectsFingerprintRef = useRef(
-    projectListFingerprint(initialSidebarSnapshot?.projects || []),
+  const [projectsBucket, setProjectsBucket] = useState(() => ({
+    accountKey,
+    value: initialSeedProjects,
+  }));
+  const projects = useMemo(
+    () => (projectsBucket.accountKey === accountKey ? projectsBucket.value : initialSeedProjects),
+    [projectsBucket, accountKey, initialSeedProjects],
   );
+  const setProjects = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setProjectsBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : [];
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
+  const projectsFingerprintRef = useRef({
+    accountKey,
+    fp: projectListFingerprint(initialSidebarSnapshot?.projects || []),
+  });
   const [, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState(null);
 
@@ -282,13 +414,25 @@ export default function ConversationList({
   const [expandedFolderIds, setExpandedFolderIdsState] = useState(() => getExpandedFlowtaskFolderIds());
 
   /** Flops 项目内子文件夹（按 project_id 索引） */
-  const [foldersByProject, setFoldersByProject] = useState(() => {
-    const cached = initialSidebarSnapshot?.foldersByProject;
-    return cached && typeof cached === 'object' ? cached : {};
-  });
-  const foldersFingerprintRef = useRef(
-    foldersByProjectFingerprint(initialSidebarSnapshot?.foldersByProject || {}),
+  const [foldersBucket, setFoldersBucket] = useState(() => ({
+    accountKey,
+    value: initialSeedFolders,
+  }));
+  const foldersByProject = useMemo(
+    () => (foldersBucket.accountKey === accountKey ? foldersBucket.value : initialSeedFolders),
+    [foldersBucket, accountKey, initialSeedFolders],
   );
+  const setFoldersByProject = useCallback((updater, targetKey = activeAccountKeyRef.current) => {
+    setFoldersBucket((prev) => {
+      const base = prev.accountKey === targetKey ? prev.value : {};
+      const next = typeof updater === 'function' ? updater(base) : updater;
+      return { accountKey: targetKey, value: next };
+    });
+  }, []);
+  const foldersFingerprintRef = useRef({
+    accountKey,
+    fp: foldersByProjectFingerprint(initialSidebarSnapshot?.foldersByProject || {}),
+  });
 
   /** 新建项目弹窗 */
   const [createProjectDialogOpen, setCreateProjectDialogOpen] = useState(false);
@@ -336,8 +480,20 @@ export default function ConversationList({
   }, []);
 
   useEffect(() => {
-    if (!authenticated) return;
-    loadConversations();
+    if (!authenticated || !accountKey) {
+      try { loadConversationsAcRef.current?.abort(); } catch { /* ignore */ }
+      loadConversationsAcRef.current = null;
+      return undefined;
+    }
+    conversationsRawRef.current = {
+      accountKey,
+      raw: initialSidebarSnapshot?.conversations || [],
+    };
+    conversationsFingerprintRef.current = {
+      accountKey,
+      fp: conversationListFingerprint(initialSidebarSnapshot?.conversations || []),
+    };
+    loadConversations({ silent: initialSeedConversations.length > 0 });
 
     const handleUpdate = () => {
       loadConversations({ silent: true });
@@ -346,39 +502,56 @@ export default function ConversationList({
     window.addEventListener('conversation-changed', handleUpdate);
 
     return () => {
+      try { loadConversationsAcRef.current?.abort(); } catch { /* ignore */ }
+      loadConversationsAcRef.current = null;
       window.removeEventListener('conversation-updated', handleUpdate);
       window.removeEventListener('conversation-changed', handleUpdate);
     };
-  }, [authenticated]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authenticated, accountKey]);
 
   /** 加载 FlowTask 项目；监听 flowtask-projects-changed 事件触发刷新 */
   useEffect(() => {
-    if (!authenticated) return;
+    if (!authenticated || !accountKey) return undefined;
+    const capturedKey = accountKey;
+    const capturedUserId = userIdForCache;
     let cancelled = false;
+    let activeAc = null;
+    projectsFingerprintRef.current = {
+      accountKey: capturedKey,
+      fp: projectListFingerprint(initialSidebarSnapshot?.projects || []),
+    };
     const load = async () => {
+      try { activeAc?.abort(); } catch { /* ignore */ }
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      activeAc = ac;
       try {
         setProjectsLoading(true);
         setProjectsError(null);
         const res = await fetch(`${API_BASE}/flowtask/projects`, {
           headers: getAuthHeaders(),
+          ...(ac ? { signal: ac.signal } : {}),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (cancelled) return;
+        if (cancelled || ac?.signal.aborted || activeAccountKeyRef.current !== capturedKey) return;
         const list = Array.isArray(data?.projects) ? data.projects : [];
-        if (userIdForCache) writeSidebarProjects(userIdForCache, list);
+        if (capturedUserId) writeSidebarProjects(capturedUserId, list);
         const nextFp = projectListFingerprint(list);
-        if (nextFp !== projectsFingerprintRef.current) {
-          projectsFingerprintRef.current = nextFp;
-          setProjects(list);
+        if (
+          projectsFingerprintRef.current.accountKey !== capturedKey ||
+          nextFp !== projectsFingerprintRef.current.fp
+        ) {
+          projectsFingerprintRef.current = { accountKey: capturedKey, fp: nextFp };
+          setProjects(list, capturedKey);
         }
       } catch (e) {
-        if (!cancelled) {
+        if (!cancelled && e?.name !== 'AbortError' && activeAccountKeyRef.current === capturedKey) {
           setProjectsError(e?.message || String(e));
           console.warn('flowtask projects load failed:', e);
         }
       } finally {
-        if (!cancelled) setProjectsLoading(false);
+        if (!cancelled && activeAccountKeyRef.current === capturedKey) setProjectsLoading(false);
       }
     };
     load();
@@ -386,15 +559,18 @@ export default function ConversationList({
     window.addEventListener('flowtask-projects-changed', handleChanged);
     return () => {
       cancelled = true;
+      try { activeAc?.abort(); } catch { /* ignore */ }
       window.removeEventListener('flowtask-projects-changed', handleChanged);
     };
-  }, [authenticated, getAuthHeaders]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authenticated, accountKey, getAuthHeaders]);
 
   /** 拉单个项目的子文件夹列表；失败时不抛，仅置空。 */
   const loadFoldersForProject = useCallback(
     async (pid) => {
       const id = String(pid || '').trim();
-      if (!id) return;
+      const capturedKey = activeAccountKeyRef.current;
+      if (!id || !capturedKey) return;
       try {
         const res = await fetch(
           `${API_BASE}/flowtask/projects/${encodeURIComponent(id)}/folders`,
@@ -402,26 +578,31 @@ export default function ConversationList({
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (activeAccountKeyRef.current !== capturedKey) return;
         const list = Array.isArray(data?.folders) ? data.folders : [];
-        setFoldersByProject((prev) => ({ ...prev, [id]: list }));
+        setFoldersByProject((prev) => ({ ...prev, [id]: list }), capturedKey);
       } catch (e) {
+        if (activeAccountKeyRef.current !== capturedKey) return;
         console.warn('flowtask folders load failed for', id, e);
-        setFoldersByProject((prev) => ({ ...prev, [id]: [] }));
+        setFoldersByProject((prev) => ({ ...prev, [id]: [] }), capturedKey);
       }
     },
-    [getAuthHeaders],
+    [getAuthHeaders, setFoldersByProject],
   );
 
   /** 项目集合变化时：批量拉 folders；并监听 flowtask-folders-changed 触发增量刷新 */
   useEffect(() => {
-    if (!authenticated) {
+    if (!authenticated || !accountKey) {
       setChatV2AwaitingByConv({});
       return undefined;
     }
+    const capturedKey = accountKey;
+    const capturedUserId = userIdForCache;
     let cancelled = false;
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const ids = projects.map((p) => String(p?.id || '')).filter(Boolean);
     if (ids.length === 0) {
-      setFoldersByProject({});
+      setFoldersByProject({}, capturedKey);
       return undefined;
     }
     (async () => {
@@ -430,29 +611,33 @@ export default function ConversationList({
           try {
             const res = await fetch(
               `${API_BASE}/flowtask/projects/${encodeURIComponent(pid)}/folders`,
-              { headers: getAuthHeaders() },
+              { headers: getAuthHeaders(), ...(ac ? { signal: ac.signal } : {}) },
             );
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
             return [pid, Array.isArray(data?.folders) ? data.folders : []];
           } catch (e) {
-            console.warn('flowtask folders load failed for', pid, e);
+            if (e?.name !== 'AbortError') console.warn('flowtask folders load failed for', pid, e);
             return [pid, []];
           }
         }),
       );
-      if (cancelled) return;
+      if (cancelled || ac?.signal.aborted || activeAccountKeyRef.current !== capturedKey) return;
       const next = {};
       for (const [pid, list] of entries) next[pid] = list;
-      if (userIdForCache) writeSidebarFoldersByProject(userIdForCache, next);
+      if (capturedUserId) writeSidebarFoldersByProject(capturedUserId, next);
       const nextFp = foldersByProjectFingerprint(next);
-      if (nextFp !== foldersFingerprintRef.current) {
-        foldersFingerprintRef.current = nextFp;
-        setFoldersByProject(next);
+      if (
+        foldersFingerprintRef.current.accountKey !== capturedKey ||
+        nextFp !== foldersFingerprintRef.current.fp
+      ) {
+        foldersFingerprintRef.current = { accountKey: capturedKey, fp: nextFp };
+        setFoldersByProject(next, capturedKey);
       }
     })();
 
     const handleChanged = (ev) => {
+      if (activeAccountKeyRef.current !== capturedKey) return;
       const pid = ev?.detail?.project_id ? String(ev.detail.project_id) : null;
       if (pid && ids.includes(pid)) {
         loadFoldersForProject(pid);
@@ -463,34 +648,36 @@ export default function ConversationList({
     window.addEventListener('flowtask-folders-changed', handleChanged);
     return () => {
       cancelled = true;
+      try { ac?.abort(); } catch { /* ignore */ }
       window.removeEventListener('flowtask-folders-changed', handleChanged);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projects, authenticated]);
+  }, [projects, authenticated, accountKey]);
 
   /**
    * 侧栏 inbox SSE：常驻长连推送 running / unread / 结构变化（sidebar_refresh）。
    * 网络抖动或服务端重启会让 reader.read() 返回 done:true 或 throw；外层用 connect/scheduleReconnect
    * 做指数退避自愈（1s, 2s, 4s, 8s, 16s, 30s cap），重连后立刻 silent 拉一次列表 / 项目 / 文件夹，
-   * 补齐断开期间漏掉的状态。组件卸载 / token 变化时 cancelled=true + abort 当前 AC，定时器一并清掉。
+   * 补齐断开期间漏掉的状态。组件卸载 / 账号切换时 cancelled=true + abort 当前 AC，定时器一并清掉。
    */
   useEffect(() => {
-    if (!authenticated) {
+    if (!authenticated || !accountKey) {
       setChatV2AwaitingByConv({});
       return undefined;
     }
+    const capturedKey = accountKey;
     let cancelled = false;
     let attempt = 0;
     let activeAc = null;
     let backoffTimer = null;
 
     const scheduleReconnect = () => {
-      if (cancelled || backoffTimer != null) return;
+      if (cancelled || backoffTimer != null || activeAccountKeyRef.current !== capturedKey) return;
       attempt += 1;
       const delay = Math.min(30_000, 1000 * Math.pow(2, Math.min(5, attempt - 1)));
       backoffTimer = window.setTimeout(() => {
         backoffTimer = null;
-        if (cancelled) return;
+        if (cancelled || activeAccountKeyRef.current !== capturedKey) return;
         // 断线期间漏掉的会话 / 项目 / folders 用 silent 拉一次校正；事件触发各自的 reload
         try { loadConversations({ silent: true }); } catch { /* ignore */ }
         try { window.dispatchEvent(new Event('flowtask-projects-changed')); } catch { /* ignore */ }
@@ -500,31 +687,33 @@ export default function ConversationList({
     };
 
     const handleSidebarRefresh = () => {
+      if (cancelled || activeAccountKeyRef.current !== capturedKey) return;
       try { loadConversations({ silent: true }); } catch { /* ignore */ }
       try { window.dispatchEvent(new Event('flowtask-projects-changed')); } catch { /* ignore */ }
       try { window.dispatchEvent(new CustomEvent('flowtask-folders-changed', { detail: {} })); } catch { /* ignore */ }
     };
 
     const connect = async () => {
-      if (cancelled) return;
+      if (cancelled || activeAccountKeyRef.current !== capturedKey) return;
       const ac = new AbortController();
       activeAc = ac;
+      const connId = ++inboxConnectionSeqRef.current;
       try {
         const res = await fetch(`${API_BASE}/conversations/inbox/stream`, {
           headers: getAuthHeaders(),
           signal: ac.signal,
         });
+        if (cancelled || ac.signal.aborted || activeAccountKeyRef.current !== capturedKey) return;
         if (!res.ok || !res.body) {
           throw new Error(`inbox stream HTTP ${res.status}`);
         }
         attempt = 0; // 成功握上就重置 backoff
-        let seenArchiveOnConn = false;
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        while (!cancelled) {
+        while (!cancelled && activeAccountKeyRef.current === capturedKey) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || cancelled || activeAccountKeyRef.current !== capturedKey) break;
           buffer += decoder.decode(value, { stream: true });
           let sep;
           while ((sep = buffer.indexOf('\n\n')) !== -1) {
@@ -534,16 +723,14 @@ export default function ConversationList({
             if (!dataLine) continue;
             const raw = dataLine.slice(5).trim();
             if (!raw) continue;
+            if (cancelled || activeAccountKeyRef.current !== capturedKey) break;
             try {
               const msg = JSON.parse(raw);
-              if (msg.type === 'inbox_snapshot') {
-                seenArchiveOnConn = false;
-              }
               if (msg.type === 'conversation_archives') {
-                const firstOnConnection = !seenArchiveOnConn;
-                seenArchiveOnConn = true;
+                // 绑定真实连接身份 connId（绝不随同连接重复 inbox_snapshot 重置），
+                // 首帧标记仅在 sync 校验为有效归档帧后消费。
                 try {
-                  onArchiveFrameRef.current?.(msg, firstOnConnection);
+                  onArchiveFrameRef.current?.(msg, { connectionId: connId, accountKey: capturedKey });
                 } catch {
                   /* ignore */
                 }
@@ -551,6 +738,7 @@ export default function ConversationList({
               if (msg.type === 'inbox_snapshot' && msg.running && typeof msg.running === 'object') {
                 setChatV2RunningByConv(
                   Object.fromEntries(Object.entries(msg.running).filter(([, v]) => v === true)),
+                  capturedKey,
                 );
               }
               if (
@@ -575,7 +763,7 @@ export default function ConversationList({
                 } catch {
                   /* ignore */
                 }
-                setChatV2UnreadByConv(nextUnread);
+                setChatV2UnreadByConv(nextUnread, capturedKey);
               }
               if (
                 msg.type === 'inbox_snapshot' &&
@@ -586,7 +774,7 @@ export default function ConversationList({
                 setChatV2AwaitingByConv((prev) => reduceAwaitingUserFromEvent(prev, msg));
               }
               if (['inbox_snapshot', 'cloud_background', 'task_status'].includes(msg.type)) {
-                setBgTaskIdsByConv(prev => reduceBackgroundTasks(prev, msg));
+                setBgTaskIdsByConv((prev) => reduceBackgroundTasks(prev, msg), capturedKey);
                 if (msg.type === 'inbox_snapshot') window.dispatchEvent(new Event('flopsInboxReconnected'));
                 if (msg.type === 'task_status') window.dispatchEvent(new CustomEvent('flopsInboxTaskStatus', {
                   detail: {deviceId: msg.device_id, conversationId: msg.conversation_id, taskId: msg.task_id},
@@ -599,7 +787,7 @@ export default function ConversationList({
                   if (msg.running) next[id] = true;
                   else delete next[id];
                   return next;
-                });
+                }, capturedKey);
                 // 透传给 Chat：当前打开的对话由空闲变运行（多为后台自主触发）→ Chat 自动订阅实时流
                 try {
                   onConversationRunRef.current?.(id, !!msg.running);
@@ -615,7 +803,7 @@ export default function ConversationList({
                   if (msg.unread) next[id] = true;
                   else delete next[id];
                   return next;
-                });
+                }, capturedKey);
                 try {
                   onConversationUnreadEventRef.current?.(
                     id,
@@ -704,7 +892,7 @@ export default function ConversationList({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authenticated, userIdForCache]);
+  }, [authenticated, accountKey]);
 
   const clearArchivingOut = useCallback((expectedId = null) => {
     if (expectedId != null && archivingOutIdRef.current !== expectedId) return;
@@ -720,16 +908,15 @@ export default function ConversationList({
   useEffect(() => {
     clearArchivingOut();
     setUnarchiveInIds(new Set());
-    setListView('active');
     fetchedMissingArchiveIdsRef.current = new Set();
-  }, [authenticated, userIdForCache, clearArchivingOut]);
+  }, [authenticated, accountKey, clearArchivingOut]);
 
-  /** 服务端不支持归档时自动退出「仅已归档」筛选视图 */
+  /** 无归档入口且无已归档项时自动退出「仅已归档」筛选视图 */
   useEffect(() => {
-    if (!archiveSupported && listView === 'archived') {
+    if (!canOpenArchivedView && listView === 'archived') {
       setListView('active');
     }
-  }, [archiveSupported, listView]);
+  }, [canOpenArchivedView, listView, setListView]);
 
   /** 别端新建并归档的会话可能尚未出现在本地 conversations：按需静默拉一次列表对齐卡片 */
   useEffect(() => {
@@ -794,13 +981,15 @@ export default function ConversationList({
    */
   useEffect(() => {
     const onKConvCacheUpdated = () => {
-      const raw = conversationsRawRef.current;
+      const snap = conversationsRawRef.current;
+      if (!snap || snap.accountKey !== activeAccountKeyRef.current) return;
+      const raw = snap.raw;
       if (!Array.isArray(raw) || raw.length === 0) return;
-      setConversations(decryptConvListTitles(raw));
+      setConversations(decryptConvListTitles(raw), snap.accountKey);
     };
     window.addEventListener(KCONV_CACHE_UPDATED_EVENT, onKConvCacheUpdated);
     return () => window.removeEventListener(KCONV_CACHE_UPDATED_EVENT, onKConvCacheUpdated);
-  }, []);
+  }, [setConversations]);
 
   /**
    * 列表驱动自动 mint：把列表里所有 pre-mint 的加密子对话就地升级成 direct。
@@ -856,24 +1045,43 @@ export default function ConversationList({
 
   const loadConversations = async (opts = {}) => {
     const silent = Boolean(opts.silent);
+    const capturedKey = activeAccountKeyRef.current;
+    const capturedUserId = userIdForCache;
+    if (!capturedKey) return;
+    try { loadConversationsAcRef.current?.abort(); } catch { /* ignore */ }
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    loadConversationsAcRef.current = ac;
+    const reqSeq = ++loadConversationsSeqRef.current;
     try {
-      if (!silent) setLoading(true);
+      if (!silent) setLoading(true, capturedKey);
       const response = await fetch(`${API_BASE}/conversations`, {
         headers: getAuthHeaders(),
+        ...(ac ? { signal: ac.signal } : {}),
       });
+      if (ac?.signal.aborted || activeAccountKeyRef.current !== capturedKey || reqSeq !== loadConversationsSeqRef.current) {
+        return;
+      }
       if (response.ok) {
         const dataRaw = await response.json();
+        if (ac?.signal.aborted || activeAccountKeyRef.current !== capturedKey || reqSeq !== loadConversationsSeqRef.current) {
+          return;
+        }
         const data = decryptConvListTitles(dataRaw);
-        if (Array.isArray(dataRaw)) conversationsRawRef.current = dataRaw;
+        if (Array.isArray(dataRaw)) {
+          conversationsRawRef.current = { accountKey: capturedKey, raw: dataRaw };
+        }
         // SWR：缓存写服务端 raw（仍是 ciphertext，与 zero-plaintext 约定一致）
-        if (userIdForCache && Array.isArray(dataRaw)) {
-          writeSidebarConversations(userIdForCache, dataRaw);
+        if (capturedUserId && Array.isArray(dataRaw)) {
+          writeSidebarConversations(capturedUserId, dataRaw);
         }
         // 内容指纹相同就不真 setState，避免列表 / 虚拟器多余 rerender
         const nextFp = conversationListFingerprint(dataRaw);
-        if (nextFp !== conversationsFingerprintRef.current) {
-          conversationsFingerprintRef.current = nextFp;
-          setConversations(data);
+        if (
+          conversationsFingerprintRef.current.accountKey !== capturedKey ||
+          nextFp !== conversationsFingerprintRef.current.fp
+        ) {
+          conversationsFingerprintRef.current = { accountKey: capturedKey, fp: nextFp };
+          setConversations(data, capturedKey);
         }
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };
@@ -884,7 +1092,7 @@ export default function ConversationList({
             }
           });
           return next;
-        });
+        }, capturedKey);
         setChatV2UnreadByConv((prev) => {
           const next = { ...prev };
           data.forEach((c) => {
@@ -894,15 +1102,20 @@ export default function ConversationList({
             }
           });
           return next;
-        });
-        setChatV2AwaitingByConv((prev) => mergeAwaitingUserFromList(prev, data));
+        }, capturedKey);
+        setChatV2AwaitingByConv((prev) => mergeAwaitingUserFromList(prev, data), capturedKey);
         // 列表已经渲染出去了，mint 在后台补做，不 await（它要打好几趟网络）
         void autoMintFromList(dataRaw);
       }
     } catch (error) {
-      console.error('加载对话列表失败:', error);
+      if (error?.name !== 'AbortError' && activeAccountKeyRef.current === capturedKey) {
+        console.error('加载对话列表失败:', error);
+      }
     } finally {
-      if (!silent) setLoading(false);
+      if (loadConversationsAcRef.current === ac) loadConversationsAcRef.current = null;
+      if (!silent && activeAccountKeyRef.current === capturedKey && reqSeq === loadConversationsSeqRef.current) {
+        setLoading(false, capturedKey);
+      }
     }
   };
   loadConversationsRef.current = loadConversations;
@@ -963,9 +1176,10 @@ export default function ConversationList({
   const handleArchiveConversation = useCallback(
     (e, id) => {
       e.stopPropagation();
-      if (!archiveSupported || !onSetConversationArchived) return;
+      if (!canArchive || !onSetConversationArchived) return;
       const sid = String(id);
       if (archivingOutIdRef.current === sid) return;
+      const capturedKey = activeAccountKeyRef.current;
 
       // 仅在「相同分组」内找邻居：跨项目跳走会让用户更困惑
       const conv = conversations.find((c) => String(c.id) === sid);
@@ -985,6 +1199,9 @@ export default function ConversationList({
         else if (idx > 0) neighborId = peers[idx - 1].id;
       }
 
+      const wasActive = String(conversationId || '') === sid;
+      const targetPath = neighborId != null ? `/c/${neighborId}` : '/';
+
       const preferInstant =
         typeof window !== 'undefined' &&
         Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
@@ -1000,20 +1217,23 @@ export default function ConversationList({
         }
       }
 
-      if (conversationId === sid) {
-        if (neighborId != null) navigate(`/c/${neighborId}`);
-        else navigate('/');
-      }
-
-      void Promise.resolve(onSetConversationArchived(sid, true)).catch((err) => {
-        clearArchivingOut(sid);
-        if (!err?.disposed) {
-          console.error('归档对话失败:', err);
-        }
-      });
+      // 归档当前对话必须在服务端/本地归档确认成功后再导航，避免失败时提前把用户跳离当前对话。
+      void Promise.resolve(onSetConversationArchived(sid, true))
+        .then(() => {
+          if (activeAccountKeyRef.current !== capturedKey) return;
+          if (wasActive && String(activeConversationIdRef.current || '') === sid) {
+            navigate(targetPath);
+          }
+        })
+        .catch((err) => {
+          clearArchivingOut(sid);
+          if (!err?.disposed) {
+            console.error('归档对话失败:', err);
+          }
+        });
     },
     [
-      archiveSupported,
+      canArchive,
       archivedIds,
       clearArchivingOut,
       conversationId,
@@ -1036,7 +1256,7 @@ export default function ConversationList({
   const handleUnarchiveConversation = useCallback(
     (e, id) => {
       e.stopPropagation();
-      if (!archiveSupported || !onSetConversationArchived) return;
+      if (!onSetConversationArchived) return;
       const sid = String(id);
       clearArchivingOut(sid);
 
@@ -1063,7 +1283,7 @@ export default function ConversationList({
         }
       });
     },
-    [archiveSupported, clearArchivingOut, onSetConversationArchived],
+    [clearArchivingOut, onSetConversationArchived],
   );
 
   const handleUnarchiveInAnimationEnd = useCallback((e, convId) => {
@@ -1899,7 +2119,7 @@ export default function ConversationList({
         })}
       </div>
       {archived ? (
-        archiveSupported ? (
+        onSetConversationArchived ? (
           <span className="conversation-item-action-slot conversation-item-action-slot--unarchive">
             <UsageHoverTooltip
               content="取消归档"
@@ -1948,7 +2168,7 @@ export default function ConversationList({
               </UsageHoverTooltip>
             </span>
           ) : null}
-          {archiveSupported ? (
+          {canArchive && onSetConversationArchived ? (
             <span className="conversation-item-action-slot conversation-item-action-slot--archive">
               <UsageHoverTooltip
                 content="归档"
@@ -2009,10 +2229,10 @@ export default function ConversationList({
   /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
   useEffect(() => {
     if (expandArchivedSignal == null || expandArchivedSignal === 0) return;
-    if (!archiveSupported) return;
+    if (!canOpenArchivedView) return;
     setListView('archived');
     void onRefreshArchivesRef.current?.();
-  }, [expandArchivedSignal, archiveSupported]);
+  }, [expandArchivedSignal, canOpenArchivedView, setListView]);
 
   /** 切换主栏 / 已归档时回到列表顶部，避免保留旧滚动位置 */
   useEffect(() => {
@@ -2596,7 +2816,7 @@ export default function ConversationList({
                 </button>
               ) : null}
               {rowContextMenu.archived ? (
-                archiveSupported ? (
+                onSetConversationArchived ? (
                   <button
                     type="button"
                     role="menuitem"
@@ -2613,7 +2833,7 @@ export default function ConversationList({
                 ) : null
               ) : (
                 <>
-                  {archiveSupported ? (
+                  {canArchive && onSetConversationArchived ? (
                     <button
                       type="button"
                       role="menuitem"

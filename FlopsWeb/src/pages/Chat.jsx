@@ -221,7 +221,11 @@ import ModelPicker from '../components/ModelPicker';
 import ThinkingStrengthPicker from '../components/ThinkingStrengthPicker';
 import { useThinkingStrength } from '../hooks/useThinkingStrength.js';
 import { useSpeedPreference } from '../hooks/useSpeedPreference.js';
-import { useConversationArchives } from '../hooks/useConversationArchives.js';
+import {
+  buildWebArchiveAccountKey,
+  useConversationArchives,
+} from '../hooks/useConversationArchives.js';
+import { readSidebarSnapshot } from '../utils/sidebarSnapshotCache.js';
 import AgentPicker from '../components/AgentPicker';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { ADMIN_USER_IDS, FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
@@ -2204,9 +2208,46 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [conversationSidebarResizing, setConversationSidebarResizing] = useState(false);
   /** 底栏账户菜单「已归档的对话」：递增以切换侧栏为「仅已归档」筛选视图 */
   const [expandArchivedSeq, setExpandArchivedSeq] = useState(0);
+  const archiveAccountKey = buildWebArchiveAccountKey({ authenticated, userId: user?.id });
+  const seededOwnedConvIds = useMemo(() => {
+    if (!authenticated || !user?.id) return new Set();
+    const snap = readSidebarSnapshot(String(user.id));
+    const list = Array.isArray(snap?.conversations) ? snap.conversations : [];
+    const out = new Set();
+    for (let i = 0; i < list.length; i += 1) {
+      const cid = String(list[i]?.id ?? '').trim();
+      if (cid) out.add(cid);
+    }
+    return out;
+  }, [authenticated, user?.id]);
+  const [ownedConvIdsBucket, setOwnedConvIdsBucket] = useState(() => ({
+    accountKey: archiveAccountKey,
+    ids: seededOwnedConvIds,
+  }));
+  const handleOwnedConversationIdsChange = useCallback((key, ids) => {
+    setOwnedConvIdsBucket({ accountKey: key, ids });
+  }, []);
+  const ownedConversationIds = useMemo(() => {
+    if (!archiveAccountKey) return new Set();
+    const base =
+      ownedConvIdsBucket.accountKey === archiveAccountKey
+        ? ownedConvIdsBucket.ids
+        : seededOwnedConvIds;
+    const loadedId = conversation?.id != null ? String(conversation.id).trim() : '';
+    const loadedOwner = conversation?.user_id != null ? String(conversation.user_id).trim() : '';
+    const canIncludeLoaded =
+      Boolean(loadedId) &&
+      (!loadedOwner || loadedOwner === String(user?.id ?? '').trim());
+    if (!canIncludeLoaded || base.has(loadedId)) return base;
+    const merged = new Set(base);
+    merged.add(loadedId);
+    return merged;
+  }, [archiveAccountKey, ownedConvIdsBucket, seededOwnedConvIds, conversation?.id, conversation?.user_id, user?.id]);
   const {
     archivedIds: archivedConversationIds,
     archiveSupported,
+    canArchive,
+    canOpenArchivedView,
     archiveError,
     clearArchiveError,
     setConversationArchived,
@@ -2216,6 +2257,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     authenticated,
     userId: user?.id,
     getAuthHeaders,
+    ownedConversationIds,
   });
   const conversationSidebarResizeStartX = useRef(0);
   const conversationSidebarResizeStartWidth = useRef(0);
@@ -9894,11 +9936,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onBackgroundTasks={setBackgroundTasksByConversation}
           archivedIds={archivedConversationIds}
           archiveSupported={archiveSupported}
+          canArchive={canArchive}
+          canOpenArchivedView={canOpenArchivedView}
           archiveError={archiveError}
           onClearArchiveError={clearArchiveError}
           onSetConversationArchived={setConversationArchived}
           onArchiveFrame={applyArchiveFrame}
           onRefreshArchives={refreshArchives}
+          onOwnedConversationIdsChange={handleOwnedConversationIdsChange}
         />
         <AccountMenu
           user={user}
@@ -9906,7 +9951,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           variant="sidebar"
           className="chat-sidebar-account-menu"
           onOpenArchivedConversations={
-            archiveSupported ? () => setExpandArchivedSeq((n) => n + 1) : undefined
+            canOpenArchivedView ? () => setExpandArchivedSeq((n) => n + 1) : undefined
           }
         />
         <div
@@ -10117,7 +10162,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               })()}
               isArchived={Boolean(conversationId && archivedConversationIds.has(String(conversationId)))}
               onToggleArchive={
-                archiveSupported && conversation && conversationId
+                conversation &&
+                conversationId &&
+                (canArchive || archivedConversationIds.has(String(conversationId)))
                   ? () => {
                       const sid = String(conversationId);
                       const nextArchived = !archivedConversationIds.has(sid);

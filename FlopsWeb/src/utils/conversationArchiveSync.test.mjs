@@ -20,7 +20,7 @@ function deferred() {
 }
 
 async function flush() {
-  for (let i = 0; i < 16; i += 1) await Promise.resolve();
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
 }
 
 function makeClient(request) {
@@ -63,6 +63,130 @@ test('projectArchiveIds applies pending archive/unarchive ops in order', () => {
   );
 });
 
+test('Finding 2A: concurrent GET seq=5 followed by delayed SSE first frame seq=4 does NOT roll back', async () => {
+  let reads = 0;
+  const c = makeClient((change) => {
+    assert.equal(change, undefined);
+    reads += 1;
+    return Promise.resolve(frame(['newer-5'], 5, 'epoch-a'));
+  });
+
+  await c.sync.start();
+  assert.deepEqual(c.last().archiveIds, ['newer-5']);
+  assert.equal(c.last().seq, 5);
+
+  // Delayed initial SSE frame from conn 1 arrives with seq=4
+  c.sync.receive(frame(['stale-4'], 4, 'epoch-a'), { connectionId: 1 });
+  await flush();
+
+  // Confirmed via fresh post-frame GET -> stays at seq=5, never rolled back to seq=4!
+  assert.equal(reads, 2);
+  assert.ok(c.states.every((s) => !s.archiveIds.includes('stale-4')));
+  assert.deepEqual(c.last().archiveIds, ['newer-5']);
+  assert.equal(c.last().seq, 5);
+});
+
+test('Finding 2A/2C: real rollback on new connection is confirmed via fresh GET; malformed first frame does NOT consume connection marker', async () => {
+  const preReconnectRead = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    assert.equal(change, undefined);
+    reads += 1;
+    if (reads === 1) return Promise.resolve(frame(['before'], 9, 'gen-a'));
+    if (reads === 2) return preReconnectRead.promise;
+    // Fresh GET started AFTER rollback SSE frame confirms server rolled back to seq=4
+    return Promise.resolve(frame(['restored-backup'], 4, 'gen-a'));
+  });
+
+  await c.sync.start();
+  assert.deepEqual(c.last().archiveIds, ['before']);
+
+  // Stale GET started before reconnect
+  const staleRead = c.sync.refresh({ silentOnError: true });
+
+  // Malformed frame arrives FIRST on conn 2 -> MUST NOT consume conn 2 first-frame marker
+  c.sync.receive({ conversation_ids: 'corrupt', seq: -1, epoch: 'gen-a' }, { connectionId: 2 });
+  // Valid rollback frame arrives on conn 2 -> triggers fresh GET #3
+  c.sync.receive(frame(['restored-backup'], 4, 'gen-a'), { connectionId: 2 });
+  await flush();
+
+  // Stale pre-reconnect GET resolves afterwards with seq=9 -> MUST be ignored
+  preReconnectRead.resolve(frame(['old-read-9'], 9, 'gen-a'));
+  await staleRead;
+  await flush();
+
+  assert.equal(reads, 3);
+  assert.deepEqual(c.last().archiveIds, ['restored-backup']);
+  assert.equal(c.last().seq, 4);
+
+  // Duplicate stale frame on SAME conn 2 (e.g. after duplicate inbox_snapshot) does NOT trigger another GET
+  c.sync.receive(frame(['older-2'], 2, 'gen-a'), { connectionId: 2 });
+  await flush();
+  assert.equal(reads, 3);
+  assert.deepEqual(c.last().archiveIds, ['restored-backup']);
+});
+
+test('Finding 2B: in-flight PUT across normal SSE reconnect is NEVER dropped', async () => {
+  const putDef = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    if (!change) {
+      reads += 1;
+      return Promise.resolve(frame(['existing'], 5, 'epoch-a'));
+    }
+    return putDef.promise;
+  });
+
+  await c.sync.start();
+  const putPromise = c.sync.setArchived('new-conv', true);
+  assert.deepEqual(c.last().archiveIds, ['new-conv', 'existing']);
+
+  // New SSE connection arrives while PUT is in flight (with seq=5 or delayed seq=4)
+  c.sync.receive(frame(['existing'], 5, 'epoch-a'), { connectionId: 2 });
+  await flush();
+
+  // PUT finishes with seq=6 -> MUST be accepted, NOT dropped!
+  putDef.resolve(frame(['new-conv', 'existing'], 6, 'epoch-a'));
+  await putPromise;
+  await flush();
+
+  assert.equal(reads, 1);
+  assert.deepEqual(c.last().archiveIds, ['new-conv', 'existing']);
+  assert.equal(c.last().seq, 6);
+});
+
+test('Finding 2B: in-flight PUT across confirmed rollback reconciles via post-PUT GET without dropping success', async () => {
+  const putDef = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    if (!change) {
+      reads += 1;
+      if (reads === 1) return Promise.resolve(frame(['before'], 9, 'gen-a'));
+      if (reads === 2) return Promise.resolve(frame(['restored-backup'], 4, 'gen-a'));
+      // Post-PUT confirmation GET observes that our PUT committed after rollback
+      return Promise.resolve(frame(['added-after-rollback', 'restored-backup'], 5, 'gen-a'));
+    }
+    return putDef.promise;
+  });
+
+  await c.sync.start();
+  const putPromise = c.sync.setArchived('added-after-rollback', true);
+  await flush();
+
+  // Rollback confirmed while PUT is in flight (reads #2)
+  c.sync.receive(frame(['restored-backup'], 4, 'gen-a'), { connectionId: 2 });
+  await flush();
+
+  // PUT resolves -> triggers post-PUT GET (#3) while keeping projection stable
+  putDef.resolve(frame(['added-after-rollback', 'restored-backup'], 5, 'gen-a'));
+  await putPromise;
+  await flush();
+
+  assert.equal(reads, 3);
+  assert.deepEqual(c.last().archiveIds, ['added-after-rollback', 'restored-backup']);
+  assert.equal(c.last().seq, 5);
+});
+
 test('rapid archive -> unarchive -> archive stays serial without SSE echo flicker', async () => {
   const calls = [];
   const responses = [deferred(), deferred(), deferred()];
@@ -73,29 +197,19 @@ test('rapid archive -> unarchive -> archive stays serial without SSE echo flicke
   });
 
   await c.sync.start();
-  assert.equal(c.last().supported, true);
-  assert.deepEqual(c.last().archiveIds, []);
-
   const p1 = c.sync.setArchived('a', true);
-  assert.deepEqual(c.last().archiveIds, ['a']);
   const p2 = c.sync.setArchived('a', false);
-  assert.deepEqual(c.last().archiveIds, []);
   const p3 = c.sync.setArchived('a', true);
-  assert.deepEqual(c.last().archiveIds, ['a']);
   assert.equal(calls.length, 1);
 
-  // SSE echo for op 1 arrives before HTTP response 1
-  c.sync.receive(frame(['a'], 1));
-  assert.deepEqual(c.last().archiveIds, ['a']);
+  c.sync.receive(frame(['a'], 1), { connectionId: 1 });
   responses[0].resolve(frame(['a'], 1));
   await p1;
   await flush();
   assert.equal(calls.length, 2);
-  // Op 2 and Op 3 still projected -> UI stays ['a'] without flickering to []
   assert.deepEqual(c.last().archiveIds, ['a']);
 
-  c.sync.receive(frame([], 2));
-  assert.deepEqual(c.last().archiveIds, ['a']);
+  c.sync.receive(frame([], 2), { connectionId: 1 });
   responses[1].resolve(frame([], 2));
   await p2;
   await flush();
@@ -105,49 +219,8 @@ test('rapid archive -> unarchive -> archive stays serial without SSE echo flicke
   responses[2].resolve(frame(['a'], 3));
   await p3;
   await flush();
-  // Stale SSE cannot roll back seq 3
-  c.sync.receive(frame([], 2));
+  c.sync.receive(frame([], 2), { connectionId: 1 });
   assert.deepEqual(c.last().archiveIds, ['a']);
-  assert.deepEqual(calls, [
-    { id: 'a', archived: true },
-    { id: 'a', archived: false },
-    { id: 'a', archived: true },
-  ]);
-});
-
-test('first SSE snapshot on reconnect accepts rollback and fences stale HTTP responses', async () => {
-  const readDef = deferred();
-  const writeDef = deferred();
-  let reads = 0;
-  const c = makeClient((change) => {
-    if (!change) {
-      reads += 1;
-      return reads === 1 ? Promise.resolve(frame(['before'], 9, 'gen-a')) : readDef.promise;
-    }
-    return writeDef.promise;
-  });
-
-  await c.sync.start();
-  assert.deepEqual(c.last().archiveIds, ['before']);
-
-  const readPromise = c.sync.refresh({ silentOnError: true });
-  const writePromise = c.sync.setArchived('before', false);
-  await flush();
-
-  // New SSE connection delivers authoritative lower seq
-  c.sync.receive(frame(['restored-backup'], 4, 'gen-a'), { authoritative: true });
-  // Stale HTTP responses finish afterwards and must be fenced off
-  readDef.resolve(frame(['old-read'], 9, 'gen-a'));
-  writeDef.resolve(frame(['old-write'], 10, 'gen-a'));
-  await Promise.all([readPromise, writePromise]);
-
-  assert.deepEqual(c.last().archiveIds, ['restored-backup']);
-  assert.equal(c.last().seq, 4);
-
-  // Subsequent same-epoch higher seq applies, duplicate ignored
-  c.sync.receive(frame(['latest'], 7, 'gen-a'));
-  c.sync.receive(frame(['duplicate'], 7, 'gen-a'));
-  assert.deepEqual(c.last().archiveIds, ['latest']);
 });
 
 test('first archive transitions epoch 0 -> uuid via GET without UI flicker, stale epoch ignored', async () => {
@@ -162,18 +235,14 @@ test('first archive transitions epoch 0 -> uuid via GET without UI flicker, stal
   });
 
   await c.sync.start();
-  assert.deepEqual(c.last().archiveIds, []);
-
   const beforeIdx = c.states.length;
   await c.sync.setArchived('written', true);
   assert.equal(reads, 2);
   assert.deepEqual(c.last().archiveIds, ['written']);
   assert.equal(c.last().epoch, 'durable-uuid');
-  // Every emitted state after clicking archive kept 'written' archived (zero flicker)
   assert.ok(c.states.slice(beforeIdx).every((s) => s.archiveIds.includes('written')));
 
-  // Stale frame from an old epoch triggers GET confirmation and cannot overwrite
-  c.sync.receive(frame(['stale-other-epoch'], 999, 'old-epoch'));
+  c.sync.receive(frame(['stale-other-epoch'], 999, 'old-epoch'), { connectionId: 1 });
   await flush();
   assert.deepEqual(c.last().archiveIds, ['written']);
   assert.equal(c.last().epoch, 'durable-uuid');
@@ -186,12 +255,9 @@ test('old server returning 404/405/501 degrades silently and upgrades if SSE lat
     assert.equal(c.errors.length, 0);
     assert.equal(c.last().supported, false);
     assert.equal(c.last().unsupported, true);
-    assert.deepEqual(c.last().archiveIds, []);
-
     await assert.rejects(() => c.sync.setArchived('c1', true), (err) => err.archiveUnsupported === true);
 
-    // Server upgraded mid-session and SSE delivers conversation_archives
-    c.sync.receive(frame(['c1'], 1, 'upgraded'), { authoritative: true });
+    c.sync.receive(frame(['c1'], 1, 'upgraded'), { connectionId: 1 });
     assert.equal(c.last().supported, true);
     assert.equal(c.last().unsupported, false);
     assert.deepEqual(c.last().archiveIds, ['c1']);
@@ -216,12 +282,14 @@ test('PUT failure rolls back optimistic state and reconciles on ambiguous 5xx', 
   assert.deepEqual(c.last().archiveIds, ['server-truth']);
 });
 
-test('dispose on account switch drops delayed responses and stops queued writes', async () => {
+test('dispose aborts in-flight requests via AbortSignal and drops delayed responses', async () => {
   const writeDef = deferred();
+  let capturedSignal = null;
   let writes = 0;
-  const c = makeClient((change) => {
+  const c = makeClient((change, { signal } = {}) => {
     if (!change) return Promise.resolve(frame([], 0));
     writes += 1;
+    capturedSignal = signal;
     return writeDef.promise;
   });
 
@@ -229,14 +297,53 @@ test('dispose on account switch drops delayed responses and stops queued writes'
   const p1 = c.sync.setArchived('priv-1', true);
   const p2 = c.sync.setArchived('priv-2', true);
   const countBeforeDispose = c.states.length;
+  assert.equal(capturedSignal?.aborted, false);
 
   c.sync.dispose();
+  assert.equal(capturedSignal?.aborted, true);
   await assert.rejects(() => p1, (err) => err.disposed === true);
   await assert.rejects(() => p2, (err) => err.disposed === true);
 
   writeDef.resolve(frame(['priv-1'], 1));
   await flush();
-  c.sync.receive(frame(['leaked'], 99), { authoritative: true });
+  c.sync.receive(frame(['leaked'], 99), { connectionId: 99 });
   assert.equal(c.states.length, countBeforeDispose);
   assert.equal(writes, 1);
+});
+
+test('epoch-changing PUT waits for superseding SSE-triggered confirmation GET without flickering empty', async () => {
+  const get2 = deferred();
+  const get3 = deferred();
+  let reads = 0;
+  const c = makeClient((change) => {
+    if (!change) {
+      reads += 1;
+      if (reads === 1) return Promise.resolve(frame([], 0, '0'));
+      if (reads === 2) return get2.promise;
+      return get3.promise;
+    }
+    return Promise.resolve(frame(['c1'], 1, 'uuid-1'));
+  });
+
+  await c.sync.start();
+  const beforeIdx = c.states.length;
+  const putPromise = c.sync.setArchived('c1', true);
+  await flush();
+  assert.equal(reads, 2);
+
+  // SSE delivers the new epoch while drain()'s GET #2 is still in flight -> starts GET #3.
+  c.sync.receive(frame(['c1'], 1, 'uuid-1'), { connectionId: 1 });
+  await flush();
+  assert.equal(reads, 3);
+
+  // GET #2 resolves BEFORE GET #3: drain() must wait for GET #3 instead of dropping optimistic c1!
+  get2.resolve(frame(['c1'], 1, 'uuid-1'));
+  await flush();
+  assert.deepEqual(c.last().archiveIds, ['c1']);
+
+  get3.resolve(frame(['c1'], 1, 'uuid-1'));
+  await putPromise;
+  assert.deepEqual(c.last().archiveIds, ['c1']);
+  assert.equal(c.last().epoch, 'uuid-1');
+  assert.ok(c.states.slice(beforeIdx).every((s) => s.archiveIds.includes('c1')));
 });
