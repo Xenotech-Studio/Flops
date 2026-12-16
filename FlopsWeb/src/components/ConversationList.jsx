@@ -125,12 +125,18 @@ export default function ConversationList({
   onConversationHistoryChanged,
   onBackgroundTasks,
   archivedIds = EMPTY_ARCHIVED_IDS,
+  syncedArchivedIds,
+  legacyPendingIds = EMPTY_ARCHIVED_IDS,
   archiveSupported = false,
   canArchive: canArchiveProp,
   canOpenArchivedView: canOpenArchivedViewProp,
   archiveError = '',
   onClearArchiveError,
   onSetConversationArchived,
+  onSyncLegacyArchive,
+  onDismissLegacyArchive,
+  onSyncAllLegacyArchives,
+  onDismissAllLegacyArchives,
   onArchiveFrame,
   onRefreshArchives,
   onOwnedConversationIdsChange,
@@ -1136,18 +1142,38 @@ export default function ConversationList({
   const handleDeleteConversation = async (e, id) => {
     e.stopPropagation();
     if (!confirm('确定要删除这个对话吗？')) return;
+    const capturedKey = activeAccountKeyRef.current;
+    const capturedUserId = userIdForCache;
+    const sid = String(id);
+    if (!capturedKey) return;
 
     try {
       const response = await fetch(`${API_BASE}/conversations/${id}`, {
         method: 'DELETE',
         headers: withClientInstanceHeader(getAuthHeaders()),
       });
+      if (activeAccountKeyRef.current !== capturedKey) return;
       if (response.ok) {
-        setConversations((prev) => prev.filter((c) => c.id !== id));
-        clearArchivingOut(String(id));
+        // 使此前在途的列表拉取全部失效，防止删除前的 GET 回包把已删会话重新带回列表
+        loadConversationsSeqRef.current += 1;
+        try { loadConversationsAcRef.current?.abort(); } catch { /* ignore */ }
+        loadConversationsAcRef.current = null;
+
+        if (conversationsRawRef.current.accountKey === capturedKey) {
+          const nextRaw = (conversationsRawRef.current.raw || []).filter((c) => String(c.id) !== sid);
+          conversationsRawRef.current = { accountKey: capturedKey, raw: nextRaw };
+          conversationsFingerprintRef.current = {
+            accountKey: capturedKey,
+            fp: conversationListFingerprint(nextRaw),
+          };
+          if (capturedUserId) {
+            writeSidebarConversations(capturedUserId, nextRaw);
+          }
+        }
+        setConversations((prev) => prev.filter((c) => String(c.id) !== sid), capturedKey);
+        clearArchivingOut(sid);
         void onRefreshArchivesRef.current?.();
         setUnarchiveInIds((prev) => {
-          const sid = String(id);
           if (!prev.has(sid)) return prev;
           const n = new Set(prev);
           n.delete(sid);
@@ -1156,20 +1182,27 @@ export default function ConversationList({
         setChatV2RunningByConv((prev) => {
           const next = { ...prev };
           delete next[id];
+          delete next[sid];
           return next;
-        });
+        }, capturedKey);
         setChatV2UnreadByConv((prev) => {
           const next = { ...prev };
           delete next[id];
+          delete next[sid];
           return next;
-        });
-        setChatV2AwaitingByConv((prev) => removeConversationFromAwaitingUser(prev, id));
-        if (conversationId === id) {
+        }, capturedKey);
+        setChatV2AwaitingByConv((prev) => removeConversationFromAwaitingUser(prev, id), capturedKey);
+        if (
+          activeAccountKeyRef.current === capturedKey &&
+          String(activeConversationIdRef.current || '') === sid
+        ) {
           navigate('/');
         }
       }
     } catch (error) {
-      console.error('删除对话失败:', error);
+      if (activeAccountKeyRef.current === capturedKey) {
+        console.error('删除对话失败:', error);
+      }
     }
   };
 
@@ -2213,17 +2246,37 @@ export default function ConversationList({
     </div>
   );
 
+  const effectiveSyncedArchivedIds = syncedArchivedIds || archivedIds;
+
+  const sidebarConversations = useMemo(
+    () =>
+      legacyPendingIds && legacyPendingIds.size > 0
+        ? conversations.filter((c) => !legacyPendingIds.has(String(c.id)))
+        : conversations,
+    [conversations, legacyPendingIds],
+  );
+
+  const legacyPendingConversations = useMemo(
+    () =>
+      legacyPendingIds && legacyPendingIds.size > 0
+        ? filterAndSortArchivedByUpdatedAtDesc(conversations, legacyPendingIds, userInstantEpoch)
+        : EMPTY_ARRAY,
+    [conversations, legacyPendingIds],
+  );
+
   /** 归档退场动画播放期间暂留活跃列表，避免乐观更新立刻卸载行打断淡出动画 */
   const displayArchivedIds = useMemo(() => {
-    if (!archivingOutId || !archivedIds.has(archivingOutId)) return archivedIds;
-    const next = new Set(archivedIds);
+    if (!archivingOutId || !effectiveSyncedArchivedIds.has(archivingOutId)) {
+      return effectiveSyncedArchivedIds;
+    }
+    const next = new Set(effectiveSyncedArchivedIds);
     next.delete(archivingOutId);
     return next;
-  }, [archivedIds, archivingOutId]);
+  }, [effectiveSyncedArchivedIds, archivingOutId]);
 
   const archivedConversationsSorted = useMemo(
-    () => filterAndSortArchivedByUpdatedAtDesc(conversations, archivedIds, userInstantEpoch),
-    [conversations, archivedIds],
+    () => filterAndSortArchivedByUpdatedAtDesc(sidebarConversations, effectiveSyncedArchivedIds, userInstantEpoch),
+    [sidebarConversations, effectiveSyncedArchivedIds],
   );
 
   /** 账户菜单「已归档对话」：切到筛选视图（与 FlowTask 侧栏以前的全表替换一致） */
@@ -2243,7 +2296,7 @@ export default function ConversationList({
     () =>
       buildSidebarRows({
         projects,
-        conversations,
+        conversations: sidebarConversations,
         archivedIds: displayArchivedIds,
         expandedProjectIds,
         projectArchivedExpandedIds,
@@ -2253,7 +2306,7 @@ export default function ConversationList({
       }),
     [
       projects,
-      conversations,
+      sidebarConversations,
       displayArchivedIds,
       expandedProjectIds,
       projectArchivedExpandedIds,
@@ -2646,8 +2699,11 @@ export default function ConversationList({
     listBody = <div className="loading">加载中...</div>;
   } else if (listRows.length === 0) {
     if (listView === 'archived') {
-      listBody = <div className="empty">暂无已归档对话</div>;
-    } else {
+      listBody =
+        legacyPendingConversations.length > 0 ? null : (
+          <div className="empty">暂无已归档对话</div>
+        );
+    } else if (legacyPendingConversations.length === 0) {
       listBody = <div className="empty">还没有对话</div>;
     }
   } else {
@@ -2756,6 +2812,83 @@ export default function ConversationList({
           </div>
         ) : null}
         {listBody}
+        {legacyPendingConversations.length > 0 ? (
+          <section
+            className="sidebar-legacy-archive-panel"
+            role="region"
+            aria-label="本机旧归档（未同步）"
+            data-legacy-archive-panel="true"
+          >
+            <div className="sidebar-legacy-archive-header">
+              <span>本机旧归档（未同步 · {legacyPendingConversations.length}）</span>
+            </div>
+            <p className="sidebar-legacy-archive-hint">
+              以下对话仅记录在此浏览器旧版归档中，无法确认其他设备是否已恢复，不会自动同步。
+            </p>
+            {(onSyncAllLegacyArchives || onDismissAllLegacyArchives) ? (
+              <div className="sidebar-legacy-archive-batch">
+                {onSyncAllLegacyArchives ? (
+                  <button
+                    type="button"
+                    className="sidebar-legacy-archive-btn sidebar-legacy-archive-btn--primary"
+                    onClick={() => { void onSyncAllLegacyArchives(); }}
+                  >
+                    全部同步到账号
+                  </button>
+                ) : null}
+                {onDismissAllLegacyArchives ? (
+                  <button
+                    type="button"
+                    className="sidebar-legacy-archive-btn"
+                    onClick={() => { onDismissAllLegacyArchives(); }}
+                  >
+                    全部恢复到列表
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="sidebar-legacy-archive-list">
+              {legacyPendingConversations.map((conv) => (
+                <div
+                  key={`legacy-${conv.id}`}
+                  className="sidebar-legacy-archive-item"
+                  data-legacy-conv-id={String(conv.id)}
+                >
+                  <button
+                    type="button"
+                    className="sidebar-legacy-archive-title"
+                    onClick={(e) => handleConversationClick(e, conv.id)}
+                    title={conv.title || '新对话'}
+                  >
+                    {conv.title || '新对话'}
+                  </button>
+                  <div className="sidebar-legacy-archive-actions">
+                    {onSyncLegacyArchive ? (
+                      <button
+                        type="button"
+                        className="sidebar-legacy-archive-btn sidebar-legacy-archive-btn--primary"
+                        onClick={() => { void onSyncLegacyArchive(conv.id); }}
+                        aria-label={`同步归档 ${conv.title || conv.id}`}
+                      >
+                        同步归档
+                      </button>
+                    ) : null}
+                    {onDismissLegacyArchive ? (
+                      <button
+                        type="button"
+                        className="sidebar-legacy-archive-btn"
+                        onClick={() => { onDismissLegacyArchive(conv.id); }}
+                        aria-label={`恢复旧归档 ${conv.title || conv.id}`}
+                      >
+                        恢复
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
       </div>
       <FlowtaskCreateProjectModal
         open={createProjectDialogOpen}

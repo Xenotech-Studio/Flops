@@ -136,6 +136,10 @@ test('Finding 1 & 3: useConversationArchives preserves verified legacy archives 
     location: { origin: 'https://flops.example.test' },
     addEventListener() {},
     removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    matchMedia: () => ({ matches: true }),
     localStorage: {
       getItem: (k) => lsStore.get(k) ?? null,
       setItem: (k, v) => {
@@ -657,5 +661,731 @@ test('Real Web ConversationHeaderMenu renders Archive / Unarchive toggle and hid
     assert.equal(projSrc.includes('conversationArchiveStorage'), false);
   } finally {
     globalThis.document = origDoc;
+  }
+});
+
+test('R2 Finding 3: cold start reconciles persisted observedServerIds without resurrecting restored items, and isolates unobserved legacy IDs into explicit conflict panel', async () => {
+  const hookPath = path.resolve(process.cwd(), 'src/hooks/useConversationArchives.js');
+  const listPath = path.resolve(process.cwd(), 'src/components/ConversationList.jsx');
+  const [hookBuilt, listBuilt] = await Promise.all([
+    esbuild.build({
+      entryPoints: [hookPath],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      external: ['react'],
+    }),
+    esbuild.build({
+      entryPoints: [listPath],
+      bundle: true,
+      write: false,
+      format: 'cjs',
+      jsx: 'transform',
+      jsxFactory: 'React.createElement',
+      jsxFragment: 'React.Fragment',
+      external: [
+        'react', 'react-dom', 'react-router-dom', '@tanstack/react-virtual', 'lucide-react',
+        '../userSystem/app/index.js', '../context/DisplaySettingsContext.jsx',
+        '../utils/sidebarSnapshotCache.js', '../utils/flowtaskSidebarStorage.js',
+        '../utils/convTitleDecrypt.js', '../utils/subagentAccessEvents.js',
+        '../flops-chat-ui', '../flops-chat-ui/backgroundTasks.js',
+        '../flops-chat-ui/UsageHoverTooltip.jsx', '../utils/clientInstance.js',
+        '../utils/userTime.js', '../utils/conversationTimeSort.js',
+        './FlowtaskCreateProjectModal.jsx', './FlowtaskCreateFolderModal.jsx',
+        './sidebarRowsModel.js',
+      ],
+      plugins: [{
+        name: 'ignore-css',
+        setup(build) {
+          build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
+        },
+      }],
+    }),
+  ]);
+
+  const LEGACY_KEY = 'flops_conversation_archived_ids';
+  const legacyPayload = JSON.stringify(['c-observed-restored', 'c-unobserved-local', 'u2-other']);
+  const lsStore = new Map([[LEGACY_KEY, legacyPayload]]);
+  let legacyKeyMutations = 0;
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  globalThis.window = {
+    location: { origin: 'https://flops.example.test' },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    matchMedia: () => ({ matches: true }),
+    localStorage: {
+      getItem: (k) => lsStore.get(k) ?? null,
+      setItem: (k, v) => {
+        if (k === LEGACY_KEY) legacyKeyMutations += 1;
+        lsStore.set(k, String(v));
+      },
+      removeItem: (k) => {
+        if (k === LEGACY_KEY) legacyKeyMutations += 1;
+        lsStore.delete(k);
+      },
+    },
+  };
+  globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let serverIds = ['c-observed-restored'];
+  let serverSeq = 1;
+  const putCalls = [];
+
+  globalThis.fetch = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase();
+    if (String(url).includes('/api/user/conversation-archives')) {
+      if (method === 'PUT') {
+        const id = decodeURIComponent(String(url).split('/').pop());
+        const body = JSON.parse(init.body || '{}');
+        putCalls.push({ id, archived: body.archived });
+        if (body.archived && !serverIds.includes(id)) {
+          serverIds = [id, ...serverIds];
+          serverSeq += 1;
+        } else if (!body.archived && serverIds.includes(id)) {
+          serverIds = serverIds.filter((x) => x !== id);
+          serverSeq += 1;
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ conversation_ids: [...serverIds], epoch: 'e1', seq: serverSeq }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  try {
+    // Session 1: observe c-observed-restored in server archives -> persisted per-account
+    const h1 = createHookHarness();
+    const m1 = { exports: {} };
+    new Function('require', 'module', 'exports', hookBuilt.outputFiles[0].text)(
+      (spec) => { if (spec === 'react') return h1.ReactMock; throw new Error(spec); },
+      m1,
+      m1.exports,
+    );
+    const props1 = {
+      authenticated: true,
+      userId: 'u1',
+      getAuthHeaders: () => ({ Authorization: 'Bearer t1' }),
+      ownedConversationIds: new Set(['c-observed-restored', 'c-unobserved-local', 'c-active']),
+    };
+    h1.render(m1.exports.useConversationArchives, props1);
+    await flushMicrotasks();
+    const s1Api = h1.render(m1.exports.useConversationArchives, props1);
+    assert.ok(s1Api.syncedArchivedIds.has('c-observed-restored'));
+    assert.deepEqual([...s1Api.legacyPendingIds], ['c-unobserved-local']);
+    h1.unmount();
+
+    // Another device restores c-observed-restored while Web is closed -> server first frame is []!
+    serverIds = [];
+    serverSeq = 2;
+
+    // Session 2 (cold start: brand-new hook harness, zero in-memory state!)
+    const h2 = createHookHarness();
+    const m2 = { exports: {} };
+    new Function('require', 'module', 'exports', hookBuilt.outputFiles[0].text)(
+      (spec) => { if (spec === 'react') return h2.ReactMock; throw new Error(spec); },
+      m2,
+      m2.exports,
+    );
+    h2.render(m2.exports.useConversationArchives, props1);
+    await flushMicrotasks();
+    let s2Api = h2.render(m2.exports.useConversationArchives, props1);
+
+    // c-observed-restored MUST NOT resurrect on cold start!
+    assert.equal(s2Api.archivedIds.has('c-observed-restored'), false);
+    assert.equal(s2Api.legacyPendingIds.has('c-observed-restored'), false);
+    // c-unobserved-local stays out of active AND surfaces explicitly in legacyPendingIds (ZERO auto-PUT!)
+    assert.equal(s2Api.archivedIds.has('c-unobserved-local'), true);
+    assert.equal(s2Api.syncedArchivedIds.has('c-unobserved-local'), false);
+    assert.deepEqual([...s2Api.legacyPendingIds], ['c-unobserved-local']);
+    assert.equal(putCalls.length, 0);
+
+    // Render real ConversationList.jsx with s2Api -> verifies explicit legacy conflict panel!
+    const listHarness = createHookHarness();
+    const listMod = { exports: {} };
+    const convs = [
+      { id: 'c-active', title: 'Active Chat', updated_at: '2026-12-15T10:00:00Z' },
+      { id: 'c-observed-restored', title: 'Restored On Mobile', updated_at: '2026-12-15T09:00:00Z' },
+      { id: 'c-unobserved-local', title: 'Old Browser Only', updated_at: '2026-12-15T08:00:00Z' },
+    ];
+    const Dummy = () => null;
+    new Function('require', 'module', 'exports', 'React', listBuilt.outputFiles[0].text)(
+      (spec) => {
+        if (spec === 'react') return { __esModule: true, default: listHarness.ReactMock, ...listHarness.ReactMock };
+        if (spec === 'react-dom') return { createPortal: (n) => n };
+        if (spec === 'react-router-dom') return { useNavigate: () => () => {} };
+        if (spec === '@tanstack/react-virtual') {
+          return {
+            useVirtualizer: ({ count }) => ({
+              getTotalSize: () => count * 44,
+              getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+              measureElement: () => {},
+            }),
+          };
+        }
+        if (spec === 'lucide-react') {
+          return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+        }
+        if (spec === '../userSystem/app/index.js') {
+          return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: 'Bearer t1' }), user: { id: 'u1' } }) };
+        }
+        if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+        if (spec === '../utils/sidebarSnapshotCache.js') {
+          return {
+            readSidebarSnapshot: () => ({ conversations: convs, projects: [], foldersByProject: {} }),
+            writeSidebarConversations: () => {},
+            writeSidebarProjects: () => {},
+            writeSidebarFoldersByProject: () => {},
+            conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+            projectListFingerprint: () => 'p',
+            foldersByProjectFingerprint: () => 'f',
+          };
+        }
+        if (spec === '../utils/flowtaskSidebarStorage.js') {
+          return {
+            getExpandedFlowtaskProjectIds: () => new Set(),
+            setExpandedFlowtaskProjectIds: () => {},
+            getProjectArchivedExpandedIds: () => new Set(),
+            setProjectArchivedExpandedIds: () => {},
+            getGlobalArchivedSectionExpanded: () => false,
+            setGlobalArchivedSectionExpanded: () => {},
+            getExpandedFlowtaskFolderIds: () => new Set(),
+            setExpandedFlowtaskFolderIds: () => {},
+          };
+        }
+        if (spec === '../utils/convTitleDecrypt.js') {
+          return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+        }
+        if (spec === '../utils/subagentAccessEvents.js') {
+          return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+        }
+        if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+        if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+        if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+        if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+        if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+        if (spec === '../utils/conversationTimeSort.js') {
+          return { filterAndSortArchivedByUpdatedAtDesc: (list, ids) => (list || []).filter((c) => ids.has(String(c.id))) };
+        }
+        if (spec === './sidebarRowsModel.js') {
+          return {
+            buildSidebarRows: ({ conversations: list, archivedIds: aIds }) =>
+              (list || []).filter((c) => !aIds.has(String(c.id))).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+          };
+        }
+        return { __esModule: true, default: Dummy };
+      },
+      listMod,
+      listMod.exports,
+      listHarness.ReactMock,
+    );
+    const ConversationList = listMod.exports.default;
+
+    const tree = listHarness.render(ConversationList, {
+      activeConversationId: 'c-active',
+      archivedIds: s2Api.archivedIds,
+      syncedArchivedIds: s2Api.syncedArchivedIds,
+      legacyPendingIds: s2Api.legacyPendingIds,
+      archiveSupported: s2Api.archiveSupported,
+      canArchive: s2Api.canArchive,
+      canOpenArchivedView: s2Api.canOpenArchivedView,
+      onSetConversationArchived: s2Api.setConversationArchived,
+      onSyncLegacyArchive: s2Api.syncLegacyArchiveToServer,
+      onDismissLegacyArchive: s2Api.dismissLegacyArchive,
+    });
+
+    const panel = collectElements(tree, (el) => el.props?.['data-legacy-archive-panel'] === 'true')[0];
+    assert.ok(panel, 'explicit legacy local archive conflict panel must render');
+    assert.ok(textOf(panel).includes('本机旧归档（未同步'));
+    assert.ok(textOf(panel).includes('Old Browser Only'));
+    // Restored-on-Mobile item is back in active list, NOT in legacy panel!
+    assert.equal(textOf(panel).includes('Restored On Mobile'), false);
+    assert.ok(textOf(tree).includes('Restored On Mobile'));
+
+    // User explicitly chooses "同步归档" -> sends PUT { archived: true } and clears legacyPendingIds
+    const syncBtn = collectElements(panel, (el) => el.type === 'button' && textOf(el).includes('同步归档'))[0];
+    assert.ok(syncBtn);
+    await syncBtn.props.onClick();
+    await flushMicrotasks();
+    s2Api = h2.render(m2.exports.useConversationArchives, props1);
+    assert.deepEqual(putCalls, [{ id: 'c-unobserved-local', archived: true }]);
+    assert.equal(s2Api.legacyPendingIds.size, 0);
+    assert.ok(s2Api.syncedArchivedIds.has('c-unobserved-local'));
+    assert.equal(legacyKeyMutations, 0);
+    assert.equal(lsStore.get(LEGACY_KEY), legacyPayload);
+
+    listHarness.unmount();
+    h2.unmount();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('R2 Finding 4: Real Web ConversationList fences stale-account delete (no cross-account refresh/nav) and invalidates pre-delete in-flight GET /conversations', async () => {
+  const listPath = path.resolve(process.cwd(), 'src/components/ConversationList.jsx');
+  const built = await esbuild.build({
+    entryPoints: [listPath],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    jsx: 'transform',
+    jsxFactory: 'React.createElement',
+    jsxFragment: 'React.Fragment',
+    external: [
+      'react', 'react-dom', 'react-router-dom', '@tanstack/react-virtual', 'lucide-react',
+      '../userSystem/app/index.js', '../context/DisplaySettingsContext.jsx',
+      '../utils/sidebarSnapshotCache.js', '../utils/flowtaskSidebarStorage.js',
+      '../utils/convTitleDecrypt.js', '../utils/subagentAccessEvents.js',
+      '../flops-chat-ui', '../flops-chat-ui/backgroundTasks.js',
+      '../flops-chat-ui/UsageHoverTooltip.jsx', '../utils/clientInstance.js',
+      '../utils/userTime.js', '../utils/conversationTimeSort.js',
+      './FlowtaskCreateProjectModal.jsx', './FlowtaskCreateFolderModal.jsx',
+      './sidebarRowsModel.js',
+    ],
+    plugins: [{
+      name: 'ignore-css',
+      setup(build) {
+        build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
+      },
+    }],
+  });
+
+  const harness = createHookHarness();
+  let currentUser = { id: 'u1' };
+  const navigatedTo = [];
+  let refreshArchiveCalls = 0;
+
+  let inFlightListResolve = null;
+  let inFlightListSignal = null;
+  let listFetchCount = 0;
+  let u1DeleteResolve = null;
+  let deleteMode = 'immediate';
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  const origConfirm = globalThis.confirm;
+
+  globalThis.confirm = () => true;
+  globalThis.window = {
+    location: { origin: 'https://flops.example.test' },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    matchMedia: () => ({ matches: true }),
+    open() {},
+  };
+  globalThis.document = { body: {}, addEventListener() {}, removeEventListener() {} };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    if (u.endsWith('/api/conversations') && method === 'GET') {
+      listFetchCount += 1;
+      if (currentUser.id === 'u1' && listFetchCount === 1) {
+        inFlightListSignal = init.signal;
+        return new Promise((resolve) => {
+          inFlightListResolve = () => resolve({
+            ok: true,
+            status: 200,
+            json: async () => [
+              { id: 'c-del', title: 'To Delete', updated_at: '2026-12-15T10:00:00Z' },
+              { id: 'c-keep', title: 'Keep Me', updated_at: '2026-12-15T09:00:00Z' },
+            ],
+          });
+        });
+      }
+      if (currentUser.id === 'u2') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ id: 'u2-chat', title: 'U2 Safe Chat', updated_at: '2026-12-15T11:00:00Z' }],
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ id: 'c-keep', title: 'Keep Me', updated_at: '2026-12-15T09:00:00Z' }],
+      };
+    }
+    if (u.includes('/api/conversations/') && method === 'DELETE') {
+      if (deleteMode === 'hold') {
+        return new Promise((resolve) => {
+          u1DeleteResolve = () => resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (u.includes('/api/conversations/inbox/stream')) {
+      return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return { ok: true, status: 200, json: async () => [] };
+  };
+
+  const Dummy = () => null;
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', 'React', built.outputFiles[0].text)(
+    (spec) => {
+      if (spec === 'react') return { __esModule: true, default: harness.ReactMock, ...harness.ReactMock };
+      if (spec === 'react-dom') return { createPortal: (n) => n };
+      if (spec === 'react-router-dom') return { useNavigate: () => (to) => navigatedTo.push(to) };
+      if (spec === '@tanstack/react-virtual') {
+        return {
+          useVirtualizer: ({ count }) => ({
+            getTotalSize: () => count * 44,
+            getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+            measureElement: () => {},
+          }),
+        };
+      }
+      if (spec === 'lucide-react') {
+        return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+      }
+      if (spec === '../userSystem/app/index.js') {
+        return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: `Bearer ${currentUser.id}` }), user: currentUser }) };
+      }
+      if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+      if (spec === '../utils/sidebarSnapshotCache.js') {
+        return {
+          readSidebarSnapshot: (uid) =>
+            uid === 'u1'
+              ? {
+                  conversations: [
+                    { id: 'c-del', title: 'To Delete', updated_at: '2026-12-15T10:00:00Z' },
+                    { id: 'c-keep', title: 'Keep Me', updated_at: '2026-12-15T09:00:00Z' },
+                  ],
+                  projects: [],
+                  foldersByProject: {},
+                }
+              : null,
+          writeSidebarConversations: () => {},
+          writeSidebarProjects: () => {},
+          writeSidebarFoldersByProject: () => {},
+          conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+          projectListFingerprint: () => 'p',
+          foldersByProjectFingerprint: () => 'f',
+        };
+      }
+      if (spec === '../utils/flowtaskSidebarStorage.js') {
+        return {
+          getExpandedFlowtaskProjectIds: () => new Set(),
+          setExpandedFlowtaskProjectIds: () => {},
+          getProjectArchivedExpandedIds: () => new Set(),
+          setProjectArchivedExpandedIds: () => {},
+          getGlobalArchivedSectionExpanded: () => false,
+          setGlobalArchivedSectionExpanded: () => {},
+          getExpandedFlowtaskFolderIds: () => new Set(),
+          setExpandedFlowtaskFolderIds: () => {},
+        };
+      }
+      if (spec === '../utils/convTitleDecrypt.js') {
+        return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+      }
+      if (spec === '../utils/subagentAccessEvents.js') {
+        return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+      }
+      if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+      if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+      if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+      if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+      if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+      if (spec === '../utils/conversationTimeSort.js') return { filterAndSortArchivedByUpdatedAtDesc: () => [] };
+      if (spec === './sidebarRowsModel.js') {
+        return {
+          buildSidebarRows: ({ conversations }) =>
+            (conversations || []).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+        };
+      }
+      return { __esModule: true, default: Dummy };
+    },
+    mod,
+    mod.exports,
+    harness.ReactMock,
+  );
+  const ConversationList = mod.exports.default;
+
+  try {
+    // 4A. In-flight GET /conversations started BEFORE DELETE c-del resolves AFTER DELETE -> MUST NOT resurrect c-del!
+    let tree = harness.render(ConversationList, {
+      activeConversationId: 'c-keep',
+      archivedIds: new Set(),
+      archiveSupported: true,
+      canArchive: true,
+      onRefreshArchives: () => { refreshArchiveCalls += 1; },
+      onSetConversationArchived: async () => {},
+    });
+    assert.ok(inFlightListResolve, 'initial GET /conversations is in flight');
+    const delBtns = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '删除对话');
+    assert.ok(delBtns.length >= 2);
+    await delBtns[0].props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+
+    // Pre-delete in-flight GET must have been aborted/invalidated; even if its promise resolves now, c-del stays gone!
+    assert.equal(inFlightListSignal?.aborted, true);
+    inFlightListResolve();
+    await flushMicrotasks();
+
+    tree = harness.render(ConversationList, {
+      activeConversationId: 'c-keep',
+      archivedIds: new Set(),
+      archiveSupported: true,
+      canArchive: true,
+      onRefreshArchives: () => { refreshArchiveCalls += 1; },
+      onSetConversationArchived: async () => {},
+    });
+    assert.equal(textOf(tree).includes('To Delete'), false, 'in-flight pre-delete GET must NOT resurrect deleted row');
+    assert.equal(textOf(tree).includes('Keep Me'), true);
+
+    // 4B. Stale-account DELETE response resolves AFTER switching from u1 -> u2 -> ZERO refresh or navigation on u2!
+    deleteMode = 'hold';
+    const delKeepBtns = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '删除对话');
+    const pendingDelete = delKeepBtns[0].props.onClick({ stopPropagation() {} });
+    await flushMicrotasks();
+
+    const refreshBeforeSwitch = refreshArchiveCalls;
+    const navBeforeSwitch = navigatedTo.length;
+
+    // Switch to u2 before u1's DELETE finishes
+    currentUser = { id: 'u2' };
+    harness.render(ConversationList, {
+      activeConversationId: 'u2-chat',
+      archivedIds: new Set(),
+      archiveSupported: true,
+      canArchive: true,
+      onRefreshArchives: () => { refreshArchiveCalls += 1; },
+      onSetConversationArchived: async () => {},
+    });
+    await flushMicrotasks();
+
+    // Now u1's DELETE returns 200 OK -> MUST NOT refresh u2's archives or navigate u2 to '/'!
+    u1DeleteResolve?.();
+    await pendingDelete;
+    await flushMicrotasks();
+
+    assert.equal(refreshArchiveCalls, refreshBeforeSwitch, 'stale u1 delete MUST NOT refresh u2 archives');
+    assert.equal(navigatedTo.length, navBeforeSwitch, 'stale u1 delete MUST NOT navigate u2 away');
+
+    harness.unmount();
+  } finally {
+    globalThis.confirm = origConfirm;
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('R2 Finding 2: Real ConversationList + createConversationArchiveSync does NOT navigate while cross-epoch confirm GET returns 503, and navigates ONLY once retry confirms 200', async () => {
+  const { createArchiveHttpError, createConversationArchiveSync } = await import(
+    path.resolve(process.cwd(), 'src/utils/conversationArchiveSync.js')
+  );
+  const listPath = path.resolve(process.cwd(), 'src/components/ConversationList.jsx');
+  const built = await esbuild.build({
+    entryPoints: [listPath],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    jsx: 'transform',
+    jsxFactory: 'React.createElement',
+    jsxFragment: 'React.Fragment',
+    external: [
+      'react', 'react-dom', 'react-router-dom', '@tanstack/react-virtual', 'lucide-react',
+      '../userSystem/app/index.js', '../context/DisplaySettingsContext.jsx',
+      '../utils/sidebarSnapshotCache.js', '../utils/flowtaskSidebarStorage.js',
+      '../utils/convTitleDecrypt.js', '../utils/subagentAccessEvents.js',
+      '../flops-chat-ui', '../flops-chat-ui/backgroundTasks.js',
+      '../flops-chat-ui/UsageHoverTooltip.jsx', '../utils/clientInstance.js',
+      '../utils/userTime.js', '../utils/conversationTimeSort.js',
+      './FlowtaskCreateProjectModal.jsx', './FlowtaskCreateFolderModal.jsx',
+      './sidebarRowsModel.js',
+    ],
+    plugins: [{
+      name: 'ignore-css',
+      setup(build) {
+        build.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }));
+      },
+    }],
+  });
+
+  const harness = createHookHarness();
+  const navigatedTo = [];
+  let reads = 0;
+  let releaseRetryGet = null;
+  let latestSyncState = { archiveIds: [], archivedIds: new Set(), supported: false };
+
+  const sync = createConversationArchiveSync({
+    request: async (change) => {
+      if (!change) {
+        reads += 1;
+        if (reads === 1) return { conversation_ids: [], epoch: 'e1', seq: 5 };
+        if (reads === 2) throw createArchiveHttpError(503, 'Service Unavailable');
+        return new Promise((resolve) => {
+          releaseRetryGet = () => resolve({ conversation_ids: ['c1'], epoch: 'e2', seq: 2 });
+        });
+      }
+      return { conversation_ids: ['c1'], epoch: 'e2', seq: 2 };
+    },
+    onChange: (st) => { latestSyncState = st; },
+    onError: () => {},
+    confirmRetryDelaysMs: [5, 5],
+  });
+  await sync.start();
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  globalThis.window = {
+    location: { origin: 'https://flops.example.test' },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    matchMedia: () => ({ matches: true }),
+    open() {},
+  };
+  globalThis.document = { body: {}, addEventListener() {}, removeEventListener() {} };
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/conversations/inbox/stream')) {
+      return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [
+        { id: 'c1', title: 'First', updated_at: '2026-12-15T10:00:00Z' },
+        { id: 'c2', title: 'Second', updated_at: '2026-12-15T09:00:00Z' },
+      ],
+    };
+  };
+
+  const Dummy = () => null;
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', 'React', built.outputFiles[0].text)(
+    (spec) => {
+      if (spec === 'react') return { __esModule: true, default: harness.ReactMock, ...harness.ReactMock };
+      if (spec === 'react-dom') return { createPortal: (n) => n };
+      if (spec === 'react-router-dom') return { useNavigate: () => (to) => navigatedTo.push(to) };
+      if (spec === '@tanstack/react-virtual') {
+        return {
+          useVirtualizer: ({ count }) => ({
+            getTotalSize: () => count * 44,
+            getVirtualItems: () => Array.from({ length: count }, (_, index) => ({ index, key: index, start: index * 44, size: 44 })),
+            measureElement: () => {},
+          }),
+        };
+      }
+      if (spec === 'lucide-react') {
+        return new Proxy({}, { get: (_t, prop) => (p) => ({ type: `Icon:${String(prop)}`, props: p }) });
+      }
+      if (spec === '../userSystem/app/index.js') {
+        return { useAuthContext: () => ({ authenticated: true, getAuthHeaders: () => ({ Authorization: 'Bearer t1' }), user: { id: 'u1' } }) };
+      }
+      if (spec === '../context/DisplaySettingsContext.jsx') return { useDisplaySettings: () => ({ timeZone: 'UTC' }) };
+      if (spec === '../utils/sidebarSnapshotCache.js') {
+        return {
+          readSidebarSnapshot: () => ({
+            conversations: [
+              { id: 'c1', title: 'First', updated_at: '2026-12-15T10:00:00Z' },
+              { id: 'c2', title: 'Second', updated_at: '2026-12-15T09:00:00Z' },
+            ],
+            projects: [],
+            foldersByProject: {},
+          }),
+          writeSidebarConversations: () => {},
+          writeSidebarProjects: () => {},
+          writeSidebarFoldersByProject: () => {},
+          conversationListFingerprint: (l) => JSON.stringify((l || []).map((c) => c.id)),
+          projectListFingerprint: () => 'p',
+          foldersByProjectFingerprint: () => 'f',
+        };
+      }
+      if (spec === '../utils/flowtaskSidebarStorage.js') {
+        return {
+          getExpandedFlowtaskProjectIds: () => new Set(),
+          setExpandedFlowtaskProjectIds: () => {},
+          getProjectArchivedExpandedIds: () => new Set(),
+          setProjectArchivedExpandedIds: () => {},
+          getGlobalArchivedSectionExpanded: () => false,
+          setGlobalArchivedSectionExpanded: () => {},
+          getExpandedFlowtaskFolderIds: () => new Set(),
+          setExpandedFlowtaskFolderIds: () => {},
+        };
+      }
+      if (spec === '../utils/convTitleDecrypt.js') {
+        return { decryptConvListTitles: (x) => x, notifyKConvCacheUpdated: () => {}, KCONV_CACHE_UPDATED_EVENT: 'k' };
+      }
+      if (spec === '../utils/subagentAccessEvents.js') {
+        return { CONVERSATION_ACCESS_REQUEST_EVENT: 'a', CONVERSATION_TITLES_REQUEST_EVENT: 'b', SUBAGENT_CHILD_SPAWNED_EVENT: 'c' };
+      }
+      if (spec === '../flops-chat-ui') return { autoMintPreMintChildren: async () => 0, base64ToBytes: () => new Uint8Array() };
+      if (spec === '../flops-chat-ui/backgroundTasks.js') return { reduceBackgroundTasks: (p) => p };
+      if (spec === '../flops-chat-ui/UsageHoverTooltip.jsx') return { __esModule: true, default: ({ children }) => children };
+      if (spec === '../utils/clientInstance.js') return { getFlopsClientInstanceId: () => 'i', withClientInstanceHeader: (h) => h };
+      if (spec === '../utils/userTime.js') return { formatUserDateTime: () => 'now', userInstantEpoch: () => 0 };
+      if (spec === '../utils/conversationTimeSort.js') return { filterAndSortArchivedByUpdatedAtDesc: () => [] };
+      if (spec === './sidebarRowsModel.js') {
+        return {
+          buildSidebarRows: ({ conversations }) =>
+            (conversations || []).map((c) => ({ type: 'conversation', key: `conv:${c.id}`, conv: c, archived: false })),
+        };
+      }
+      return { __esModule: true, default: Dummy };
+    },
+    mod,
+    mod.exports,
+    harness.ReactMock,
+  );
+  const ConversationList = mod.exports.default;
+
+  try {
+    const tree = harness.render(ConversationList, {
+      activeConversationId: 'c1',
+      archivedIds: latestSyncState.archivedIds,
+      archiveSupported: true,
+      canArchive: true,
+      onSetConversationArchived: (id, archived) => sync.setArchived(id, archived),
+    });
+    const archiveBtns = collectElements(tree, (el) => el.type === 'button' && el.props['aria-label'] === '归档');
+    archiveBtns[0].props.onClick({ stopPropagation() {} });
+
+    // Wait for PUT (e2 seq=2) + confirm GET #1 (503) + retry GET #2 to be in flight
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reads, 3);
+    assert.ok(latestSyncState.archivedIds.has('c1'), 'optimistic archive state stays projected during 503 retry');
+    assert.deepEqual(navigatedTo, [], 'MUST NOT navigate while confirmation GET returned 503');
+
+    // Release retry GET #2 (200 e2 seq=2) -> NOW navigates to /c/c2!
+    releaseRetryGet?.();
+    await flushMicrotasks();
+    assert.deepEqual(navigatedTo, ['/c/c2']);
+
+    sync.dispose();
+    harness.unmount();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
   }
 });

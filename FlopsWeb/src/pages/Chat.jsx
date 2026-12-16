@@ -2245,12 +2245,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   }, [archiveAccountKey, ownedConvIdsBucket, seededOwnedConvIds, conversation?.id, conversation?.user_id, user?.id]);
   const {
     archivedIds: archivedConversationIds,
+    syncedArchivedIds: syncedArchivedConversationIds,
+    legacyPendingIds: legacyPendingArchiveIds,
     archiveSupported,
     canArchive,
     canOpenArchivedView,
     archiveError,
     clearArchiveError,
     setConversationArchived,
+    syncLegacyArchiveToServer,
+    dismissLegacyArchive,
+    syncAllLegacyArchivesToServer,
+    dismissAllLegacyArchives,
     refreshArchives,
     applyArchiveFrame,
   } = useConversationArchives({
@@ -9935,12 +9941,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onConversationHistoryChanged={(cid) => handleInboxConversationRun(cid, false)}
           onBackgroundTasks={setBackgroundTasksByConversation}
           archivedIds={archivedConversationIds}
+          syncedArchivedIds={syncedArchivedConversationIds}
+          legacyPendingIds={legacyPendingArchiveIds}
           archiveSupported={archiveSupported}
           canArchive={canArchive}
           canOpenArchivedView={canOpenArchivedView}
           archiveError={archiveError}
           onClearArchiveError={clearArchiveError}
           onSetConversationArchived={setConversationArchived}
+          onSyncLegacyArchive={syncLegacyArchiveToServer}
+          onDismissLegacyArchive={dismissLegacyArchive}
+          onSyncAllLegacyArchives={syncAllLegacyArchivesToServer}
+          onDismissAllLegacyArchives={dismissAllLegacyArchives}
           onArchiveFrame={applyArchiveFrame}
           onRefreshArchives={refreshArchives}
           onOwnedConversationIdsChange={handleOwnedConversationIdsChange}

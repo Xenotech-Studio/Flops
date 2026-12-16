@@ -4,11 +4,11 @@ import {
   createConversationArchiveSync,
 } from '../utils/conversationArchiveSync.js';
 import {
-  computeEffectiveArchivedIds,
+  computeArchivePartitions,
   createEmptyAccountOverlay,
   readAccountLegacyOverlay,
   readLegacyRawArchivedIds,
-  reconcileServerRemovalsIntoOverlay,
+  reconcileServerSnapshotIntoOverlay,
   recordAccountLegacyLocalArchive,
   recordAccountLegacyRestore,
 } from '../utils/legacyArchiveOverlay.js';
@@ -67,14 +67,13 @@ export function buildWebArchiveAccountKey({ authenticated, userId, serverOrigin 
  * Account-scoped conversation archive state for FlopsWeb.
  *
  * - Syncs with GET/PUT `/api/user/conversation-archives` and inbox SSE `conversation_archives`.
- * - Preserves browser legacy `flops_conversation_archived_ids` UX non-destructively:
+ * - Non-destructive per-account overlay over legacy `flops_conversation_archived_ids`:
  *   - Read-only on `flops_conversation_archived_ids` (never overwritten, never deleted).
- *   - Only applies to conversation IDs verified as owned by the current authenticated account
- *     (`ownedConversationIds`), so first paint / slow GET / old servers never dump legacy
- *     archived chats into the active list and never leak across accounts or unknown sessions.
- *   - Restores persist per-account (`flops_conversation_legacy_archive_state_v1:<scope>`).
- *   - Never auto-PUTs legacy IDs to the server, preventing re-archiving records restored on
- *     other devices; cross-device server restores automatically suppress matching legacy entries.
+ *   - Persists per-account `observedServerIds` so cold-start reconciliation against the very first
+ *     server snapshot automatically suppresses any legacy item restored/deleted on another device.
+ *   - Unobserved legacy items (never seen on server) stay out of the active list and surface
+ *     explicitly in `legacyPendingIds` once `archiveSupported === true`, allowing the user to
+ *     explicitly sync-archive to the account or restore to the active list without auto-PUT.
  */
 export function useConversationArchives({
   authenticated,
@@ -89,7 +88,6 @@ export function useConversationArchives({
 
   const syncEntryRef = useRef(null);
   const startPromiseRef = useRef(null);
-  const prevServerIdsRef = useRef({ accountKey: '', ids: EMPTY_SET });
   const getAuthHeadersRef = useRef(getAuthHeaders);
 
   useEffect(() => {
@@ -123,12 +121,13 @@ export function useConversationArchives({
     if (!authenticated || !accountKey) {
       syncEntryRef.current = null;
       startPromiseRef.current = null;
-      prevServerIdsRef.current = { accountKey: '', ids: EMPTY_SET };
       return undefined;
     }
 
     let cancelled = false;
-    prevServerIdsRef.current = { accountKey, ids: EMPTY_SET };
+    // Always load fresh per-account persisted overlay (including observedServerIds) for cold-start reconciliation.
+    const initialPersistedOverlay = readAccountLegacyOverlay(accountKey);
+    activeOverlayRef.current = initialPersistedOverlay;
 
     const sync = createConversationArchiveSync({
       request: async (change, { signal } = {}) => {
@@ -170,21 +169,16 @@ export function useConversationArchives({
         if (cancelled) return;
         const nextServerIdSet = new Set(next.serverArchiveIds || []);
         if (next.supported) {
-          const prev = prevServerIdsRef.current;
-          if (prev.accountKey === accountKey && prev.ids.size > 0) {
-            const reconciled = reconcileServerRemovalsIntoOverlay({
-              accountScopeKey: accountKey,
-              previousServerIds: prev.ids,
-              nextServerIds: nextServerIdSet,
-              legacyRawIds: legacyRawIdsRef.current,
-              overlay: activeOverlayRef.current,
-            });
-            if (reconciled !== activeOverlayRef.current) {
-              activeOverlayRef.current = reconciled;
-              setOverlayState({ accountKey, overlay: reconciled });
-            }
+          const reconciled = reconcileServerSnapshotIntoOverlay({
+            accountScopeKey: accountKey,
+            nextServerIds: nextServerIdSet,
+            legacyRawIds: legacyRawIdsRef.current,
+            overlay: activeOverlayRef.current,
+          });
+          if (reconciled !== activeOverlayRef.current) {
+            activeOverlayRef.current = reconciled;
+            setOverlayState({ accountKey, overlay: reconciled });
           }
-          prevServerIdsRef.current = { accountKey, ids: nextServerIdSet };
         }
         setServerSnapshot({
           accountKey,
@@ -254,17 +248,27 @@ export function useConversationArchives({
     serverSnapshotRef.current = activeServerSnapshot;
   }, [activeServerSnapshot]);
 
-  const effectiveArchivedIds = useMemo(
+  const partitions = useMemo(
     () =>
-      computeEffectiveArchivedIds({
+      computeArchivePartitions({
         accountScopeKey: accountKey,
         serverArchivedIds: activeServerSnapshot?.archivedIds,
+        archiveSupported,
         ownedConversationIds,
         legacyRawIds,
         overlay: activeOverlay,
       }),
-    [accountKey, activeServerSnapshot?.archivedIds, ownedConversationIds, legacyRawIds, activeOverlay],
+    [
+      accountKey,
+      activeServerSnapshot?.archivedIds,
+      archiveSupported,
+      ownedConversationIds,
+      legacyRawIds,
+      activeOverlay,
+    ],
   );
+
+  const { effectiveArchivedIds, syncedArchivedIds, legacyPendingIds } = partitions;
 
   const effectiveArchiveIds = useMemo(() => {
     if (!accountKey || effectiveArchivedIds.size === 0) return EMPTY_IDS;
@@ -298,8 +302,7 @@ export function useConversationArchives({
       }
       setErrorState(null);
 
-      // If initial capability probe is still in flight, wait for it before deciding write path
-      // (only needed when neither supported nor unsupported has settled yet).
+      // Wait for initial capability probe before deciding write path.
       if (!serverSnapshotRef.current?.supported && !serverSnapshotRef.current?.unsupported && startPromiseRef.current) {
         try {
           await startPromiseRef.current;
@@ -347,17 +350,54 @@ export function useConversationArchives({
       }
 
       // Legacy-only or old-server restore: persist per-account dismissal without touching legacy key
+      // or writing to the server unnecessarily.
       const nextOverlay = recordAccountLegacyRestore(accountKey, sid, activeOverlayRef.current);
       activeOverlayRef.current = nextOverlay;
       setOverlayState({ accountKey, overlay: nextOverlay });
-      if (snap?.supported) {
-        // Best-effort idempotent unarchive in case another device archived it concurrently
-        void entry.sync.setArchived(sid, false).catch(() => {});
-      }
       return null;
     },
     [accountKey],
   );
+
+  /** Explicit user action: upload a legacy browser-local archive entry to the account. */
+  const syncLegacyArchiveToServer = useCallback(
+    async (id) => {
+      const sid = String(id ?? '').trim();
+      if (!sid) return null;
+      return setConversationArchived(sid, true);
+    },
+    [setConversationArchived],
+  );
+
+  /** Explicit user action: dismiss a legacy browser-local archive entry back to active list. */
+  const dismissLegacyArchive = useCallback(
+    (id) => {
+      const sid = String(id ?? '').trim();
+      if (!sid || !accountKey) return;
+      const nextOverlay = recordAccountLegacyRestore(accountKey, sid, activeOverlayRef.current);
+      activeOverlayRef.current = nextOverlay;
+      setOverlayState({ accountKey, overlay: nextOverlay });
+    },
+    [accountKey],
+  );
+
+  const syncAllLegacyArchivesToServer = useCallback(async () => {
+    const ids = [...legacyPendingIds];
+    for (let i = 0; i < ids.length; i += 1) {
+      await setConversationArchived(ids[i], true);
+    }
+  }, [legacyPendingIds, setConversationArchived]);
+
+  const dismissAllLegacyArchives = useCallback(() => {
+    if (!accountKey) return;
+    const ids = [...legacyPendingIds];
+    let cur = activeOverlayRef.current;
+    for (let i = 0; i < ids.length; i += 1) {
+      cur = recordAccountLegacyRestore(accountKey, ids[i], cur);
+    }
+    activeOverlayRef.current = cur;
+    setOverlayState({ accountKey, overlay: cur });
+  }, [accountKey, legacyPendingIds]);
 
   const refreshArchives = useCallback(async () => {
     const entry = syncEntryRef.current;
@@ -382,6 +422,8 @@ export function useConversationArchives({
     accountKey,
     archiveIds: effectiveArchiveIds,
     archivedIds: effectiveArchivedIds,
+    syncedArchivedIds,
+    legacyPendingIds,
     serverArchivedIds: activeServerSnapshot ? activeServerSnapshot.archivedIds : EMPTY_SET,
     archiveSupported,
     archiveUnsupported,
@@ -392,6 +434,10 @@ export function useConversationArchives({
     archiveError,
     clearArchiveError,
     setConversationArchived,
+    syncLegacyArchiveToServer,
+    dismissLegacyArchive,
+    syncAllLegacyArchivesToServer,
+    dismissAllLegacyArchives,
     refreshArchives,
     applyArchiveFrame,
   };
