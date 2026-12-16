@@ -239,6 +239,7 @@ def record_codex_receipt(
         record["result_summary"] = raw_result_summary
     notification: dict[str, Any] = {
         "kind": "subagent_done", "subagent_kind": kind, "session_id": sid,
+        **({"device_id": device_id} if device_id else {}),
         "task_id": task, "turn_id": tid, "message_ids": data.get("message_ids") or [data.get("message_id")],
         "status": state, "agent_ok": ok, "exit_code": data.get("exit_code"), "observed_at": now,
         **({"subscription_quota": quota} if quota is not None else {}),
@@ -264,10 +265,12 @@ def record_codex_receipt(
         else:
             notification["encrypted"] = True
     else:
+        _dev_name = str(data.get("device_name") or "").strip()
         notification.update({
             "summary": raw_result_summary[-400:],
             "title": str(data.get("title") or ""),
             "title_source": data.get("title_source"),
+            **({"device_name": _dev_name} if _dev_name else {}),
             **{k: data[k] for k in ("terminal_error", "model_discovery", "pending_question") if k in data},
         })
     notice_id = hashlib.sha256(json.dumps([user_id, device_id, sid, tid, conversation_id]).encode()).hexdigest()

@@ -6450,8 +6450,13 @@ async def _receive_codex_task_event(
             if _ev_encrypted and finished
             else None
         )
+        _ev_data = data
+        if not _ev_encrypted and device_id and not str(data.get("device_name") or "").strip():
+            _dn = _executor_display_name(user_id, device_id)
+            if _dn:
+                _ev_data = {**data, "device_name": _dn}
         saved = record_codex_receipt(
-            redis_client_user, user_id, device_id, spawner, data,
+            redis_client_user, user_id, device_id, spawner, _ev_data,
             finished=finished, encrypted=_ev_encrypted, k_conv=_ev_kc, shared=shared,
         )
         if data.get("background", data.get("subagent_track", data.get("track")) in ("notify", "none")):
@@ -6593,10 +6598,17 @@ def _subagent_cli_task_finished_push(
         log.info("[subagent-cli] task=%s track=%s（不通知 spawner）", task_id, track)
         return
     _quiet_wake = assoc.get("wake_on_done") is False or data.get("subagent_wake_on_done") is False
+    _done_device_id = str(
+        assoc.get("device_id")
+        or (rec.get("device_id") if isinstance(rec, dict) else "")
+        or data.get("device_id")
+        or ""
+    ).strip()
     payload: Dict[str, Any] = {
         "kind": "subagent_done",
         "subagent_kind": subagent_kind,
         "session_id": session_id,
+        **({"device_id": _done_device_id} if _done_device_id else {}),
         "task_id": task_id,
         **({"wake": False} if _quiet_wake else {}),
         "origin_attribution": task_origin(user_id, spawner, task_id,
@@ -6636,6 +6648,14 @@ def _subagent_cli_task_finished_push(
         payload["title"] = title
         payload["title_source"] = title_source
         payload["summary"] = summary
+        _dev_name_fn = globals().get("_executor_display_name")
+        _done_dev_name = (
+            str(_dev_name_fn(user_id, _done_device_id) or "").strip()
+            if _done_device_id and callable(_dev_name_fn)
+            else ""
+        )
+        if _done_dev_name:
+            payload["device_name"] = _done_dev_name
         payload.update(rich_failure)
     try:
         push_pending_task_event(redis_client_user, user_id, spawner, payload)
@@ -16498,10 +16518,9 @@ def _resolve_direct_subagent_at_admission(
     if device is None:
         raise _direct_subagent_http_error(403, "设备不存在或无权访问。", "device_unauthorized")
 
-    if not spec.get("device_name_snapshot"):
-        dn = str(device.get("device_name") or "").strip()
-        if dn:
-            spec["device_name_snapshot"] = dn[:256]
+    dn = str(device.get("device_name") or "").strip()
+    if dn and (is_auto_resume or not spec.get("device_name_snapshot")):
+        spec["device_name_snapshot"] = dn[:256]
 
     raw_dev_caps: Any = device.get("capabilities")
     dev_caps_list: List[str] = []
