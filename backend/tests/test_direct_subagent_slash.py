@@ -72,6 +72,7 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
             "device_id": "dev_mac_1",
             "device_name_snapshot": "My MacBook Pro",
             "mode": "start",
+            "title": "测试任务",
             "cwd": "/Users/me/Flops",
             "prompt": raw_prompt,
         }
@@ -85,7 +86,7 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
     assert fn == "subagent_start"
     assert args["prompt"] == raw_prompt
     assert args["track"] == "sync"  # default is foreground!
-    assert "title" not in args  # never fabricate a fake title!
+    assert args["title"] == "测试任务"
     assert "__direct_subagent_allow_untitled" not in args  # canonical history stays clean
     assert "__wake_on_done" not in args
 
@@ -96,6 +97,7 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
             "agent_type": "codex",
             "device_id": "dev_mac_1",
             "mode": "start",
+            "title": "测试任务",
             "background": True,
             "prompt": raw_prompt,
         }
@@ -108,13 +110,13 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
 
     # Empty / whitespace-only prompt rejected
     _, err_empty = validate_direct_subagent_payload(
-        {"command": "/cc", "device_id": "dev_1", "mode": "start", "prompt": "  \n\t  "}
+        {"command": "/cc", "device_id": "dev_1", "mode": "start", "title": "空正文测试", "prompt": "  \n\t  "}
     )
     assert err_empty and "正文不能为空" in err_empty
 
     # Attachments rejected
     _, err_att = validate_direct_subagent_payload(
-        {"command": "/agy", "device_id": "dev_1", "mode": "start", "prompt": "hi"},
+        {"command": "/agy", "device_id": "dev_1", "mode": "start", "title": "附件测试", "prompt": "hi"},
         has_attachments=True,
     )
     assert err_att and "附件" in err_att
@@ -154,24 +156,24 @@ def test_validate_and_parse_preserves_verbatim_prompt_and_rejects_incomplete() -
     assert body_flag["background"] is False
     assert body_flag["prompt"] == "explain --background flag"
 
-    body_flag2, body_flag2_err = parse_plain_text_direct_subagent("/codex @Mac1 @new explain --background flag")
+    body_flag2, body_flag2_err = parse_plain_text_direct_subagent("/codex @Mac1 @new:讲解参数 explain --background flag")
     assert body_flag2_err is None and body_flag2 is not None
     assert body_flag2["background"] is False
     assert body_flag2["prompt"] == "explain --background flag"
 
     # Both flag positions before prompt body work
-    bg_pos1, bg_pos1_err = parse_plain_text_direct_subagent("/codex --background @Mac1 @new run suite")
+    bg_pos1, bg_pos1_err = parse_plain_text_direct_subagent("/codex --background @Mac1 @new:跑测试 run suite")
     assert bg_pos1_err is None and bg_pos1 is not None
     assert bg_pos1["background"] is True
     assert bg_pos1["prompt"] == "run suite"
 
-    bg_pos2, bg_pos2_err = parse_plain_text_direct_subagent("/codex @Mac1 @new --background run suite")
+    bg_pos2, bg_pos2_err = parse_plain_text_direct_subagent("/codex @Mac1 @new:跑测试 --background run suite")
     assert bg_pos2_err is None and bg_pos2 is not None
     assert bg_pos2["background"] is True
     assert bg_pos2["prompt"] == "run suite"
 
     # Plain-text complete command preserves indentation after single separator
-    draft_ok, perr_ok = parse_plain_text_direct_subagent("/cc @Mac1 @new\n  keep indent\nline2")
+    draft_ok, perr_ok = parse_plain_text_direct_subagent("/cc @Mac1 @new:保留缩进 标题\n  keep indent\nline2")
     assert perr_ok is None and draft_ok is not None
     assert draft_ok["agent_type"] == "claude"
     assert draft_ok["device_selector"] == "Mac1"
@@ -197,6 +199,7 @@ def test_direct_subagent_metadata_encryption_roundtrip_and_zero_plaintext() -> N
                 "device_id": "dev_secret_1",
                 "device_name_snapshot": "SecretMac",
                 "mode": "start",
+                "title": "测试任务",
                 "cwd": "/Users/alice/secret-repo",
                 "prompt": secret_prompt,
             },
@@ -526,6 +529,7 @@ def test_e2e_zero_llm_direct_start_continue_verbatim_and_quiet_completion(direct
                             "device_id": dev_id,
                             "device_name_snapshot": "我的 MacBook",
                             "mode": "start",
+                            "title": "测试任务",
                             "prompt": exact_prompt,
                         },
                     },
@@ -538,8 +542,8 @@ def test_e2e_zero_llm_direct_start_continue_verbatim_and_quiet_completion(direct
                 assert call["tool_name"] == expected_tool
                 assert call["arguments"]["prompt"] == exact_prompt  # verbatim!
                 assert not call["arguments"].get("background")  # default is foreground (track=sync)!
-                assert "title" not in call["arguments"]  # never fabricate fake title!
-                assert "_subagent_title_v1" not in call["arguments"]
+                assert call["arguments"]["title"] == "测试任务"
+                assert call["arguments"].get("_subagent_title_v1") is True
                 assert any(e.get("type") == "tool_call_ready" for e in events)
                 assert any(e.get("type") == "tool_result" for e in events)
 
@@ -637,6 +641,7 @@ def test_e2e_incomplete_command_rejected_never_calls_llm(direct_e2e: Any) -> Non
                         "command": "/agy",
                         "device_id": "dev_1",
                         "mode": "start",
+                        "title": "测试任务",
                         "prompt": "   \n ",
                     },
                 },
@@ -687,6 +692,7 @@ def test_e2e_encrypted_conversation_zero_plaintext_and_forbid_inject(direct_e2e:
                         "device_id": dev_id,
                         "device_name_snapshot": "EncMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "background": True,
                         "prompt": secret_text,
                     },
@@ -801,6 +807,7 @@ def test_e2e_encrypted_conversation_zero_plaintext_and_forbid_inject(direct_e2e:
                         "agent_type": "claude",
                         "device_id": dev_id,
                         "mode": "start",
+                        "title": "测试任务",
                         "prompt": f"{secret_text}_queued",
                     },
                 },
@@ -933,6 +940,7 @@ def test_e2e_shared_device_strict_isolation_and_permissions(direct_e2e: Any) -> 
                         "agent_type": "claude",
                         "device_id": shared_public_id,
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/etc",
                         "prompt": "escape",
                     },
@@ -952,6 +960,7 @@ def test_e2e_shared_device_strict_isolation_and_permissions(direct_e2e: Any) -> 
                         "agent_type": "claude",
                         "device_id": shared_public_id,
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/owner/SharedWS/projA",
                         "prompt": "legit work",
                     },
@@ -984,6 +993,7 @@ def test_e2e_offline_failure_receipt_and_no_llm_fallback(direct_e2e: Any) -> Non
                         "agent_type": "codex",
                         "device_id": dev_id,
                         "mode": "start",
+                        "title": "测试任务",
                         "prompt": "run tests",
                     },
                 },
@@ -1029,6 +1039,7 @@ def test_e2e_client_msg_id_idempotency_and_queued_direct_drain(direct_e2e: Any) 
                     "device_id": dev_id,
                     "device_name_snapshot": "IdemMac",
                     "mode": "start",
+                    "title": "测试任务",
                     "prompt": "  exact queued prompt\nline 2  ",
                 },
             }
@@ -1138,6 +1149,7 @@ def test_e2e_strict_zero_llm_with_steward_on_no_api_key_compaction_race_and_rege
                         "device_id": dev_id,
                         "device_name_snapshot": "NoKeyMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "prompt": "fix race condition",
                     },
                 },
@@ -1224,6 +1236,7 @@ def test_e2e_strict_zero_llm_with_steward_on_no_api_key_compaction_race_and_rege
                         "device_id": dev_id,
                         "device_name_snapshot": "NoKeyMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "prompt": "rerun with agy",
                     },
                 },
@@ -1429,6 +1442,7 @@ def test_e2e_real_registry_ws_executor_encrypted_failure_zero_plaintext_and_quie
                             "device_id": dev_id,
                             "device_name_snapshot": "RealWSMac",
                             "mode": "start",
+                            "title": "测试任务",
                             "background": True,
                             "cwd": secret_cwd,
                             "prompt": secret_prompt,
@@ -1718,6 +1732,7 @@ def test_e2e_previous_turn_auto_resume_foreground_background_and_guards(direct_e
                         "device_id": dev_codex,
                         "device_name_snapshot": "CodexMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoA",
                         "prompt": "start codex work",
                     },
@@ -1849,6 +1864,7 @@ def test_e2e_previous_turn_auto_resume_foreground_background_and_guards(direct_e
                         "device_id": dev_codex,
                         "device_name_snapshot": "CodexMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoA",
                         "prompt": "SECRET_ENC_TURN_1",
                     },
@@ -1922,7 +1938,7 @@ def test_e2e_no_go_regressions_send_queue_boundaries_bypass_and_escape(direct_e2
     direct_e2e.llm.requests.clear()
 
     # Unit check: `--` escape after `@device @session`
-    esc_draft, esc_err = parse_plain_text_direct_subagent("/codex @Mac @new -- --background keep_this")
+    esc_draft, esc_err = parse_plain_text_direct_subagent("/codex @Mac @new:转义 标题 -- --background keep_this")
     assert esc_err is None and esc_draft is not None
     assert esc_draft["background"] is False
     assert esc_draft["prompt"] == "--background keep_this"
@@ -2026,6 +2042,7 @@ def test_e2e_no_go_regressions_send_queue_boundaries_bypass_and_escape(direct_e2
                         "device_id": dev_online,
                         "device_name_snapshot": "NGOnlineMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoA",
                         "prompt": "turn 1",
                     },
@@ -2066,6 +2083,7 @@ def test_e2e_no_go_regressions_send_queue_boundaries_bypass_and_escape(direct_e2
                         "device_id": dev_online,
                         "device_name_snapshot": "NGOnlineMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoA",
                         "prompt": "start for inj",
                     },
@@ -2132,6 +2150,7 @@ def test_e2e_no_go_regressions_send_queue_boundaries_bypass_and_escape(direct_e2
                         "device_id": dev_online,
                         "device_name_snapshot": "NGOnlineMac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoA",
                         "prompt": "start before offline",
                     },
@@ -2198,6 +2217,7 @@ def test_e2e_round2_active_run_chat_v2_and_concurrent_send_queue_atomicity(direc
                         "device_id": dev_online,
                         "device_name_snapshot": "R2Mac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoR2",
                         "prompt": "turn 1 codex",
                     },
@@ -2339,6 +2359,7 @@ def test_e2e_round2_active_run_chat_v2_and_concurrent_send_queue_atomicity(direc
                             "device_id": dev_online,
                             "device_name_snapshot": "R2Mac",
                             "mode": "start",
+                            "title": "测试任务",
                             "cwd": "/Users/me/RepoR2",
                             "prompt": "race a turn 1",
                         },
@@ -2399,6 +2420,7 @@ def test_e2e_round2_active_run_chat_v2_and_concurrent_send_queue_atomicity(direc
                             "device_id": dev_online,
                             "device_name_snapshot": "R2Mac",
                             "mode": "start",
+                            "title": "测试任务",
                             "cwd": "/Users/me/RepoR2",
                             "prompt": "race b turn 1",
                         },
@@ -2455,6 +2477,7 @@ def test_e2e_round2_active_run_chat_v2_and_concurrent_send_queue_atomicity(direc
                             "device_id": dev_online,
                             "device_name_snapshot": "R2Mac",
                             "mode": "start",
+                            "title": "测试任务",
                             "cwd": "/Users/me/RepoR2",
                             "prompt": "race c turn 1",
                         },
@@ -2561,6 +2584,7 @@ def test_e2e_round3_auto_resume_idempotent_replay_all_paths(direct_e2e: Any) -> 
                         "device_id": dev_main,
                         "device_name_snapshot": "R3Mac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoR3",
                         "prompt": "turn 1 seed",
                     },
@@ -2720,6 +2744,7 @@ def test_e2e_round3_auto_resume_idempotent_replay_all_paths(direct_e2e: Any) -> 
                         "device_id": dev_main,
                         "device_name_snapshot": "R3Mac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoR3",
                         "prompt": "seed offline",
                     },
@@ -2809,6 +2834,7 @@ def test_e2e_round3_auto_resume_idempotent_replay_all_paths(direct_e2e: Any) -> 
                             "device_id": shared_device_id,
                             "device_name_snapshot": "R3SharedMac",
                             "mode": "start",
+                            "title": "测试任务",
                             "cwd": "/Users/owner/SharedWS",
                             "prompt": "shared turn 1",
                         },
@@ -2882,6 +2908,7 @@ def test_e2e_round3_auto_resume_idempotent_replay_all_paths(direct_e2e: Any) -> 
                         "device_id": dev_main,
                         "device_name_snapshot": "R3Mac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoR3",
                         "prompt": "enc seed",
                     },
@@ -2988,6 +3015,7 @@ def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e
                         "device_id": dev_r4,
                         "device_name_snapshot": "R4Mac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoR4",
                         "prompt": "seed r4",
                     },
@@ -3087,6 +3115,7 @@ def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e
                             "device_id": sh_dev_id,
                             "device_name_snapshot": "R4SharedMac",
                             "mode": "start",
+                            "title": "测试任务",
                             "cwd": "/Users/owner/R4WS",
                             "prompt": "shared seed",
                         },
@@ -3151,6 +3180,7 @@ def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e
                     "device_id": dev_r4,
                     "device_name_snapshot": "R4Mac",
                     "mode": "start",
+                    "title": "测试任务",
                     "cwd": "/Users/me/RepoR4",
                     "prompt": "with cwd",
                 },
@@ -3186,6 +3216,7 @@ def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e
                     "device_id": dev_r4,
                     "device_name_snapshot": "R4Mac",
                     "mode": "start",
+                    "title": "测试任务",
                     "prompt": "no cwd",
                 },
             }
@@ -3319,6 +3350,7 @@ def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e
                         "device_id": dev_r4,
                         "device_name_snapshot": "R4Mac",
                         "mode": "start",
+                        "title": "测试任务",
                         "cwd": "/Users/me/RepoR4",
                         "prompt": "enc r4 seed",
                     },
@@ -3372,5 +3404,245 @@ def test_e2e_round4_adversarial_client_msg_id_and_fingerprint_conflicts(direct_e
             raw_enc_blob = "\n".join(str(r["payload"]) for r in raw_enc_rows)
             assert secret_e4 not in raw_enc_blob
             assert "_caller_input" not in raw_enc_blob
+
+    asyncio.run(_run())
+
+
+def test_e2e_new_session_required_title_spaces_fingerprint_encryption_and_upgrade_gate(direct_e2e: Any) -> None:
+    """Comprehensive E2E regression for `@new:<expected title>` across all 4 agents:
+    - Required title (bare `@new`, empty `@new:`, control chars, >200 chars, title-only without prompt rejected 400).
+    - Spaces in title preserved verbatim via structured payload, multiline `@new:标题\\n正文`, and single-line `@new:标题 -- 正文`.
+    - `continue` & `auto_resume` reject `title` cleanly; continuing existing session requires no title.
+    - Same `client_msg_id` with different `title` returns 409; same `title` returns idempotent replay.
+    - Encrypted conversation encrypts `title` inside `direct_subagent_ciphertext` (zero plaintext leak in SQLite/meta).
+    - Online executor missing `executor.subagent.title.v1` is rejected at admission (`executor_upgrade_required`).
+    """
+    from agent.tools.direct_subagent import MAX_DIRECT_SUBAGENT_TITLE_LEN, validate_direct_subagent_title
+
+    # 1. Pure title validator edge cases
+    assert validate_direct_subagent_title("  排查 OAuth 回调超时  ") == ("排查 OAuth 回调超时", None)
+    for bad_title in ("", "   \t  ", None, 123, "line1\nline2", "bad\x00title", "a" * (MAX_DIRECT_SUBAGENT_TITLE_LEN + 1)):
+        cleaned, err = validate_direct_subagent_title(bad_title)
+        assert cleaned is None and err is not None
+
+    # 2. Plain-text deterministic parsing: bare `@new` rejected, spaces in title supported via `\n` and ` -- `
+    for bad_cmd in (
+        "/agy @Mac @new fix bug",
+        "/agy @Mac @new: fix bug",
+        "/agy @Mac @new:   \nfix bug",
+        "/agy @Mac @new:只有标题没有正文",
+        "/agy @Mac @new:只有标题没有正文\n   ",
+        "/agy @Mac @new:只有标题 --   ",
+    ):
+        d, e = parse_plain_text_direct_subagent(bad_cmd)
+        assert d is None and e is not None, f"must reject: {bad_cmd!r}"
+
+    d_ml, e_ml = parse_plain_text_direct_subagent("/agy @Mac @new:排查 OAuth 回调超时\n  verbatim prompt\nline 2")
+    assert e_ml is None and d_ml is not None
+    assert d_ml["mode"] == "start"
+    assert d_ml["title"] == "排查 OAuth 回调超时"
+    assert d_ml["prompt"] == "  verbatim prompt\nline 2"
+
+    d_dd, e_dd = parse_plain_text_direct_subagent("/codex --background @Mac @new:Fix login flow --  --background keep literal")
+    assert e_dd is None and d_dd is not None
+    assert d_dd["mode"] == "start"
+    assert d_dd["background"] is True
+    assert d_dd["title"] == "Fix login flow"
+    assert d_dd["prompt"] == " --background keep literal"
+
+    # Continue & auto_resume MUST reject `title`
+    _, err_cont_title = validate_direct_subagent_payload(
+        {
+            "command": "/codex",
+            "agent_type": "codex",
+            "device_id": "dev_1",
+            "mode": "continue",
+            "session_id": "sess-1",
+            "title": "should fail",
+            "prompt": "hello",
+        }
+    )
+    assert err_cont_title is not None and "title" in err_cont_title
+
+    _, err_auto_title = validate_direct_subagent_payload(
+        {
+            "command": "/codex",
+            "agent_type": "codex",
+            "mode": "auto_resume",
+            "title": "should fail",
+            "prompt": "hello",
+        }
+    )
+    assert err_auto_title is not None and "title" in err_auto_title
+
+    async def _run() -> None:
+        server = direct_e2e.server
+        uid_owner = direct_e2e.uid_owner
+        direct_e2e.active_uid[0] = uid_owner
+        dev_ok = f"dev_title_ok_{uuid.uuid4().hex[:8]}"
+        dev_old = f"dev_title_old_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, uid_owner, dev_ok, "TitleMac", workspace_root="/Users/dev/ws")
+        _register_fake_device(
+            server,
+            uid_owner,
+            dev_old,
+            "OldCoreMac",
+            workspace_root="/Users/dev/ws",
+            capabilities=["executor.codex.agent", "executor.agy.agent"],  # lacks executor.subagent.title.v1!
+        )
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cid = (await client.post("/api/conversations", json={"title": "Title Gate Conv"})).json()["id"]
+
+            # 3. Missing title -> HTTP 400, zero dispatch, zero LLM
+            direct_e2e.dispatched.clear()
+            direct_e2e.llm.requests.clear()
+            st_no_title, _, _ = await _post_chat_v2_stream(
+                client,
+                cid,
+                {
+                    "message": "/agy @TitleMac @new\ndo work",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/agy",
+                        "agent_type": "agy",
+                        "device_id": dev_ok,
+                        "mode": "start",
+                        "prompt": "do work",
+                    },
+                },
+            )
+            assert st_no_title == 400
+            assert len(direct_e2e.dispatched) == 0
+            assert len(direct_e2e.llm.requests) == 0
+
+            # 4. Old Core missing `executor.subagent.title.v1` -> HTTP 400 at admission!
+            r_old = await client.post(
+                f"/api/conversations/{cid}/send_queue",
+                json={
+                    "message": "/agy @OldCoreMac @new:排查标题能力\ndo work",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/agy",
+                        "agent_type": "agy",
+                        "device_id": dev_old,
+                        "mode": "start",
+                        "title": "排查标题能力",
+                        "prompt": "do work",
+                    },
+                },
+            )
+            assert r_old.status_code == 400, r_old.text
+            assert r_old.headers.get("X-Flops-Direct-Subagent-Code") == "executor_upgrade_required"
+
+            # 5. All 4 agents pass exact spaced title through to real executor dispatch!
+            for cmd, agent_type, expected_tool in (
+                ("/agy", "agy", "local_agy_agent"),
+                ("/codex", "codex", "local_codex_agent"),
+                ("/cc", "claude", "local_claude_agent"),
+                ("/cursor", "cursor", "local_cursor_agent"),
+            ):
+                direct_e2e.dispatched.clear()
+                expected_title = f"排查 {agent_type} OAuth 回调"
+                expected_prompt = "请不要把标题混进正文"
+                st_ok, _, err_ok = await _post_chat_v2_stream(
+                    client,
+                    cid,
+                    {
+                        "message": f"{cmd} @TitleMac @new:{expected_title}\n{expected_prompt}",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": cmd,
+                            "agent_type": agent_type,
+                            "device_id": dev_ok,
+                            "device_name_snapshot": "TitleMac",
+                            "mode": "start",
+                            "title": expected_title,
+                            "prompt": expected_prompt,
+                        },
+                    },
+                )
+                assert st_ok == 200, err_ok
+                assert len(direct_e2e.dispatched) == 1
+                assert direct_e2e.dispatched[0]["tool_name"] == expected_tool
+                assert direct_e2e.dispatched[0]["arguments"]["title"] == expected_title
+                assert direct_e2e.dispatched[0]["arguments"]["prompt"] == expected_prompt
+                assert direct_e2e.dispatched[0]["arguments"].get("_subagent_title_v1") is True
+
+            # 6. Idempotency & 409 conflict on title mismatch
+            cmid_t = f"cmid-title-{uuid.uuid4().hex[:8]}"
+            base_body = {
+                "client_msg_id": cmid_t,
+                "message": "/agy @TitleMac @new:标题A 含空格\nbody",
+                "direct_subagent": {
+                    "version": 1,
+                    "command": "/agy",
+                    "agent_type": "agy",
+                    "device_id": dev_ok,
+                    "mode": "start",
+                    "title": "标题A 含空格",
+                    "prompt": "body",
+                },
+            }
+            r1 = await client.post(f"/api/conversations/{cid}/send_queue", json=base_body)
+            assert r1.status_code == 200, r1.text
+            # Exact replay -> 200 idempotent
+            r2 = await client.post(f"/api/conversations/{cid}/send_queue", json=base_body)
+            assert r2.status_code == 200, r2.text
+            # Same client_msg_id, different title -> 409 Conflict!
+            diff_title_body = {
+                **base_body,
+                "message": "/agy @TitleMac @new:标题B 不同\nbody",
+                "direct_subagent": {**base_body["direct_subagent"], "title": "标题B 不同"},
+            }
+            r3 = await client.post(f"/api/conversations/{cid}/send_queue", json=diff_title_body)
+            assert r3.status_code == 409, r3.text
+
+            # 7. Encrypted conversation: `title` MUST be encrypted inside direct_subagent_ciphertext (ZERO plaintext in SQLite!)
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import padding
+
+            secret_title = "SECRET_ENC_TITLE_778899 含空格"
+            secret_body = "SECRET_ENC_BODY_778899"
+            k_conv = os.urandom(32)
+            pub = serialization.load_pem_public_key(server.TRANSPORT_KEY.public_pem.encode("ascii"))
+            wire = base64.b64encode(
+                pub.encrypt(k_conv, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            ).decode("ascii")
+            k_conv_blob = base64.b64encode(aes_gcm_encrypt(k_conv, os.urandom(32))).decode("ascii")
+            cid_enc = (
+                await client.post(
+                    "/api/conversations",
+                    json={"title": "Enc Title Conv", "encrypted": True, "k_conv_blob": k_conv_blob},
+                )
+            ).json()["id"]
+            st_enc, _, err_enc = await _post_chat_v2_stream(
+                client,
+                cid_enc,
+                {
+                    "k_conv_wire": wire,
+                    "message": f"/agy @TitleMac @new:{secret_title}\n{secret_body}",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/agy",
+                        "agent_type": "agy",
+                        "device_id": dev_ok,
+                        "mode": "start",
+                        "title": secret_title,
+                        "prompt": secret_body,
+                    },
+                },
+            )
+            assert st_enc == 200, err_enc
+            conn = get_conn()
+            raw_rows = conn.execute(
+                "SELECT * FROM messages WHERE conversation_id=?",
+                (cid_enc,),
+            ).fetchall()
+            assert len(raw_rows) >= 1
+            raw_blob = json.dumps([dict(r) for r in raw_rows], ensure_ascii=False)
+            assert secret_title not in raw_blob
+            assert secret_body not in raw_blob
 
     asyncio.run(_run())

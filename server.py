@@ -16178,12 +16178,15 @@ def _extract_caller_direct_subagent_identity(request: Dict[str, Any]) -> Dict[st
         return val.strip() if isinstance(val, str) else str(val)
 
     cwd_str = _raw_str(rs.get("cwd"))
+    title_str = _raw_str(rs.get("title"))
     return {
         "structured": True,
         "mode": _raw_str(rs.get("mode")).lower(),
         "auto_resumed": rs.get("auto_resumed") is True,
         "device_id": _raw_str(rs.get("device_id")),
         "session_id": _raw_str(rs.get("session_id")),
+        "title": title_str,
+        "title_present": "title" in rs and rs.get("title") is not None and bool(title_str),
         "cwd": cwd_str,
         "cwd_present": "cwd" in rs and rs.get("cwd") is not None and bool(cwd_str),
         "device_name_snapshot": _raw_str(rs.get("device_name_snapshot")),
@@ -16265,8 +16268,13 @@ def _resolve_direct_subagent_idempotent_replay(
         return None
 
     # Existing record IS a direct_subagent command; validate incoming intent purely locally.
+    _allow_legacy_untitled_replay = existing_ds.get("mode") == "start" and not existing_ds.get("title")
     if raw_structured is not None:
-        incoming_spec, err = validate_direct_subagent_payload(raw_structured, has_attachments=has_media)
+        incoming_spec, err = validate_direct_subagent_payload(
+            raw_structured,
+            has_attachments=has_media,
+            allow_legacy_untitled_start=_allow_legacy_untitled_replay,
+        )
         if err or incoming_spec is None:
             raise HTTPException(409, "client_msg_id already belongs to a different message")
     else:
@@ -16280,7 +16288,11 @@ def _resolve_direct_subagent_idempotent_replay(
             if not selector or (selector != ex_dev_id and selector.lower() != ex_dev_name.lower()):
                 raise HTTPException(409, "client_msg_id already belongs to a different message")
             draft["device_id"] = ex_dev_id
-        incoming_spec, err2 = validate_direct_subagent_payload(draft, has_attachments=has_media)
+        incoming_spec, err2 = validate_direct_subagent_payload(
+            draft,
+            has_attachments=has_media,
+            allow_legacy_untitled_start=_allow_legacy_untitled_replay,
+        )
         if err2 or incoming_spec is None:
             raise HTTPException(409, "client_msg_id already belongs to a different message")
 
@@ -16333,6 +16345,10 @@ def _resolve_direct_subagent_idempotent_replay(
             raise HTTPException(409, "client_msg_id already belongs to a different message")
         if existing_ds.get("mode") == "continue" and (
             str(incoming_spec.get("session_id") or "") != str(existing_ds.get("session_id") or "")
+        ):
+            raise HTTPException(409, "client_msg_id already belongs to a different message")
+        if existing_ds.get("mode") == "start" and (
+            str(incoming_spec.get("title") or "") != str(existing_ds.get("title") or "")
         ):
             raise HTTPException(409, "client_msg_id already belongs to a different message")
         for opt_key in ("cwd", "device_name_snapshot", "session_title_snapshot"):
@@ -16487,24 +16503,34 @@ def _resolve_direct_subagent_at_admission(
         if dn:
             spec["device_name_snapshot"] = dn[:256]
 
+    raw_dev_caps: Any = device.get("capabilities")
+    dev_caps_list: List[str] = []
+    if isinstance(raw_dev_caps, list):
+        _caps_items: List[Any] = raw_dev_caps  # pyright: ignore[reportUnknownVariableType]
+        dev_caps_list = [str(c) for c in _caps_items]
+
+    if spec.get("mode") == "start" and spec.get("title") and bool(device.get("online")) and dev_caps_list:
+        if "executor.subagent.title.v1" not in dev_caps_list:
+            dev_label_start = str(spec.get("device_name_snapshot") or device_id)
+            raise _direct_subagent_http_error(
+                400,
+                f"目标设备 @{dev_label_start} 的执行端不支持显式标题持久化（executor.subagent.title.v1），请升级 Core 后重试。",
+                "executor_upgrade_required",
+            )
+
     if is_auto_resume:
         dev_label = str(spec.get("device_name_snapshot") or device_id)
         if not bool(device.get("online")):
             raise _direct_subagent_http_error(
                 400,
-                f"上一轮使用的设备 @{dev_label} 当前离线，无法自动续接；请选择其他在线 @设备 或 @new。",
+                f"上一轮使用的设备 @{dev_label} 当前离线，无法自动续接；请选择其他在线 @设备 或 @new:标题。",
                 "device_offline",
             )
         req_cap = f"executor.{spec['agent_type']}.agent"
-        raw_caps: Any = device.get("capabilities")
-        dev_caps: List[str] = []
-        if isinstance(raw_caps, list):
-            caps_items: List[Any] = raw_caps  # pyright: ignore[reportUnknownVariableType]
-            dev_caps = [str(c) for c in caps_items]
-        if req_cap not in dev_caps:
+        if req_cap not in dev_caps_list:
             raise _direct_subagent_http_error(
                 400,
-                f"上一轮设备 @{dev_label} 当前未启用 {spec['agent_type']} 能力，请选择其他 @设备 或 @new。",
+                f"上一轮设备 @{dev_label} 当前未启用 {spec['agent_type']} 能力，请选择其他 @设备 或 @new:标题。",
                 "device_unsupported",
             )
 
@@ -20863,7 +20889,7 @@ async def _enqueue_send_message_internal(
         # Construct readable fallback display message only if caller sent structured-only body.
         _ds_dev = direct_subagent_spec.get("device_name_snapshot") or direct_subagent_spec["device_id"]
         _ds_sess = (
-            "new"
+            (f"new:{direct_subagent_spec['title']}" if direct_subagent_spec.get("title") else "new")
             if direct_subagent_spec["mode"] == "start"
             else (direct_subagent_spec.get("session_title_snapshot") or direct_subagent_spec.get("session_id") or "")
         )

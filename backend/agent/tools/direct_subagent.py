@@ -45,8 +45,12 @@ DIRECT_SUBAGENT_BACKGROUND_FLAGS = frozenset({"--background", "--bg"})
 DIRECT_SUBAGENT_EXECUTION_FOREGROUND = "foreground"
 DIRECT_SUBAGENT_EXECUTION_BACKGROUND = "background"
 
+MAX_DIRECT_SUBAGENT_TITLE_LEN = 200
+
 # Internal flags injected at runtime by FlopsRunner for programmatic direct-subagent
 # calls only (double-underscore prefix is stripped from model/HTTP inputs by internal_args).
+# Retained ONLY for pre-upgrade legacy in-flight history calls without `title`; all new
+# `mode="start"` admissions strictly require an explicit non-empty `title`.
 DIRECT_SUBAGENT_INTERNAL_ALLOW_UNTITLED_KEY = "__direct_subagent_allow_untitled"
 DIRECT_SUBAGENT_INTERNAL_WAKE_ON_DONE_KEY = "__wake_on_done"
 
@@ -54,6 +58,25 @@ _CMD_PREFIX_RE = re.compile(r"^/(codex|cc|cursor|agy)(?=\s|$)", re.IGNORECASE)
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 _LEAD_CMD_RE = re.compile(r"^/(?P<cmd>codex|cc|cursor|agy)(?P<after>[\s\S]*)$", re.IGNORECASE)
 _LEADING_TOKEN_RE = re.compile(r"^(?P<token>\S+)(?P<sep>[ \t]|\r?\n)?(?P<rest>[\s\S]*)$")
+_SINGLE_LINE_NEW_TITLE_ESCAPE_RE = re.compile(r"[ \t]+--(?P<sep>[ \t])(?P<rest>[\s\S]*)$")
+
+
+def validate_direct_subagent_title(raw_title: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Validate explicit title for ``@new:<title>`` direct-subagent starts.
+
+    Preserves user's exact visible text (trimmed at edges, internal spaces intact).
+    Never fabricates or silently truncates titles.
+    """
+    if not isinstance(raw_title, str):
+        return None, "新建会话必须填写预期标题（格式：@new:预期标题）。"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_title):
+        return None, "新建会话标题不能包含换行或控制字符。"
+    cleaned = raw_title.strip()
+    if not cleaned:
+        return None, "新建会话必须填写预期标题（格式：@new:预期标题）。"
+    if len(cleaned) > MAX_DIRECT_SUBAGENT_TITLE_LEN:
+        return None, f"新建会话标题过长（最多 {MAX_DIRECT_SUBAGENT_TITLE_LEN} 字符），请精简后重试。"
+    return cleaned, None
 
 
 def normalize_direct_subagent_background(
@@ -144,6 +167,7 @@ def validate_direct_subagent_payload(
     raw: Any,
     *,
     has_attachments: bool = False,
+    allow_legacy_untitled_start: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Validate structured ``direct_subagent`` request payload.
 
@@ -202,12 +226,25 @@ def validate_direct_subagent_payload(
             return None, "请先通过 Tab 补全选择目标 @设备名。"
 
     session_id = "" if mode == "auto_resume" else str(data.get("session_id") or "").strip()
+    raw_title = data.get("title")
+    title: Optional[str] = None
     if mode == "continue":
         if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
             return None, "续接已有会话需要合法的 session_id，请通过 Tab 补全重新选择会话。"
+        if raw_title is not None and (not isinstance(raw_title, str) or raw_title.strip() != ""):
+            return None, "续接已有会话不支持 title 字段，请勿在续接时附加标题。"
+    elif mode == "auto_resume":
+        if raw_title is not None and (not isinstance(raw_title, str) or raw_title.strip() != ""):
+            return None, "自动续接已有会话不支持 title 字段。"
     elif mode == "start":
         if session_id:
-            return None, "@new 新建会话不允许同时指定 session_id。"
+            return None, "@new:标题 新建会话不允许同时指定 session_id。"
+        if raw_title is None and allow_legacy_untitled_start:
+            title = None
+        else:
+            title, title_err = validate_direct_subagent_title(raw_title)
+            if title_err:
+                return None, title_err
 
     raw_prompt = data.get("prompt")
     if not isinstance(raw_prompt, str) or not raw_prompt.strip():
@@ -243,6 +280,8 @@ def validate_direct_subagent_payload(
         spec["device_id"] = device_id
     if mode == "continue":
         spec["session_id"] = session_id
+    if mode == "start" and title is not None:
+        spec["title"] = title
     if cwd:
         spec["cwd"] = cwd
 
@@ -360,8 +399,154 @@ def parse_plain_text_direct_subagent(
             if not trimmed_sess.startswith("@"):
                 return (
                     None,
-                    f"直调命令 {cmd} @{device_token} 缺少目标会话：请按 Tab 补全选择 @会话 或 @new，再输入正文。",
+                    f"直调命令 {cmd} @{device_token} 缺少目标会话：请按 Tab 补全选择 @会话 或 @new:预期标题，再输入正文。",
                 )
+            # Explicit new-session syntax: `@new:<expected title>` (title is REQUIRED!).
+            # Bare `@new` without `:<title>` is rejected cleanly — never fabricates a title.
+            if trimmed_sess[:5].lower() == "@new:":
+                after_colon = trimmed_sess[5:]
+                nl_pos = -1
+                nl_len = 0
+                for idx_c, ch_c in enumerate(after_colon):
+                    if ch_c == "\n":
+                        nl_pos = idx_c
+                        nl_len = 1
+                        break
+                    if ch_c == "\r":
+                        nl_pos = idx_c
+                        nl_len = 2 if idx_c + 1 < len(after_colon) and after_colon[idx_c + 1] == "\n" else 1
+                        break
+                if nl_pos >= 0:
+                    # Rule 1 (preferred, matches pill serialization & displayMessage):
+                    # `@new:<title with optional spaces>\n<verbatim prompt>`
+                    title_raw = after_colon[:nl_pos]
+                    raw_prompt = after_colon[nl_pos + nl_len :]
+                    title_clean, title_err = validate_direct_subagent_title(title_raw)
+                    if title_err or title_clean is None:
+                        return None, title_err
+                    if not raw_prompt.strip():
+                        return (
+                            None,
+                            "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                        )
+                    return {
+                        "version": 1,
+                        "command": cmd,
+                        "agent_type": agent_type,
+                        "device_selector": device_token,
+                        "mode": "start",
+                        "title": title_clean,
+                        "background": background,
+                        "execution_mode": (
+                            DIRECT_SUBAGENT_EXECUTION_BACKGROUND
+                            if background
+                            else DIRECT_SUBAGENT_EXECUTION_FOREGROUND
+                        ),
+                        "prompt": raw_prompt,
+                    }, None
+
+                # Single line (no newline):
+                # Rule 2: explicit ` -- ` delimiter supports spaces in title on one line:
+                # `@new:<title with spaces> -- <verbatim prompt>`
+                dd_m = _SINGLE_LINE_NEW_TITLE_ESCAPE_RE.search(after_colon)
+                if dd_m:
+                    title_raw = after_colon[: dd_m.start()]
+                    raw_prompt = dd_m.group("rest") or ""
+                    title_clean, title_err = validate_direct_subagent_title(title_raw)
+                    if title_err or title_clean is None:
+                        return None, title_err
+                    if not raw_prompt.strip():
+                        return (
+                            None,
+                            "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                        )
+                    return {
+                        "version": 1,
+                        "command": cmd,
+                        "agent_type": agent_type,
+                        "device_selector": device_token,
+                        "mode": "start",
+                        "title": title_clean,
+                        "background": background,
+                        "execution_mode": (
+                            DIRECT_SUBAGENT_EXECUTION_BACKGROUND
+                            if background
+                            else DIRECT_SUBAGENT_EXECUTION_FOREGROUND
+                        ),
+                        "prompt": raw_prompt,
+                    }, None
+
+                # Rule 3: single-token title on one line (`@new:<title> [--background] [--] <prompt>`).
+                if not after_colon or after_colon[0] in (" ", "\t"):
+                    return None, "新建会话必须填写预期标题（格式：@new:预期标题）。"
+                nt_m = _LEADING_TOKEN_RE.match(after_colon)
+                title_raw = nt_m.group("token") if nt_m else ""
+                sess_sep = nt_m.group("sep") if nt_m else ""
+                raw_prompt = nt_m.group("rest") if nt_m else ""
+                title_clean, title_err = validate_direct_subagent_title(title_raw)
+                if title_err or title_clean is None:
+                    return None, title_err
+                if sess_sep in (" ", "\t"):
+                    _, trimmed_after_sess = _consume_leading_hspaces(raw_prompt)
+                    post_m = _LEADING_TOKEN_RE.match(trimmed_after_sess)
+                    if post_m:
+                        post_tok = post_m.group("token")
+                        post_tok_lower = post_tok.lower()
+                        if post_tok == "--":
+                            post_sep = post_m.group("sep") or ""
+                            post_rest = post_m.group("rest") or ""
+                            if not post_sep or not post_rest.strip():
+                                return (
+                                    None,
+                                    "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                                )
+                            raw_prompt = post_rest
+                            sess_sep = post_sep
+                        elif not background and post_tok_lower in DIRECT_SUBAGENT_BACKGROUND_FLAGS:
+                            background = True
+                            post_sep = post_m.group("sep") or ""
+                            post_rest = post_m.group("rest") or ""
+                            if not post_sep or not post_rest.strip():
+                                return (
+                                    None,
+                                    "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                                )
+                            raw_prompt = post_rest
+                            sess_sep = post_sep
+                            if sess_sep in (" ", "\t"):
+                                _, after_bg_trim = _consume_leading_hspaces(raw_prompt)
+                                esc2_m = _LEADING_TOKEN_RE.match(after_bg_trim)
+                                if esc2_m and esc2_m.group("token") == "--":
+                                    esc2_sep = esc2_m.group("sep") or ""
+                                    esc2_rest = esc2_m.group("rest") or ""
+                                    if not esc2_sep or not esc2_rest.strip():
+                                        return (
+                                            None,
+                                            "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                                        )
+                                    raw_prompt = esc2_rest
+                                    sess_sep = esc2_sep
+                if not sess_sep or not raw_prompt.strip():
+                    return (
+                        None,
+                        "正文不能为空：请补充要直接发送给 Coding Agent 的原始指令。",
+                    )
+                return {
+                    "version": 1,
+                    "command": cmd,
+                    "agent_type": agent_type,
+                    "device_selector": device_token,
+                    "mode": "start",
+                    "title": title_clean,
+                    "background": background,
+                    "execution_mode": (
+                        DIRECT_SUBAGENT_EXECUTION_BACKGROUND
+                        if background
+                        else DIRECT_SUBAGENT_EXECUTION_FOREGROUND
+                    ),
+                    "prompt": raw_prompt,
+                }, None
+
             sess_m = _LEADING_TOKEN_RE.match(trimmed_sess)
             sess_raw = sess_m.group("token") if sess_m else ""
             session_token = sess_raw[1:] if sess_raw.startswith("@") else ""
@@ -370,13 +555,17 @@ def parse_plain_text_direct_subagent(
             if not session_token:
                 return (
                     None,
-                    f"直调命令 {cmd} @{device_token} 缺少目标会话：请按 Tab 补全选择 @会话 或 @new，再输入正文。",
+                    f"直调命令 {cmd} @{device_token} 缺少目标会话：请按 Tab 补全选择 @会话 或 @new:预期标题，再输入正文。",
                 )
-            is_new = session_token.lower() == "new"
-            if not is_new and not _SESSION_ID_RE.fullmatch(session_token):
+            if session_token.lower() == "new":
                 return (
                     None,
-                    f"会话标识 @{session_token} 格式非法：请按 Tab 补全选择该设备上的具体会话或 @new。",
+                    "新建会话必须填写预期标题（格式：@new:预期标题）。",
+                )
+            if not _SESSION_ID_RE.fullmatch(session_token):
+                return (
+                    None,
+                    f"会话标识 @{session_token} 格式非法：请按 Tab 补全选择该设备上的具体会话或 @new:预期标题。",
                 )
             # Optional `--background` / `--bg` and/or `--` end-of-options sentinel right after `@session`.
             if sess_sep in (" ", "\t"):
@@ -431,7 +620,8 @@ def parse_plain_text_direct_subagent(
                 "command": cmd,
                 "agent_type": agent_type,
                 "device_selector": device_token,
-                "mode": "start" if is_new else "continue",
+                "mode": "continue",
+                "session_id": session_token,
                 "background": background,
                 "execution_mode": (
                     DIRECT_SUBAGENT_EXECUTION_BACKGROUND
@@ -440,8 +630,6 @@ def parse_plain_text_direct_subagent(
                 ),
                 "prompt": raw_prompt,
             }
-            if not is_new:
-                draft["session_id"] = session_token
             return draft, None
 
     # Auto-resume mode: `/codex [--background] [--] <prompt>`
@@ -859,5 +1047,8 @@ def build_direct_subagent_tool_call(
         args["session_id"] = str(spec.get("session_id") or "").strip()
         return "subagent_continue", args
 
-    # Direct @new starts do NOT fabricate a fake title from the user prompt.
+    # Pass user-supplied `@new:<title>` verbatim to `subagent_start` (never fabricate from prompt).
+    start_title = spec.get("title")
+    if isinstance(start_title, str) and start_title.strip():
+        args["title"] = start_title.strip()
     return "subagent_start", args

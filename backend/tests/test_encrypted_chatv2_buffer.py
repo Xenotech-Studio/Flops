@@ -656,6 +656,7 @@ def test_encrypted_direct_subagent_verbatim_zero_llm_and_redis_buffer_sealed(
     dev_id = f"dev_encbuf_{uuid.uuid4().hex[:8]}"
     captured_tool_calls: List[Tuple[str, Dict[str, Any]]] = []
     secret_cwd = "/Users/secret/encbuf_verbatim_repo"
+    secret_title = "SECRET_DIRECT_TITLE_ENCBUF 2026"
     verbatim_prompt = "  SECRET_VERBATIM_HEAD  \n\tMID_LINE_SECRET\n\n  SECRET_TAIL  "
 
     # Register online executor device for this user
@@ -675,6 +676,7 @@ def test_encrypted_direct_subagent_verbatim_zero_llm_and_redis_buffer_sealed(
             "capabilities": [
                 "executor.codex.agent",
                 "executor.codex.steer.v1",
+                "executor.subagent.title.v1",
                 "executor.keys.conv_escrow.v1",
                 "executor.keys.subagent_escrow.v1",
             ],
@@ -719,7 +721,7 @@ def test_encrypted_direct_subagent_verbatim_zero_llm_and_redis_buffer_sealed(
                 f"/api/conversations/{cid}/chat_v2",
                 headers=headers,
                 json={
-                    "message": f"/codex @EncBufMac @new\n{verbatim_prompt}",
+                    "message": f"/codex @EncBufMac @new:{secret_title}\n{verbatim_prompt}",
                     "k_conv_wire": k_conv_wire,
                     "direct_subagent": {
                         "version": 1,
@@ -728,6 +730,7 @@ def test_encrypted_direct_subagent_verbatim_zero_llm_and_redis_buffer_sealed(
                         "device_id": dev_id,
                         "device_name_snapshot": "EncBufMac",
                         "mode": "start",
+                        "title": secret_title,
                         "cwd": secret_cwd,
                         "prompt": verbatim_prompt,
                     },
@@ -738,16 +741,18 @@ def test_encrypted_direct_subagent_verbatim_zero_llm_and_redis_buffer_sealed(
             dec_stream = _decrypt_sse_frames(resp.text, k_conv)
             assert len(captured_tool_calls) == 1, f"Expected 1 tool call, got 0; decrypted stream={dec_stream}"
             assert captured_tool_calls[0][1]["prompt"] == verbatim_prompt
+            assert captured_tool_calls[0][1]["title"] == secret_title
 
             # All HTTP SSE frames encrypted; decrypt cleanly with K_conv
             assert "SECRET_VERBATIM_HEAD" not in resp.text
+            assert "SECRET_DIRECT_TITLE_ENCBUF" not in resp.text
             assert "encbuf_verbatim_repo" not in resp.text
 
             # ALL Redis keys (including chatv2:run:*:buffer!) zero plaintext
             run_ids = _find_conv_run_ids(r, cid)
             assert len(run_ids) >= 1
             redis_blob = _dump_all_redis(r)
-            for needle in ("SECRET_VERBATIM_HEAD", "MID_LINE_SECRET", "SECRET_TAIL", "encbuf_verbatim_repo"):
+            for needle in ("SECRET_VERBATIM_HEAD", "MID_LINE_SECRET", "SECRET_TAIL", "SECRET_DIRECT_TITLE_ENCBUF", "encbuf_verbatim_repo"):
                 assert needle not in redis_blob, f"Plaintext {needle!r} leaked into Redis!"
 
             # Post-finish wrong-key subscribe_only -> 403; real-key subscribe_only -> 200
