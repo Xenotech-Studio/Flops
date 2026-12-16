@@ -45,9 +45,11 @@ from agent.identity_system.storage import (
 # llm_system 尚未纳入类型门槛（返回裸 dict），下方调用点已 cast 到具体类型
 from agent.llm_system.responses_backend import FLOPS_BACKEND_KWARG
 from agent.llm_system.auxiliary_model import (
+    auxiliary_completion,  # pyright: ignore[reportUnknownVariableType]
     temperature_kwargs,  # pyright: ignore[reportUnknownVariableType]
     get_litellm_model_and_kwargs,  # pyright: ignore[reportUnknownVariableType]
 )
+from agent.llm_system import openai_responses
 from agent.llm_system.proxy_config import llm_proxy_env_for_model
 from agent.llm_system import auxiliary_observation, request_capture
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache
@@ -420,6 +422,16 @@ def _complete_steward(
         model=logical_model, step=step,
     ):
         model, route = get_litellm_model_and_kwargs(logical_model)
+        if completion is None and openai_responses.is_openai_market_id(logical_model):
+            return cast(
+                "ModelResponse",
+                auxiliary_completion(
+                    logical_model,
+                    messages=messages,
+                    **temperature_kwargs(model, 0),
+                    **kwargs,
+                ),
+            )
         with llm_proxy_env_for_model(logical_model), auxiliary_observation.endpoint(
             auxiliary_observation.chat_endpoint(model, route.get("api_base")), "chat_completions",
         ):

@@ -705,7 +705,7 @@ def _call_params(request: dict[str, Any], model: str) -> dict[str, Any]:
         call["temperature"] = temperature
     thinking: dict[str, Any] = {}
     extra_body = cast(dict[str, Any], request.get("extra_body") or {})
-    effort_levels = ("none", "minimal", "low", "medium", "high", "xhigh")
+    effort_levels = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     if request.get("reasoning_effort") in effort_levels:
         thinking["reasoning_effort"] = request["reasoning_effort"]
     for block in (request.get("thinking"), extra_body.get("thinking")):

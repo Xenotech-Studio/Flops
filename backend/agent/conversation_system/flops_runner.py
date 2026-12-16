@@ -493,7 +493,10 @@ async def stage_safety_review(
         _rev_lo = max(_rev_lo, recent_messages.window_start)
     _review_tail = list(recent_messages[_rev_lo:])
 
-    safety_review = _sr.review_sensitive_local_command(
+    # 放到 worker 线程执行同步审核（含 litellm / OpenAI Responses 同步补全），
+    # 避免在运行中的主 asyncio 事件循环上阻塞或触发 asyncio.run() 冲突。
+    safety_review = await asyncio.to_thread(
+        _sr.review_sensitive_local_command,
         command_text,
         cwd_text,
         _review_tail,
@@ -1342,10 +1345,10 @@ class FlopsRunner(Runner):
 
 
     def _mark_reasoning_kind(self, message: Dict[str, Any]) -> None:
-        """SIWC 的 reasoning 通道仅为可展示摘要，覆盖正常收尾与打断快照。"""
+        """SIWC / Codex / OpenAI Responses 的 reasoning 通道仅为可展示摘要，覆盖正常收尾与打断快照。"""
         from agent.llm_system.model_identity import market_id_of
 
-        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/")):
+        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/", "openai/")):
             message.setdefault("metadata", {})["reasoning_kind"] = "summary"
 
     def _assistant_with_reasoning(self, content: str, reasoning: str = "") -> Dict[str, Any]:
@@ -3154,7 +3157,7 @@ class FlopsRunner(Runner):
         if not isinstance(content, str) or self.runtime.llm is None:
             request = None
         answer: dict[str, Any] = {"role": "assistant", "content": content if isinstance(content, str) else ""}
-        if request and request.get("flops_backend") == "codex":
+        if request and request.get("flops_backend") in ("codex", "openai"):
             try:
                 native = await asyncio.to_thread(
                     responses_metadata.unpack_history, final, user_id=self.user_id,
@@ -3638,10 +3641,10 @@ class FlopsRunner(Runner):
         if anchor is not None:
             self._regenerate_wire_user_count = sum(m.get("role") == "user" for m in projected)
         projected = responses_metadata.add_projection_markers(projected, history[projection.tail_start:], self.model_for_user)
-        if ":codex/" in (self.model_for_user or ""):
+        if any(channel in (self.model_for_user or "") for channel in (":codex/", ":openai/")):
             from agent.llm_system.model_identity import owner_of
             if owner_of(self.model_for_user) != self.user_id:
-                raise ValueError("Codex model owner mismatch")
+                raise ValueError("Responses native history model owner mismatch")
             self._responses_history = {}
             # Projection deliberately strips product metadata. Its returned tail_start
             # and assistant order identify the selected canonical tail without scanning
@@ -4078,18 +4081,19 @@ class FlopsRunner(Runner):
             await self._publish_context_usage(wire=call_messages, tools=_tools_for_request, persist=True)
         except Exception as exc:
             logger.debug("[%s] request usage observation skipped: %s", request_id, type(exc).__name__)
-        if ":codex/" in (model_for_user or ""):
+        if any(channel in (model_for_user or "") for channel in (":codex/", ":openai/")):
             from agent.llm_system.model_identity import owner_of
             if owner_of(model_for_user) != self.user_id:
-                raise ValueError("Codex model owner mismatch")
+                raise ValueError("Responses native history model owner mismatch")
             # Add native items only after logging/numeric observation. No opaque blob
             # enters logs, metadata.llm, run facts, or a different provider's wire.
             native_messages = [dict(m) for m in call_messages]
             for m in native_messages:
                 attach_wire_native_history(m, self._responses_history)
             _completion_kw["messages"] = native_messages
-            from agent.llm_system.codex_stream import session_cache_key
-            _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
+            if ":codex/" in (model_for_user or ""):
+                from agent.llm_system.codex_stream import session_cache_key
+                _completion_kw["prompt_cache_key"] = session_cache_key(self.user_id, self.conversation_id)
         if selection is not None and selection.service_tier is not None:
             from agent.llm_system import codex_catalog
             from agent.llm_system.responses_backend import ResponsesUpstreamError

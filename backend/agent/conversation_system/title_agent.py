@@ -20,10 +20,12 @@ if TYPE_CHECKING:
     from litellm import Choices, ModelResponse
 
 from agent.llm_system.auxiliary_model import (
+    auxiliary_completion as _auxiliary_completion,
     temperature_kwargs,
     auxiliary_task_litellm_bundle as _auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
 )
+from agent.llm_system import openai_responses as _openai_responses
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from agent.llm_system import auxiliary_observation, request_capture
 from agent.usage_system.metering import parse_usage_from_chunk_or_response
@@ -174,20 +176,33 @@ def _suggest_conversation_title_sync(
             with auxiliary_observation.observe(
                 origin, stage="title", model=_bundle.logical_model_id,
                 step=1, attempt=_attempt + 1,
-            ) as observation, auxiliary_observation.endpoint(
-                auxiliary_observation.chat_endpoint(_lm_model, _bundle.api_base), "chat_completions",
-            ):
-                response = cast(
-                    "ModelResponse",
-                    litellm.completion(  # pyright: ignore[reportUnknownMemberType]
-                        model=_lm_model,
-                        messages=_title_msgs,
-                        tools=TITLE_AGENT_TOOLS,
-                        tool_choice="auto",
-                        **temperature_kwargs(_lm_model, 0),
-                        **_lm_kw,
-                    ),
-                )
+            ) as observation:
+                if _openai_responses.is_openai_market_id(_bundle.logical_model_id):
+                    response = cast(
+                        "ModelResponse",
+                        _auxiliary_completion(
+                            _bundle.logical_model_id,
+                            messages=_title_msgs,
+                            tools=TITLE_AGENT_TOOLS,
+                            tool_choice="auto",
+                            **temperature_kwargs(_lm_model, 0),
+                        ),
+                    )
+                else:
+                    with auxiliary_observation.endpoint(
+                        auxiliary_observation.chat_endpoint(_lm_model, _bundle.api_base), "chat_completions",
+                    ):
+                        response = cast(
+                            "ModelResponse",
+                            litellm.completion(  # pyright: ignore[reportUnknownMemberType]
+                                model=_lm_model,
+                                messages=_title_msgs,
+                                tools=TITLE_AGENT_TOOLS,
+                                tool_choice="auto",
+                                **temperature_kwargs(_lm_model, 0),
+                                **_lm_kw,
+                            ),
+                        )
                 title_usage = parse_usage_from_chunk_or_response(response)
                 if not (hasattr(response, "choices") and response.choices):
                     if observation is not None:

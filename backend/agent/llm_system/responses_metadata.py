@@ -231,7 +231,7 @@ def add_projection_markers(projected: list[dict[str, Any]], canonical_tail: Sequ
             for key in ("reasoning_content", "thinking", "reasoning"):
                 message.pop(key, None)
         envelope = _mapping(metadata.get("responses_history"))
-        if not model.partition(":")[2].startswith("codex/") or not envelope or envelope.get("model") != model or envelope.get("fingerprint") != fingerprint(message):
+        if not model.partition(":")[2].startswith(("codex/", "openai/")) or not envelope or envelope.get("model") != model or envelope.get("fingerprint") != fingerprint(message):
             continue
         extra = envelope.get("wire_extra_tokens")
         if not isinstance(extra, int) or isinstance(extra, bool) or extra < 0:

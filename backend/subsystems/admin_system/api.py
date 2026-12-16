@@ -1815,7 +1815,7 @@ async def _admin_vision_test_subject_litellm_with_llm_logs(
                     "thinking": thinking_trace or None,
                     "finish_reason": stream_finish_reason,
                     "tool_calls": result.tool_calls,
-                    "reasoning_kind": "summary" if market_id_of(model_logical).startswith(("siwc/", "codex/")) else "reasoning",
+                    "reasoning_kind": "summary" if market_id_of(model_logical).startswith(("siwc/", "codex/", "openai/")) else "reasoning",
                     "stream_error": stream_error,
                     "reasoning_evidence": result.reasoning_evidence,
                 },
@@ -2115,7 +2115,7 @@ async def _admin_vision_test_run_impl(
             status_code=400,
             detail="test_kind must be image_understanding / text_reading / thinking / thinking_adaptive / thinking_disabled / basic_text",
         )
-    is_summary_subscription = market_id_of(model_logical).startswith(("siwc/", "codex/"))
+    is_summary_subscription = market_id_of(model_logical).startswith(("siwc/", "codex/", "openai/"))
     if test_kind == "thinking" and not is_summary_subscription:
         # Ordinary channels retain their existing two-prompt thinking/adaptive test.
         test_kind = "thinking_adaptive"
@@ -2395,6 +2395,8 @@ async def _admin_vision_test_run_impl(
             "thinking is required",
             "cannot disable reasoning",
             "cannot disable thinking",
+            "unsupported value: 'none'",
+            "'none' is not supported",
         ))
         # 图像类测试上游 4xx 显式声明"该模型不支持图像输入"（如 OpenRouter
         # "No endpoints found that support image input"）—— 这是 image_understanding /
@@ -2503,7 +2505,7 @@ async def _admin_vision_test_run_impl(
         "image_url": image_url,
         "subject_reply": subject_reply if subject_reply else "(空内容)",
         "thinking": thinking_trace or None,
-        "reasoning_kind": "summary" if market_id_of(model_logical).startswith(("siwc/", "codex/")) else "reasoning",
+        "reasoning_kind": "summary" if market_id_of(model_logical).startswith(("siwc/", "codex/", "openai/")) else "reasoning",
         "thinking_seconds": round(thinking_seconds, 2),
         "reasoning_evidence": {k: v for k, v in completion_evidence.items() if k != "finish_reason"},
         "finish_reason": completion_evidence.get("finish_reason"),

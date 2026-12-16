@@ -5,8 +5,8 @@
 provider 为路由首段（``openrouter`` / ``minimax`` / ``dashscope`` / ``deepseek`` / ``kimicode`` / ``zhipu`` …），
 与 model_id 的 market 前缀一致。
 
-安全说明：历史供应商保持原存储。本期新增 xAI 专项密钥通过 data 的独立 AES-GCM
-凭据槽加密，绑定用户与供应商，调用前短暂解密。未迁移无关供应商。
+安全说明：历史供应商保持原存储。新增供应商（``xai``、``openai``）通过 data 的独立 AES-GCM
+凭据槽加密，绑定用户与供应商，调用前短暂解密。未迁移无关历史供应商。
 
 绝不把明文 key 回传客户端：对外只暴露「是否已配置」+ 末 4 位掩码（见 ``get_provider_key_status``）。
 """
@@ -17,6 +17,9 @@ from agent.llm_system import data as credential_data
 import json
 from typing import Any, Dict, Optional, Set, cast
 
+# 走独立 AES-GCM 加密凭据槽的新增供应商（不落入明文 user_provider_keys:{uid} JSON）。
+_ENCRYPTED_PROVIDERS = ("xai", "openai")
+_ENCRYPTED_PROVIDER_SET = frozenset(_ENCRYPTED_PROVIDERS)
 
 
 def _redis():
@@ -68,7 +71,7 @@ def get_user_provider_key(user_id: str, provider: str) -> Optional[str]:
     p = (provider or "").strip()
     if not p:
         return None
-    if p == "xai":
+    if p in _ENCRYPTED_PROVIDER_SET:
         return credential_data.read_encrypted_provider_key(user_id, p)
     return _load_raw(user_id).get(p)
 
@@ -80,9 +83,9 @@ def set_user_provider_key(user_id: str, provider: str, api_key: str) -> None:
     if not uid or not p:
         return
     val = (api_key or "").strip()
-    if p == "xai":
+    if p in _ENCRYPTED_PROVIDER_SET:
         credential_data.save_encrypted_provider_key(uid, p, val)
-        if not val:
+        if p == "xai" and not val:
             saved = credential_data.read_specialist_config(uid, "x_research")
             credential_data.write_specialist_config(uid, "x_research", {**saved, "enabled": False})
         return
@@ -114,20 +117,22 @@ def get_provider_key_status(user_id: str) -> Dict[str, Dict[str, object]]:
     """对外（前端）安全形态：``{provider: {"configured": True, "hint": "••••abcd"}}``。"""
     out: Dict[str, Dict[str, object]] = {}
     for p, v in _load_raw(user_id).items():
-        if p == "xai":
+        if p in _ENCRYPTED_PROVIDER_SET:
             continue
         out[p] = {"configured": True, "hint": _mask(v)}
-    status = credential_data.encrypted_provider_status(user_id, "xai")
-    if status["configured"]:
-        out["xai"] = status
+    for ep in _ENCRYPTED_PROVIDERS:
+        status = credential_data.encrypted_provider_status(user_id, ep)
+        if status["configured"]:
+            out[ep] = status
     return out
 
 
 def get_configured_providers(user_id: str) -> Set[str]:
     """该用户已配置 key 的供应商集合（路由首段）。"""
-    providers = set(_load_raw(user_id).keys()) - {"xai"}
-    if credential_data.encrypted_provider_status(user_id, "xai")["configured"]:
-        providers.add("xai")
+    providers = set(_load_raw(user_id).keys()) - _ENCRYPTED_PROVIDER_SET
+    for ep in _ENCRYPTED_PROVIDERS:
+        if credential_data.encrypted_provider_status(user_id, ep)["configured"]:
+            providers.add(ep)
     return providers
 
 

@@ -87,7 +87,7 @@ def safe_parameters(kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """Explicit allowlist for UI/debug previews: no URLs, headers, keys or OAuth data."""
     out: dict[str, Any] = {}
     choices = {
-        "flops_backend": {"siwc", "codex", "deepseek", "zhipu-coding"},
+        "flops_backend": {"siwc", "codex", "openai", "deepseek", "zhipu-coding"},
         "reasoning_effort": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
         "reasoning_summary": {"auto", "concise", "detailed"},
         "type": {"enabled", "disabled", "adaptive"},

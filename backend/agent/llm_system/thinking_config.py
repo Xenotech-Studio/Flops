@@ -282,8 +282,18 @@ def _detect_thinking_profile(model_id: str) -> str:
             return "effort_default"
         return "no_thinking_support"
 
-    # OpenAI GPT-5 / o-series：reasoning_effort
-    if "openai/gpt-5" in mid or "openai/o1" in mid or "openai/o3" in mid or "openai/o4" in mid:
+    # OpenAI 官方 API 直连（market 以 openai/ 开头，区别于 openrouter/openai/*）：
+    # 按官方文档区分支持关闭（none）与不支持关闭的推理模型。
+    if mid.startswith("openai/"):
+        inner = mid[len("openai/"):]
+        if inner.startswith(("gpt-4", "gpt-3")):
+            return "no_thinking_support"
+        if inner.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4")):
+            return "openai_direct_effort"
+        return "effort_default"
+
+    # OpenAI GPT-5 / o-series（经 OpenRouter 等）：reasoning_effort
+    if "openai/gpt-6" in mid or "openai/gpt-5" in mid or "openai/o1" in mid or "openai/o3" in mid or "openai/o4" in mid:
         return "effort_default"
     if "openai/gpt-4" in mid or "openai/gpt-3" in mid:
         return "no_thinking_support"
@@ -296,6 +306,29 @@ def _detect_thinking_profile(model_id: str) -> str:
 
 
 _EFFORT_LEVELS = ("low", "medium", "high")
+# OpenAI 官方直连各模型的思考档位（developers.openai.com 2026-12 核对）：
+# - gpt-6.3-astra / gpt-6.2-sol：不支持 none（传 none 会 400），支持 low/medium/high/xhigh/max
+# - gpt-6.1-terra / gpt-6-luna：支持 none(disabled)/low/medium/high/xhigh/max
+# - gpt-5.4* / gpt-5.2*：支持 none(disabled)/low/medium/high/xhigh
+# - gpt-5 / gpt-5-mini / gpt-5-nano：支持 minimal/low/medium/high（不支持 none）
+# - o1 / o3 / o4：支持 low/medium/high（不支持 none）
+def _openai_direct_supported_strengths(market_lower: str) -> list[str]:
+    inner = market_lower[len("openai/"):] if market_lower.startswith("openai/") else market_lower
+    if (
+        inner == "gpt-6.1-terra"
+        or inner.startswith("gpt-6.1-terra-")
+        or inner == "gpt-6-luna"
+        or inner.startswith("gpt-6-luna-")
+    ):
+        return ["disabled", "low", "medium", "high", "xhigh", "max"]
+    if inner.startswith("gpt-6"):
+        # gpt-6.3-astra / gpt-6.2-sol 等旗舰与平衡档不支持 none
+        return ["low", "medium", "high", "xhigh", "max"]
+    if inner.startswith(("gpt-5.4", "gpt-5.2")):
+        return ["disabled", "low", "medium", "high", "xhigh"]
+    if inner.startswith("gpt-5"):
+        return ["minimal", "low", "medium", "high"]
+    return ["low", "medium", "high"]
 # 各家"档位 → token budget"映射（仅对原生支持 budget 控制的供应商有意义）
 _GEMINI_BUDGET = {"low": 2048, "medium": 8192, "high": 24576}
 _DASHSCOPE_BUDGET = {"low": 2048, "medium": 8192, "high": 16384}
@@ -470,6 +503,14 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     if profile in ("no_thinking_support", "unverified_no_knob"):
         return {}
 
+    if profile == "openai_direct_effort":
+        if intent == "off":
+            return {"reasoning_effort": "none"}
+        if intent == "adaptive":
+            return {"reasoning_effort": "medium", "drop_params": True}
+        level = intent.split(":", 1)[1] if ":" in intent else "medium"
+        return {"reasoning_effort": level, "drop_params": True}
+
     # ---- effort_default：OpenAI o-/GPT-5 / Mistral Small / Grok 4.3 / 老 Claude / Ollama 等 ----
     if intent == "off":
         # Claude 路由（含 anthropic/* / claude-*）走 effort_default 的 4.5 / 3.7：
@@ -536,7 +577,7 @@ def default_thinking_strength_for_model(
         return "adaptive"
     if profile in ("thinking_enabled_block", "dashscope_qwen3_on"):
         return "enabled"
-    if profile == "effort_default":
+    if profile in ("effort_default", "openai_direct_effort"):
         return "medium"
     return None
 
@@ -663,6 +704,10 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
         return ["enabled", "disabled"]
     if profile == "always_on_no_knob":
         return ["always-on (不可关)"]
+    if profile == "openai_direct_effort":
+        from agent.llm_system.model_identity import market_id_of
+
+        return _openai_direct_supported_strengths(market_id_of(str(model_id or "").strip()).lower())
     if profile in ("no_thinking_support", "unverified_no_knob"):
         return []
     # effort_default

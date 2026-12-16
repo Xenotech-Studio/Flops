@@ -18,6 +18,7 @@ function legacyGetAllowlistProviderKey(modelId) {
   if (market.startsWith('flops/')) return 'flops';
   if (owner === OFFICIAL_OWNER) return 'official';
   if (market.startsWith('openrouter/')) return 'openrouter';
+  if (market.startsWith('openai/')) return 'openai';
   if (market.startsWith('minimax/')) return 'minimax';
   if (market.startsWith('dashscope/')) return 'dashscope';
   if (market.startsWith('deepseek/')) return 'deepseek';
@@ -141,7 +142,8 @@ test('getAllowlistProviderKeyFromModelId Set lookup matches legacy across all pr
     'steven:aiprimetech/a1', 'steven:kimicode/k1', 'steven:zhipu-coding/glm',
     'steven:zhipu/glm', 'steven:compshare-coding/c1', 'steven:compshare/c2',
     'steven:suanli/s1', 'steven:suanli-guochan/s2', 'steven:codex/o3',
-    'steven:siwc/gpt-5', 'steven:unknown-vendor/m1', '  flops/trimmed  ',
+    'steven:siwc/gpt-5', 'steven:openai/gpt-6.2-sol', 'steven:openrouter/openai/gpt-5.4',
+    'steven:unknown-vendor/m1', '  flops/trimmed  ',
   ];
   for (const s of samples) {
     assert.equal(getAllowlistProviderKeyFromModelId(s), legacyGetAllowlistProviderKey(s), `mismatch for ${String(s)}`);
@@ -203,7 +205,7 @@ test('buildAllowlistCatalogModel matches legacy on edge cases (null, empty catal
 test('seeded differential fuzz parity across 60 synthetic model allowlist configs', () => {
   const rng = makeRng(2026120241);
   const keys = [
-    'official', 'flops', 'openrouter', 'deepseek', 'dashscope', 'zhipu', 'zhipu-coding',
+    'official', 'flops', 'openrouter', 'openai', 'deepseek', 'dashscope', 'zhipu', 'zhipu-coding',
     'minimax', 'kimicode', 'codex', 'siwc', 'xai', 'other',
   ];
   for (let trial = 0; trial < 60; trial += 1) {
@@ -245,4 +247,43 @@ test('seeded differential fuzz parity across 60 synthetic model allowlist config
       `fuzz trial ${trial} failed`,
     );
   }
+});
+
+test('OpenAI official API BYOK groups under openai, distinct from openrouter/siwc/codex/official', () => {
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:openai/gpt-6.2-sol'), 'openai');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:openrouter/openai/gpt-5.4'), 'openrouter');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:siwc/gpt-6.1-sol'), 'siwc');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:codex/gpt-6.2-astra'), 'codex');
+  assert.equal(getAllowlistProviderKeyFromModelId(`${OFFICIAL_OWNER}:openai/gpt-6-luna`), 'official');
+
+  const baseCfg = {
+    all_models: {
+      'OpenAI · GPT-6.2 Sol': 'alice:openai/gpt-6.2-sol',
+      'OpenAI · GPT-6 Luna': 'alice:openai/gpt-6-luna',
+      'GPT-5.4': 'alice:openrouter/openai/gpt-5.4',
+    },
+    allowlist_provider_catalog: [
+      { key: 'official', label: '订阅' },
+      { key: 'openrouter', label: 'OpenRouter' },
+      { key: 'openai', label: 'OpenAI 官方 API' },
+      { key: 'siwc', label: 'ChatGPT 订阅（Sign in with ChatGPT）' },
+      { key: 'codex', label: 'Codex 订阅' },
+    ],
+  };
+
+  // Unconfigured: openai is addable in "添加订阅", not visible as an active card.
+  const unconfigured = buildAllowlistCatalogModel({ ...baseCfg, provider_key_status: {} });
+  assert.ok(unconfigured.addableProviders.includes('openai'));
+  assert.ok(!unconfigured.visibleKeys.includes('openai'));
+  assert.equal(unconfigured.groups.openai.length, 2);
+
+  // Configured: openai moves to visibleKeys with BYOK key-config controls.
+  const configured = buildAllowlistCatalogModel({
+    ...baseCfg,
+    provider_key_status: { openai: { configured: true, hint: '••••abcd' } },
+  });
+  assert.ok(!configured.addableProviders.includes('openai'));
+  assert.ok(configured.visibleKeys.includes('openai'));
+  assert.ok(configured.byokProviderKeySet.has('openai'));
+  assert.equal(configured.providerLabelsByKey.get('openai'), 'OpenAI 官方 API');
 });

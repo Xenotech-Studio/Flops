@@ -46,6 +46,18 @@ VISION_CAP_SUPPORTS_KEY = {
     "basic_text": "supports_basic_text",
 }
 
+# 官方明确声明支持图片输入的多模态模型（market_id）。
+# 在管理端尚未跑过 image_understanding 实测（Redis 无该分支记录）时，读侧仅对
+# image_understanding 按声明默认为支持，避免纯 BYOK 模型因未预置 Redis 记录被 wire_prep 误剥图；
+# text_reading（图中文字认读/OCR）保持未测态，互不联动——仅测 OCR 失败不会误关看图，
+# 一旦 image_understanding 实测落库（含 supports=False），实测结论一律覆盖默认。
+DECLARED_VISION_MARKET_IDS = frozenset({
+    "openai/gpt-6.3-astra",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6.1-terra",
+    "openai/gpt-6-luna",
+})
+
 
 def _safe_reasoning_evidence(raw: Dict[str, Any]) -> Dict[str, Any]:
     counts: Dict[str, Any] = {}
@@ -86,8 +98,13 @@ def normalize_vision_caps_stored(d: Dict[str, Any], model_id: str = "") -> Dict[
         }
         if br == "thinking" and isinstance(sub.get("evidence"), dict):
             out[br]["evidence"] = _safe_reasoning_evidence(sub["evidence"])
-    if market_id_of(model_id).startswith(("siwc/", "codex/")):
-        # SIWC and Codex declare fixed efforts only, no adaptive contract.
+    mid = market_id_of(model_id)
+    if mid in DECLARED_VISION_MARKET_IDS:
+        iu_entry = cast(Dict[str, Any], out["image_understanding"])
+        if not iu_entry.get("last_run_id") and iu_entry.get("updated_at") is None:
+            iu_entry["supports"] = True
+    if mid.startswith(("siwc/", "codex/", "openai/")):
+        # SIWC, Codex, and OpenAI direct API declare fixed efforts only, no adaptive contract.
         # Synthesize unsupported on read, without rewriting old test records.
         out["thinking_adaptive"] = {
             "supports": False, "updated_at": None, "last_run_id": None, "unsupported": True,
@@ -184,7 +201,18 @@ def persist_vision_capability(
     }
     if branch == "thinking" and evidence is not None:
         base[branch]["evidence"] = _safe_reasoning_evidence(evidence)
-    to_store = {br: base[br] for br in VISION_CAP_BRANCHES}
+    # 落库前剥除未实测 image_understanding 的声明态合成默认值，保证 Redis 只存真实实测结果。
+    to_store: Dict[str, Any] = {}
+    for br in VISION_CAP_BRANCHES:
+        entry = dict(base[br])
+        if (
+            br != branch
+            and br == "image_understanding"
+            and not entry.get("last_run_id")
+            and entry.get("updated_at") is None
+        ):
+            entry["supports"] = False
+        to_store[br] = entry
     redis_client_user = redis_clients.redis_client_user
     if redis_client_user and mid:
         redis_client_user.hset(
@@ -201,6 +229,7 @@ def persist_vision_capability(
 
 
 __all__ = [
+    "DECLARED_VISION_MARKET_IDS",
     "FLOPS_MODEL_IMAGE_UNDERSTANDING_HASH",
     "VISION_CAP_BRANCHES", "VISION_CAP_RESPONSE_KEY", "VISION_CAP_SUPPORTS_KEY",
     "get_model_vision_capabilities", "get_model_vision_capabilities_batch", "normalize_vision_caps_stored", "persist_vision_capability",

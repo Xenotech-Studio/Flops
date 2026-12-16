@@ -26,7 +26,7 @@ from agent.llm_system.model_identity import (
 )
 from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
 from agent.llm_system import x_research
-from agent.llm_system.vision_caps import normalize_vision_caps_stored
+from agent.llm_system.vision_caps import DECLARED_VISION_MARKET_IDS, normalize_vision_caps_stored
 from agent.llm_system.context_window import (
     ContextWindowInfo,
     default_context_window_info,
@@ -72,6 +72,13 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "Grok 4.1 Fast": "openrouter/x-ai/grok-4.1-fast",
     "Mistral Large 3": "openrouter/mistralai/mistral-large-2512",
     "Mistral Small 3.2": "openrouter/mistralai/mistral-small-3.2-24b-instruct",
+    # --- OpenAI 官方 API（纯 BYOK：用户自配 platform.openai.com API Key，后台默认不设共享 key）---
+    # 官方文档（developers.openai.com，2026-12 核对）：现行 4 款通用对话模型均支持文本/图片输入、
+    # 工具调用与 Responses API；不收入已废弃或已停服的旧代模型（如 GPT-5.4 / GPT-4.1 / GPT-4o / o3-mini / o4-mini）。
+    "OpenAI · GPT-6.3 Astra": "openai/gpt-6.3-astra",
+    "OpenAI · GPT-6.2 Sol": "openai/gpt-6.2-sol",
+    "OpenAI · GPT-6.1 Terra": "openai/gpt-6.1-terra",
+    "OpenAI · GPT-6 Luna": "openai/gpt-6-luna",
     # --- MiniMax 文本模型（需配置 MINIMAX_API_KEY）---
     "MiniMax M2.5": "minimax/MiniMax-M2.5",
     "MiniMax M2.5 极速": "minimax/MiniMax-M2.5-highspeed",
@@ -308,6 +315,12 @@ MODEL_PRICE_REFERENCE: Dict[str, Any] = {
     "openrouter/x-ai/grok-4.1-fast": {"input": 0.20, "output": 0.50},
     "openrouter/mistralai/mistral-large-2512": {"input": 0.50, "output": 1.50},
     "openrouter/mistralai/mistral-small-3.2-24b-instruct": {"input": 0.08, "output": 0.20},
+    # OpenAI 官方 API（$/M，Standard 档 ≤272K 输入，developers.openai.com/api/docs/pricing 2026-12 核对；
+    # >272K 长上下文倍率、Fast Mode、Batch 折扣与缓存命中另计，此处仅作本地估算，以官方账单为准）
+    "openai/gpt-6.3-astra": {"input": 8.00, "output": 40.00},
+    "openai/gpt-6.2-sol": {"input": 2.00, "output": 10.00},
+    "openai/gpt-6.1-terra": {"input": 1.00, "output": 5.00},
+    "openai/gpt-6-luna": {"input": 0.10, "output": 0.50},
     # MiniMax 按量计费（$/M input, $/M output；来自官方/第三方公开报价，仅供参考，以 platform.minimaxi.com 为准）
     "minimax/MiniMax-M2.5": {"input": 0.30, "output": 1.20},
     "minimax/MiniMax-M2.5-highspeed": {"input": 0.30, "output": 2.40},
@@ -502,6 +515,11 @@ MODEL_CONTEXT_WINDOW: Dict[str, int] = {
     "deepseek/deepseek-v4-flash-vision-exp": 1_000_000,
     "deepseek/deepseek-chat": 131_072,
     "deepseek/deepseek-reasoner": 131_072,
+    # --- OpenAI 官方 API（developers.openai.com 2026-12：总上下文 1,050,000 = 最大输入 922,000 + 最大输出 128,000）---
+    "openai/gpt-6.3-astra": 922_000,
+    "openai/gpt-6.2-sol": 922_000,
+    "openai/gpt-6.1-terra": 922_000,
+    "openai/gpt-6-luna": 922_000,
     # --- DashScope 直连（model_info.max_input_tokens，权威）---
     "dashscope/qwen-plus": 997_952,
     "dashscope/qwen3.6-plus": 991_808,
@@ -939,6 +957,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("official", "订阅"),
     ("xai", "Grok / xAI"),
     ("openrouter", "OpenRouter"),
+    ("openai", "OpenAI 官方 API"),
     ("minimax", "MiniMax"),
     ("dashscope", "DashScope（Qwen 直连）"),
     ("deepseek", "DeepSeek 官方 API"),
@@ -994,6 +1013,8 @@ def _get_allowlist_provider_key(model_id: str) -> str:
         return "official"
     if mid.startswith("openrouter/"):
         return "openrouter"
+    if mid.startswith("openai/"):
+        return "openai"
     if mid.startswith("minimax/"):
         return "minimax"
     if mid.startswith("dashscope/"):
@@ -1124,6 +1145,18 @@ def ensure_models_allowlisted(user_id: str, model_ids: List[str]) -> List[str]:
         _get_user_allowlist_key(user_id), json.dumps(saved + added).encode("utf-8")
     )
     return added
+
+
+def ensure_byok_provider_allowlisted(user_id: str, provider_key: str) -> None:
+    """首次绑定 BYOK 聊天供应商时，将该供应商及其目录模型补进用户已保存的白名单（未保存过则为空操作）。"""
+    key = _normalize_provider_allowlist_token(provider_key)
+    if not key:
+        return
+    ensure_provider_allowlisted(user_id, key)
+    catalog = build_user_catalog_map(user_id)
+    provider_model_ids = [mid for mid in catalog.values() if _get_allowlist_provider_key(mid) == key]
+    if provider_model_ids:
+        ensure_models_allowlisted(user_id, provider_model_ids)
 
 
 def _allowlist_id_valid(full_id: str) -> bool:
@@ -1340,10 +1373,17 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
                 if isinstance(parsed, dict):
                     capabilities_map[mid] = (
                         normalize_vision_caps_stored(cast(Dict[str, Any], parsed), mid)
-                        if siwc_tokens.is_siwc_market_id(mid) else parsed
+                        if (siwc_tokens.is_siwc_market_id(mid) or mid.startswith("openai/"))
+                        else parsed
                     )
     except Exception:
         capabilities_map = {}
+    # 声明支持视觉但 Redis 尚未落过实测记录的模型（如 OpenAI 官方 GPT-6 系），按同一归一化口补齐，
+    # 保证前端 modelSupportsVision / 能力图标与后端 wire_prep 剥图门控一致（零额外 Redis 读取）。
+    for _cid in catalog.values():
+        _cmid = market_id_of(_cid)
+        if _cmid in DECLARED_VISION_MARKET_IDS and _cmid not in capabilities_map:
+            capabilities_map[_cmid] = normalize_vision_caps_stored({}, _cmid)
     # provider 目录：official 那条按用户档位显示档位名（创始人订阅 / 股东订阅），
     # 这样组标题在任意前端 bundle 上都按档位显示（后端驱动，不依赖前端 tier 覆盖逻辑）；
     # 模型名仍统一「订阅 · xxx」。未订阅回落「订阅」（其官方组本就为空、不渲染）。

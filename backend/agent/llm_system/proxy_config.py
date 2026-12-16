@@ -139,7 +139,9 @@ def coerce_use_proxy(value: Any) -> bool | None:
 
 
 # 以下供应商走直连，不注入 HTTP(S)_PROXY 给 litellm —— 直连这些国内/亚太厂商更快且不会被
-# 国际网关误判。OpenRouter / 等公共网关需要走代理才能不被区域锁。
+# 国际网关误判。OpenRouter 等经 litellm 出网的国际网关需要注入 env 代理才能不被区域锁；
+# siwc/ 与 openai/ 不经 litellm，由各自 Responses 后端用 httpx(proxy=get_proxy_url(), trust_env=False)
+# 独立走代理，列在此处避免污染同一进程内的 HTTP(S)_PROXY 环境变量。
 LLM_DIRECT_PREFIXES = (
     "suanli-guochan/",  # 同共绩 API base，key 分组独立
     "suanli/",  # 共绩算力国内 OpenAI 兼容 API
@@ -157,6 +159,9 @@ LLM_DIRECT_PREFIXES = (
     #            进程内转 Responses），出网由 siwc_stream 自己的 httpx 显式带 proxy= 完成且
     #            trust_env=False。列在此处是为了不往 env 注入 HTTP(S)_PROXY —— 注了也不影响
     #            siwc 自己，但会污染同一 with 块里的其它调用。
+    "openai/",  # OpenAI 官方 API（纯 BYOK）：固定走 openai_responses（Responses-only），出网由
+    #             responses_backend 自己的 httpx 显式带 proxy=get_proxy_url() 且 trust_env=False；
+    #             同 siwc/，列在此处避免往进程 env 注入 HTTP(S)_PROXY 污染并发调用。
     "flops/",  # Flops 资源节点网关 flops.xenotech.studio（自家域名，经本机 nginx）：直连 200、走 Clash 即 SSL eof，必须直连
 )
 

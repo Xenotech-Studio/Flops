@@ -612,19 +612,20 @@ async def _build_wire_request(
         **stream_kw,
         **thinking_kw,
     }
-    if ":codex/" in (model or ""):
-        from agent.llm_system.codex_stream import session_cache_key
+    if any(channel in (model or "") for channel in (":codex/", ":openai/")):
         from agent.llm_system.model_identity import owner_of
 
         if owner_of(model) != uid:
-            raise DraftContinuationError(403, "codex_owner_mismatch", "Codex model owner mismatch")
+            raise DraftContinuationError(403, "responses_owner_mismatch", "Responses model owner mismatch")
         native_messages = [dict(m) for m in call_messages]
         responses_history = getattr(runner, "_responses_history", None)
         if isinstance(responses_history, dict):
             for msg in native_messages:
                 attach_wire_native_history(msg, cast(dict[str, Any], responses_history))
         request["messages"] = native_messages
-        request["prompt_cache_key"] = session_cache_key(uid, cid)
+        if ":codex/" in (model or ""):
+            from agent.llm_system.codex_stream import session_cache_key
+            request["prompt_cache_key"] = session_cache_key(uid, cid)
 
     for key in (
         "fallbacks",

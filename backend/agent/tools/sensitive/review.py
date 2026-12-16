@@ -39,10 +39,12 @@ if TYPE_CHECKING:
     from litellm import Choices, ModelResponse
 
 from agent.llm_system.auxiliary_model import (
+    auxiliary_completion as _auxiliary_completion,
     temperature_kwargs as _temperature_kwargs,
     auxiliary_task_litellm_bundle as _auxiliary_task_litellm_bundle,
     get_auxiliary_model_id as _get_auxiliary_model_id,
 )
+from agent.llm_system import openai_responses as _openai_responses
 from agent.llm_system.dashscope_cache import maybe_apply_dashscope_context_cache as _maybe_apply_dashscope_context_cache
 from agent.llm_system.model_config import get_user_selected_model
 
@@ -550,14 +552,26 @@ def review_sensitive_local_command(
         parsed: Optional[Dict[str, Any]] = None
         _MAX_INSPECTOR_TURNS = 3
         for _attempt in range(_MAX_INSPECTOR_TURNS):
-            check_response = cast("ModelResponse", litellm.completion(  # pyright: ignore[reportUnknownMemberType] —— litellm 未传 stream，运行时恒为 ModelResponse
-                model=_lm_model,
-                messages=_safety_msgs,
-                tools=checker_tools,
-                tool_choice="auto",
-                **_temperature_kwargs(_lm_model, 0),
-                **_lm_kw,
-            ))
+            if _openai_responses.is_openai_market_id(_bundle.logical_model_id):
+                check_response = cast(
+                    "ModelResponse",
+                    _auxiliary_completion(
+                        _bundle.logical_model_id,
+                        messages=_safety_msgs,
+                        tools=checker_tools,
+                        tool_choice="auto",
+                        **_temperature_kwargs(_lm_model, 0),
+                    ),
+                )
+            else:
+                check_response = cast("ModelResponse", litellm.completion(  # pyright: ignore[reportUnknownMemberType] —— litellm 未传 stream，运行时恒为 ModelResponse
+                    model=_lm_model,
+                    messages=_safety_msgs,
+                    tools=checker_tools,
+                    tool_choice="auto",
+                    **_temperature_kwargs(_lm_model, 0),
+                    **_lm_kw,
+                ))
             if not check_response.choices:
                 break
             message = cast("Choices", check_response.choices[0]).message
