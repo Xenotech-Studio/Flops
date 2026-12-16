@@ -7655,7 +7655,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         (errStatus === 400 || errStatus === 403)
       ) {
         setDirectInputs((current) => current.filter((item) => item.id !== clientMessageId));
-        durableRecord?.outbox?.discard?.(durableRecord.scope, clientMessageId);
+        pendingInputRecord?.outbox?.discard?.(pendingInputRecord.scope, clientMessageId);
         directSubagentRef.current?.recoverAutoResumeToComposer?.({
           command: recoveryCtx.command,
           background: Boolean(recoveryCtx.background),

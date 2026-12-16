@@ -29,10 +29,12 @@ import base64
 import json
 import os
 import subprocess
+import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import httpx
 import pytest
@@ -2159,5 +2161,370 @@ def test_e2e_no_go_regressions_send_queue_boundaries_bypass_and_escape(direct_e2
             assert r_off_smuggle.headers.get("X-Flops-Direct-Subagent-Code") == "device_offline"
             assert len(direct_e2e.dispatched) == 0
             assert len(direct_e2e.llm.requests) == 0
+
+    asyncio.run(_run())
+
+
+def test_e2e_round2_active_run_chat_v2_and_concurrent_send_queue_atomicity(direct_e2e: Any) -> None:
+    """Round 2 P0 regressions:
+    1) POST /chat_v2 auto_resume MUST return HTTP 400 active_run_blocks_auto_resume while a run is active.
+    2) POST /send_queue auto_resume MUST return HTTP 400 active_run_blocks_auto_resume while a run is active.
+    3) Non-direct POST /send_queue during an active run MUST remain unblocked (HTTP 200 immediately).
+    4) Concurrent POST /send_queue (normal vs /codex) MUST serialize via _chat_start_gate so
+       [normal, auto_resumed_codex] cross-turn inversion is IMPOSSIBLE.
+    5) POST /send_queue {drain_only: true} MUST complete with HTTP 200 and ZERO self-deadlock.
+    6) client_msg_id idempotency & 409 conflict remain intact under the admission gate.
+    """
+
+    async def _run() -> None:
+        server = direct_e2e.server
+        uid = direct_e2e.uid_owner
+        dev_online = f"dev_r2_{uuid.uuid4().hex[:8]}"
+        _register_fake_device(server, uid, dev_online, "R2Mac", online=True, workspace_root="/Users/me/RepoR2")
+
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # ── Setup: Conversation A with completed Turn 1 Codex session ──
+            cid_active = (await client.post("/api/conversations", json={"title": "R2ActiveRun"})).json()["id"]
+            st1, _, err1 = await _post_chat_v2_stream(
+                client,
+                cid_active,
+                {
+                    "message": "/codex @R2Mac @new\nturn 1 codex",
+                    "direct_subagent": {
+                        "version": 1,
+                        "command": "/codex",
+                        "agent_type": "codex",
+                        "device_id": dev_online,
+                        "device_name_snapshot": "R2Mac",
+                        "mode": "start",
+                        "cwd": "/Users/me/RepoR2",
+                        "prompt": "turn 1 codex",
+                    },
+                },
+            )
+            assert st1 == 200, err1
+
+            # Start a real active run on cid_active that stays running while we probe admission.
+            llm_entered = asyncio.Event()
+            release_llm = asyncio.Event()
+            orig_acompletion = direct_e2e.llm.acompletion
+            orig_allow_calls = direct_e2e.llm.allow_calls
+
+            async def _blocking_acompletion(**kwargs: Any) -> Any:
+                from flops_agent.entities.contracts import FinishStreamChunk, TextStreamChunk
+
+                direct_e2e.llm.requests.append(dict(kwargs))
+                llm_entered.set()
+
+                async def _gen():
+                    await release_llm.wait()
+                    yield TextStreamChunk(text="multi-step active run finished")
+                    yield FinishStreamChunk(
+                        reason="stop",
+                        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    )
+
+                return _gen()
+
+            direct_e2e.llm.allow_calls = True
+            direct_e2e.llm.acompletion = _blocking_acompletion  # type: ignore[method-assign]
+
+            active_task = asyncio.create_task(
+                _post_chat_v2_stream(
+                    client,
+                    cid_active,
+                    {"message": "start a slow normal run", "client_msg_id": f"active_{uuid.uuid4().hex[:8]}"},
+                )
+            )
+            try:
+                await asyncio.wait_for(llm_entered.wait(), timeout=5.0)
+                assert await server.runtime.active_run_async(cid_active, owner_id=uid) is not None
+
+                # (1) POST /chat_v2 `/codex ...` during active run MUST return 400 active_run_blocks_auto_resume!
+                direct_e2e.dispatched.clear()
+                r_chat_active = await client.post(
+                    f"/api/conversations/{cid_active}/chat_v2",
+                    json={"message": "/codex try bypass via chat_v2"},
+                    headers={"X-Flops-Device-Id": "test-r2"},
+                )
+                assert r_chat_active.status_code == 400, r_chat_active.text
+                assert r_chat_active.headers.get("X-Flops-Direct-Subagent-Code") == "active_run_blocks_auto_resume"
+                assert len(direct_e2e.dispatched) == 0
+
+                # (2) POST /send_queue `/codex ...` during active run MUST ALSO return 400 active_run_blocks_auto_resume!
+                r_sq_active = await client.post(
+                    f"/api/conversations/{cid_active}/send_queue",
+                    json={"message": "/codex try bypass via send_queue"},
+                    headers={"X-Flops-Device-Id": "test-r2"},
+                )
+                assert r_sq_active.status_code == 400, r_sq_active.text
+                assert r_sq_active.headers.get("X-Flops-Direct-Subagent-Code") == "active_run_blocks_auto_resume"
+                assert len(direct_e2e.dispatched) == 0
+
+                # (3) Non-direct POST /send_queue during active run MUST succeed immediately (unblocked throughput)!
+                cmid_norm = f"norm_{uuid.uuid4().hex[:10]}"
+                r_norm = await asyncio.wait_for(
+                    client.post(
+                        f"/api/conversations/{cid_active}/send_queue",
+                        json={"message": "normal message during active run", "client_msg_id": cmid_norm},
+                        headers={"X-Flops-Device-Id": "test-r2"},
+                    ),
+                    timeout=2.0,
+                )
+                assert r_norm.status_code == 200, r_norm.text
+                assert r_norm.json().get("id") == cmid_norm
+
+                # (6) Idempotency & 409 conflict under the admission gate
+                r_norm_dup = await client.post(
+                    f"/api/conversations/{cid_active}/send_queue",
+                    json={"message": "normal message during active run", "client_msg_id": cmid_norm},
+                    headers={"X-Flops-Device-Id": "test-r2"},
+                )
+                assert r_norm_dup.status_code == 200, r_norm_dup.text
+                assert r_norm_dup.json().get("id") == cmid_norm
+                r_norm_conflict = await client.post(
+                    f"/api/conversations/{cid_active}/send_queue",
+                    json={"message": "DIFFERENT payload same id", "client_msg_id": cmid_norm},
+                    headers={"X-Flops-Device-Id": "test-r2"},
+                )
+                assert r_norm_conflict.status_code == 409, r_norm_conflict.text
+            finally:
+                direct_e2e.llm.acompletion = orig_acompletion  # type: ignore[method-assign]
+                release_llm.set()
+                st_act, _, err_act = await asyncio.wait_for(active_task, timeout=10.0)
+                assert st_act == 200, err_act
+
+            # Wait briefly for queued normal message drain to finish before next sub-test
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if await server.runtime.active_run_async(cid_active, owner_id=uid) is None:
+                    q_items = server._inbound.pending(uid, cid_active)
+                    if not q_items:
+                        break
+                await asyncio.sleep(0.05)
+
+            # (5) `drain_only: True` MUST complete cleanly with HTTP 200 and ZERO self-deadlock!
+            r_drain = await asyncio.wait_for(
+                client.post(
+                    f"/api/conversations/{cid_active}/send_queue",
+                    json={"drain_only": True},
+                    headers={"X-Flops-Device-Id": "test-r2"},
+                ),
+                timeout=3.0,
+            )
+            assert r_drain.status_code == 200, r_drain.text
+            assert r_drain.json().get("ok") is True
+
+            # (4) Deterministic concurrent POST /send_queue race: normal vs `/codex` auto_resume!
+            #     Test BOTH arrival orders (normal enters admission first AND codex enters admission first).
+            #     Disable automatic drain spawn briefly so we can inspect exact persisted queue contents.
+            orig_schedule_drain = server._maybe_schedule_send_queue_drain
+            orig_resolve_ds = server._resolve_direct_subagent_at_admission
+            server._maybe_schedule_send_queue_drain = lambda *_a, **_kw: None  # type: ignore[assignment]
+            try:
+                # 4A: Normal message acquires _chat_start_gate first and pauses inside admission
+                #     while `/codex` arrives concurrently -> `/codex` MUST wait for normal's write
+                #     and then return 400 pending_queue_blocks_auto_resume (NEVER [normal, codex]!).
+                cid_race_a = (await client.post("/api/conversations", json={"title": "R2RaceA"})).json()["id"]
+                st_ra, _, err_ra = await _post_chat_v2_stream(
+                    client,
+                    cid_race_a,
+                    {
+                        "message": "/codex @R2Mac @new\nrace a turn 1",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": "/codex",
+                            "agent_type": "codex",
+                            "device_id": dev_online,
+                            "device_name_snapshot": "R2Mac",
+                            "mode": "start",
+                            "cwd": "/Users/me/RepoR2",
+                            "prompt": "race a turn 1",
+                        },
+                    },
+                )
+                assert st_ra == 200, err_ra
+
+                normal_in_admission = threading.Event()
+
+                def _slow_resolve_for_normal(*args: Any, **kwargs: Any) -> Any:
+                    req_body = args[0] if args else {}
+                    if isinstance(req_body, dict) and req_body.get("message") == "race normal first":
+                        normal_in_admission.set()
+                        time.sleep(0.15)
+                    return orig_resolve_ds(*args, **kwargs)
+
+                server._resolve_direct_subagent_at_admission = _slow_resolve_for_normal  # type: ignore[assignment]
+                norm_cmid_a = f"race_norm_a_{uuid.uuid4().hex[:8]}"
+                codex_cmid_a = f"race_codex_a_{uuid.uuid4().hex[:8]}"
+
+                async def _send_normal_a() -> httpx.Response:
+                    return await client.post(
+                        f"/api/conversations/{cid_race_a}/send_queue",
+                        json={"message": "race normal first", "client_msg_id": norm_cmid_a},
+                        headers={"X-Flops-Device-Id": "test-r2"},
+                    )
+
+                async def _send_codex_a() -> httpx.Response:
+                    await asyncio.to_thread(normal_in_admission.wait, 2.0)
+                    return await client.post(
+                        f"/api/conversations/{cid_race_a}/send_queue",
+                        json={"message": "/codex race codex second", "client_msg_id": codex_cmid_a},
+                        headers={"X-Flops-Device-Id": "test-r2"},
+                    )
+
+                resp_norm_a, resp_codex_a = await asyncio.gather(_send_normal_a(), _send_codex_a())
+                assert resp_norm_a.status_code == 200, resp_norm_a.text
+                assert resp_codex_a.status_code == 400, (
+                    f"Concurrent /codex after normal MUST be rejected, got {resp_codex_a.status_code}: {resp_codex_a.text}"
+                )
+                assert resp_codex_a.headers.get("X-Flops-Direct-Subagent-Code") == "pending_queue_blocks_auto_resume"
+                pending_a = server._inbound.pending(uid, cid_race_a)
+                assert [p["client_msg_id"] for p in pending_a] == [norm_cmid_a]
+
+                # 4B: `/codex` acquires _chat_start_gate first and pauses inside admission while
+                #     normal arrives concurrently -> `/codex` MUST commit first, normal second:
+                #     exact order [codex_cmid_b, norm_cmid_b] (NEVER [normal, codex]!).
+                cid_race_b = (await client.post("/api/conversations", json={"title": "R2RaceB"})).json()["id"]
+                st_rb, _, err_rb = await _post_chat_v2_stream(
+                    client,
+                    cid_race_b,
+                    {
+                        "message": "/codex @R2Mac @new\nrace b turn 1",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": "/codex",
+                            "agent_type": "codex",
+                            "device_id": dev_online,
+                            "device_name_snapshot": "R2Mac",
+                            "mode": "start",
+                            "cwd": "/Users/me/RepoR2",
+                            "prompt": "race b turn 1",
+                        },
+                    },
+                )
+                assert st_rb == 200, err_rb
+
+                codex_in_admission = threading.Event()
+
+                def _slow_resolve_for_codex(*args: Any, **kwargs: Any) -> Any:
+                    req_body = args[0] if args else {}
+                    if isinstance(req_body, dict) and str(req_body.get("message") or "").startswith("/codex "):
+                        codex_in_admission.set()
+                        time.sleep(0.15)
+                    return orig_resolve_ds(*args, **kwargs)
+
+                server._resolve_direct_subagent_at_admission = _slow_resolve_for_codex  # type: ignore[assignment]
+                codex_cmid_b = f"race_codex_b_{uuid.uuid4().hex[:8]}"
+                norm_cmid_b = f"race_norm_b_{uuid.uuid4().hex[:8]}"
+
+                async def _send_codex_b() -> httpx.Response:
+                    return await client.post(
+                        f"/api/conversations/{cid_race_b}/send_queue",
+                        json={"message": "/codex race codex first", "client_msg_id": codex_cmid_b},
+                        headers={"X-Flops-Device-Id": "test-r2"},
+                    )
+
+                async def _send_normal_b() -> httpx.Response:
+                    await asyncio.to_thread(codex_in_admission.wait, 2.0)
+                    return await client.post(
+                        f"/api/conversations/{cid_race_b}/send_queue",
+                        json={"message": "race normal second", "client_msg_id": norm_cmid_b},
+                        headers={"X-Flops-Device-Id": "test-r2"},
+                    )
+
+                resp_codex_b, resp_norm_b = await asyncio.gather(_send_codex_b(), _send_normal_b())
+                assert resp_codex_b.status_code == 200, resp_codex_b.text
+                assert resp_norm_b.status_code == 200, resp_norm_b.text
+                pending_b = server._inbound.pending(uid, cid_race_b)
+                assert [p["client_msg_id"] for p in pending_b] == [codex_cmid_b, norm_cmid_b]
+
+                # 4C: Concurrent POST /chat_v2 (normal) vs POST /send_queue (/codex) ALSO serialize
+                #     on the SAME _chat_start_gate so /codex sees normal's pending write and rejects 400!
+                cid_race_c = (await client.post("/api/conversations", json={"title": "R2RaceC"})).json()["id"]
+                st_rc, _, err_rc = await _post_chat_v2_stream(
+                    client,
+                    cid_race_c,
+                    {
+                        "message": "/codex @R2Mac @new\nrace c turn 1",
+                        "direct_subagent": {
+                            "version": 1,
+                            "command": "/codex",
+                            "agent_type": "codex",
+                            "device_id": dev_online,
+                            "device_name_snapshot": "R2Mac",
+                            "mode": "start",
+                            "cwd": "/Users/me/RepoR2",
+                            "prompt": "race c turn 1",
+                        },
+                    },
+                )
+                assert st_rc == 200, err_rc
+
+                chat_norm_in_admission = threading.Event()
+
+                def _slow_resolve_for_chat_normal(*args: Any, **kwargs: Any) -> Any:
+                    req_body = args[0] if args else {}
+                    if isinstance(req_body, dict) and req_body.get("message") == "race chat_v2 normal first":
+                        chat_norm_in_admission.set()
+                        time.sleep(0.15)
+                    return orig_resolve_ds(*args, **kwargs)
+
+                server._resolve_direct_subagent_at_admission = _slow_resolve_for_chat_normal  # type: ignore[assignment]
+                norm_cmid_c = f"race_chat_norm_c_{uuid.uuid4().hex[:8]}"
+                codex_cmid_c = f"race_sq_codex_c_{uuid.uuid4().hex[:8]}"
+
+                async def _send_chat_normal_c() -> Tuple[int, List[Dict[str, Any]], str]:
+                    return await _post_chat_v2_stream(
+                        client,
+                        cid_race_c,
+                        {"message": "race chat_v2 normal first", "client_msg_id": norm_cmid_c},
+                    )
+
+                async def _send_sq_codex_c() -> httpx.Response:
+                    await asyncio.to_thread(chat_norm_in_admission.wait, 2.0)
+                    return await client.post(
+                        f"/api/conversations/{cid_race_c}/send_queue",
+                        json={"message": "/codex race after chat_v2 normal", "client_msg_id": codex_cmid_c},
+                        headers={"X-Flops-Device-Id": "test-r2"},
+                    )
+
+                (st_nc, _, err_nc), resp_codex_c = await asyncio.gather(_send_chat_normal_c(), _send_sq_codex_c())
+                assert st_nc == 200, err_nc
+                assert resp_codex_c.status_code == 400, (
+                    f"Concurrent /send_queue /codex during /chat_v2 normal MUST return 400, got {resp_codex_c.status_code}: {resp_codex_c.text}"
+                )
+                assert resp_codex_c.headers.get("X-Flops-Direct-Subagent-Code") in (
+                    "pending_queue_blocks_auto_resume",
+                    "active_run_blocks_auto_resume",
+                    "no_previous_turn_session",
+                )
+            finally:
+                server._resolve_direct_subagent_at_admission = orig_resolve_ds  # type: ignore[assignment]
+                server._maybe_schedule_send_queue_drain = orig_schedule_drain  # type: ignore[assignment]
+
+            # (5b) Triggering `drain_only: True` on cid_race_b (which has queued items!)
+            #      MUST drain via `_spawn_send_queue_drain_run -> chat_stream -> _chat_start_gate`
+            #      with ZERO self-deadlock!
+            direct_e2e.dispatched.clear()
+            r_drain_b = await asyncio.wait_for(
+                client.post(
+                    f"/api/conversations/{cid_race_b}/send_queue",
+                    json={"drain_only": True},
+                    headers={"X-Flops-Device-Id": "test-r2"},
+                ),
+                timeout=5.0,
+            )
+            assert r_drain_b.status_code == 200, r_drain_b.text
+            assert r_drain_b.json().get("ok") is True
+            # Wait for the drained run on cid_race_b to settle cleanly
+            drain_deadline = time.monotonic() + 5.0
+            while time.monotonic() < drain_deadline:
+                if await server.runtime.active_run_async(cid_race_b, owner_id=uid) is None:
+                    if not server._inbound.pending(uid, cid_race_b):
+                        break
+                await asyncio.sleep(0.05)
+            direct_e2e.llm.allow_calls = orig_allow_calls
 
     asyncio.run(_run())

@@ -20504,6 +20504,29 @@ async def resolve_conversation_reference(
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+_enqueue_admission_fallback_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
+
+
+def _maybe_schedule_send_queue_drain(
+    user_id: str, conversation_id: str, request: Dict[str, Any],
+) -> None:
+    """Schedule an idle send_queue drain AFTER releasing per-conversation admission locks.
+
+    Lock ordering invariant: ``_input_schedule_locks < _chat_start_gate``. Spawning drain
+    only after releasing ``_chat_start_gate`` guarantees zero self-deadlock with
+    ``_spawn_send_queue_drain_run -> chat_stream -> _chat_start_gate``.
+    """
+    try:
+        if runtime.active_run(conversation_id, owner_id=user_id) is None:
+            _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
+            _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
+            asyncio.create_task(
+                _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
+            )
+    except Exception:
+        logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
+
+
 @app.post("/api/conversations/{conversation_id}/send_queue")
 async def enqueue_send_message(
     conversation_id: str,
@@ -20518,10 +20541,38 @@ async def enqueue_send_message(
     if request.get("protected_recommendation_adoption") is not None:
         raise HTTPException(409, "Protected recommendation cannot be queued")
     sanitized = {k: v for k, v in request.items() if k != "_expected_agent_binding"}
-    return await _enqueue_send_message_internal(
-        conversation_id, sanitized, user_id, x_flops_device_id,
-        from_chat_stream=False, expected_agent_binding=None,
-    )
+    # `drain_only=True` directly awaits `_spawn_send_queue_drain_run -> chat_stream -> _chat_start_gate`,
+    # so it MUST NOT acquire `_chat_start_gate` here (would self-deadlock).
+    if sanitized.get("drain_only") is True:
+        return await _enqueue_send_message_internal(
+            conversation_id, sanitized, user_id, x_flops_device_id,
+            from_chat_stream=False, expected_agent_binding=None,
+        )
+    # Serialize admission + _durable_input.receive per conversation with POST /chat_v2 via the
+    # shared per-conversation `_chat_start_gate` so concurrent send_queue / chat_v2 requests can
+    # NEVER interleave admission checks with queue writes (preventing auto_resume cross-turn races).
+    # Non-direct send_queue during an active run is unblocked because `_chat_start_gate` is only
+    # held across millisecond admission, NEVER across LLM/tool streaming.
+    if _chat_has_shared_run_store():
+        async with _chat_start_gate(user_id, conversation_id):
+            result = await _enqueue_send_message_internal(
+                conversation_id, sanitized, user_id, x_flops_device_id,
+                from_chat_stream=False, expected_agent_binding=None,
+                schedule_drain=False,
+            )
+    else:
+        _fallback_lock = _enqueue_admission_fallback_locks.setdefault(
+            (user_id, conversation_id), asyncio.Lock()
+        )
+        async with _fallback_lock:
+            result = await _enqueue_send_message_internal(
+                conversation_id, sanitized, user_id, x_flops_device_id,
+                from_chat_stream=False, expected_agent_binding=None,
+                schedule_drain=False,
+            )
+    if not sanitized.get("_direct_input"):
+        _maybe_schedule_send_queue_drain(user_id, conversation_id, sanitized)
+    return result
 
 
 async def _enqueue_send_message_internal(
@@ -20532,6 +20583,7 @@ async def _enqueue_send_message_internal(
     *,
     from_chat_stream: bool = False,
     expected_agent_binding: Optional[Tuple[str, str, str]] = None,
+    schedule_drain: bool = True,
 ) -> Dict[str, Any]:
     from datetime import timezone
 
@@ -20566,10 +20618,9 @@ async def _enqueue_send_message_internal(
     if kconv is not None and not from_chat_stream:
         await _verify_encrypted_conv_kconv(user_id, conversation_id, kconv, require_proof=False)
     _req_cmid = str(request.get("client_msg_id") or "").strip()
-    _has_active_run = (
-        not from_chat_stream
-        and (await runtime.active_run_async(conversation_id, owner_id=user_id)) is not None
-    )
+    # Both POST /chat_v2 and POST /send_queue must reject auto_resume while a run is active
+    # so a multi-step active run can NEVER be bypassed via POST /chat_v2 Intent.NEW_MESSAGE.
+    _has_active_run = (await runtime.active_run_async(conversation_id, owner_id=user_id)) is not None
     direct_subagent_spec = await asyncio.to_thread(
         _resolve_direct_subagent_at_admission,
         request, raw_request_message, attachments, user_id, conversation_id,
@@ -20658,16 +20709,8 @@ async def _enqueue_send_message_internal(
     # 有活跃 run 则一切如旧：由那个 run 的收束点 pending_input 按序消费。
     # from_chat_stream（来自 _chat_stream NEW_MESSAGE）：调用方 acceptance_stream 紧接着
     # 会同步 await _spawn_send_queue_drain_run，此处不再重复 create_task 抢锁。
-    if not from_chat_stream and not request.get("_direct_input"):
-        try:
-            if runtime.active_run(conversation_id, owner_id=user_id) is None:
-                _sq_wire = str(request.get("k_conv_wire") or "").strip() or None
-                _sq_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
-                asyncio.create_task(
-                    _spawn_send_queue_drain_run(user_id, conversation_id, _sq_wire, _sq_agent_wire)
-                )
-        except Exception:
-            logger.exception("send_queue drain spawn check failed conv=%s", conversation_id)
+    if schedule_drain and not from_chat_stream and not request.get("_direct_input"):
+        _maybe_schedule_send_queue_drain(user_id, conversation_id, request)
     public_stored = {k: v for k, v in stored.items() if k != "_expected_agent_binding"}
     return {"ok": True, "protocol": 2, "id": item_id, "receipt": accepted, "item": {**public_stored, "id": item_id}}
 
