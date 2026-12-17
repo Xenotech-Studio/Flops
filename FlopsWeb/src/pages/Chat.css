@@ -3527,9 +3527,9 @@ textarea.composer-field:focus-visible {
 }
 
 .composer-pill > .send-button.is-realtime-live {
-  border-color: color-mix(in srgb, var(--color-accent, #2563eb) 55%, transparent);
-  background: color-mix(in srgb, var(--color-accent, #2563eb) 14%, transparent);
-  color: var(--color-accent, #2563eb);
+  border-color: color-mix(in srgb, var(--color-text-strong, #171717) 45%, transparent);
+  background: color-mix(in srgb, var(--color-text-strong, #171717) 12%, transparent);
+  color: var(--color-text-strong, #171717);
 }
 
 .composer-pill > .send-button.is-realtime-muted {
@@ -3539,9 +3539,9 @@ textarea.composer-field:focus-visible {
 }
 
 html[data-theme="dark"] .composer-pill > .send-button.is-realtime-live {
-  border-color: color-mix(in srgb, var(--color-accent, #60a5fa) 60%, transparent);
-  background: color-mix(in srgb, var(--color-accent, #60a5fa) 18%, transparent);
-  color: var(--color-accent, #60a5fa);
+  border-color: color-mix(in srgb, var(--color-text-strong, #f4f4f5) 52%, transparent);
+  background: color-mix(in srgb, var(--color-text-strong, #f4f4f5) 16%, transparent);
+  color: var(--color-text-strong, #f4f4f5);
 }
 
 html[data-theme="dark"] .composer-pill > .send-button.is-realtime-muted {

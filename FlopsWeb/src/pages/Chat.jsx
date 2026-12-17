@@ -930,13 +930,62 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         conversationRef.current && String(conversationRef.current.id) === String(targetCid)
           ? conversationRef.current
           : null;
-      const kAgent = _resolveKAgentForSend(convForAgent, boundAgentId);
-      if (kAgent) {
+      let agentProfile = convForAgent?.agent_profile || null;
+      if (!agentProfile || typeof agentProfile.encrypted !== 'boolean') {
+        try {
+          const authHdrs = getAuthHeadersRef.current ? getAuthHeadersRef.current() : {};
+          const res = await fetch(
+            `${API_BASE}/agent/profile?agent_id=${encodeURIComponent(boundAgentId)}`,
+            { headers: authHdrs, credentials: 'include' },
+          );
+          if (!res.ok) {
+            const err = new Error('Failed to verify bound agent encryption status');
+            err.code = 'k_agent_required_or_invalid';
+            throw err;
+          }
+          const fetched = await res.json();
+          if (!fetched || typeof fetched !== 'object') {
+            const err = new Error('Invalid bound agent profile response');
+            err.code = 'k_agent_required_or_invalid';
+            throw err;
+          }
+          agentProfile = fetched;
+        } catch (profileErr) {
+          if (profileErr?.code) throw profileErr;
+          const err = new Error('Unable to verify bound agent encryption status');
+          err.code = 'k_agent_required_or_invalid';
+          err.cause = profileErr;
+          throw err;
+        }
+      }
+      const hasEncryptedBoundAgent = Boolean(
+        convForAgent?.agent_encrypted ||
+        agentProfile?.encrypted ||
+        agentProfile?.k_agent_blob,
+      );
+      if (hasEncryptedBoundAgent) {
+        const convWithProfile = convForAgent
+          ? { ...convForAgent, agent_profile: agentProfile }
+          : { id: targetCid, agent_profile: agentProfile };
+        const kAgent = _resolveKAgentForSend(convWithProfile, boundAgentId);
+        if (!kAgent) {
+          const err = new Error('Encrypted bound agent key K_agent is not unlocked');
+          err.code = 'k_agent_required_or_invalid';
+          throw err;
+        }
         kAgentWire = wrapKAgentForWire(kAgent, pub);
       }
     }
     return { kConvBytes, kConvWire, kAgentWire };
   }, []);
+
+  /** 目录价与当前选用模型（含 provider_key_status），提前声明供实时通话就绪预检复用 */
+  const [modelConfigSnapshot, setModelConfigSnapshot] = useState(() => createEmptyModelConfigSnapshot());
+  const [modelConfigStatus, setModelConfigStatus] = useState('idle');
+  const [modelConfigError, setModelConfigError] = useState('');
+  const modelConfigRequestSeqRef = useRef(0);
+  const liveProviderKeyStatus =
+    modelConfigStatus === 'loaded' ? (modelConfigSnapshot?.provider_key_status || null) : null;
 
   const handleRealtimeReloadConversation = useCallback(async (targetCid) => {
     const cid = String(targetCid || '').trim();
@@ -967,6 +1016,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     resolveCallKeys: resolveRealtimeCallKeys,
     acquireMicGuard: acquireVoiceMicGuard,
     releaseMicGuard: releaseVoiceMicGuard,
+    providerKeyStatus: liveProviderKeyStatus,
     onReloadConversation: handleRealtimeReloadConversation,
     onNavigateToConversation: handleRealtimeNavigateConversation,
   });
@@ -1196,11 +1246,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [thinkingStatus, setThinkingStatus] = useState('');
   const [trailingThinkingText, setTrailingThinkingText] = useState(null);
   const [toolCardViewMode, setToolCardViewMode] = useState({});
-  /** 目录价与当前选用模型，供用量悬停与底部模型切换 */
-  const [modelConfigSnapshot, setModelConfigSnapshot] = useState(() => createEmptyModelConfigSnapshot());
-  const [modelConfigStatus, setModelConfigStatus] = useState('idle');
-  const [modelConfigError, setModelConfigError] = useState('');
-  const modelConfigRequestSeqRef = useRef(0);
   const [landingLang, setLandingLang] = useState(() => resolveLandingLanguage());
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef(null);
@@ -4318,6 +4363,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         conversationId: conversationId || '',
         conversation,
         normalTurnActive: Boolean(streaming),
+        providerKeyStatus: liveProviderKeyStatus,
       });
     },
   };
@@ -10796,7 +10842,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 onSelectModel={realtimeCall.setSelectedModel}
                 onSelectVoice={realtimeCall.setSelectedVoice}
                 onRefreshStatus={realtimeCall.refreshStatus}
-                onStartCall={realtimeCall.startCall}
+                onStartCall={(extraOpts = {}) =>
+                  realtimeCall.startCallFromGesture({
+                    ...(extraOpts && typeof extraOpts === 'object' ? extraOpts : {}),
+                    conversationId: conversationId || '',
+                    conversation,
+                    normalTurnActive: Boolean(streaming),
+                    providerKeyStatus: liveProviderKeyStatus,
+                  })
+                }
+                onRedial={(extraOpts = {}) =>
+                  realtimeCall.startCallFromGesture({
+                    ...(extraOpts && typeof extraOpts === 'object' ? extraOpts : {}),
+                    conversationId: conversationId || '',
+                    conversation,
+                    normalTurnActive: Boolean(streaming),
+                    providerKeyStatus: liveProviderKeyStatus,
+                  })
+                }
                 onEndCall={realtimeCall.endCall}
                 onEndRemoteCall={realtimeCall.endRemoteCall}
                 onToggleMute={realtimeCall.toggleMute}

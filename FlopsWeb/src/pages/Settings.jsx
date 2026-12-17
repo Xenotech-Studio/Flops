@@ -299,6 +299,17 @@ export default function Settings({ onClose }) {
   const settingsUserId = user?.user_id || user?.id || '';
   const modelConfigUserRef = useRef(settingsUserId);
   useEffect(() => { modelConfigUserRef.current = settingsUserId; }, [settingsUserId]);
+  const getRealtimeSettingsFetchInit = useCallback(
+    (baseInit = {}) => ({
+      ...baseInit,
+      credentials: 'include',
+      headers: {
+        ...getAuthHeaders(),
+        ...(baseInit.headers || {}),
+      },
+    }),
+    [getAuthHeaders],
+  );
   const {
     showTokenUsageInChat,
     setShowTokenUsageInChat,
@@ -2314,14 +2325,7 @@ export default function Settings({ onClose }) {
                   userId={settingsUserId || ''}
                   serverBaseUrl=""
                   apiBase="/api"
-                  getFetchInit={(baseInit = {}) => ({
-                    ...baseInit,
-                    credentials: 'include',
-                    headers: {
-                      ...getAuthHeaders(),
-                      ...(baseInit.headers || {}),
-                    },
-                  })}
+                  getFetchInit={getRealtimeSettingsFetchInit}
                   modelConfig={modelConfigForSettings}
                   onOpenProviderKeyModal={(byokRoute) => {
                     const configured = Boolean(modelConfigForSettings?.provider_key_status?.[byokRoute]?.configured);
