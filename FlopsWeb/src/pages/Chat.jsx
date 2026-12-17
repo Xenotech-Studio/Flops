@@ -1693,13 +1693,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const id = String(toolCallId || '');
     if (!id) return;
     const patchBlock = (b) => {
-      if (
-        b?.type === 'tool' &&
-        String(b.tool_call_id || '') === id &&
-        (b.status === 'awaiting_authorization' ||
-          b.status === 'awaiting_confirmation' ||
-          b.status === 'confirming')
-      ) {
+      if (b?.type !== 'tool' || String(b.tool_call_id || '') !== id) return b;
+      const isSuspendedStatus =
+        b.status === 'awaiting_authorization' ||
+        b.status === 'awaiting_confirmation' ||
+        b.status === 'confirming';
+      const isAskResumed = String(b.tool_name || '') === 'ask_user_question' && result !== undefined;
+      if (isSuspendedStatus || isAskResumed) {
         return { ...b, status: 'completed', result: result !== undefined ? result : b.result, auth_request: undefined };
       }
       return b;
