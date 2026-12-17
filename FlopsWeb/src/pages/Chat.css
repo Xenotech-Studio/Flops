@@ -3539,9 +3539,9 @@ textarea.composer-field:focus-visible {
 }
 
 html[data-theme="dark"] .composer-pill > .send-button.is-realtime-live {
-  border-color: color-mix(in srgb, var(--color-text-strong, #f4f4f5) 52%, transparent);
-  background: color-mix(in srgb, var(--color-text-strong, #f4f4f5) 16%, transparent);
-  color: var(--color-text-strong, #f4f4f5);
+  border-color: color-mix(in srgb, #ffffff 52%, transparent);
+  background: color-mix(in srgb, #ffffff 16%, transparent);
+  color: #ffffff;
 }
 
 html[data-theme="dark"] .composer-pill > .send-button.is-realtime-muted {
