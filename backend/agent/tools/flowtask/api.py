@@ -24,7 +24,6 @@ WS     /api/flowtask/ws/project/{project_id}
 import asyncio
 import httpx
 from infra.device_attribution import origin_headers
-import json
 import logging
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
@@ -67,16 +66,16 @@ from agent.tools.flowtask.tools import (
 )
 from subsystems.user_system import get_user_id_from_token
 from agent.conversation_system.store import (
-    add_conversation_to_flowtask_folder,
-    add_conversation_to_flowtask_project,
+    clear_folder_conversations_placement,
     count_conversations_in_flowtask_folder,
     count_conversations_in_flowtask_project,
     flowtask_project_conversations_key,
     list_conversation_ids_in_flowtask_folder,
+    load_conversation_placement,
     load_flowtask_folder,
-    remove_conversation_from_flowtask_folder,
     remove_conversation_from_flowtask_project,
     save_flowtask_folder,
+    sync_conversation_placement,
     list_flowtask_folder_ids_for_project,
     list_flowtask_folders_for_project,
     delete_flowtask_folder,
@@ -401,70 +400,35 @@ async def assign_conversation_flowtask_project(
             status_code=400, detail="flowtask_project_id must be string or null"
         )
 
-    key = f"conversation:{user_id}:{conversation_id}"
-    if not r.exists(key):
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
     # 不做项目归属校验：project 的可见性/鉴权由上游 FlowTaskServer(9999) 负责。
-    # 这里只写 Flops 自己的 conversation meta（按 user_id 命名空间隔离）。
-
-    # 读 meta、改字段、回写。仅改根 meta，不动 messages/compaction 子键。
-    raw_meta = r.get(key)
-    if not raw_meta:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    # 这里以 SQLite 写事务为权威源更新归属，再 CAS 镜像 Redis 根 key 与反向索引
+    # （不改 updated_at，不碰 messages/compaction/加密字段；改 project 一律清 folder_id）。
     try:
-        meta_obj = json.loads(
-            raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
+        res = sync_conversation_placement(
+            r,
+            user_id,
+            conversation_id,
+            has_project=True,
+            project_id=target_pid,
+            has_folder=False,
+            folder_id=None,
         )
-    except Exception:
-        raise HTTPException(status_code=500, detail="conversation meta unreadable")
-    if not isinstance(meta_obj, dict):
-        raise HTTPException(status_code=500, detail="conversation meta invalid")
-    meta_obj = cast(Dict[str, Any], meta_obj)
+    except ValueError as exc:
+        code = str(exc)
+        if code == "conversation_meta_unreadable":
+            raise HTTPException(status_code=500, detail="conversation meta unreadable")
+        if code == "conversation_meta_invalid":
+            raise HTTPException(status_code=500, detail="conversation meta invalid")
+        raise
+    if res is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
 
-    prev_pid = meta_obj.get("flowtask_project_id")
-    if isinstance(prev_pid, str):
-        prev_pid = prev_pid.strip() or None
-    else:
-        prev_pid = None
-
-    prev_fid = meta_obj.get("flowtask_folder_id")
-    if isinstance(prev_fid, str):
-        prev_fid = prev_fid.strip() or None
-    else:
-        prev_fid = None
-
-    if target_pid is None:
-        meta_obj.pop("flowtask_project_id", None)
-    else:
-        meta_obj["flowtask_project_id"] = target_pid
-    # 不变量：folder.project_id 必须等于 conversation.flowtask_project_id；
-    # 改 project（含移出）一律清空 folder 归属，避免悬挂。
-    if prev_pid != target_pid:
-        meta_obj.pop("flowtask_folder_id", None)
-    # 故意不更新 updated_at：改归属属于元数据整理，不算对话本体活动，
-    # 避免侧栏（按 updated_at 倒序）把刚移动的老对话拽到顶部。
-    r.set(key, json.dumps(meta_obj, ensure_ascii=False))
-
-    # 维护反向索引
-    if prev_pid and prev_pid != target_pid:
-        remove_conversation_from_flowtask_project(
-            r, user_id, prev_pid, conversation_id
-        )
-    if target_pid and target_pid != prev_pid:
-        add_conversation_to_flowtask_project(
-            r, user_id, target_pid, conversation_id
-        )
-    if prev_fid and prev_pid != target_pid:
-        remove_conversation_from_flowtask_folder(
-            r, user_id, prev_fid, conversation_id
-        )
-
-    if prev_pid != target_pid or prev_fid is not None:
+    prev_pid, prev_fid, committed_pid, committed_fid, _changed = res
+    if prev_pid != committed_pid or prev_fid != committed_fid:
         await _notify_sidebar_refresh(
             user_id, "conversation_project", x_client_instance_id,
         )
-    return {"flowtask_project_id": target_pid}
+    return {"flowtask_project_id": committed_pid}
 
 
 # ---- FlowTask Project ↔ 子文件夹（Flops 自有，仅本端 Redis） -----------------
@@ -675,28 +639,26 @@ async def delete_flowtask_folder_endpoint(
     删除文件夹。默认 soft：成员会话保留，仅清空 flowtask_folder_id。
     `hard=true` 时也删除文件夹内的会话本身（连同 message / compaction 子键）。
     """
-    folder = load_flowtask_folder(redis_clients.redis_client_user, user_id, folder_id)
+    r = _redis()
+    folder = load_flowtask_folder(r, user_id, folder_id)
     if not isinstance(folder, dict):
         raise HTTPException(status_code=404, detail="文件夹不存在")
     pid = str(folder.get("project_id") or "").strip()
 
     do_hard = bool(hard) and str(hard).strip().lower() in {"1", "true", "yes"}
-    r = _redis()
-    member_conv_ids = list_conversation_ids_in_flowtask_folder(
-        r, user_id, folder_id
-    )
-
     cleared: int = 0
     deleted: int = 0
-    for cid in member_conv_ids:
-        key = f"conversation:{user_id}:{cid}"
-        if not r.exists(key):
-            continue
-        if do_hard:
-            # 删除会话（与 DELETE /api/conversations/{id} 行为对齐：清子键 + 反向索引）
+    if do_hard:
+        # 保留既有的历史硬删除路径（无前端调用方；仅清理 Redis，不在此归属一致性任务中引入
+        # 跨 SQLite/Redis 不可逆硬删新语义）。
+        member_conv_ids = list_conversation_ids_in_flowtask_folder(
+            r, user_id, folder_id
+        )
+        for cid in member_conv_ids:
+            key = f"conversation:{user_id}:{cid}"
+            if not r.exists(key):
+                continue
             try:
-                # message_order / compaction_order 由 _write_messages/_write_compactions 写入；
-                # 这里直接删根 key 并清反向索引；后续 list_keys 会自然忽略孤儿子键。
                 r.delete(key)
                 r.srem(f"conversations:{user_id}", cid)
                 if pid:
@@ -709,28 +671,19 @@ async def delete_flowtask_folder_endpoint(
                     "hard-delete conv from folder failed uid=%s fid=%s cid=%s",
                     user_id, folder_id, cid,
                 )
-        else:
-            # soft：仅清掉 conv.meta.flowtask_folder_id
-            try:
-                raw_meta = r.get(key)
-                if not raw_meta:
-                    continue
-                meta_obj = json.loads(
-                    raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
-                )
-                if not isinstance(meta_obj, dict):
-                    continue
-                meta_obj = cast(Dict[str, Any], meta_obj)
-                if isinstance(meta_obj.get("flowtask_folder_id"), str):
-                    meta_obj.pop("flowtask_folder_id", None)
-                    meta_obj["updated_at"] = utc_iso()
-                    r.set(key, json.dumps(meta_obj, ensure_ascii=False))
-                    cleared += 1
-            except Exception:
-                logging.getLogger(__name__).warning(
-                    "soft-clear folder_id failed uid=%s fid=%s cid=%s",
-                    user_id, folder_id, cid,
-                )
+    else:
+        # soft（真实 UI 路径）：单条 SQLite IMMEDIATE 事务整批 All-or-Nothing 清空 flowtask_folder_id，
+        # 任何成员 meta_json 损坏或 SQLite 异常均整批回滚（不改任何合法会话、保留文件夹）；
+        # 非破坏性操作，若后续 delete_flowtask_folder 失败不丢数据且重试幂等。
+        try:
+            cleared = clear_folder_conversations_placement(r, user_id, folder_id)
+        except ValueError as exc:
+            code = str(exc)
+            if code == "conversation_meta_unreadable":
+                raise HTTPException(status_code=500, detail="conversation meta unreadable")
+            if code == "conversation_meta_invalid":
+                raise HTTPException(status_code=500, detail="conversation meta invalid")
+            raise
 
     delete_flowtask_folder(r, user_id, folder_id)
     await _notify_sidebar_refresh(user_id, "folder_delete", x_client_instance_id)
@@ -750,7 +703,7 @@ async def place_conversation_in_project_and_folder(
     x_client_instance_id: Optional[str] = Header(None, alias="X-Client-Instance-Id"),
 ) -> Dict[str, Optional[str]]:
     """
-    原子设置会话的「项目 + 文件夹」归属。
+    设置会话的「项目 + 文件夹」归属（以 SQLite 写事务为权威源，提交后 CAS 镜像 Redis 与反向索引）。
 
     Body 可任意组合：
       - flowtask_project_id?: string | null   省略则保持不变；显式 null/'' 表示移出项目
@@ -769,26 +722,18 @@ async def place_conversation_in_project_and_folder(
         body = {}
 
     r = _redis()
-    key = f"conversation:{user_id}:{conversation_id}"
-    if not r.exists(key):
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    raw_meta = r.get(key)
-    if not raw_meta:
-        raise HTTPException(status_code=404, detail="Conversation not found")
     try:
-        meta_obj = json.loads(
-            raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else str(raw_meta)
-        )
-    except Exception:
-        raise HTTPException(status_code=500, detail="conversation meta unreadable")
-    if not isinstance(meta_obj, dict):
-        raise HTTPException(status_code=500, detail="conversation meta invalid")
-    meta_obj = cast(Dict[str, Any], meta_obj)
-
-    prev_pid = meta_obj.get("flowtask_project_id")
-    prev_pid = prev_pid.strip() if isinstance(prev_pid, str) and prev_pid.strip() else None
-    prev_fid = meta_obj.get("flowtask_folder_id")
-    prev_fid = prev_fid.strip() if isinstance(prev_fid, str) and prev_fid.strip() else None
+        current_placement = load_conversation_placement(r, user_id, conversation_id)
+    except ValueError as exc:
+        code = str(exc)
+        if code == "conversation_meta_unreadable":
+            raise HTTPException(status_code=500, detail="conversation meta unreadable")
+        if code == "conversation_meta_invalid":
+            raise HTTPException(status_code=500, detail="conversation meta invalid")
+        raise
+    if current_placement is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    prev_pid, prev_fid = current_placement
 
     has_proj_field = "flowtask_project_id" in body
     has_folder_field = "flowtask_folder_id" in body
@@ -825,8 +770,7 @@ async def place_conversation_in_project_and_folder(
 
     # 不做 project 归属校验：project 鉴权/可见性交给上游 FlowTaskServer(9999)。
     # folder 是 Flops 本端概念，下面仍校验其存在性与 project_id 一致性（本地不变量）。
-
-    # 校验 folder：必须存在且 project_id 与最终 new_pid 一致
+    required_folder_project_id: Optional[str] = None
     if new_fid is not None:
         if new_pid is None:
             raise HTTPException(
@@ -835,49 +779,50 @@ async def place_conversation_in_project_and_folder(
         folder = load_flowtask_folder(r, user_id, new_fid)
         if not isinstance(folder, dict):
             raise HTTPException(status_code=404, detail="文件夹不存在")
-        if str(folder.get("project_id") or "").strip() != new_pid:
+        folder_pid = str(folder.get("project_id") or "").strip()
+        if folder_pid != new_pid:
             raise HTTPException(
                 status_code=400, detail="文件夹不属于该 FlowTask 项目"
             )
+        required_folder_project_id = folder_pid
 
-    # 写回 meta
-    if new_pid is None:
-        meta_obj.pop("flowtask_project_id", None)
-    else:
-        meta_obj["flowtask_project_id"] = new_pid
-    if new_fid is None:
-        meta_obj.pop("flowtask_folder_id", None)
-    else:
-        meta_obj["flowtask_folder_id"] = new_fid
-    # 故意不更新 updated_at：改归属属于元数据整理，不算对话本体活动，
-    # 避免侧栏（按 updated_at 倒序）把刚移动的老对话拽到顶部。
-    r.set(key, json.dumps(meta_obj, ensure_ascii=False))
+    try:
+        res = sync_conversation_placement(
+            r,
+            user_id,
+            conversation_id,
+            has_project=has_proj_field,
+            project_id=new_pid,
+            has_folder=has_folder_field,
+            folder_id=new_fid,
+            required_folder_project_id=required_folder_project_id,
+        )
+    except ValueError as exc:
+        code = str(exc)
+        if code == "folder_requires_project":
+            raise HTTPException(
+                status_code=400, detail="设置 flowtask_folder_id 必须同时归属某个 project",
+            )
+        if code == "folder_project_mismatch":
+            raise HTTPException(
+                status_code=400, detail="文件夹不属于该 FlowTask 项目",
+            )
+        if code == "conversation_meta_unreadable":
+            raise HTTPException(status_code=500, detail="conversation meta unreadable")
+        if code == "conversation_meta_invalid":
+            raise HTTPException(status_code=500, detail="conversation meta invalid")
+        raise
+    if res is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # 维护反向索引
-    if prev_pid and prev_pid != new_pid:
-        remove_conversation_from_flowtask_project(
-            r, user_id, prev_pid, conversation_id
-        )
-    if new_pid and new_pid != prev_pid:
-        add_conversation_to_flowtask_project(
-            r, user_id, new_pid, conversation_id
-        )
-    if prev_fid and prev_fid != new_fid:
-        remove_conversation_from_flowtask_folder(
-            r, user_id, prev_fid, conversation_id
-        )
-    if new_fid and new_fid != prev_fid:
-        add_conversation_to_flowtask_folder(
-            r, user_id, new_fid, conversation_id
-        )
-
-    if prev_pid != new_pid or prev_fid != new_fid:
+    prev_pid, prev_fid, committed_pid, committed_fid, _changed = res
+    if prev_pid != committed_pid or prev_fid != committed_fid:
         await _notify_sidebar_refresh(
             user_id, "conversation_placement", x_client_instance_id,
         )
     return {
-        "flowtask_project_id": new_pid,
-        "flowtask_folder_id": new_fid,
+        "flowtask_project_id": committed_pid,
+        "flowtask_folder_id": committed_fid,
     }
 
 
