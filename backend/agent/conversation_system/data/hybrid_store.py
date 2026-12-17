@@ -238,35 +238,6 @@ def delete_conversation(conv_id: str, *, user_id: str | None = None) -> bool:
     return True
 
 
-def cleanup_deleted_conversation_caches(
-    conv_id: str,
-    user_id: str,
-    *,
-    msg_ids: list[str] | tuple[str, ...] = (),
-    comp_ids: list[str] | tuple[str, ...] = (),
-) -> None:
-    """SQLite 删除会话已提交后，尽力清理 hybrid_store Redis 缓存与 ZSET。"""
-    r = _redis()
-    if r is None:
-        return
-    try:
-        pipe = r.pipeline(transaction=False)
-        pipe.delete(_conv_cache_key(conv_id))
-        pipe.zrem(ALL_CONVS_KEY, conv_id)
-        pipe.zrem(_user_convs_key(user_id), conv_id)
-        pipe.delete(_conv_msgs_key(conv_id))
-        if msg_ids:
-            for i in range(0, len(msg_ids), 500):
-                chunk = msg_ids[i : i + 500]
-                pipe.delete(*[_msg_cache_key(conv_id, m) for m in chunk])
-                pipe.zrem(ALL_MSGS_KEY, *[_all_msgs_member(conv_id, m) for m in chunk])
-        if comp_ids:
-            pipe.delete(*[_comp_cache_key(conv_id, c) for c in comp_ids])
-        pipe.execute()
-    except Exception as e:
-        logger.warning("cleanup_deleted_conversation_caches failed for %s: %s", conv_id, e)
-
-
 def list_user_conversations(
     user_id: str, page: int = 1, page_size: int = 50
 ) -> list[dict[str, Any]]:

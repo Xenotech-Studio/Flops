@@ -3428,13 +3428,6 @@ def sync_conversation_unread_flags(
     return (True, latest_unread)
 
 
-def _norm_placement_opt(val: Any) -> Optional[str]:
-    if isinstance(val, str):
-        s = val.strip()
-        return s or None
-    return None
-
-
 def _mirror_placement_dict(
     meta_d: Dict[str, Any],
     latest_pid: Optional[str],
@@ -3710,115 +3703,26 @@ def sync_conversation_placement(
     return (prev_pid, prev_fid, new_pid, new_fid, changed)
 
 
-def _delete_conversation_redis_keys_only(
-    r: Any,
-    user_id: str,
-    conversation_id: str,
-    *,
-    include_root: bool = True,
-) -> int:
-    """仅清理 Redis 侧会话根键及已知 message/compaction 子键（不再二次触碰 SQLite）。"""
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-    msg_order_k = message_order_key(user_id, conversation_id)
-    comp_order_k = compaction_order_key(user_id, conversation_id)
-
-    keys_to_delete: List[str] = []
-    try:
-        comp_ids: List[Any] = r.lrange(comp_order_k, 0, -1) or []
-        for raw_cid in comp_ids:
-            cid_s = _decode_redis(raw_cid) or ""
-            if cid_s:
-                keys_to_delete.append(compaction_data_key(user_id, conversation_id, cid_s))
-    except Exception:
-        pass
-    try:
-        legacy_mids: List[Any] = r.lrange(msg_order_k, 0, -1) or []
-        for raw_mid in legacy_mids:
-            mid_s = _decode_redis(raw_mid) or ""
-            if mid_s:
-                keys_to_delete.append(message_data_key(user_id, conversation_id, mid_s))
-    except Exception:
-        pass
-    keys_to_delete.extend((msg_order_k, comp_order_k))
-    if include_root:
-        keys_to_delete.append(conv_key)
-
-    deleted = 0
-    for start in range(0, len(keys_to_delete), 500):
-        chunk = keys_to_delete[start : start + 500]
-        try:
-            res = r.delete(*chunk)
-            if isinstance(res, int):
-                deleted += res
-        except Exception:
-            for k in chunk:
-                try:
-                    if r.delete(k):
-                        deleted += 1
-                except Exception:
-                    pass
-    return deleted
-
-
-def apply_folder_delete_to_conversations(
+def clear_folder_conversations_placement(
     r: Any,
     user_id: str,
     folder_id: str,
-    *,
-    hard: bool,
-    fallback_project_id: Optional[str] = None,
-) -> Tuple[int, int]:
-    """对文件夹内全部成员执行单事务 All-or-Nothing 软解绑或条件硬删除，随后尽力镜像清理 Redis。
+) -> int:
+    """对文件夹内全部成员执行单事务 All-or-Nothing 软解绑（清空 flowtask_folder_id），随后尽力镜像 Redis。
 
     一致性与安全边界（诚实声明）：
     - **整文件夹 SQLite All-or-Nothing**：全部候选成员在单条 ``BEGIN IMMEDIATE`` 写事务内先做全量 fail-closed
-      校验（损坏/非对象 ``meta_json`` 立即抛 ``ValueError`` 并回滚），随后整批软清或条件硬删。
-      绝不会出现“前面合法会话已被删/被改、后遇损坏成员报错导致半截破坏”的部分成功；
-    - **无 TOCTOU 误删**：与 ``update_conversation_placement`` 共享 SQLite 写锁串行化，任何已并发移出该文件夹的
-      会话均被跳过，绝不误删；
-    - **无跨进程/重启复活**：SQLite 为唯一权威源（无遗留 Redis-only 兜底），即便 SQLite 硬删提交后 Redis 清理
-      持续失败或服务重启，已删会话在 ``GET /api/conversations``、``by_ids``、``POST /placement``、
-      ``POST /flowtask_project`` 中均永久不可见/返回 404；
-    - SQLite 与 Redis 无跨库 2PC：SQLite 写失败绝不触碰 Redis 或文件夹；SQLite 提交后的瞬时 Redis 清理/镜像
-      失败记录告警降级。
+      校验（损坏/非对象 ``meta_json`` 立即抛 ``ValueError`` 并回滚，零合法成员被修改），随后整批清空
+      ``flowtask_folder_id``（保留会话本体、项目归属、消息、加密字段与 ``updated_at``）；
+    - **非破坏且可幂等重试**：SQLite 与 Redis 无跨库 2PC；若 SQLite 软解绑提交后 Redis 镜像或后续删除文件夹
+      元数据失败，不丢失任何会话，重试软删除完全幂等；
+    - 并发移至其他文件夹的会话在锁内因 ``flowtask_folder_id != folder_id`` 被跳过，绝不误清。
 
-    返回 ``(conversations_cleared, conversations_deleted)``。
+    返回实际清空 ``flowtask_folder_id`` 的会话条数。
     """
     from agent.conversation_system.data import conversation as _conv_dao
 
     redis_candidates = list_conversation_ids_in_flowtask_folder(r, user_id, folder_id)
-    eff_fallback_pid = _norm_placement_opt(fallback_project_id)
-
-    if hard:
-        deleted_records, moved_or_missing = _conv_dao.delete_folder_conversations_atomic(
-            user_id, folder_id, redis_candidates
-        )
-        for cid, curr_pid, msg_ids, comp_ids in deleted_records:
-            _hs.cleanup_deleted_conversation_caches(
-                cid, user_id, msg_ids=msg_ids, comp_ids=comp_ids
-            )
-            try:
-                _delete_conversation_redis_keys_only(r, user_id, cid, include_root=True)
-                r.srem(f"conversations:{user_id}", cid)
-                eff_pid = curr_pid or eff_fallback_pid
-                if eff_pid:
-                    remove_conversation_from_flowtask_project(r, user_id, eff_pid, cid)
-                remove_conversation_from_flowtask_folder(r, user_id, folder_id, cid)
-            except Exception as exc:
-                logger.warning(
-                    "Folder hard-delete Redis cleanup failed after SQLite commit uid=%s fid=%s cid=%s: %s",
-                    user_id, folder_id, cid, exc,
-                )
-        for cid in moved_or_missing:
-            try:
-                remove_conversation_from_flowtask_folder(r, user_id, folder_id, cid)
-            except Exception as exc:
-                logger.warning(
-                    "Stale folder index cleanup failed uid=%s fid=%s cid=%s: %s",
-                    user_id, folder_id, cid, exc,
-                )
-        return (0, len(deleted_records))
-
     cleared_records, unchanged_ids = _conv_dao.clear_folder_conversations_atomic(
         user_id, folder_id, redis_candidates
     )
@@ -3850,7 +3754,7 @@ def apply_folder_delete_to_conversations(
                 "Stale folder index cleanup failed uid=%s fid=%s cid=%s: %s",
                 user_id, folder_id, cid, exc,
             )
-    return (len(cleared_records), 0)
+    return len(cleared_records)
 
 
 def append_conversation_attachment_to_root_meta(

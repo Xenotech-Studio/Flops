@@ -66,12 +66,14 @@ from agent.tools.flowtask.tools import (
 )
 from subsystems.user_system import get_user_id_from_token
 from agent.conversation_system.store import (
-    apply_folder_delete_to_conversations,
+    clear_folder_conversations_placement,
     count_conversations_in_flowtask_folder,
     count_conversations_in_flowtask_project,
     flowtask_project_conversations_key,
+    list_conversation_ids_in_flowtask_folder,
     load_conversation_placement,
     load_flowtask_folder,
+    remove_conversation_from_flowtask_project,
     save_flowtask_folder,
     sync_conversation_placement,
     list_flowtask_folder_ids_for_project,
@@ -644,24 +646,44 @@ async def delete_flowtask_folder_endpoint(
     pid = str(folder.get("project_id") or "").strip()
 
     do_hard = bool(hard) and str(hard).strip().lower() in {"1", "true", "yes"}
-    # 单条 SQLite IMMEDIATE 写事务内整批 All-or-Nothing 软解绑或条件硬删除：
-    # 任何成员 meta_json 损坏或 SQLite 异常均整批回滚（不产生部分删除/部分解绑，保留文件夹）；
-    # 并发移出的会话在锁内跳过、绝不误删。
-    try:
-        cleared, deleted = apply_folder_delete_to_conversations(
-            r,
-            user_id,
-            folder_id,
-            hard=do_hard,
-            fallback_project_id=pid or None,
+    cleared: int = 0
+    deleted: int = 0
+    if do_hard:
+        # 保留既有的历史硬删除路径（无前端调用方；仅清理 Redis，不在此归属一致性任务中引入
+        # 跨 SQLite/Redis 不可逆硬删新语义）。
+        member_conv_ids = list_conversation_ids_in_flowtask_folder(
+            r, user_id, folder_id
         )
-    except ValueError as exc:
-        code = str(exc)
-        if code == "conversation_meta_unreadable":
-            raise HTTPException(status_code=500, detail="conversation meta unreadable")
-        if code == "conversation_meta_invalid":
-            raise HTTPException(status_code=500, detail="conversation meta invalid")
-        raise
+        for cid in member_conv_ids:
+            key = f"conversation:{user_id}:{cid}"
+            if not r.exists(key):
+                continue
+            try:
+                r.delete(key)
+                r.srem(f"conversations:{user_id}", cid)
+                if pid:
+                    remove_conversation_from_flowtask_project(
+                        r, user_id, pid, cid
+                    )
+                deleted += 1
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "hard-delete conv from folder failed uid=%s fid=%s cid=%s",
+                    user_id, folder_id, cid,
+                )
+    else:
+        # soft（真实 UI 路径）：单条 SQLite IMMEDIATE 事务整批 All-or-Nothing 清空 flowtask_folder_id，
+        # 任何成员 meta_json 损坏或 SQLite 异常均整批回滚（不改任何合法会话、保留文件夹）；
+        # 非破坏性操作，若后续 delete_flowtask_folder 失败不丢数据且重试幂等。
+        try:
+            cleared = clear_folder_conversations_placement(r, user_id, folder_id)
+        except ValueError as exc:
+            code = str(exc)
+            if code == "conversation_meta_unreadable":
+                raise HTTPException(status_code=500, detail="conversation meta unreadable")
+            if code == "conversation_meta_invalid":
+                raise HTTPException(status_code=500, detail="conversation meta invalid")
+            raise
 
     delete_flowtask_folder(r, user_id, folder_id)
     await _notify_sidebar_refresh(user_id, "folder_delete", x_client_instance_id)
