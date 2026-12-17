@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, Literal, Optional
 from flops_agent.providers import OpenAIRealtimeClient, QwenOmniRealtimeClient
 from flops_agent.realtime import RealtimeClient, RealtimeTransportFactory
 
-from agent.llm_system import user_provider_keys
+from agent.llm_system import realtime_config, user_provider_keys
 from agent.realtime_system.protocol import (
     MEDIA_TOPOLOGY,
     PROTOCOL_VERSION,
@@ -145,6 +145,7 @@ def get_realtime_provider_status(user_id: str) -> Dict[str, Any]:
         "media_topology": MEDIA_TOPOLOGY,
         "stores_raw_audio": False,
         "providers": providers,
+        "realtime_config": realtime_config.get_realtime_config(user_id, key_status=key_status),
     }
 
 

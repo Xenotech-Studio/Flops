@@ -87,5 +87,13 @@ def write_specialist_config(user_id: str, purpose: str, value: dict[str, Any]) -
     _write(f"user_specialist_config:{user_id}:{purpose}", value)
 
 
+def read_realtime_config(user_id: str) -> dict[str, Any]:
+    return _read(f"user_realtime_config:{user_id}")
+
+
+def write_realtime_config(user_id: str, value: dict[str, Any]) -> None:
+    _write(f"user_realtime_config:{user_id}", value)
+
+
 def read_research_session_meta(user_id: str, session_id: str) -> dict[str, Any]:
     return _read(f"conversation:{user_id}:{session_id}")

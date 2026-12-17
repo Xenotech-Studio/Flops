@@ -108,9 +108,11 @@ import {
   detectDirectSubagentCommand,
   isDirectSubagentQueueItem,
   useRealtimeCall,
-  RealtimeCallButton,
   RealtimeCallPanel,
   RealtimeCallFloatingBar,
+  SlideToLock,
+  computeSlideTrackMax,
+  createMicHoldDragController,
 } from '../flops-chat-ui';
 import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
 import {
@@ -4274,6 +4276,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
 
   /** 听写进行中:发送键化身「结束听写」 */
   const dictationActive = dictationState !== 'idle';
+  const realtimeLiveHere = Boolean(realtimeCall.isBoundToViewingConversation);
+  const realtimeMutedHere = Boolean(realtimeLiveHere && realtimeCall.callState?.muted);
   /**
    * 麦克风模式:原本发送键灰着没事干的那个状态(没在跑、没字、没附件)。
    * 有附件在传/已就绪时保持发送语义,避免按钮含义在上传过程中跳变。
@@ -4284,6 +4288,77 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     !streaming &&
     composerSnapshot.isEmpty &&
     pendingAttachments.length === 0;
+  const webMicActionActive = Boolean(realtimeLiveHere || dictationActive || composerMicMode);
+
+  // Web 麦克风按住向左拖拽锁定 → 直接进入当前会话持续实时语音通话（短按仍为原有语音转文字）
+  const [webMicSlideUi, setWebMicSlideUi] = useState({
+    slideActive: false,
+    slideX: 0,
+    sliding: false,
+    slideLocked: false,
+    slideAtLock: false,
+    max: 0,
+  });
+  const webMicSlideTrackRef = useRef(null);
+  const webMicGestureDepsRef = useRef(null);
+  webMicGestureDepsRef.current = {
+    disabled: Boolean(
+      !composerAccessRef.current.canAct ||
+      composerSnapshot.pendingRefCount > 0 ||
+      conversationFetchLoading ||
+      dictationState === 'finalizing' ||
+      (!dictationActive && !composerMicMode),
+    ),
+    canSlideToLock: () => Boolean(!realtimeLiveHere && (composerMicMode || dictationActive)),
+    triggerRealtimeLock: () => {
+      if (dictationState !== 'idle') {
+        stopDictationSession(false);
+      }
+      realtimeCall.startCallFromGesture({
+        conversationId: conversationId || '',
+        conversation,
+        normalTurnActive: Boolean(streaming),
+      });
+    },
+  };
+  const webMicGestureRef = useRef(null);
+  if (!webMicGestureRef.current) {
+    webMicGestureRef.current = createMicHoldDragController({
+      isDisabled: () => Boolean(webMicGestureDepsRef.current?.disabled),
+      canSlideToLock: () => Boolean(webMicGestureDepsRef.current?.canSlideToLock?.()),
+      computeMax: () => computeSlideTrackMax(webMicSlideTrackRef.current?.clientWidth || 0),
+      onStateChange: (next) => setWebMicSlideUi(next),
+      onLockTriggered: () => {
+        webMicGestureDepsRef.current?.triggerRealtimeLock?.();
+      },
+    });
+  }
+  useEffect(() => {
+    if (!webMicSlideUi.slideActive) return undefined;
+    const raf = requestAnimationFrame(() => {
+      const m = computeSlideTrackMax(webMicSlideTrackRef.current?.clientWidth || 0);
+      if (m > 0) webMicGestureRef.current?.updateMeasuredMax(m);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [webMicSlideUi.slideActive]);
+  useEffect(() => {
+    const onBlur = () => webMicGestureRef.current?.cancel();
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      webMicGestureRef.current?.destroy();
+    };
+  }, []);
+  const handleWebMicPrimaryClick = useCallback(() => {
+    if (webMicGestureRef.current?.consumeSuppressClick()) {
+      return;
+    }
+    if (realtimeLiveHere) {
+      realtimeCall.toggleMute();
+      return;
+    }
+    void onComposerMicClick();
+  }, [realtimeLiveHere, realtimeCall, onComposerMicClick]);
 
   /**
    * 聊天框粘贴 FlowDoc 访问链接 → 自动转 ref-pill，与「加号 → FlowDoc 文档…」picker 选中等价。
@@ -10268,17 +10343,6 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             </div>
           </div>
           <div className="header-actions">
-            {conversationId ? (
-              <RealtimeCallButton
-                disabled={!authenticated || !conversationId}
-                isCallLive={realtimeCall.isCallLive}
-                isBoundToViewingConversation={realtimeCall.isBoundToViewingConversation}
-                panelOpen={realtimeCall.panelOpen}
-                elapsedSeconds={realtimeCall.elapsedSeconds}
-                boundConversationTitle={realtimeCall.boundConversationTitle}
-                onClick={realtimeCall.openOrFocusCall}
-              />
-            ) : null}
             <VoiceToggleButton
               enabled={ttsAutoplay}
               suppressed={ttsAutoplay && voiceSuppressed}
@@ -10741,7 +10805,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 onUnlockAudio={realtimeCall.unlockAudioPlayback}
                 onClearError={realtimeCall.clearError}
                 onClosePanel={() => realtimeCall.setPanelOpen(false)}
-                onOpenProviderSettings={() => handleOpenModelSettings('add-provider')}
+                onOpenProviderSettings={() => handleOpenModelSettings('models')}
               />
               <ChatScrollRootContext.Provider value={chatMessagesScrollRef}>
               <ConversationAttachmentsContext.Provider value={conversationAttachmentsMap}>
@@ -11149,19 +11213,45 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             {dictationError}
                           </div>
                         ) : null}
-                        {/* 一键多态:听写中=结束听写;空闲且没内容=麦克风;其余=发送/停止/入队 */}
+                        {/* 一键多态:实时通话中=静音切换;听写中=结束听写;空闲且没内容=麦克风(短按转文字/按住向左拖拽锁定实时通话);其余=发送/停止/入队 */}
                         <button
                           type="button"
+                          data-testid={webMicActionActive ? 'composer-mic-button' : 'composer-send-button'}
                           className={`send-button${
-                            !dictationActive && (loading || streaming) && composerSnapshot.isEmpty
+                            !dictationActive && !realtimeLiveHere && (loading || streaming) && composerSnapshot.isEmpty
                               ? ' is-stop'
                               : ''
-                          }${dictationActive ? ' is-dictation' : ''}${
+                          }${realtimeLiveHere ? (realtimeMutedHere ? ' is-realtime-live is-realtime-muted' : ' is-realtime-live') : ''}${dictationActive ? ' is-dictation' : ''}${
                             dictationState === 'finalizing' ? ' is-finalizing' : ''
-                          }${composerMicMode ? ' is-mic' : ''}`}
+                          }${composerMicMode ? ' is-mic' : ''}${webMicSlideUi.slideActive ? ' is-sliding' : ''}`}
+                          onPointerDown={
+                            webMicActionActive && !realtimeLiveHere
+                              ? (e) => webMicGestureRef.current?.handlePointerDown(e)
+                              : undefined
+                          }
+                          onPointerMove={
+                            webMicActionActive && !realtimeLiveHere
+                              ? (e) => webMicGestureRef.current?.handlePointerMove(e)
+                              : undefined
+                          }
+                          onPointerUp={
+                            webMicActionActive && !realtimeLiveHere
+                              ? (e) => webMicGestureRef.current?.handlePointerUp(e)
+                              : undefined
+                          }
+                          onPointerLeave={
+                            webMicActionActive && !realtimeLiveHere
+                              ? (e) => webMicGestureRef.current?.handlePointerLeave(e)
+                              : undefined
+                          }
+                          onPointerCancel={
+                            webMicActionActive && !realtimeLiveHere
+                              ? (e) => webMicGestureRef.current?.handlePointerCancel(e)
+                              : undefined
+                          }
                           onClick={
-                            dictationActive || composerMicMode
-                              ? onComposerMicClick
+                            webMicActionActive
+                              ? handleWebMicPrimaryClick
                               : loading || streaming
                                 ? composerSnapshot.isEmpty
                                   ? handleStopCurrentRun
@@ -11171,49 +11261,59 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 : sendMessage
                           }
                           disabled={
-                            !composerCanAct || composerSnapshot.pendingRefCount > 0 || (dictationActive
-                              ? dictationState === 'finalizing'
-                              : composerMicMode
-                                ? conversationFetchLoading
-                                : loading || streaming
-                                  ? false
-                                  : conversationFetchLoading ||
-                                    pendingAttachments.some((a) => a.status === 'uploading') ||
-                                    pendingAttachments.some((a) => a.status === 'error') ||
-                                    /* 编辑器空 + 没有可发的附件 = 禁用 */
-                                    (composerSnapshot.isEmpty &&
-                                      !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl)))
+                            !composerCanAct || composerSnapshot.pendingRefCount > 0 || (realtimeLiveHere
+                              ? false
+                              : dictationActive
+                                ? dictationState === 'finalizing'
+                                : composerMicMode
+                                  ? conversationFetchLoading
+                                  : loading || streaming
+                                    ? false
+                                    : conversationFetchLoading ||
+                                      pendingAttachments.some((a) => a.status === 'uploading') ||
+                                      pendingAttachments.some((a) => a.status === 'error') ||
+                                      /* 编辑器空 + 没有可发的附件 = 禁用 */
+                                      (composerSnapshot.isEmpty &&
+                                        !pendingAttachments.some((a) => a.status === 'ready' && a.cosUrl)))
                           }
                           aria-label={
-                            dictationActive
-                              ? dictationState === 'finalizing'
-                                ? '正在定稿…'
-                                : '结束语音输入'
-                              : composerMicMode
-                                ? '语音输入'
-                                : (loading || streaming) && composerSnapshot.isEmpty
-                                  ? '停止'
-                                  : loading || streaming
-                                    ? resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject'
-                                      ? '立即穿插'
-                                      : '加入待发队列'
-                                    : '发送'
+                            realtimeLiveHere
+                              ? realtimeMutedHere
+                                ? '实时通话已静音 · 点击取消静音'
+                                : '实时通话中 · 点击静音'
+                              : dictationActive
+                                ? dictationState === 'finalizing'
+                                  ? '正在定稿…'
+                                  : '结束语音输入'
+                                : composerMicMode
+                                  ? '语音输入（短按语音转文字 · 按住向左拖拽锁住进入实时通话）'
+                                  : (loading || streaming) && composerSnapshot.isEmpty
+                                    ? '停止'
+                                    : loading || streaming
+                                      ? resolveMidGenerationPrimaryAction(midGenerationSendMode) === 'interject'
+                                        ? '立即穿插'
+                                        : '加入待发队列'
+                                      : '发送'
                           }
                           title={
-                            dictationActive
-                              ? '结束语音输入'
-                              : composerMicMode
-                                ? '语音输入'
-                                : (loading || streaming) && !composerSnapshot.isEmpty
-                                  ? midGenerationSendMode === MID_GEN_SEND_MODE_BOTH_INTERJECT
-                                    ? `Enter / ${midGenerationModifierLabel()} 均立即穿插`
-                                    : midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
-                                      ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 加入待发`
-                                      : `Enter 加入待发 / ${midGenerationModifierLabel()} 立即穿插`
-                                  : undefined
+                            realtimeLiveHere
+                              ? realtimeMutedHere
+                                ? '实时通话已静音 · 点击取消静音'
+                                : '实时通话中 · 点击静音'
+                              : dictationActive
+                                ? '结束语音输入'
+                                : composerMicMode
+                                  ? '语音输入（短按语音转文字 · 按住向左拖拽锁住进入实时通话）'
+                                  : (loading || streaming) && !composerSnapshot.isEmpty
+                                    ? midGenerationSendMode === MID_GEN_SEND_MODE_BOTH_INTERJECT
+                                      ? `Enter / ${midGenerationModifierLabel()} 均立即穿插`
+                                      : midGenerationSendMode === MID_GEN_SEND_MODE_ENTER_INTERJECT
+                                        ? `Enter 立即穿插 / ${midGenerationModifierLabel()} 加入待发`
+                                        : `Enter 加入待发 / ${midGenerationModifierLabel()} 立即穿插`
+                                    : undefined
                           }
                         >
-                          {dictationActive || composerMicMode ? (
+                          {webMicActionActive ? (
                             <svg viewBox="0 0 24 24" fill="none" className="mic-icon" aria-hidden="true">
                               <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.5" />
                               <path
@@ -11230,6 +11330,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                             '↑'
                           )}
                         </button>
+                        {webMicSlideUi.slideActive ? (
+                          <div className="composer-mic-slide" aria-hidden="true">
+                            <SlideToLock
+                              ref={webMicSlideTrackRef}
+                              thumbX={webMicSlideUi.slideX}
+                              max={webMicSlideUi.max}
+                              dragging={webMicSlideUi.sliding}
+                              locked={webMicSlideUi.slideLocked || webMicSlideUi.slideAtLock}
+                              mode="realtime"
+                            />
+                          </div>
+                        ) : null}
                       </div>
                     </div>
                     {(modelOptions.length > 0 || authenticated || composerContextMeter) && (

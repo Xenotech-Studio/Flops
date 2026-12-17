@@ -3517,6 +3517,45 @@ textarea.composer-field:focus-visible {
   opacity: 0.75;
 }
 
+.composer-pill > .send-button.is-mic,
+.composer-pill > .send-button.is-dictation {
+  touch-action: none;
+}
+
+.composer-pill > .send-button.is-sliding {
+  opacity: 0;
+}
+
+.composer-pill > .send-button.is-realtime-live {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+
+.composer-pill > .send-button.is-realtime-muted {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+html[data-theme="dark"] .composer-pill > .send-button.is-realtime-live {
+  color: #34d399;
+}
+
+html[data-theme="dark"] .composer-pill > .send-button.is-realtime-muted {
+  color: #fbbf24;
+}
+
+.composer-mic-slide {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 112px;
+  pointer-events: none;
+  z-index: 210;
+}
+
 @keyframes mic-recording-pulse {
   0%,
   100% {

@@ -20,6 +20,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { RealtimeSettingsSection } from '../flops-chat-ui';
 import { SETTINGS_AGENT_MEMORY_HASH, settingsSectionHref } from '../constants/settingsNavigation.js';
 import { FLOPS_MODELS_CONFIG_REFRESH_EVENT } from '../constants.js';
 import { providerKeyLabel } from '../utils/models.js';
@@ -2308,6 +2309,42 @@ export default function Settings({ onClose }) {
                 {!modelAllowlistLoading && modelConfigForSettings && defaultModelOptions.length === 0 ? (
                   <p className="settings-card-desc">暂无可用模型，请在下方检查供应商配置与模型勾选。</p>
                 ) : null}
+
+                <RealtimeSettingsSection
+                  userId={settingsUserId || ''}
+                  serverBaseUrl=""
+                  apiBase="/api"
+                  getFetchInit={(baseInit = {}) => ({
+                    ...baseInit,
+                    credentials: 'include',
+                    headers: {
+                      ...getAuthHeaders(),
+                      ...(baseInit.headers || {}),
+                    },
+                  })}
+                  modelConfig={modelConfigForSettings}
+                  onOpenProviderKeyModal={(byokRoute) => {
+                    const configured = Boolean(modelConfigForSettings?.provider_key_status?.[byokRoute]?.configured);
+                    if (configured) {
+                      openManageProvider(byokRoute);
+                    } else {
+                      pickAddProvider(byokRoute);
+                    }
+                  }}
+                  onConfigSaved={(_norm, fullPayload) => {
+                    if (fullPayload && typeof fullPayload === 'object') {
+                      setModelConfigForSettings((prev) => ({
+                        ...(prev || {}),
+                        ...fullPayload,
+                      }));
+                      try {
+                        window.dispatchEvent(new CustomEvent(FLOPS_MODELS_CONFIG_REFRESH_EVENT));
+                      } catch {
+                        /* ignore */
+                      }
+                    }
+                  }}
+                />
 
                 <p className="settings-card-desc">
                   订阅由平台提供；其他供应商添加后填入自己的 API Key 即可使用。

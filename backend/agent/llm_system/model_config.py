@@ -25,7 +25,7 @@ from agent.llm_system.model_identity import (
     split_owner,
 )
 from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
-from agent.llm_system import x_research
+from agent.llm_system import realtime_config, x_research
 from agent.llm_system.vision_caps import DECLARED_VISION_MARKET_IDS, normalize_vision_caps_stored
 from agent.llm_system.context_window import (
     ContextWindowInfo,
@@ -1523,6 +1523,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
         "specialist_configs": {"x_research": x_research.get_config(user_id)},
+        "realtime_config": realtime_config.get_realtime_config(user_id, key_status=provider_key_status),
         "siwc": siwc_status,
         "codex": {"connected": codex_catalog.has_connection(user_id)},
         "official_subscription": official_block,

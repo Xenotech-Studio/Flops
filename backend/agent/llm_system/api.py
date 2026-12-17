@@ -23,8 +23,7 @@ from agent.llm_system.model_config import (
     set_user_allowlist,
     set_user_provider_allowlist,
 )
-from agent.llm_system import user_provider_keys
-from agent.llm_system import x_research, xai_auth
+from agent.llm_system import realtime_config, user_provider_keys, x_research, xai_auth
 from agent.llm_system.auxiliary_model import test_provider_api_key
 
 from .request_capture_api import router as request_capture_router
@@ -162,3 +161,24 @@ async def set_specialist_config(request: Dict[str, Any], user_id: str = Depends(
     except Exception:
         raise HTTPException(503, "保存 X 研究配置失败，请稍后重试。") from None
     return get_model_config_payload(user_id)
+
+
+@router.get("/api/models/realtime_config")
+async def get_user_realtime_config(user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    """获取当前用户已保存的实时语音通话配置及个人 BYOK Key 就绪状态（绝不返回明文密钥）。"""
+    return realtime_config.get_realtime_config(user_id)
+
+
+@router.post("/api/models/realtime_config")
+async def set_user_realtime_config(request: Dict[str, Any], user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    """保存或清空当前用户的实时语音通话供应商/模型/音色偏好（不接收或写入任何密钥）。"""
+    try:
+        saved = realtime_config.save_realtime_config(user_id, request)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "保存实时通话配置失败，请稍后重试。") from None
+    payload = get_model_config_payload(user_id)
+    payload["realtime_config"] = saved
+    payload["message"] = "Realtime voice call configuration updated"
+    return payload
