@@ -3527,9 +3527,9 @@ textarea.composer-field:focus-visible {
 }
 
 .composer-pill > .send-button.is-realtime-live {
-  border-color: rgba(16, 185, 129, 0.55);
-  background: rgba(16, 185, 129, 0.16);
-  color: #059669;
+  border-color: color-mix(in srgb, var(--color-accent, #2563eb) 55%, transparent);
+  background: color-mix(in srgb, var(--color-accent, #2563eb) 14%, transparent);
+  color: var(--color-accent, #2563eb);
 }
 
 .composer-pill > .send-button.is-realtime-muted {
@@ -3539,7 +3539,9 @@ textarea.composer-field:focus-visible {
 }
 
 html[data-theme="dark"] .composer-pill > .send-button.is-realtime-live {
-  color: #34d399;
+  border-color: color-mix(in srgb, var(--color-accent, #60a5fa) 60%, transparent);
+  background: color-mix(in srgb, var(--color-accent, #60a5fa) 18%, transparent);
+  color: var(--color-accent, #60a5fa);
 }
 
 html[data-theme="dark"] .composer-pill > .send-button.is-realtime-muted {
