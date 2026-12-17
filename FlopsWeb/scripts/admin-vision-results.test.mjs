@@ -6,16 +6,26 @@ import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const { parse } = require('@babel/parser');
-const { transformSync, buildSync } = require('esbuild');
+const { transformSync, build } = require('esbuild');
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 // Load the same window component used by Settings and the real Admin row.
 const componentModule = { exports: {} };
-vm.runInNewContext(buildSync({
+vm.runInNewContext((await build({
   entryPoints: [new URL('../src/components/ContextWindow.jsx', import.meta.url).pathname],
   bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic',
   external: ['react', 'react-dom', 'react/jsx-runtime'], loader: { '.css': 'empty' },
-}).outputFiles[0].text, { module: componentModule, exports: componentModule.exports, require });
+  plugins: [{
+    name: 'stub-display-settings',
+    setup(b) {
+      b.onResolve({ filter: /DisplaySettingsContext\.jsx$/ }, () => ({ path: 'stub:display', namespace: 'stub' }));
+      b.onLoad({ filter: /^stub:display$/, namespace: 'stub' }, () => ({
+        contents: 'export function useDisplaySettings() { return { timeZone: "" }; }',
+        loader: 'js',
+      }));
+    },
+  }],
+})).outputFiles[0].text, { module: componentModule, exports: componentModule.exports, require });
 const ContextWindow = componentModule.exports.default;
 const source = readFileSync(process.env.FLOPS_ADMIN_VISION_SOURCE || new URL('../src/pages/Admin.jsx', import.meta.url), 'utf8');
 const names = [
@@ -57,6 +67,28 @@ test('ordinary errors, pass/fail and infrastructure skips keep their outcomes', 
   assert.equal(ctx.visionTestOutcomeSummaryLine(done({ model_basic_text: { persisted: false, skip_reason: 'call_failed' } })), '调用失败');
 });
 
+test('judge failure renders 评委异常 with judge_error and preserves subject_reply even when ok=false and skipped', () => {
+  const errMsg = 'litellm.BadRequestError: DashscopeException - Access denied (overdue-payment)';
+  const reply = '木纹桌面上有草莓奶油纸杯蛋糕、白色键盘与黑色鼠标。';
+  const st = done({
+    ok: false,
+    pass: null,
+    judge: null,
+    judge_error: errMsg,
+    judge_model_logical: 'dashscope/qwen-plus',
+    subject_reply: reply,
+    model_image_understanding: { persisted: false, skip_reason: 'judge_failed' },
+  });
+  assert.equal(ctx.visionTestOutcomeSummaryLine(st), '评委异常');
+  assert.equal(ctx.visionTestOutcomeSummaryTone(st), 'fail');
+  assert.equal(ctx.visionTestOutcomeDetail(st), errMsg);
+  const html = renderToStaticMarkup(React.createElement(ctx.VisionTestOutcomeExpanded, { st }));
+  assert.match(html, /评委异常（dashscope\/qwen-plus）/);
+  assert.match(html, /overdue-payment/);
+  assert.match(html, /草莓奶油纸杯蛋糕/);
+  assert.doesNotMatch(html, /失败：未知/);
+});
+
 // Exercise the actual table-row JSX and request callbacks, not a second model-ID implementation.
 const { marketIdOf } = await import('../src/utils/models.js');
 const ast = parse(source, { sourceType: 'module', plugins: ['jsx'] });
@@ -90,7 +122,7 @@ const rowCode = [
 function identityHarness(rows) {
   const calls = [];
   const c = vm.createContext({
-    React, marketIdOf, API_BASE: '/api', visionRowState: {}, visionCatalog: { models: rows, context_window_default_info: { tokens: 200000, source: 'default', is_fallback: true } }, visionCatalogLoading: false,
+    React, marketIdOf, API_BASE: '/api', timeZone: '', visionRowState: {}, visionCatalog: { models: rows, context_window_default_info: { tokens: 200000, source: 'default', is_fallback: true } }, visionCatalogLoading: false,
     visionSimulateFullAgent: false, visionSaveLlmLogs: false,
     flopsShowDocumentAvailable: false, visionSource: null, visionSourceJump: {}, visionSourceDeviceBlocked: false,
     visionSourceDisabledReason: '', getAuthHeaders: () => ({ 'X-Flops-Device-Id': 'test-device' }),
