@@ -743,9 +743,9 @@ FLOPS_ADMIN_VISION_TEST_IMAGE_URL = (
     (os.getenv("FLOPS_ADMIN_VISION_TEST_IMAGE_URL") or "").strip()
     or "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/IMG_3957.jpeg"
 )
-# 默认百炼 Qwen Plus 直连，避免评委走 OpenRouter 时部分模型地域403（如 gemini）。
-# 需要 OpenRouter 时设环境变量 FLOPS_VISION_TEST_JUDGE_MODEL=openrouter/qwen/qwen-plus
-FLOPS_VISION_TEST_JUDGE_MODEL = (os.getenv("FLOPS_VISION_TEST_JUDGE_MODEL") or "").strip() or "dashscope/qwen-plus"
+# 默认 DeepSeek Chat 直连（便宜纯文本、国内直连无需代理、响应快且无多余 thinking），
+# 保留环境变量 FLOPS_VISION_TEST_JUDGE_MODEL 覆盖优先权（如 openrouter/qwen/qwen-plus 或 BYOK 模型）。
+FLOPS_VISION_TEST_JUDGE_MODEL = (os.getenv("FLOPS_VISION_TEST_JUDGE_MODEL") or "").strip() or "deepseek/deepseek-chat"
 FLOPS_VISION_TEST_USER_PROMPT = (os.getenv("FLOPS_VISION_TEST_USER_PROMPT") or "").strip() or (
     "请看这张图片，用中文客观描述你看到的场景和主要物体。"
     "分条或分段写均可，不要猜测画面外不存在的内容；总长度约 80～200 字。"

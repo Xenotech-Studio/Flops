@@ -952,7 +952,10 @@ async def _admin_run_vision_test_judge(
         '只输出一行 JSON：{"pass": true 或 false, "reason": "不超过80字的中文一句结论"}'
     )
     _admin_check_model_owner(FLOPS_VISION_TEST_JUDGE_MODEL, admin_user_id)
-    j_model, j_kw = _get_litellm_model_and_kwargs(FLOPS_VISION_TEST_JUDGE_MODEL)
+    j_model, j_kw = _get_litellm_model_and_kwargs(
+        FLOPS_VISION_TEST_JUDGE_MODEL,
+        byok_fallback_user_id=(admin_user_id or "").strip(),
+    )
     # 之所以把"先思考后输出 + reason 仅写结论 + pass/reason 必须一致"写在 system prompt 里：
     # 实测 qwen-plus 评委会把思考过程也塞到 reason 字段，并给出与 reason 内容相反的 pass，
     # 导致前端展示 fail + 一段说"应为合格"的说理（典型自相矛盾）。
@@ -991,7 +994,8 @@ async def _admin_run_vision_test_judge(
     call_kw = {"model": j_model, "messages": messages, "stream": True,
                **_temperature_kwargs(j_model, 0), **stream_extra_kwargs_for_usage(FLOPS_VISION_TEST_JUDGE_MODEL), **j_kw}
     try:
-        await collect_completion(_llm_stream_client, result, **call_kw)
+        with llm_proxy_env_for_model(FLOPS_VISION_TEST_JUDGE_MODEL):
+            await collect_completion(_llm_stream_client, result, **call_kw)
     except Exception as exc:
         if click_batch_id:
             _write_llm_request_log(
@@ -2775,6 +2779,7 @@ async def _admin_vision_test_run_impl(
         )
     except Exception as exc:
         out["judge_error"] = safe_error(exc)
+        out["judge_model_logical"] = FLOPS_VISION_TEST_JUDGE_MODEL
         out["judge"] = None
         out["ok"] = False
         out["pass"] = None
