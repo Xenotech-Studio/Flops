@@ -644,6 +644,140 @@ def patch_conversation_meta_fields(
         return True
 
 
+def _norm_placement_value(val: Any) -> str | None:
+    if isinstance(val, str):
+        s = val.strip()
+        return s or None
+    return None
+
+
+def update_conversation_placement(
+    conv_id: str,
+    user_id: str,
+    *,
+    has_project: bool = False,
+    project_id: str | None = None,
+    has_folder: bool = False,
+    folder_id: str | None = None,
+    expected_folder_id: str | None = None,
+    required_folder_project_id: str | None = None,
+) -> tuple[str | None, str | None, str | None, str | None, bool] | None:
+    """在单条 SQLite 写事务内串行更新会话的 flowtask_project_id / flowtask_folder_id，不改 updated_at。
+
+    不变量（全部在持写锁后基于最新行状态校验与写入）：
+    - 若 ``expected_folder_id`` 非空且当前 ``flowtask_folder_id != expected_folder_id``，视为无变更直接返回；
+    - 若 ``new_pid != prev_pid`` 且未显式传 ``has_folder``，自动清空 ``flowtask_folder_id``；
+    - 若 ``new_pid is None``，强制清空 ``flowtask_folder_id``；
+    - 若 ``new_fid`` 非空且 ``required_folder_project_id`` 非空且 ``new_pid != required_folder_project_id``，
+      抛出 ``ValueError("folder_project_mismatch")`` 拒绝违背不变量的并发写。
+
+    返回 ``(prev_pid, prev_fid, new_pid, new_fid, changed)``；SQLite 行不存在或不属于该用户返回 ``None``。
+    """
+    _require_nonempty_str(conv_id, "conv_id")
+    _require_nonempty_str(user_id, "user_id")
+    norm_expected_fid = _norm_placement_value(expected_folder_id)
+    norm_req_folder_pid = _norm_placement_value(required_folder_project_id)
+    norm_pid = _norm_placement_value(project_id)
+    norm_fid = _norm_placement_value(folder_id)
+
+    with transaction() as conn:
+        # BEGIN 是 deferred；先取写锁，再读 meta_json，避免并发事务基于旧快照互相覆盖。
+        cur = conn.execute(
+            "UPDATE conversations SET updated_at = updated_at WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT meta_json FROM conversations WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            raw_meta: Any = json.loads(row["meta_json"] or "{}")
+            meta: dict[str, Any] = cast(dict[str, Any], raw_meta) if isinstance(raw_meta, dict) else {}
+        except (TypeError, ValueError):
+            meta = {}
+
+        prev_pid = _norm_placement_value(meta.get("flowtask_project_id"))
+        prev_fid = _norm_placement_value(meta.get("flowtask_folder_id"))
+
+        if norm_expected_fid is not None and prev_fid != norm_expected_fid:
+            return (prev_pid, prev_fid, prev_pid, prev_fid, False)
+
+        new_pid = norm_pid if has_project else prev_pid
+        new_fid = norm_fid if has_folder else prev_fid
+        if new_pid != prev_pid and not has_folder:
+            new_fid = None
+        if new_pid is None:
+            if has_folder and new_fid is not None:
+                raise ValueError("folder_requires_project")
+            new_fid = None
+        if new_fid is not None and norm_req_folder_pid is not None and new_pid != norm_req_folder_pid:
+            raise ValueError("folder_project_mismatch")
+
+        changed = False
+        if new_pid is None:
+            if "flowtask_project_id" in meta:
+                meta.pop("flowtask_project_id", None)
+                changed = True
+        elif meta.get("flowtask_project_id") != new_pid:
+            meta["flowtask_project_id"] = new_pid
+            changed = True
+
+        if new_fid is None:
+            if "flowtask_folder_id" in meta:
+                meta.pop("flowtask_folder_id", None)
+                changed = True
+        elif meta.get("flowtask_folder_id") != new_fid:
+            meta["flowtask_folder_id"] = new_fid
+            changed = True
+
+        if changed:
+            meta_json = json.dumps(meta, ensure_ascii=False) if meta else None
+            conn.execute(
+                "UPDATE conversations SET meta_json = ? WHERE id = ? AND user_id = ?",
+                (meta_json, conv_id, user_id),
+            )
+        return (prev_pid, prev_fid, new_pid, new_fid, changed)
+
+
+def list_conversation_ids_in_folder(user_id: str, folder_id: str) -> list[str]:
+    """返回该用户在 SQLite meta_json 中归属于指定文件夹的会话 id 列表。"""
+    _require_nonempty_str(user_id, "user_id")
+    norm_fid = _norm_placement_value(folder_id)
+    if norm_fid is None:
+        return []
+    try:
+        rows = get_conn().execute(
+            """
+            SELECT id
+            FROM conversations
+            WHERE user_id = ?
+              AND TRIM(COALESCE(json_extract(meta_json, '$.flowtask_folder_id'), '')) = ?
+            """,
+            (user_id, norm_fid),
+        ).fetchall()
+        return [str(r["id"]) for r in rows]
+    except sqlite3.Error:
+        rows = get_conn().execute(
+            "SELECT id, meta_json FROM conversations WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+        out_fb: list[str] = []
+        for r in rows:
+            try:
+                m_raw: Any = json.loads(r["meta_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(m_raw, dict):
+                m_d = cast(dict[str, Any], m_raw)
+                if _norm_placement_value(m_d.get("flowtask_folder_id")) == norm_fid:
+                    out_fb.append(str(r["id"]))
+        return out_fb
+
+
 def list_user_unread_flags(user_id: str) -> dict[str, bool]:
     """返回该用户在 SQLite meta_json 中标记为未读的会话：{conv_id: is_manual}。
 
