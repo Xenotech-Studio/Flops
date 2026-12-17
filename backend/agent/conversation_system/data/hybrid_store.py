@@ -238,6 +238,55 @@ def delete_conversation(conv_id: str, *, user_id: str | None = None) -> bool:
     return True
 
 
+def cleanup_deleted_conversation_caches(
+    conv_id: str,
+    user_id: str,
+    *,
+    msg_ids: list[str] | tuple[str, ...] = (),
+    comp_ids: list[str] | tuple[str, ...] = (),
+) -> None:
+    """SQLite 删除会话已提交后，尽力清理 hybrid_store Redis 缓存与 ZSET。"""
+    r = _redis()
+    if r is None:
+        return
+    try:
+        pipe = r.pipeline(transaction=False)
+        pipe.delete(_conv_cache_key(conv_id))
+        pipe.zrem(ALL_CONVS_KEY, conv_id)
+        pipe.zrem(_user_convs_key(user_id), conv_id)
+        pipe.delete(_conv_msgs_key(conv_id))
+        if msg_ids:
+            for i in range(0, len(msg_ids), 500):
+                chunk = msg_ids[i : i + 500]
+                pipe.delete(*[_msg_cache_key(conv_id, m) for m in chunk])
+                pipe.zrem(ALL_MSGS_KEY, *[_all_msgs_member(conv_id, m) for m in chunk])
+        if comp_ids:
+            pipe.delete(*[_comp_cache_key(conv_id, c) for c in comp_ids])
+        pipe.execute()
+    except Exception as e:
+        logger.warning("cleanup_deleted_conversation_caches failed for %s: %s", conv_id, e)
+
+
+def delete_conversation_if_in_folder(
+    conv_id: str,
+    user_id: str,
+    expected_folder_id: str,
+) -> tuple[str, str | None, str | None]:
+    """原子条件删除 SQLite 会话（仅当持写锁核验仍属于 expected_folder_id 时删除），随后尽力清缓存。
+
+    返回 ``(status, project_id, folder_id)``，status 为 ``deleted`` / ``moved`` / ``other_user`` / ``not_found``。
+    """
+    if not isinstance(conv_id, str) or not conv_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
+        return ("not_found", None, None)
+    status, curr_pid, curr_fid, msg_ids, comp_ids = conversation_data.delete_conversation_if_in_folder(
+        conv_id, user_id, expected_folder_id
+    )
+    if status != "deleted":
+        return (status, curr_pid, curr_fid)
+    cleanup_deleted_conversation_caches(conv_id, user_id, msg_ids=msg_ids, comp_ids=comp_ids)
+    return ("deleted", curr_pid, curr_fid)
+
+
 def list_user_conversations(
     user_id: str, page: int = 1, page_size: int = 50
 ) -> list[dict[str, Any]]:
