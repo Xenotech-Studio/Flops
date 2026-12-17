@@ -431,9 +431,9 @@ def test_placement_validation_cross_account_and_failure_boundaries(placement_api
         client.close()
 
 
-def test_placement_cold_evicted_legacy_redis_and_encrypted_compatibility(placement_api):
-    """Covers cold-evicted SQLite rows (no Redis key), legacy Redis-only rows (never resurrected
-    into SQLite), and encrypted conversation metadata preservation."""
+def test_placement_cold_evicted_orphan_redis_and_encrypted_compatibility(placement_api):
+    """Covers cold-evicted SQLite rows (no Redis key), orphaned Redis-only keys (SQLite is
+    sole SoT -> 404, never mutated or resurrected), and encrypted conversation metadata preservation."""
     from agent.conversation_system.data import conversation as conv_dao
 
     server, backing = placement_api
@@ -441,11 +441,11 @@ def test_placement_cold_evicted_legacy_redis_and_encrypted_compatibility(placeme
     p1 = f"proj-{uuid4().hex[:8]}"
 
     c_cold = str(uuid4())
-    c_legacy = str(uuid4())
+    c_orphan = str(uuid4())
     c_enc = str(uuid4())
 
     _seed_conversation(server, backing, user_id, c_cold, seed_sqlite=True, seed_redis=False)
-    _seed_conversation(server, backing, user_id, c_legacy, seed_sqlite=False, seed_redis=True)
+    _seed_conversation(server, backing, user_id, c_orphan, seed_sqlite=False, seed_redis=True)
     _seed_conversation(
         server,
         backing,
@@ -469,16 +469,23 @@ def test_placement_cold_evicted_legacy_redis_and_encrypted_compatibility(placeme
         assert _get_conv_from_list(client, auth, c_cold)["flowtask_project_id"] == p1
         assert _get_redis_meta(backing, user_id, c_cold) is None
 
-        # 2. Legacy Redis-only row succeeds in Redis and does NOT resurrect a SQLite row
-        r_legacy = client.post(
-            f"/api/conversations/{c_legacy}/placement",
+        # 2. Orphaned Redis-only key (absent from authoritative SQLite) MUST return 404,
+        #    never mutate Redis, and never resurrect a SQLite row.
+        orphan_before = _get_redis_meta(backing, user_id, c_orphan)
+        r_orphan = client.post(
+            f"/api/conversations/{c_orphan}/placement",
             headers=auth,
             json={"flowtask_project_id": p1},
         )
-        assert r_legacy.status_code == 200, r_legacy.text
-        assert r_legacy.json() == {"flowtask_project_id": p1, "flowtask_folder_id": None}
-        assert _get_redis_meta(backing, user_id, c_legacy)["flowtask_project_id"] == p1
-        assert conv_dao.get_conversation(c_legacy) is None
+        assert r_orphan.status_code == 404, r_orphan.text
+        r_orphan_proj = client.post(
+            f"/api/conversations/{c_orphan}/flowtask_project",
+            headers=auth,
+            json={"flowtask_project_id": p1},
+        )
+        assert r_orphan_proj.status_code == 404, r_orphan_proj.text
+        assert _get_redis_meta(backing, user_id, c_orphan) == orphan_before
+        assert conv_dao.get_conversation(c_orphan) is None
 
         # 3. Encrypted metadata fields stay intact
         r_enc = client.post(
@@ -629,10 +636,80 @@ def test_placement_and_folder_delete_fail_closed_on_malformed_or_non_object_meta
         client.close()
 
 
+def test_folder_delete_multi_member_all_or_nothing_on_corrupt_member(placement_api):
+    """Multi-member folder soft/hard delete MUST be All-or-Nothing in SQLite:
+    if a corrupt member appears AFTER an earlier valid member in sorted order,
+    NO valid member may be deleted or modified, messages/Redis stay untouched, and folder survives."""
+    from agent.conversation_system.data import message as msg_dao
+    from agent.conversation_system.store import (
+        add_conversation_to_flowtask_folder,
+        load_flowtask_folder,
+    )
+
+    server, backing = placement_api
+    user_id, auth = _login(backing)
+    p1 = f"proj-{uuid4().hex[:8]}"
+
+    # Deterministic sorted IDs: valid #1 precedes corrupt #2, which precedes valid #3
+    c_valid_1 = f"aaa-valid-{uuid4().hex[:8]}"
+    c_corrupt_2 = f"mmm-corrupt-{uuid4().hex[:8]}"
+    c_valid_3 = f"zzz-valid-{uuid4().hex[:8]}"
+
+    client = TestClient(server.app)
+    try:
+        f1 = client.post(
+            f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Batch Atomic"}
+        ).json()["folder"]["id"]
+
+        for cid in (c_valid_1, c_corrupt_2, c_valid_3):
+            _seed_conversation(server, backing, user_id, cid, project_id=p1, folder_id=f1)
+            msg_dao.save_message({
+                "_msg_id": f"m-{cid}",
+                "conversation_id": cid,
+                "user_id": user_id,
+                "role": "user",
+                "content": f"hello {cid}",
+                "_msg_index": 0,
+            })
+            add_conversation_to_flowtask_folder(backing, user_id, f1, cid)
+
+        # Corrupt the middle member
+        _set_raw_sqlite_meta_json(c_corrupt_2, "{corrupt-middle-member")
+        corrupt_row_before = dict(_read_raw_sqlite_conv_row(c_corrupt_2))
+        redis_before = {cid: _get_redis_meta(backing, user_id, cid) for cid in (c_valid_1, c_corrupt_2, c_valid_3)}
+
+        # 1. Soft delete MUST fail closed with 500 and leave c_valid_1 & c_valid_3 completely UNCHANGED
+        r_soft = client.delete(f"/api/flowtask/folders/{f1}", headers=auth)
+        assert r_soft.status_code == 500, r_soft.text
+        assert r_soft.json()["detail"] == "conversation meta unreadable"
+        assert _get_conv_from_list(client, auth, c_valid_1)["flowtask_folder_id"] == f1
+        assert _get_conv_from_list(client, auth, c_valid_3)["flowtask_folder_id"] == f1
+        assert dict(_read_raw_sqlite_conv_row(c_corrupt_2)) == corrupt_row_before
+        assert load_flowtask_folder(backing, user_id, f1) is not None
+        for cid in (c_valid_1, c_corrupt_2, c_valid_3):
+            assert _get_redis_meta(backing, user_id, cid) == redis_before[cid]
+            assert len(msg_dao.list_conv_messages(cid)) == 1
+
+        # 2. Hard delete MUST fail closed with 500 and leave c_valid_1 & c_valid_3 UNDELETED (zero partial delete!)
+        r_hard = client.delete(f"/api/flowtask/folders/{f1}?hard=true", headers=auth)
+        assert r_hard.status_code == 500, r_hard.text
+        assert r_hard.json()["detail"] == "conversation meta unreadable"
+        assert _get_conv_from_list(client, auth, c_valid_1)["flowtask_folder_id"] == f1
+        assert _get_conv_from_list(client, auth, c_valid_3)["flowtask_folder_id"] == f1
+        assert dict(_read_raw_sqlite_conv_row(c_corrupt_2)) == corrupt_row_before
+        assert load_flowtask_folder(backing, user_id, f1) is not None
+        for cid in (c_valid_1, c_corrupt_2, c_valid_3):
+            assert _get_redis_meta(backing, user_id, cid) == redis_before[cid]
+            assert len(msg_dao.list_conv_messages(cid)) == 1
+    finally:
+        client.close()
+
+
 def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api, monkeypatch):
     """Deterministic barrier-controlled interleaving tests proving DELETE /folders/{fid}?hard=true
-    cannot mistakenly delete a conversation concurrently moved out of the folder (neither in SQLite
-    nor in legacy Redis-only mode), nor allow a false-200 placement during post-SQLite Redis cleanup."""
+    cannot mistakenly delete a conversation concurrently moved out of the folder (both before and
+    under live SQLite BEGIN IMMEDIATE write-lock contention), nor allow a false-200 placement
+    during post-SQLite Redis cleanup."""
     import threading
     from agent.conversation_system.data import conversation as conv_dao
     from agent.conversation_system.data import hybrid_store
@@ -645,7 +722,7 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
 
     client = TestClient(server.app)
     try:
-        # ---- Interleaving 1: Move commits between member scan and conditional hard delete ----
+        # ---- Interleaving 1: Move commits between folder member scan and atomic batch hard delete ----
         f1 = client.post(f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Race F1"}).json()["folder"]["id"]
         f2 = client.post(f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Safe F2"}).json()["folder"]["id"]
         cid1 = str(uuid4())
@@ -654,20 +731,20 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
 
         delete_entered = threading.Event()
         move_done = threading.Event()
-        orig_del_in_folder = flowtask_api.delete_conversation_in_folder
+        orig_batch_del = conv_dao.delete_folder_conversations_atomic
 
-        def paused_del_in_folder(r, uid, cid, expected_fid, **kwargs):
-            if cid == cid1 and expected_fid == f1:
+        def paused_batch_del(uid, fid, candidates=()):
+            if fid == f1 and cid1 in set(candidates):
                 delete_entered.set()
                 assert move_done.wait(timeout=5.0), "move thread timed out"
-            return orig_del_in_folder(r, uid, cid, expected_fid, **kwargs)
+            return orig_batch_del(uid, fid, candidates)
 
         with monkeypatch.context() as mp:
-            mp.setattr(flowtask_api, "delete_conversation_in_folder", paused_del_in_folder)
+            mp.setattr(conv_dao, "delete_folder_conversations_atomic", paused_batch_del)
             with ThreadPoolExecutor(max_workers=1) as pool:
                 fut_del = pool.submit(client.delete, f"/api/flowtask/folders/{f1}?hard=true", headers=auth)
                 assert delete_entered.wait(timeout=5.0), "hard delete did not reach hook"
-                # While hard delete is paused right before deleting cid1, move cid1 to f2!
+                # While hard delete is paused right before SQLite transaction, move cid1 to f2!
                 r_move = client.post(
                     f"/api/conversations/{cid1}/placement",
                     headers=auth,
@@ -686,7 +763,7 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
         assert _get_redis_meta(backing, user_id, cid1)["flowtask_folder_id"] == f2
 
         # ---- Interleaving 2: Reverse order — hard delete commits SQLite DELETE first, paused
-        #      BEFORE Redis cleanup; concurrent POST /placement during [T1, T2] MUST return 404 (not false 200)! ----
+        #      BEFORE Redis cleanup; concurrent POST /placement during [T1, T2] MUST return 404! ----
         f3 = client.post(f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Race F3"}).json()["folder"]["id"]
         cid2 = str(uuid4())
         _seed_conversation(server, backing, user_id, cid2, project_id=p1, folder_id=f3)
@@ -724,65 +801,6 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
         assert _get_conv_from_list(client, auth, cid2) is None
         assert _get_redis_meta(backing, user_id, cid2) is None
 
-        # ---- Interleaving 3: Legacy Redis-only conversation — concurrent move trips WATCH in hard delete ----
-        f4 = client.post(f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Legacy Race F4"}).json()["folder"]["id"]
-        cid_legacy = str(uuid4())
-        _seed_conversation(
-            server, backing, user_id, cid_legacy, project_id=p1, folder_id=f4, seed_sqlite=False, seed_redis=True
-        )
-        conv_store.add_conversation_to_flowtask_folder(backing, user_id, f4, cid_legacy)
-
-        legacy_watched = threading.Event()
-        legacy_moved = threading.Event()
-        orig_pipeline = backing.pipeline
-        injected_once = {"done": False}
-
-        class _WatchBarrierPipeline:
-            def __init__(self, inner):
-                self._inner = inner
-
-            def __enter__(self):
-                self._inner.__enter__()
-                return self
-
-            def __exit__(self, *args):
-                return self._inner.__exit__(*args)
-
-            def __getattr__(self, name):
-                return getattr(self._inner, name)
-
-            def multi(self):
-                if not injected_once["done"]:
-                    injected_once["done"] = True
-                    legacy_watched.set()
-                    assert legacy_moved.wait(timeout=5.0), "legacy move timed out"
-                return self._inner.multi()
-
-        def wrapped_pipeline(*args, **kwargs):
-            pipe = orig_pipeline(*args, **kwargs)
-            return _WatchBarrierPipeline(pipe) if not injected_once["done"] else pipe
-
-        with monkeypatch.context() as mp:
-            mp.setattr(backing, "pipeline", wrapped_pipeline)
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut_del_leg = pool.submit(client.delete, f"/api/flowtask/folders/{f4}?hard=true", headers=auth)
-                assert legacy_watched.wait(timeout=5.0), "legacy WATCH did not reach barrier"
-                # Move cid_legacy out of f4 -> f2 in Redis while hard delete holds WATCH!
-                r_leg_move = client.post(
-                    f"/api/conversations/{cid_legacy}/placement",
-                    headers=auth,
-                    json={"flowtask_project_id": p1, "flowtask_folder_id": f2},
-                )
-                assert r_leg_move.status_code == 200, r_leg_move.text
-                legacy_moved.set()
-                r_del_leg = fut_del_leg.result(timeout=5.0)
-
-        assert r_del_leg.status_code == 200, r_del_leg.text
-        assert r_del_leg.json()["conversations_deleted"] == 0
-        # Legacy conversation MUST survive in Redis under f2!
-        assert _get_redis_meta(backing, user_id, cid_legacy)["flowtask_folder_id"] == f2
-        assert conv_dao.get_conversation(cid_legacy) is None
-
         # ---- Fault boundary: SQLite error during hard delete aborts BEFORE deleting Redis or folder ----
         f5 = client.post(f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "SQL Fault F5"}).json()["folder"]["id"]
         cid_fault = str(uuid4())
@@ -793,7 +811,7 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
             raise OperationalError("synthetic sqlite hard-delete failure")
 
         with monkeypatch.context() as mp:
-            mp.setattr(conv_dao, "delete_conversation_if_in_folder", sql_del_boom)
+            mp.setattr(conv_dao, "delete_folder_conversations_atomic", sql_del_boom)
             with pytest.raises(OperationalError, match="synthetic sqlite hard-delete failure"):
                 client.delete(f"/api/flowtask/folders/{f5}?hard=true", headers=auth)
 
@@ -802,11 +820,7 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
         assert _get_redis_meta(backing, user_id, cid_fault)["flowtask_folder_id"] == f5
         assert conv_store.load_flowtask_folder(backing, user_id, f5) is not None
 
-        # ---- Interleaving 4: Live SQLite BEGIN IMMEDIATE write-lock contention ----
-        # Thread B holds the SQLite write lock inside update_conversation_placement (not yet committed)
-        # while Thread A enters DELETE /folders/f6?hard=true and blocks on BEGIN IMMEDIATE.
-        # Once Thread B commits moving cid_lock from f6 -> f2, Thread A acquires the lock, observes f2 != f6,
-        # and refuses to delete cid_lock!
+        # ---- Interleaving 3: Live SQLite BEGIN IMMEDIATE write-lock contention ----
         f6 = client.post(f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Lock Race F6"}).json()["folder"]["id"]
         cid_lock = str(uuid4())
         _seed_conversation(server, backing, user_id, cid_lock, project_id=p1, folder_id=f6)
@@ -815,12 +829,11 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
         move_holding_lock = threading.Event()
         delete_about_to_lock = threading.Event()
         orig_parse_strict = conv_dao._parse_meta_json_strict
-        orig_del_api = flowtask_api.delete_conversation_in_folder
+        orig_apply_api = flowtask_api.apply_folder_delete_to_conversations
         held_once = {"done": False}
 
         def holding_parse_strict(raw_val):
             parsed = orig_parse_strict(raw_val)
-            # Only pause inside Thread B's BEGIN IMMEDIATE transaction when updating cid_lock
             if (
                 not held_once["done"]
                 and isinstance(parsed, dict)
@@ -833,18 +846,17 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
                     held_once["done"] = True
                     move_holding_lock.set()
                     assert delete_about_to_lock.wait(timeout=5.0), "delete thread did not reach lock"
-                    # Give Thread A a moment to enter BEGIN IMMEDIATE and contend on the real SQLite write lock
                     threading.Event().wait(0.05)
             return parsed
 
-        def signal_before_del(r, uid, conv_id, expected_fid, **kwargs):
-            if conv_id == cid_lock and expected_fid == f6:
+        def signal_before_del(r, uid, fid, **kwargs):
+            if fid == f6:
                 delete_about_to_lock.set()
-            return orig_del_api(r, uid, conv_id, expected_fid, **kwargs)
+            return orig_apply_api(r, uid, fid, **kwargs)
 
         with monkeypatch.context() as mp:
             mp.setattr(conv_dao, "_parse_meta_json_strict", holding_parse_strict)
-            mp.setattr(flowtask_api, "delete_conversation_in_folder", signal_before_del)
+            mp.setattr(flowtask_api, "apply_folder_delete_to_conversations", signal_before_del)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 fut_move_lock = pool.submit(
                     client.post,
@@ -867,5 +879,109 @@ def test_folder_hard_delete_controlled_interleaving_atomic_safety(placement_api,
         surv_lock = _get_conv_from_list(client, auth, cid_lock)
         assert surv_lock is not None and surv_lock["flowtask_folder_id"] == f2
         assert _get_redis_meta(backing, user_id, cid_lock)["flowtask_folder_id"] == f2
+    finally:
+        client.close()
+
+
+def test_sqlite_delete_persistent_redis_failure_never_resurrects_across_process_restart(
+    placement_api, monkeypatch, pytestconfig
+):
+    """If SQLite hard-delete commits and Redis cleanup persistently fails (leaving a zombie
+    Redis root key), a brand-new restarted Python process sharing the same isolated SQLite DB
+    and Redis Unix socket MUST NEVER resurrect the deleted conversation (zero reliance on
+    in-memory TTL tombstones)."""
+    import os
+    import subprocess
+    import sys
+    from agent.conversation_system import store as conv_store
+
+    server, backing = placement_api
+    user_id, auth = _login(backing)
+    token = auth["Authorization"].split(" ", 1)[1]
+    p1 = f"proj-{uuid4().hex[:8]}"
+    p2 = f"proj-{uuid4().hex[:8]}"
+    cid_zombie = str(uuid4())
+
+    client = TestClient(server.app)
+    try:
+        f1 = client.post(
+            f"/api/flowtask/projects/{p1}/folders", headers=auth, json={"name": "Zombie Guard"}
+        ).json()["folder"]["id"]
+        _seed_conversation(server, backing, user_id, cid_zombie, project_id=p1, folder_id=f1)
+        conv_store.add_conversation_to_flowtask_folder(backing, user_id, f1, cid_zombie)
+
+        # Simulate persistent Redis cleanup failure AFTER SQLite hard-delete commits
+        def failing_redis_cleanup(*args, **kwargs):
+            raise redis.RedisError("persistent redis cleanup failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(conv_store, "_delete_conversation_redis_keys_only", failing_redis_cleanup)
+            r_hard = client.delete(f"/api/flowtask/folders/{f1}?hard=true", headers=auth)
+        assert r_hard.status_code == 200, r_hard.text
+        assert r_hard.json()["conversations_deleted"] == 1
+
+        # Confirm the orphaned zombie Redis root key STILL exists in the isolated redis-server
+        zombie_before = _get_redis_meta(backing, user_id, cid_zombie)
+        assert zombie_before is not None
+
+        # Spawn a BRAND-NEW Python subprocess (full process restart, zero shared memory!)
+        # pointed at the exact same isolated temp SQLite file & temp Redis Unix socket.
+        import config as _cfg
+
+        transport_key_path = str(getattr(_cfg, "FLOPS_TRANSPORT_PRIVATE_KEY_PATH", ""))
+        probe_code = """
+import sys, config, redis
+if sys.argv[6]:
+    config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = sys.argv[6]
+from fastapi.testclient import TestClient
+import server
+from infra import redis_clients
+from agent.conversation_system.data import conversation as conv_dao
+from agent.conversation_system.store import load_conversation_placement, sync_conversation_placement
+
+sock, user_id, token, cid, p2 = sys.argv[1:6]
+auth = {"Authorization": f"Bearer {token}"}
+with redis.Redis(unix_socket_path=sock, db=1) as r:
+    server.redis_client_user = r
+    redis_clients.redis_client_user = r
+    server.app.state.redis_user = r
+    raw_before = r.get(f"conversation:{user_id}:{cid}")
+    assert raw_before is not None, "expected orphaned Redis key to exist after restart"
+    assert load_conversation_placement(r, user_id, cid) is None
+    assert sync_conversation_placement(r, user_id, cid, has_project=True, project_id=p2) is None
+    client = TestClient(server.app)
+    try:
+        assert client.post(f"/api/conversations/{cid}/placement", headers=auth, json={"flowtask_project_id": p2}).status_code == 404
+        assert client.post(f"/api/conversations/{cid}/flowtask_project", headers=auth, json={"flowtask_project_id": p2}).status_code == 404
+        ids = [c.get("id") for c in client.get("/api/conversations", headers=auth).json()]
+        assert cid not in ids
+        by_ids = client.post("/api/conversations/by_ids", headers=auth, json={"ids": [cid]}).json()
+        assert by_ids == []
+    finally:
+        client.close()
+    assert conv_dao.get_conversation(cid) is None
+    assert r.get(f"conversation:{user_id}:{cid}") == raw_before
+print("RESTART_VERIFIED_OK")
+"""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                probe_code,
+                pytestconfig._flops_test_redis_socket,
+                user_id,
+                token,
+                cid_zombie,
+                p2,
+                transport_key_path,
+            ],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "RESTART_VERIFIED_OK" in proc.stdout
+        assert _get_redis_meta(backing, user_id, cid_zombie) == zombie_before
     finally:
         client.close()

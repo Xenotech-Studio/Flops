@@ -22,8 +22,6 @@ import json
 from uuid import uuid4
 import logging
 import os
-import threading
-import time as _mono_time
 from flops_agent.crypto import aes_gcm_encrypt
 import secrets
 from functools import wraps
@@ -3437,36 +3435,6 @@ def _norm_placement_opt(val: Any) -> Optional[str]:
     return None
 
 
-# 短生命周期 SQLite 删除墓碑：防止 SQLite 删除刚提交、Redis 根 key 清理尚未完成的时间窗内，
-# 并发 placement 请求误入“遗留 Redis-only 兜底”返回虚假 200。
-_RECENTLY_DELETED_SQLITE_LOCK = threading.Lock()
-_RECENTLY_DELETED_SQLITE_CONVS: Dict[Tuple[str, str], float] = {}
-_RECENTLY_DELETED_SQLITE_TTL_SECONDS = 30.0
-
-
-def _mark_sqlite_conversation_deleted(user_id: str, conversation_id: str) -> None:
-    now = _mono_time.monotonic()
-    with _RECENTLY_DELETED_SQLITE_LOCK:
-        if len(_RECENTLY_DELETED_SQLITE_CONVS) > 4096:
-            expired = [k for k, ts in _RECENTLY_DELETED_SQLITE_CONVS.items() if now - ts > _RECENTLY_DELETED_SQLITE_TTL_SECONDS]
-            for k in expired:
-                _RECENTLY_DELETED_SQLITE_CONVS.pop(k, None)
-        _RECENTLY_DELETED_SQLITE_CONVS[(user_id, conversation_id)] = now
-
-
-def _is_recently_deleted_sqlite_conversation(user_id: str, conversation_id: str) -> bool:
-    now = _mono_time.monotonic()
-    key = (user_id, conversation_id)
-    with _RECENTLY_DELETED_SQLITE_LOCK:
-        ts = _RECENTLY_DELETED_SQLITE_CONVS.get(key)
-        if ts is None:
-            return False
-        if now - ts > _RECENTLY_DELETED_SQLITE_TTL_SECONDS:
-            _RECENTLY_DELETED_SQLITE_CONVS.pop(key, None)
-            return False
-        return True
-
-
 def _mirror_placement_dict(
     meta_d: Dict[str, Any],
     latest_pid: Optional[str],
@@ -3547,51 +3515,130 @@ def load_conversation_placement(
     user_id: str,
     conversation_id: str,
 ) -> Optional[Tuple[Optional[str], Optional[str]]]:
-    """读取会话当前 (flowtask_project_id, flowtask_folder_id)（fail-closed）。
+    """读取会话当前 (flowtask_project_id, flowtask_folder_id)（SQLite 唯一权威源，fail-closed）。
 
-    SQLite 优先（权威源）；若 SQLite 存在且属于其他用户直接返回 None（严守跨账号隔离）；
-    若 SQLite 行属于本用户但 meta_json 损坏或非对象，立即抛 ValueError；
-    仅当 SQLite 无该会话（且非刚提交删除的 SQLite 会话）时才兼容回退读取遗留 Redis-only 根 key。
+    与 ``sync_conversation_unread_flags``、``GET /api/conversations``、``DELETE /api/conversations``
+    保持一致：仅认 SQLite 权威行（绝不回退读取残留/僵尸 Redis 根 key，彻底消除删除后过期/重启复活风险）。
+    SQLite 行不存在或属于其他用户返回 ``None``；属于本用户但 ``meta_json`` 损坏或非对象抛 ``ValueError``。
     """
     from agent.conversation_system.data import conversation as _conv_dao
 
+    _ = r
     sql_status, sql_pid, sql_fid = _conv_dao.get_conversation_placement_strict(
         conversation_id, user_id
     )
     if sql_status == "ok":
         return sql_pid, sql_fid
-    if sql_status == "other_user":
-        return None
-    if _is_recently_deleted_sqlite_conversation(user_id, conversation_id):
-        return None
-
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-    raw = _decode_redis(r.get(conv_key))
-    if not raw:
-        return None
-    try:
-        meta_obj = json.loads(raw)
-    except Exception:
-        raise ValueError("conversation_meta_unreadable")
-    if not isinstance(meta_obj, dict):
-        raise ValueError("conversation_meta_invalid")
-    meta_d = cast(Dict[str, Any], meta_obj)
-    pid = _norm_placement_opt(meta_d.get("flowtask_project_id"))
-    fid = _norm_placement_opt(meta_d.get("flowtask_folder_id")) if pid is not None else None
-    return pid, fid
+    return None
 
 
-def list_all_conversation_ids_in_flowtask_folder(
+def _mirror_sqlite_placement_to_redis_cas(
     r: Any,
     user_id: str,
-    folder_id: str,
-) -> List[str]:
-    """联合 SQLite（含冷驱逐/缺反向索引行）与 Redis 反向索引，返回文件夹内全部候选会话 id。"""
+    conversation_id: str,
+    *,
+    sql_changed: bool,
+    fallback_pid: Optional[str],
+    fallback_fid: Optional[str],
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """SQLite 已提交后，通过 Redis WATCH/MULTI/EXEC 镜像最新 SQLite 归属到已存在的 Redis 根 key。
+
+    绝不复活冷驱逐或已删会话到 Redis；瞬时 Redis 故障记录告警降级。
+    返回 ``(still_exists, latest_pid, latest_fid)``。
+    """
+    import random
+    import time as _time
     from agent.conversation_system.data import conversation as _conv_dao
 
-    sql_ids = _conv_dao.list_conversation_ids_in_folder(user_id, folder_id)
-    redis_ids = list_conversation_ids_in_flowtask_folder(r, user_id, folder_id)
-    return sorted(set(sql_ids) | set(redis_ids))
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    latest_pid: Optional[str] = fallback_pid
+    latest_fid: Optional[str] = fallback_fid
+    still_exists = True
+
+    if hasattr(r, "pipeline"):
+        mirrored = False
+        for attempt in range(32):
+            if attempt > 0:
+                _time.sleep(min(0.01, 0.0005 * attempt) * (0.5 + random.random()))
+            try:
+                with r.pipeline() as pipe:
+                    pipe.watch(conv_key)
+                    raw = _decode_redis(pipe.get(conv_key))
+                    sql_status, latest_pid, latest_fid = _conv_dao.get_conversation_placement_strict(
+                        conversation_id, user_id
+                    )
+                    if sql_status != "ok":
+                        pipe.unwatch()
+                        still_exists = False
+                        mirrored = True
+                        break
+                    if not raw:
+                        pipe.unwatch()
+                        mirrored = True
+                        break
+                    meta_obj = json.loads(raw)
+                    if not isinstance(meta_obj, dict):
+                        pipe.unwatch()
+                        mirrored = True
+                        break
+                    meta_d = cast(Dict[str, Any], meta_obj)
+                    redis_changed = _mirror_placement_dict(meta_d, latest_pid, latest_fid)
+                    if not redis_changed and not sql_changed:
+                        pipe.unwatch()
+                        mirrored = True
+                        break
+                    payload_to_write = _serialize_root_meta(meta_d, conv_key) if redis_changed else raw
+                    pipe.multi()
+                    pipe.set(conv_key, payload_to_write)
+                    pipe.execute()
+
+                    v_status, v_pid, v_fid = _conv_dao.get_conversation_placement_strict(
+                        conversation_id, user_id
+                    )
+                    if v_status != "ok":
+                        still_exists = False
+                        mirrored = True
+                        break
+                    if (v_pid, v_fid) != (latest_pid, latest_fid):
+                        latest_pid, latest_fid = v_pid, v_fid
+                        continue
+                    mirrored = True
+                    break
+            except WatchError:
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "Placement Redis mirror failed after SQLite commit uid=%s cid=%s: %s",
+                    user_id, conversation_id, exc,
+                )
+                mirrored = True
+                break
+        if not mirrored:
+            logger.warning(
+                "Placement Redis mirror busy after SQLite commit uid=%s cid=%s",
+                user_id, conversation_id,
+            )
+    else:
+        try:
+            sql_status, latest_pid, latest_fid = _conv_dao.get_conversation_placement_strict(
+                conversation_id, user_id
+            )
+            if sql_status != "ok":
+                still_exists = False
+            else:
+                raw = _decode_redis(r.get(conv_key))
+                if raw:
+                    meta_obj = json.loads(raw)
+                    if isinstance(meta_obj, dict):
+                        meta_d = cast(Dict[str, Any], meta_obj)
+                        if _mirror_placement_dict(meta_d, latest_pid, latest_fid):
+                            r.set(conv_key, _serialize_root_meta(meta_d, conv_key))
+        except Exception as exc:
+            logger.warning(
+                "Placement Redis fallback mirror failed after SQLite commit uid=%s cid=%s: %s",
+                user_id, conversation_id, exc,
+            )
+    return still_exists, latest_pid, latest_fid
 
 
 def sync_conversation_placement(
@@ -3606,27 +3653,22 @@ def sync_conversation_placement(
     expected_folder_id: Optional[str] = None,
     required_folder_project_id: Optional[str] = None,
 ) -> Optional[Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]]:
-    """以 SQLite 写事务为权威源更新 flowtask_project_id / flowtask_folder_id，随后 CAS 镜像 Redis 根 key 与反向索引。
+    """以 SQLite 写事务为唯一权威源更新 flowtask_project_id / flowtask_folder_id，随后 CAS 镜像 Redis 根 key 与反向索引。
 
     一致性边界说明（诚实声明）：
     - SQLite 与 Redis 是两个独立存储，不存在跨库原子事务（2PC）；
-    - SQLite 写事务先提交并串行定序（同时作为 ``GET /api/conversations`` 与 ``hybrid_store`` 的权威读源）；
-      若 SQLite 写失败或校验不变量失败，直接抛错，绝不触碰 Redis 根 key 或反向索引；
-    - SQLite 提交后，使用 Redis ``WATCH/MULTI/EXEC`` 每次重读 SQLite 最新已提交态进行镜像
-      （仅镜像已存在的 Redis 根 key，绝不把冷驱逐/已删会话复活到 Redis），再按最新已提交态对齐反向索引；
-      若提交后发生瞬时 Redis 故障，仅记录告警降级，权威 SQLite 状态不受影响；
-    - 遗留兼容：仅当 SQLite 中完全不存在该会话（且非他人会话）但 Redis 根 key 存在时，
-      退化为仅更新该遗留 Redis 根 key 及反向索引，绝不写入/复活 SQLite 行。
+    - SQLite 为唯一权威源（与 ``sync_conversation_unread_flags``、``GET /api/conversations``、
+      ``DELETE /api/conversations (sqlite_first=True)`` 一致）：SQLite 行不存在或非本用户所有直接返回 ``None``（404），
+      绝不回退写残留 Redis 根 key，彻底消除 Redis 清理持续失败或进程重启后的僵尸复活风险；
+    - SQLite 写失败或 ``meta_json`` 损坏/非对象 fail-closed 直接抛错并回滚，绝不触碰 Redis 根 key 或反向索引；
+    - SQLite 提交后，使用 Redis ``WATCH/MULTI/EXEC`` 重读 SQLite 最新已提交态镜像已存在的 Redis 根 key
+      并对齐反向索引；提交后瞬时 Redis 故障仅记录告警降级，权威 SQLite 状态不受影响。
 
     返回 ``(prev_pid, prev_fid, new_pid, new_fid, changed)``；会话不存在或不属于该用户返回 ``None``。
     """
-    import random
-    import time as _time
     from agent.conversation_system.data import conversation as _conv_dao
 
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-
-    # Step 1: SQLite 写事务内权威提交（不改 updated_at、不触碰加密字段/消息）
+    # Step 1: SQLite IMMEDIATE 写事务内权威提交（不改 updated_at、不触碰加密字段/消息）
     sql_res = _conv_dao.update_conversation_placement(
         conversation_id,
         user_id,
@@ -3637,212 +3679,35 @@ def sync_conversation_placement(
         expected_folder_id=expected_folder_id,
         required_folder_project_id=required_folder_project_id,
     )
-
-    if sql_res is not None:
-        prev_pid, prev_fid, new_pid, new_fid, changed = sql_res
-        if changed:
-            _hs.invalidate_conversation_meta_cache(conversation_id)
-
-        # Step 2: SQLite 提交后，CAS 镜像 SQLite 最新已提交态到已存在的 Redis 根 key
-        latest_pid: Optional[str] = new_pid
-        latest_fid: Optional[str] = new_fid
-        still_exists = True
-
-        if hasattr(r, "pipeline"):
-            mirrored = False
-            for attempt in range(32):
-                if attempt > 0:
-                    _time.sleep(min(0.01, 0.0005 * attempt) * (0.5 + random.random()))
-                try:
-                    with r.pipeline() as pipe:
-                        pipe.watch(conv_key)
-                        raw = _decode_redis(pipe.get(conv_key))
-                        sql_status, latest_pid, latest_fid = _conv_dao.get_conversation_placement_strict(
-                            conversation_id, user_id
-                        )
-                        if sql_status != "ok":
-                            pipe.unwatch()
-                            still_exists = False
-                            mirrored = True
-                            break
-                        if not raw:
-                            # 冷驱逐行：不向 Redis 复活根 key
-                            pipe.unwatch()
-                            mirrored = True
-                            break
-                        meta_obj = json.loads(raw)
-                        if not isinstance(meta_obj, dict):
-                            pipe.unwatch()
-                            mirrored = True
-                            break
-                        meta_d = cast(Dict[str, Any], meta_obj)
-                        redis_changed = _mirror_placement_dict(meta_d, latest_pid, latest_fid)
-                        if not redis_changed and not changed:
-                            pipe.unwatch()
-                            mirrored = True
-                            break
-                        # 防 Redis WATCH ABA：若本次确实改了 SQLite，即便 Redis 当前恰好相等也写一次使陈旧 watcher 失效
-                        payload_to_write = _serialize_root_meta(meta_d, conv_key) if redis_changed else raw
-                        pipe.multi()
-                        pipe.set(conv_key, payload_to_write)
-                        pipe.execute()
-
-                        v_status, v_pid, v_fid = _conv_dao.get_conversation_placement_strict(
-                            conversation_id, user_id
-                        )
-                        if v_status != "ok":
-                            still_exists = False
-                            mirrored = True
-                            break
-                        if (v_pid, v_fid) != (latest_pid, latest_fid):
-                            latest_pid, latest_fid = v_pid, v_fid
-                            continue
-                        mirrored = True
-                        break
-                except WatchError:
-                    continue
-                except Exception as exc:
-                    logger.warning(
-                        "Placement Redis mirror failed after SQLite commit uid=%s cid=%s: %s",
-                        user_id, conversation_id, exc,
-                    )
-                    mirrored = True
-                    break
-            if not mirrored:
-                logger.warning(
-                    "Placement Redis mirror busy after SQLite commit uid=%s cid=%s",
-                    user_id, conversation_id,
-                )
-        else:
-            try:
-                sql_status, latest_pid, latest_fid = _conv_dao.get_conversation_placement_strict(
-                    conversation_id, user_id
-                )
-                if sql_status != "ok":
-                    still_exists = False
-                else:
-                    raw = _decode_redis(r.get(conv_key))
-                    if raw:
-                        meta_obj = json.loads(raw)
-                        if isinstance(meta_obj, dict):
-                            meta_d = cast(Dict[str, Any], meta_obj)
-                            if _mirror_placement_dict(meta_d, latest_pid, latest_fid):
-                                r.set(conv_key, _serialize_root_meta(meta_d, conv_key))
-            except Exception as exc:
-                logger.warning(
-                    "Placement Redis fallback mirror failed after SQLite commit uid=%s cid=%s: %s",
-                    user_id, conversation_id, exc,
-                )
-
-        # Step 3: 对齐 Redis 反向索引到最新已提交态
-        if still_exists:
-            _reconcile_placement_reverse_indices(
-                r,
-                user_id,
-                conversation_id,
-                stale_pids=(prev_pid, new_pid),
-                latest_pid=latest_pid,
-                stale_fids=(prev_fid, new_fid),
-                latest_fid=latest_fid,
-            )
-        return (prev_pid, prev_fid, new_pid, new_fid, changed)
-
-    # Step 4: SQLite 无行——先确认非其他用户所有、也非刚提交删除的 SQLite 会话，再兼容遗留 Redis-only 根 key（绝不复活 SQLite）
-    if _is_recently_deleted_sqlite_conversation(user_id, conversation_id):
-        return None
-    existing_status, _, _ = _conv_dao.get_conversation_placement_strict(conversation_id, user_id)
-    if existing_status == "other_user":
+    if sql_res is None:
         return None
 
-    norm_expected_fid = _norm_placement_opt(expected_folder_id)
-    norm_req_folder_pid = _norm_placement_opt(required_folder_project_id)
-    norm_pid = _norm_placement_opt(project_id)
-    norm_fid = _norm_placement_opt(folder_id)
+    prev_pid, prev_fid, new_pid, new_fid, changed = sql_res
+    if changed:
+        _hs.invalidate_conversation_meta_cache(conversation_id)
 
-    def _compute_legacy_update(
-        meta_d: Dict[str, Any],
-    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
-        l_prev_pid = _norm_placement_opt(meta_d.get("flowtask_project_id"))
-        l_prev_fid = _norm_placement_opt(meta_d.get("flowtask_folder_id"))
-        if norm_expected_fid is not None and l_prev_fid != norm_expected_fid:
-            return (l_prev_pid, l_prev_fid, l_prev_pid, l_prev_fid, False)
-        l_new_pid = norm_pid if has_project else l_prev_pid
-        l_new_fid = norm_fid if has_folder else l_prev_fid
-        if l_new_pid != l_prev_pid and not has_folder:
-            l_new_fid = None
-        if l_new_pid is None:
-            if has_folder and l_new_fid is not None:
-                raise ValueError("folder_requires_project")
-            l_new_fid = None
-        if l_new_fid is not None and norm_req_folder_pid is not None and l_new_pid != norm_req_folder_pid:
-            raise ValueError("folder_project_mismatch")
-        l_changed = _mirror_placement_dict(meta_d, l_new_pid, l_new_fid)
-        return (l_prev_pid, l_prev_fid, l_new_pid, l_new_fid, l_changed)
-
-    if hasattr(r, "pipeline"):
-        for attempt in range(32):
-            if attempt > 0:
-                _time.sleep(min(0.01, 0.0005 * attempt) * (0.5 + random.random()))
-            try:
-                with r.pipeline() as pipe:
-                    pipe.watch(conv_key)
-                    raw = _decode_redis(pipe.get(conv_key))
-                    if not raw:
-                        pipe.unwatch()
-                        return None
-                    try:
-                        meta_obj = json.loads(raw)
-                    except Exception:
-                        pipe.unwatch()
-                        raise ValueError("conversation_meta_unreadable")
-                    if not isinstance(meta_obj, dict):
-                        pipe.unwatch()
-                        raise ValueError("conversation_meta_invalid")
-                    meta_d = cast(Dict[str, Any], meta_obj)
-                    l_prev_pid, l_prev_fid, l_new_pid, l_new_fid, l_changed = _compute_legacy_update(meta_d)
-                    if l_changed:
-                        pipe.multi()
-                        pipe.set(conv_key, _serialize_root_meta(meta_d, conv_key))
-                        pipe.execute()
-                    else:
-                        pipe.unwatch()
-                    _reconcile_placement_reverse_indices(
-                        r,
-                        user_id,
-                        conversation_id,
-                        stale_pids=(l_prev_pid,),
-                        latest_pid=l_new_pid,
-                        stale_fids=(l_prev_fid,),
-                        latest_fid=l_new_fid,
-                    )
-                    return (l_prev_pid, l_prev_fid, l_new_pid, l_new_fid, l_changed)
-            except WatchError:
-                continue
-        raise RuntimeError(f"Legacy placement update busy for {conv_key}")
-
-    raw = _decode_redis(r.get(conv_key))
-    if not raw:
-        return None
-    try:
-        meta_obj = json.loads(raw)
-    except Exception:
-        raise ValueError("conversation_meta_unreadable")
-    if not isinstance(meta_obj, dict):
-        raise ValueError("conversation_meta_invalid")
-    meta_d = cast(Dict[str, Any], meta_obj)
-    l_prev_pid, l_prev_fid, l_new_pid, l_new_fid, l_changed = _compute_legacy_update(meta_d)
-    if l_changed:
-        r.set(conv_key, _serialize_root_meta(meta_d, conv_key))
-    _reconcile_placement_reverse_indices(
+    # Step 2: SQLite 提交后，CAS 镜像 SQLite 最新已提交态到已存在的 Redis 根 key
+    still_exists, latest_pid, latest_fid = _mirror_sqlite_placement_to_redis_cas(
         r,
         user_id,
         conversation_id,
-        stale_pids=(l_prev_pid,),
-        latest_pid=l_new_pid,
-        stale_fids=(l_prev_fid,),
-        latest_fid=l_new_fid,
+        sql_changed=changed,
+        fallback_pid=new_pid,
+        fallback_fid=new_fid,
     )
-    return (l_prev_pid, l_prev_fid, l_new_pid, l_new_fid, l_changed)
+
+    # Step 3: 对齐 Redis 反向索引到最新已提交态
+    if still_exists:
+        _reconcile_placement_reverse_indices(
+            r,
+            user_id,
+            conversation_id,
+            stale_pids=(prev_pid, new_pid),
+            latest_pid=latest_pid,
+            stale_fids=(prev_fid, new_fid),
+            latest_fid=latest_fid,
+        )
+    return (prev_pid, prev_fid, new_pid, new_fid, changed)
 
 
 def _delete_conversation_redis_keys_only(
@@ -3895,159 +3760,97 @@ def _delete_conversation_redis_keys_only(
     return deleted
 
 
-def delete_conversation_in_folder(
+def apply_folder_delete_to_conversations(
     r: Any,
     user_id: str,
-    conversation_id: str,
-    expected_folder_id: str,
+    folder_id: str,
     *,
+    hard: bool,
     fallback_project_id: Optional[str] = None,
-) -> str:
-    """条件式原子硬删除文件夹内会话（消除 load_conversation_placement -> delete 间 TOCTOU）。
+) -> Tuple[int, int]:
+    """对文件夹内全部成员执行单事务 All-or-Nothing 软解绑或条件硬删除，随后尽力镜像清理 Redis。
 
-    一致性边界（诚实声明）：
-    - SQLite 侧：单条 ``BEGIN IMMEDIATE`` 事务内持写锁核验 ``flowtask_folder_id == expected_folder_id``
-      并执行级联删除（与 ``update_conversation_placement`` 串行化）。若期间会话已被并发移出该文件夹，
-      直接返回 ``"moved"``，绝不删除 SQLite 或 Redis 根 key；若 ``meta_json`` 损坏/非对象，fail-closed
-      回滚并抛出 ``ValueError``，绝不盲删；若 SQLite 写失败，绝不触碰 Redis。
-    - SQLite 删除提交后：在 ``after_commit`` 中登记短周期删除墓碑（防清理窗口内并发 placement 误入
-      遗留 Redis-only 路径返回虚假 200），随后尽力清理 hybrid_store 缓存、Redis 根/子键与反向索引
-      （SQLite 与 Redis 无跨库 2PC，提交后瞬时 Redis 清理失败仅告警降级）。
-    - 遗留 Redis-only 会话（SQLite 无行且非他人所有）：通过 Redis ``WATCH/MULTI/EXEC`` CAS 核验
-      ``flowtask_folder_id == expected_folder_id`` 后原子删除根 key，并发移出触发 ``WatchError`` 重试并
-      安全返回 ``"moved"``。
+    一致性与安全边界（诚实声明）：
+    - **整文件夹 SQLite All-or-Nothing**：全部候选成员在单条 ``BEGIN IMMEDIATE`` 写事务内先做全量 fail-closed
+      校验（损坏/非对象 ``meta_json`` 立即抛 ``ValueError`` 并回滚），随后整批软清或条件硬删。
+      绝不会出现“前面合法会话已被删/被改、后遇损坏成员报错导致半截破坏”的部分成功；
+    - **无 TOCTOU 误删**：与 ``update_conversation_placement`` 共享 SQLite 写锁串行化，任何已并发移出该文件夹的
+      会话均被跳过，绝不误删；
+    - **无跨进程/重启复活**：SQLite 为唯一权威源（无遗留 Redis-only 兜底），即便 SQLite 硬删提交后 Redis 清理
+      持续失败或服务重启，已删会话在 ``GET /api/conversations``、``by_ids``、``POST /placement``、
+      ``POST /flowtask_project`` 中均永久不可见/返回 404；
+    - SQLite 与 Redis 无跨库 2PC：SQLite 写失败绝不触碰 Redis 或文件夹；SQLite 提交后的瞬时 Redis 清理/镜像
+      失败记录告警降级。
 
-    返回 ``"deleted"`` | ``"moved"`` | ``"not_found"``。
+    返回 ``(conversations_cleared, conversations_deleted)``。
     """
-    import random
-    import time as _time
     from agent.conversation_system.data import conversation as _conv_dao
 
-    norm_expected_fid = _norm_placement_opt(expected_folder_id)
-    if norm_expected_fid is None:
-        raise ValueError("expected_folder_id must be a non-empty string")
+    redis_candidates = list_conversation_ids_in_flowtask_folder(r, user_id, folder_id)
+    eff_fallback_pid = _norm_placement_opt(fallback_project_id)
 
-    # Step 1: SQLite IMMEDIATE 事务内原子条件删除
-    with transaction(immediate=True):
-        status, curr_pid, _curr_fid, msg_ids, comp_ids = _conv_dao.delete_conversation_if_in_folder(
-            conversation_id, user_id, norm_expected_fid
+    if hard:
+        deleted_records, moved_or_missing = _conv_dao.delete_folder_conversations_atomic(
+            user_id, folder_id, redis_candidates
         )
-        if status == "deleted":
-            after_commit(lambda: _mark_sqlite_conversation_deleted(user_id, conversation_id))
-
-    if status == "other_user":
-        return "not_found"
-
-    if status == "moved":
-        try:
-            remove_conversation_from_flowtask_folder(r, user_id, norm_expected_fid, conversation_id)
-        except Exception as exc:
-            logger.warning(
-                "Stale folder index cleanup failed after moved check uid=%s fid=%s cid=%s: %s",
-                user_id, norm_expected_fid, conversation_id, exc,
+        for cid, curr_pid, msg_ids, comp_ids in deleted_records:
+            _hs.cleanup_deleted_conversation_caches(
+                cid, user_id, msg_ids=msg_ids, comp_ids=comp_ids
             )
-        return "moved"
-
-    if status == "deleted":
-        # SQLite 已原子提交删除；尽力清理 hybrid_store 缓存、Redis 根/子键与反向索引
-        _hs.cleanup_deleted_conversation_caches(
-            conversation_id, user_id, msg_ids=msg_ids, comp_ids=comp_ids
-        )
-        try:
-            _delete_conversation_redis_keys_only(r, user_id, conversation_id, include_root=True)
-            r.srem(f"conversations:{user_id}", conversation_id)
-            eff_pid = curr_pid or _norm_placement_opt(fallback_project_id)
-            if eff_pid:
-                remove_conversation_from_flowtask_project(r, user_id, eff_pid, conversation_id)
-            remove_conversation_from_flowtask_folder(r, user_id, norm_expected_fid, conversation_id)
-        except Exception as exc:
-            logger.warning(
-                "Folder hard-delete Redis cleanup failed after SQLite commit uid=%s fid=%s cid=%s: %s",
-                user_id, norm_expected_fid, conversation_id, exc,
-            )
-        return "deleted"
-
-    # Step 2: SQLite 无该行——若非刚删除的 SQLite 会话，则对遗留 Redis-only 会话执行 WATCH/MULTI/EXEC CAS 条件删除
-    if _is_recently_deleted_sqlite_conversation(user_id, conversation_id):
-        return "not_found"
-
-    conv_key = f"conversation:{user_id}:{conversation_id}"
-    if hasattr(r, "pipeline"):
-        for attempt in range(32):
-            if attempt > 0:
-                _time.sleep(min(0.01, 0.0005 * attempt) * (0.5 + random.random()))
             try:
-                with r.pipeline() as pipe:
-                    pipe.watch(conv_key)
-                    raw = _decode_redis(pipe.get(conv_key))
-                    if not raw:
-                        pipe.unwatch()
-                        try:
-                            remove_conversation_from_flowtask_folder(r, user_id, norm_expected_fid, conversation_id)
-                        except Exception:
-                            pass
-                        return "not_found"
-                    try:
-                        meta_obj = json.loads(raw)
-                    except Exception:
-                        pipe.unwatch()
-                        raise ValueError("conversation_meta_unreadable")
-                    if not isinstance(meta_obj, dict):
-                        pipe.unwatch()
-                        raise ValueError("conversation_meta_invalid")
-                    meta_d = cast(Dict[str, Any], meta_obj)
-                    l_pid = _norm_placement_opt(meta_d.get("flowtask_project_id"))
-                    l_fid = _norm_placement_opt(meta_d.get("flowtask_folder_id"))
-                    if l_fid != norm_expected_fid:
-                        pipe.unwatch()
-                        try:
-                            remove_conversation_from_flowtask_folder(r, user_id, norm_expected_fid, conversation_id)
-                        except Exception:
-                            pass
-                        return "moved"
-                    pipe.multi()
-                    pipe.delete(conv_key)
-                    pipe.srem(f"conversations:{user_id}", conversation_id)
-                    pipe.execute()
+                _delete_conversation_redis_keys_only(r, user_id, cid, include_root=True)
+                r.srem(f"conversations:{user_id}", cid)
+                eff_pid = curr_pid or eff_fallback_pid
+                if eff_pid:
+                    remove_conversation_from_flowtask_project(r, user_id, eff_pid, cid)
+                remove_conversation_from_flowtask_folder(r, user_id, folder_id, cid)
+            except Exception as exc:
+                logger.warning(
+                    "Folder hard-delete Redis cleanup failed after SQLite commit uid=%s fid=%s cid=%s: %s",
+                    user_id, folder_id, cid, exc,
+                )
+        for cid in moved_or_missing:
+            try:
+                remove_conversation_from_flowtask_folder(r, user_id, folder_id, cid)
+            except Exception as exc:
+                logger.warning(
+                    "Stale folder index cleanup failed uid=%s fid=%s cid=%s: %s",
+                    user_id, folder_id, cid, exc,
+                )
+        return (0, len(deleted_records))
 
-                try:
-                    _delete_conversation_redis_keys_only(r, user_id, conversation_id, include_root=False)
-                    eff_pid = l_pid or _norm_placement_opt(fallback_project_id)
-                    if eff_pid:
-                        remove_conversation_from_flowtask_project(r, user_id, eff_pid, conversation_id)
-                    remove_conversation_from_flowtask_folder(r, user_id, norm_expected_fid, conversation_id)
-                except Exception as exc:
-                    logger.warning(
-                        "Legacy folder hard-delete subkey cleanup failed uid=%s fid=%s cid=%s: %s",
-                        user_id, norm_expected_fid, conversation_id, exc,
-                    )
-                return "deleted"
-            except WatchError:
-                continue
-        raise RuntimeError(f"Legacy folder hard-delete busy for {conv_key}")
-
-    # 无 pipeline 的极简 mock 兜底
-    raw = _decode_redis(r.get(conv_key))
-    if not raw:
-        return "not_found"
-    try:
-        meta_obj = json.loads(raw)
-    except Exception:
-        raise ValueError("conversation_meta_unreadable")
-    if not isinstance(meta_obj, dict):
-        raise ValueError("conversation_meta_invalid")
-    meta_d = cast(Dict[str, Any], meta_obj)
-    l_pid = _norm_placement_opt(meta_d.get("flowtask_project_id"))
-    l_fid = _norm_placement_opt(meta_d.get("flowtask_folder_id"))
-    if l_fid != norm_expected_fid:
-        return "moved"
-    _delete_conversation_redis_keys_only(r, user_id, conversation_id, include_root=True)
-    r.srem(f"conversations:{user_id}", conversation_id)
-    eff_pid = l_pid or _norm_placement_opt(fallback_project_id)
-    if eff_pid:
-        remove_conversation_from_flowtask_project(r, user_id, eff_pid, conversation_id)
-    remove_conversation_from_flowtask_folder(r, user_id, norm_expected_fid, conversation_id)
-    return "deleted"
+    cleared_records, unchanged_ids = _conv_dao.clear_folder_conversations_atomic(
+        user_id, folder_id, redis_candidates
+    )
+    for cid, curr_pid in cleared_records:
+        _hs.invalidate_conversation_meta_cache(cid)
+        still_exists, latest_pid, latest_fid = _mirror_sqlite_placement_to_redis_cas(
+            r,
+            user_id,
+            cid,
+            sql_changed=True,
+            fallback_pid=curr_pid,
+            fallback_fid=None,
+        )
+        if still_exists:
+            _reconcile_placement_reverse_indices(
+                r,
+                user_id,
+                cid,
+                stale_pids=(curr_pid,),
+                latest_pid=latest_pid,
+                stale_fids=(folder_id,),
+                latest_fid=latest_fid,
+            )
+    for cid in unchanged_ids:
+        try:
+            remove_conversation_from_flowtask_folder(r, user_id, folder_id, cid)
+        except Exception as exc:
+            logger.warning(
+                "Stale folder index cleanup failed uid=%s fid=%s cid=%s: %s",
+                user_id, folder_id, cid, exc,
+            )
+    return (len(cleared_records), 0)
 
 
 def append_conversation_attachment_to_root_meta(

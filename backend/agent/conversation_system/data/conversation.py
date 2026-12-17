@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from typing import Any, Callable, Dict, cast
+from typing import Any, Callable, Dict, Iterable, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
 from agent.conversation_system.data import archives
@@ -782,72 +782,10 @@ def update_conversation_placement(
         return (prev_pid, prev_fid, new_pid, new_fid, changed)
 
 
-def delete_conversation_if_in_folder(
-    conv_id: str,
-    user_id: str,
-    expected_folder_id: str,
-) -> tuple[str, str | None, str | None, list[str], list[str]]:
-    """在单条 SQLite IMMEDIATE 写事务内原子核验归属并条件删除会话（消除硬删文件夹 TOCTOU）。
-
-    返回 ``(status, project_id, folder_id, msg_ids, comp_ids)``：
-    - ``("deleted", prev_pid, prev_fid, msg_ids, comp_ids)``：持写锁核验 ``flowtask_folder_id == expected_folder_id``
-      后在同一事务内级联删除；
-    - ``("moved", curr_pid, curr_fid, [], [])``：会话存在但已不在该文件夹，未删除；
-    - ``("other_user", None, None, [], [])``：SQLite 存在该会话但属于其他用户，未删除；
-    - ``("not_found", None, None, [], [])``：SQLite 不存在该会话；
-    - ``meta_json`` 损坏或非对象时 fail-closed 抛 ``ValueError`` 并回滚，绝不盲删。
-    """
-    _require_nonempty_str(conv_id, "conv_id")
-    norm_uid = _require_nonempty_str(user_id, "user_id")
-    norm_expected_fid = _norm_placement_value(expected_folder_id)
-    if norm_expected_fid is None:
-        raise ValueError("expected_folder_id must be a non-empty string")
-
-    with transaction(immediate=True) as conn:
-        row = conn.execute(
-            "SELECT user_id, meta_json FROM conversations WHERE id = ?",
-            (conv_id,),
-        ).fetchone()
-        if row is None:
-            return ("not_found", None, None, [], [])
-        if str(row["user_id"] or "") != norm_uid:
-            return ("other_user", None, None, [], [])
-
-        meta = _parse_meta_json_strict(row["meta_json"])
-        curr_pid = _norm_placement_value(meta.get("flowtask_project_id"))
-        curr_fid = _norm_placement_value(meta.get("flowtask_folder_id"))
-        if curr_fid != norm_expected_fid:
-            return ("moved", curr_pid, curr_fid, [], [])
-
-        msg_ids = [
-            str(r["msg_id"])
-            for r in conn.execute(
-                "SELECT msg_id FROM messages WHERE conversation_id = ?", (conv_id,)
-            )
-        ]
-        comp_ids = [
-            str(r["id"])
-            for r in conn.execute(
-                "SELECT id FROM compactions WHERE conversation_id = ?", (conv_id,)
-            )
-        ]
-        cur = conn.execute(
-            "DELETE FROM conversations WHERE id = ? AND user_id = ?",
-            (conv_id, norm_uid),
-        )
-        if cur.rowcount == 0:
-            return ("not_found", None, None, [], [])
-        return ("deleted", curr_pid, curr_fid, msg_ids, comp_ids)
-
-
-def list_conversation_ids_in_folder(user_id: str, folder_id: str) -> list[str]:
-    """返回该用户在 SQLite meta_json 中归属于指定文件夹的会话 id 列表。"""
-    _require_nonempty_str(user_id, "user_id")
-    norm_fid = _norm_placement_value(folder_id)
-    if norm_fid is None:
-        return []
+def _scan_sql_folder_member_ids(conn: sqlite3.Connection, user_id: str, norm_fid: str) -> list[str]:
+    """在当前连接/事务内找出 SQLite 中归属 norm_fid 的会话 id（容忍同用户其他无关损坏行）。"""
     try:
-        rows = get_conn().execute(
+        rows = conn.execute(
             """
             SELECT id
             FROM conversations
@@ -858,7 +796,7 @@ def list_conversation_ids_in_folder(user_id: str, folder_id: str) -> list[str]:
         ).fetchall()
         return [str(r["id"]) for r in rows]
     except sqlite3.Error:
-        rows = get_conn().execute(
+        rows = conn.execute(
             "SELECT id, meta_json FROM conversations WHERE user_id = ?",
             (user_id,),
         ).fetchall()
@@ -873,6 +811,148 @@ def list_conversation_ids_in_folder(user_id: str, folder_id: str) -> list[str]:
                 if _norm_placement_value(m_d.get("flowtask_folder_id")) == norm_fid:
                     out_fb.append(str(r["id"]))
         return out_fb
+
+
+def delete_folder_conversations_atomic(
+    user_id: str,
+    folder_id: str,
+    candidate_ids: Iterable[str] = (),
+) -> tuple[list[tuple[str, str | None, list[str], list[str]]], list[str]]:
+    """在单条 SQLite IMMEDIATE 事务内对整个文件夹成员执行 All-or-Nothing 条件硬删除。
+
+    - Phase 1（校验阶段，零删除）：在持写锁下扫描全部候选成员（SQLite 成员 ∪ Redis 反向索引候选）；
+      若任一属于本用户的候选成员 ``meta_json`` 损坏或非对象，立即抛 ``ValueError`` 并回滚，
+      **绝不出现先删前几条合法会话、后遇损坏行报错的半截破坏**；
+      若某成员已被并发移出 ``folder_id``，归入 ``moved_or_missing`` 且绝不删除；
+    - Phase 2（执行阶段）：在同一写事务内级联删除全部核验仍属 ``folder_id`` 的会话并一次性提交。
+
+    返回 ``(deleted_records, moved_or_missing_ids)``，其中每条 deleted_record 为
+    ``(conv_id, prev_pid, msg_ids, comp_ids)``。
+    """
+    norm_uid = _require_nonempty_str(user_id, "user_id")
+    norm_fid = _norm_placement_value(folder_id)
+    if norm_fid is None:
+        raise ValueError("folder_id must be a non-empty string")
+
+    norm_candidates = {s for raw in candidate_ids if (s := raw.strip())}
+
+    with transaction(immediate=True) as conn:
+        sql_ids = _scan_sql_folder_member_ids(conn, norm_uid, norm_fid)
+        all_ids = sorted(norm_candidates | set(sql_ids))
+
+        to_delete: list[tuple[str, str | None, list[str], list[str]]] = []
+        moved_or_missing: list[str] = []
+
+        # Phase 1: 严格全量校验，任何损坏行在执行任何 DELETE 前即中止并回滚
+        for cid in all_ids:
+            row = conn.execute(
+                "SELECT user_id, meta_json FROM conversations WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            if row is None or str(row["user_id"] or "") != norm_uid:
+                moved_or_missing.append(cid)
+                continue
+            meta = _parse_meta_json_strict(row["meta_json"])
+            curr_pid = _norm_placement_value(meta.get("flowtask_project_id"))
+            curr_fid = _norm_placement_value(meta.get("flowtask_folder_id"))
+            if curr_fid != norm_fid:
+                moved_or_missing.append(cid)
+                continue
+            msg_ids = [
+                str(r["msg_id"])
+                for r in conn.execute(
+                    "SELECT msg_id FROM messages WHERE conversation_id = ?", (cid,)
+                )
+            ]
+            comp_ids = [
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM compactions WHERE conversation_id = ?", (cid,)
+                )
+            ]
+            to_delete.append((cid, curr_pid, msg_ids, comp_ids))
+
+        # Phase 2: 同事务内整批级联删除（中途任何 SQLite 故障整批回滚）
+        deleted_records: list[tuple[str, str | None, list[str], list[str]]] = []
+        for cid, curr_pid, msg_ids, comp_ids in to_delete:
+            cur = conn.execute(
+                "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+                (cid, norm_uid),
+            )
+            if cur.rowcount > 0:
+                deleted_records.append((cid, curr_pid, msg_ids, comp_ids))
+            else:
+                moved_or_missing.append(cid)
+
+        return (deleted_records, moved_or_missing)
+
+
+def clear_folder_conversations_atomic(
+    user_id: str,
+    folder_id: str,
+    candidate_ids: Iterable[str] = (),
+) -> tuple[list[tuple[str, str | None]], list[str]]:
+    """在单条 SQLite IMMEDIATE 事务内对整个文件夹成员执行 All-or-Nothing 软解绑（清空 flowtask_folder_id）。
+
+    任何属于本用户的候选成员若 ``meta_json`` 损坏或非对象，立即抛 ``ValueError`` 并整批回滚，
+    不修改任何合法会话、不改 ``updated_at``、不触碰加密字段。
+    返回 ``(cleared_records, unchanged_ids)``，其中每条 cleared_record 为 ``(conv_id, curr_pid)``。
+    """
+    norm_uid = _require_nonempty_str(user_id, "user_id")
+    norm_fid = _norm_placement_value(folder_id)
+    if norm_fid is None:
+        raise ValueError("folder_id must be a non-empty string")
+
+    norm_candidates = {s for raw in candidate_ids if (s := raw.strip())}
+
+    with transaction(immediate=True) as conn:
+        sql_ids = _scan_sql_folder_member_ids(conn, norm_uid, norm_fid)
+        all_ids = sorted(norm_candidates | set(sql_ids))
+
+        to_update: list[tuple[str, str | None, str | None]] = []
+        unchanged: list[str] = []
+
+        # Phase 1: 严格全量校验，任何损坏行在执行任何 UPDATE 前即中止并回滚
+        for cid in all_ids:
+            row = conn.execute(
+                "SELECT user_id, meta_json FROM conversations WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            if row is None or str(row["user_id"] or "") != norm_uid:
+                unchanged.append(cid)
+                continue
+            meta = _parse_meta_json_strict(row["meta_json"])
+            curr_pid = _norm_placement_value(meta.get("flowtask_project_id"))
+            curr_fid = _norm_placement_value(meta.get("flowtask_folder_id"))
+            if curr_fid != norm_fid:
+                unchanged.append(cid)
+                continue
+            meta.pop("flowtask_folder_id", None)
+            new_meta_json = json.dumps(meta, ensure_ascii=False) if meta else None
+            to_update.append((cid, curr_pid, new_meta_json))
+
+        # Phase 2: 同事务内整批更新
+        cleared_records: list[tuple[str, str | None]] = []
+        for cid, curr_pid, new_meta_json in to_update:
+            cur = conn.execute(
+                "UPDATE conversations SET meta_json = ? WHERE id = ? AND user_id = ?",
+                (new_meta_json, cid, norm_uid),
+            )
+            if cur.rowcount > 0:
+                cleared_records.append((cid, curr_pid))
+            else:
+                unchanged.append(cid)
+
+        return (cleared_records, unchanged)
+
+
+def list_conversation_ids_in_folder(user_id: str, folder_id: str) -> list[str]:
+    """返回该用户在 SQLite meta_json 中归属于指定文件夹的会话 id 列表。"""
+    _require_nonempty_str(user_id, "user_id")
+    norm_fid = _norm_placement_value(folder_id)
+    if norm_fid is None:
+        return []
+    return _scan_sql_folder_member_ids(get_conn(), user_id, norm_fid)
 
 
 def list_user_unread_flags(user_id: str) -> dict[str, bool]:
