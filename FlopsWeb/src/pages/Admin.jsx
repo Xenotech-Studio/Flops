@@ -212,12 +212,13 @@ function visionTestOutcomeSummaryTone(st) {
   if (st.status === 'loading') return 'loading';
   // 跑没跑通的失败用 muted，不要红色 fail（避免误读为「模型不行」）
   if (st.status === 'error') return 'muted';
-  if (visionTestOutcomeIsSkipped(st)) return 'muted';
-  if (st.data?.ok === false) return 'fail';
   const d = st.data || {};
+  // 评委异常优先于 skipped/ok=false：被测模型已成功返回，不能误标为被测调用失败
+  if (d.judge_error) return 'fail';
+  if (visionTestOutcomeIsSkipped(st)) return 'muted';
+  if (d.ok === false) return 'fail';
   if (d.pass === true) return 'pass';
   if (d.pass === false) return 'fail';
-  if (d.judge_error) return 'fail';
   return 'muted';
 }
 
@@ -263,13 +264,13 @@ function visionTestOutcomeSummaryLine(st) {
   if (st.status === 'loading') return '运行中…';
   // HTTP 报错 / 上游空回包：调用本身没跑通，不是能力问题
   if (st.status === 'error') return '调用失败';
-  if (st.data?.unsupported) return '不支持（跳过）';
-  if (visionTestOutcomeIsSkipped(st)) return '调用失败';
-  if (st.data?.ok === false) return '调用失败';
   const d = st.data || {};
+  if (d.unsupported) return '不支持（跳过）';
+  if (d.judge_error) return '评委异常';
+  if (visionTestOutcomeIsSkipped(st)) return '调用失败';
+  if (d.ok === false) return '调用失败';
   if (d.pass === true) return '合格';
   if (d.pass === false) return '未通过';
-  if (d.judge_error) return '评委异常';
   return '未评分';
 }
 
@@ -278,11 +279,11 @@ function visionTestOutcomeDetail(st) {
   if (!st) return '';
   if (st.status === 'loading') return '';
   if (st.status === 'error') return String(st.message || '请求失败');
-  if (st.data?.ok === false) return String(st.data?.error || '未知错误');
   const d = st.data || {};
+  if (d.judge_error) return String(d.judge_error);
+  if (d.ok === false) return String(d.error || '未知错误');
   if (d.unsupported) return String(d.reason || '模型未声明支持此模式，已跳过测试');
   if (d.judge?.reason) return String(d.judge.reason);
-  if (d.judge_error) return String(d.judge_error);
   return '';
 }
 
@@ -306,7 +307,7 @@ function VisionTestOutcomeExpanded({ st }) {
       </span>
     );
   }
-  if (st.data?.ok === false) {
+  if (st.data?.ok === false && !st.data?.judge_error) {
     return (
       <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={st.data?.error}>
         失败：{st.data?.error || '未知'}
@@ -337,7 +338,7 @@ function VisionTestOutcomeExpanded({ st }) {
       ) : null}
       {d.judge_error ? (
         <div className="admin-vision-test-fail admin-vision-test-fail--emph" title={d.judge_error}>
-          评委异常：{d.judge_error}
+          评委异常{d.judge_model_logical ? `（${d.judge_model_logical}）` : ''}：{d.judge_error}
         </div>
       ) : null}
       {d.simulate_full_agent_context ? (
@@ -495,9 +496,11 @@ function visionTestThinkingBothSummaryLines(st, ordinary, separateThinking = fal
   if (st.status === 'loading') return { thk: '运行中…', thkA: '运行中…' };
   if (st.status === 'error') return { thk: '调用失败', thkA: '调用失败' };
   if (st.data?.unsupported) return { thk: '未测', thkA: '不支持（跳过）' };
-  if (visionTestOutcomeIsSkipped(st)) return { thk: '调用失败', thkA: '调用失败' };
-  if (st.data?.ok === false) return { thk: '调用失败', thkA: '调用失败' };
   const d = st.data || {};
+  if (!d.judge_error && !d.judge_thinking?.judge_error) {
+    if (visionTestOutcomeIsSkipped(st)) return { thk: '调用失败', thkA: '调用失败' };
+    if (d.ok === false) return { thk: '调用失败', thkA: '调用失败' };
+  }
   const toLine = (passVal, judgeErr) => {
     if (passVal === true) return '合格';
     if (passVal === false) return '未通过';
@@ -675,7 +678,7 @@ function VisionTestThinkingBothExpanded({ st }) {
       </span>
     );
   }
-  if (st.data?.ok === false) {
+  if (st.data?.ok === false && !st.data?.judge_error) {
     return (
       <span className="admin-vision-test-fail admin-vision-test-fail--emph" title={st.data?.error}>
         失败：{st.data?.error || '未知'}
