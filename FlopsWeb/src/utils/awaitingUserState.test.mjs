@@ -96,7 +96,7 @@ test('resolveConversationRowStatus: strict priority awaiting_user > running > bg
   );
 });
 
-test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup, and white speech-bubble ellipsis light/dark styling', () => {
+test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup, and FlowTask-aligned yellow speech-bubble ellipsis light/dark styling', () => {
   const jsx = readFileSync(join(webSrcRoot, 'components/ConversationList.jsx'), 'utf8');
   const css = readFileSync(join(webSrcRoot, 'components/ConversationList.css'), 'utf8');
 
@@ -112,7 +112,7 @@ test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup,
   const clickBlock = jsx.slice(jsx.indexOf('const handleConversationClick'), jsx.indexOf('const handleDeleteConversation'));
   assert.doesNotMatch(clickBlock, /setChatV2AwaitingByConv/);
 
-  // CSS：浅色 #52525b 圆形衬底 + #ffffff 白色图标；暗色 transparent + #ffffff
-  assert.match(css, /\.inbox-awaiting-user\s*\{[\s\S]*background:\s*#52525b;[\s\S]*color:\s*#ffffff;/);
-  assert.match(css, /html\[data-theme='dark'\]\s+\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#ffffff;/);
+  // CSS：透明底黄色三点气泡；浅底 #b45309，暗底 #f59e0b
+  assert.match(css, /\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#b45309;/);
+  assert.match(css, /html\[data-theme='dark'\]\s+\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#f59e0b;/);
 });
