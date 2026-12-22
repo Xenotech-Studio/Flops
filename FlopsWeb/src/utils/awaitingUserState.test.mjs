@@ -112,7 +112,7 @@ test('ConversationList.jsx & CSS wire incomplete-snapshot guard, delete cleanup,
   const clickBlock = jsx.slice(jsx.indexOf('const handleConversationClick'), jsx.indexOf('const handleDeleteConversation'));
   assert.doesNotMatch(clickBlock, /setChatV2AwaitingByConv/);
 
-  // CSS：透明底黄色三点气泡；浅底 #b45309，暗底 #f59e0b
-  assert.match(css, /\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#b45309;/);
-  assert.match(css, /html\[data-theme='dark'\]\s+\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#f59e0b;/);
+  // CSS：透明底明黄三点气泡；浅底 #b08500，暗底 #fdc433
+  assert.match(css, /\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#b08500;/);
+  assert.match(css, /html\[data-theme='dark'\]\s+\.inbox-awaiting-user\s*\{[\s\S]*background:\s*transparent;[\s\S]*color:\s*#fdc433;/);
 });

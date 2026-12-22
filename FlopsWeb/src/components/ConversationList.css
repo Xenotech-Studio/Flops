@@ -915,7 +915,7 @@
   font-style: italic;
 }
 
-/* 「等待用户回应」：黄色说话气泡内三个点（透明底，浅底 #b45309，暗底 #f59e0b，参考 FlowTask 待完成配色） */
+/* 「等待用户回应」：明黄说话气泡内三个点（透明底，接近 macOS 最小化黄：浅底 #b08500，暗底 #fdc433） */
 .inbox-awaiting-user {
   flex-shrink: 0;
   display: inline-flex;
@@ -925,7 +925,7 @@
   height: 18px;
   border-radius: 9999px;
   background: transparent;
-  color: #b45309;
+  color: #b08500;
 }
 
 .inbox-awaiting-user svg {
@@ -934,7 +934,7 @@
 
 html[data-theme='dark'] .inbox-awaiting-user {
   background: transparent;
-  color: #f59e0b;
+  color: #fdc433;
 }
 
 .inbox-run-spinner {
