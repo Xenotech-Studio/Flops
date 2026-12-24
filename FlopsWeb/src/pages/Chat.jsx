@@ -7940,7 +7940,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         /* 切换对话或主动中止 */
       } else {
         console.error('发送消息失败:', error);
-        setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
+        setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }], local_unverified: true }]);
       }
     } finally {
       thinkingHeartbeat.dispose();
@@ -9089,7 +9089,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
       } else {
         console.error('重新回答失败:', error);
-        setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }] }]);
+        setMessages((prev) => [...prev, { role: 'assistant', content: `错误: ${error.message}`, blocks: [{ type: 'text', content: `错误: ${error.message}` }], local_unverified: true }]);
       }
     } finally {
       thinkingHeartbeat.dispose();

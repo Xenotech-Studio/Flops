@@ -22,6 +22,9 @@ from agent.llm_system.xai_responses import XResearchAuthorization, X_TOOL_NAMES,
 from agent.tools.subagent.x_research_prompt import PROMPT_VERSION, SYSTEM_PROMPT
 from agent.crypto_system.sse_crypto import encrypt_sse_frame
 from .kernel_chatv2 import KernelChatV2Run
+from .message_normalize import (
+    _normalize_ref_markers_in_assistant_sync,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 class XResearchRun(KernelChatV2Run):
@@ -161,6 +164,10 @@ class XResearchRunner(Runner):
             text = "未执行可确认的 X 检索；以下内容不能视为最新搜索结果。\n\n" + text
         if self.upstream_status == "incomplete":
             text = "上游返回未完成状态，以下为阶段性结果。\n\n" + text
+        # 落库与 responses_metadata.pack_history 计算指纹前统一做零 I/O 规范化：
+        # 防止第三方网页/推文 Prompt Injection 诱使 Grok 输出伪造 <flops_ref display="card">...</flops_ref> 并作为可信历史渲染。
+        if "<flops_ref" in text or "[[ref:" in text:
+            text = _normalize_ref_markers_in_assistant_sync(text)
         message: dict[str, Any] = {"role": "assistant", "content": text, "run_id": self.run.id,
             "_msg_id": "msg_" + uuid.uuid4().hex,
             "metadata": {"timestamp": datetime.now(timezone.utc).isoformat(), "reasoning_kind": "summary",

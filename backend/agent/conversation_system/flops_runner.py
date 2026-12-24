@@ -262,7 +262,7 @@ from agent.tools.executor_workspace import _get_workspace_root_for_local_tool_se
 from agent.conversation_system.message_normalize import (
     _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
     _build_agent_vision_inject_user_message,  # pyright: ignore[reportPrivateUsage]
-    _INCOMPLETE_REF_TAIL_RE,  # pyright: ignore[reportPrivateUsage]
+    find_incomplete_ref_seam_idx,
     _expand_ref_markers_in_assistant,  # pyright: ignore[reportPrivateUsage]
     _normalize_ref_markers_in_assistant_sync,  # pyright: ignore[reportPrivateUsage]
     _extract_agent_vision_attachments_from_tool_result,  # pyright: ignore[reportPrivateUsage]
@@ -2204,9 +2204,7 @@ class FlopsRunner(Runner):
                 and not _prev_tail.get("tool_calls")
                 and isinstance(_prev_tail.get("content"), str)
             ):
-                _m_seam = _INCOMPLETE_REF_TAIL_RE.search(_prev_tail["content"])
-                if _m_seam is not None:
-                    _concat_seam_idx = _m_seam.start()
+                _concat_seam_idx = find_incomplete_ref_seam_idx(_prev_tail["content"])
         _landed = _run_finalize.land_final_assistant_message(
             final_messages,
             text=assistant_message,

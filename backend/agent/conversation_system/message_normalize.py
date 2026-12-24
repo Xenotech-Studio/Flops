@@ -942,6 +942,34 @@ _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
 _INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
 _EXCERPT_NESTED_OPEN_RE = re.compile(r"<flops_ref(?=[\s/>])")
 _INCOMPLETE_REF_TAIL_RE = re.compile(r"<flops_ref(?:(?=[\s/>])[^<>]*)?$")
+_CARD_NON_TEXT_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff", ".avif", ".heic", ".heif",
+    ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar",
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".wasm", ".pyc", ".o", ".a",
+    ".mp3", ".mp4", ".mov", ".wav", ".flac", ".avi", ".mkv",
+    ".ttf", ".otf", ".woff", ".woff2",
+})
+
+
+def _is_non_text_card_path(path: str) -> bool:
+    """图片或常见二进制文件扩展名：card 模式直接降级 inline，避免无意义读取或乱码卡片。"""
+    base = path.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    dot = base.rfind(".")
+    return dot > 0 and base[dot:] in _CARD_NON_TEXT_EXTENSIONS
+
+
+def find_incomplete_ref_seam_idx(text: str) -> Optional[int]:
+    """若文末非代码区以半截未闭合 `<flops_ref...` 收尾，返回其起点索引；位于代码块内或无半截标签返回 None。"""
+    if not text or "<flops_ref" not in text:
+        return None
+    spans = _iter_non_code_spans(text)
+    if not spans:
+        return None
+    last_start, last_end = spans[-1]
+    if last_end != len(text):
+        return None
+    m = _INCOMPLETE_REF_TAIL_RE.search(text[last_start:last_end])
+    return (last_start + m.start()) if m is not None else None
 
 
 def _is_valid_code_ref_path(path: str) -> bool:
@@ -1291,6 +1319,8 @@ async def _read_ref_card_excerpt(
     - RPC `limit` 上限收口到 `_MAX_CARD_LINES + 1`（11 行），正文同时受行数（10 行）与字符数（`_MAX_CARD_CHARS`）双上限约束。"""
     dev = str(device_id or "").strip()
     if not dev or not _is_valid_code_ref_path(path) or not _is_valid_code_ref_device_id(dev):
+        return None
+    if _is_non_text_card_path(path):
         return None
     if _send_run_tool_and_wait_stream is None:
         return None
