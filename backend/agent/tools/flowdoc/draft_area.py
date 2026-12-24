@@ -2188,39 +2188,32 @@ async def inspect_session_draft_folders(
     index = classify_draft_tree(flat)
     draft_cids = [sid for sid in cids if bool(index.session_folder_ids_by_session.get(sid))]
     ambiguous_ids = sorted(index.ambiguous_draft_node_ids)
+    target_fids: List[str] = []
+    for sid in draft_cids:
+        for fid in index.session_folder_ids_by_session.get(sid, ()):
+            if not index.is_tmp_root(fid) and not index.is_ambiguous(fid):
+                target_fids.append(fid)
+    oversized_anchors = _find_oversized_atomic_anchors(index, target_fids) if target_fids else []
+    oversized_anchor_ids = [str(a["id"]) for a in oversized_anchors]
     return {
         "ok": True,
         "has_drafts": bool(draft_cids or ambiguous_ids),
         "draft_cids": draft_cids,
         "ambiguous_ids": ambiguous_ids,
+        "oversized_anchor_ids": oversized_anchor_ids,
+        "oversized_anchors": oversized_anchors,
     }
 
 
-def _plan_bottom_up_delete_chunk(
-    index: DraftTreeIndex,
-    root_folder_ids: List[str],
-    *,
-    max_batch_items: int = 90,
-    max_chunk_nodes: int = 400,
-) -> Tuple[List[str], str, Optional[str], Dict[str, str]]:
-    """为 `flowdoc-server` `POST /api/tree/items/batch-delete` 规划单次受 WATCH 前置条件保护的原子批次。
+# 单个非文件夹锚点文档（含其所有挂树子项与未挂树 `meta.subdocs`）允许单次原子删除的节点上限。
+# 严格低于 `flowdoc-server` `MAX_DELETE_NODES = 1000` 事务上限，留足祖先/元数据读取余量。
+# 超过此上限的单锚点绝不可拆分子文档分批删除（防止分块间隙用户转正导致子文档部分丢失）。
+MAX_ATOMIC_ANCHOR_NODES = 900
 
-    返回 `(chunk_ids, required_ancestor_id, required_ancestor_parent_id, expected_parents)`：
-    - 每轮只针对单一草稿根文件夹 `target_root = root_folder_ids[0]` 规划，因此可向 `flowdoc-server`
-      传递严格 `required_ancestor_id = target_root`、`required_ancestor_parent_id = tmp_root_id`
-      与 `expected_parents`；
-    - 精确计入未挂侧栏树（`skipTreeAttach=True`、不在 `index.by_id` 中）的 `meta.subdocs` 节点权重，
-      防止多子文档草稿箱（如 350 篇 paper 各带 3 个 subdoc = 1,401 节点）被低估触发 `413 batch_too_large`；
-      若单个锚点文档自身挂载超过 `max_chunk_nodes` 个内嵌 subdoc，亦会直接按 `subdoc_id`（附带
-      `expected_parents={subdoc_id: anchor_id}`）分批删除。
-    """
-    target_root = str(root_folder_ids[0]).strip()
-    root_node = index.by_id.get(target_root)
-    target_root_parent_id = (
-        str(root_node.get("parentId") or "").strip() or None
-        if isinstance(root_node, dict)
-        else None
-    )
+
+def _build_draft_tree_weights(
+    index: DraftTreeIndex,
+) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Callable[[str], int]]:
     children_map: Dict[str, List[str]] = {}
     unattached_subdocs: Dict[str, List[str]] = {}
     for nid, node in index.by_id.items():
@@ -2272,13 +2265,75 @@ def _plan_bottom_up_delete_chunk(
         subtree_size[nid] = total
         return total
 
-    def _expected_parents_for(ids: List[str], overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    return children_map, unattached_subdocs, _size
+
+
+def _find_oversized_atomic_anchors(
+    index: DraftTreeIndex,
+    root_folder_ids: Sequence[str],
+    *,
+    max_atomic_nodes: int = MAX_ATOMIC_ANCHOR_NODES,
+) -> List[Dict[str, Any]]:
+    """扫描草稿子树中所有不可作为单次 Redis WATCH 事务原子删除的超大非文件夹锚点文档。"""
+    children_map, _unattached, _size = _build_draft_tree_weights(index)
+    oversized: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    stack: List[str] = [str(fid).strip() for fid in root_folder_ids if str(fid or "").strip()]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        node = index.by_id.get(cur)
+        if not isinstance(node, dict):
+            continue
+        is_folder = str(node.get("type") or "").strip() == "folder"
+        if not is_folder:
+            unit_nodes = _size(cur)
+            if unit_nodes > max_atomic_nodes:
+                oversized.append({"id": cur, "unit_nodes": unit_nodes})
+            # 非文件夹锚点本身已是最小不可拆原子单位，不继续下钻其子项
+            continue
+        for cid in children_map.get(cur, ()):
+            if cid not in seen:
+                stack.append(cid)
+    oversized.sort(key=lambda item: str(item.get("id") or ""))
+    return oversized
+
+
+def _plan_bottom_up_delete_chunk(
+    index: DraftTreeIndex,
+    root_folder_ids: List[str],
+    *,
+    max_batch_items: int = 90,
+    max_chunk_nodes: int = 400,
+    max_atomic_anchor_nodes: int = MAX_ATOMIC_ANCHOR_NODES,
+) -> Tuple[List[str], str, Optional[str], Dict[str, str]]:
+    """为 `flowdoc-server` `POST /api/tree/items/batch-delete` 规划单次受 WATCH 前置条件保护的原子批次。
+
+    返回 `(chunk_ids, required_ancestor_id, required_ancestor_parent_id, expected_parents)`：
+    - 每轮只针对单一草稿根文件夹 `target_root = root_folder_ids[0]` 规划，因此可向 `flowdoc-server`
+      传递严格 `required_ancestor_id = target_root`、`required_ancestor_parent_id = tmp_root_id`
+      与 `expected_parents`；
+    - 精确计入未挂侧栏树（`skipTreeAttach=True`、不在 `index.by_id` 中）的 `meta.subdocs` 节点权重，
+      防止多子文档草稿箱（如 350 篇 paper 各带 3 个 subdoc = 1,401 节点）被低估触发 `413 batch_too_large`；
+    - **非文件夹锚点绝对不可拆**：绝不下钻非文件夹锚点文档，绝不将其 `meta.subdocs` 或子项拆散到
+      多轮分块中删除；当单个锚点 `max_chunk_nodes < unit_nodes <= max_atomic_anchor_nodes` 时，
+      单独以 `[anchor_id]` 提交单次原子 Redis WATCH 事务（转正则 0 子项受损，未转正则整体删净）；
+      超过 `max_atomic_anchor_nodes` 的超大锚点由调用方在发批前直接 fail-closed 中止。
+    """
+    target_root = str(root_folder_ids[0]).strip()
+    root_node = index.by_id.get(target_root)
+    target_root_parent_id = (
+        str(root_node.get("parentId") or "").strip() or None
+        if isinstance(root_node, dict)
+        else None
+    )
+    children_map, _unattached_subdocs, _size = _build_draft_tree_weights(index)
+
+    def _expected_parents_for(ids: List[str]) -> Dict[str, str]:
         ep: Dict[str, str] = {}
-        ov = overrides or {}
         for iid in ids:
-            if iid in ov:
-                ep[iid] = ov[iid]
-                continue
             nd = index.by_id.get(iid)
             pid = str(nd.get("parentId") or "").strip() if isinstance(nd, dict) else ""
             if pid:
@@ -2290,28 +2345,34 @@ def _plan_bottom_up_delete_chunk(
 
     chunk: List[str] = []
     chunk_set: Set[str] = set()
-    chunk_parent_overrides: Dict[str, str] = {}
     chunk_nodes = 0
 
     def _collect(parent_id: str) -> None:
         nonlocal chunk_nodes
         if len(chunk) >= max_batch_items or chunk_nodes >= max_chunk_nodes:
             return
-        for sub_id in unattached_subdocs.get(parent_id, ()):
-            if len(chunk) >= max_batch_items or chunk_nodes >= max_chunk_nodes:
-                return
-            if sub_id in chunk_set:
-                continue
-            chunk.append(sub_id)
-            chunk_set.add(sub_id)
-            chunk_parent_overrides[sub_id] = parent_id
-            chunk_nodes += 1
         for child_id in children_map.get(parent_id, ()):
             if len(chunk) >= max_batch_items or chunk_nodes >= max_chunk_nodes:
                 return
             if child_id in chunk_set:
                 continue
+            child_node = index.by_id.get(child_id)
+            child_is_folder = isinstance(child_node, dict) and str(child_node.get("type") or "").strip() == "folder"
             sz = _size(child_id)
+            if not child_is_folder:
+                # 单个非文件夹锚点必须作为不可拆原子单位提交，绝不下钻拆分其子文档
+                if sz <= max_chunk_nodes:
+                    if chunk_nodes + sz <= max_chunk_nodes:
+                        chunk.append(child_id)
+                        chunk_set.add(child_id)
+                        chunk_nodes += sz
+                elif sz <= max_atomic_anchor_nodes:
+                    if not chunk:
+                        chunk.append(child_id)
+                        chunk_set.add(child_id)
+                        chunk_nodes += sz
+                        return
+                continue
             if sz <= max_chunk_nodes:
                 if chunk_nodes + sz <= max_chunk_nodes:
                     chunk.append(child_id)
@@ -2322,7 +2383,7 @@ def _plan_bottom_up_delete_chunk(
 
     _collect(target_root)
     chosen = chunk if chunk else [target_root]
-    return chosen, target_root, target_root_parent_id, _expected_parents_for(chosen, chunk_parent_overrides)
+    return chosen, target_root, target_root_parent_id, _expected_parents_for(chosen)
 
 
 async def cleanup_session_draft_folder(
@@ -2505,11 +2566,36 @@ async def cleanup_session_draft_folder(
                         "chunks_executed": chunks_executed,
                     }
 
+                # 保守防丢子文档：发任何删除批之前，全量扫描草稿树中是否存在不可作为单次 Redis WATCH
+                # 事务原子删除的超大非文件夹锚点（> MAX_ATOMIC_ANCHOR_NODES）。一旦命中立即 fail-closed
+                # 中止，绝不拆分子文档分批删除，保证该锚点 0 子项受损、转正后内容 100% 完整。
+                oversized_anchors = _find_oversized_atomic_anchors(
+                    index,
+                    folder_ids,
+                    max_atomic_nodes=MAX_ATOMIC_ANCHOR_NODES,
+                )
+                if oversized_anchors:
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": "draft_anchor_exceeds_atomic_limit",
+                        "http_status": 409,
+                        "oversized_anchor_ids": [str(a["id"]) for a in oversized_anchors],
+                        "oversized_anchors": oversized_anchors,
+                        "reason": (
+                            "草稿区中存在内嵌子文档超过单次原子清理上限的文档，为防止并发转正时丢失子文档，"
+                            "已立即中止自动清理且未删除该文档的任何子项；请先在文档目录中移出该文档或手动清理后再重试。"
+                        ),
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                        "partial_deleted_ids": deleted_all_ids,
+                    }
+
                 chunk_ids, req_ancestor_id, req_ancestor_parent_id, exp_parents = _plan_bottom_up_delete_chunk(
                     index,
                     folder_ids,
                     max_batch_items=cur_max_batch_items,
                     max_chunk_nodes=cur_max_chunk_nodes,
+                    max_atomic_anchor_nodes=MAX_ATOMIC_ANCHOR_NODES,
                 )
                 try:
                     res = await batch_delete_items(
@@ -2521,10 +2607,39 @@ async def cleanup_session_draft_folder(
                         expected_parents=exp_parents,
                     )
                 except FlowDocBatchDeleteError as exc:
-                    if exc.status_code == 413 and (cur_max_chunk_nodes > 1 or cur_max_batch_items > 1):
-                        cur_max_chunk_nodes = max(1, cur_max_chunk_nodes // 2)
-                        cur_max_batch_items = max(1, cur_max_batch_items // 2)
-                        continue
+                    if exc.status_code == 413:
+                        # 若单批仅含 1 个非文件夹锚点仍触发 FlowDoc 413（如深层隐藏未挂树子文档或超 8MiB），
+                        # FlowDoc 已在 EXEC 前拒绝（0 写入）；绝不可拆分子文档，立即 fail-closed 中止。
+                        if len(chunk_ids) == 1:
+                            sole_id = chunk_ids[0]
+                            sole_node = index.by_id.get(sole_id)
+                            sole_is_folder = (
+                                isinstance(sole_node, dict)
+                                and str(sole_node.get("type") or "").strip() == "folder"
+                            )
+                            if not sole_is_folder or (cur_max_chunk_nodes <= 1 and cur_max_batch_items <= 1):
+                                return {
+                                    "ok": False,
+                                    "deleted": False,
+                                    "error_code": "draft_anchor_exceeds_atomic_limit",
+                                    "http_status": 409,
+                                    "oversized_anchor_ids": [sole_id],
+                                    "reason": (
+                                        "草稿区中单个文档及其内嵌子文档超过 FlowDoc 单次原子删除上限（HTTP 413），"
+                                        "为防止并发转正时丢失子文档已立即中止清理且未删除任何子项；"
+                                        "请先在文档目录中移出该文档或手动清理后再重试。"
+                                    ),
+                                    "deleted_folder_ids": sorted(deleted_folder_ids),
+                                    "partial_deleted_ids": deleted_all_ids,
+                                }
+                        if cur_max_chunk_nodes > 1 or cur_max_batch_items > 1:
+                            next_nodes = max(1, cur_max_chunk_nodes // 2)
+                            if len(chunk_ids) == 1:
+                                _cm_fb, _un_fb, _sz_fb = _build_draft_tree_weights(index)
+                                next_nodes = max(1, min(next_nodes, _sz_fb(chunk_ids[0]) - 1))
+                            cur_max_chunk_nodes = next_nodes
+                            cur_max_batch_items = max(1, cur_max_batch_items // 2)
+                            continue
                     if exc.status_code in (404, 409) and consecutive_conflicts < conflict_limit:
                         consecutive_conflicts += 1
                         await asyncio.sleep(0.05 * consecutive_conflicts)

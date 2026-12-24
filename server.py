@@ -25343,6 +25343,28 @@ async def execute_recoverable_deletion_batch(
                             "message": "草稿随对话删除应急止血开关已开启，已中止后续草稿清理。",
                         },
                     }
+                elif cres.get("error_code") == "draft_anchor_exceeds_atomic_limit":
+                    err_msg = str(cres.get("reason") or "draft_anchor_exceeds_atomic_limit")
+                    await asyncio.to_thread(_deletion_data.record_deletion_error, uid, cid, err_msg)
+                    pending_cids = [str(it["conversation_id"]) for it in items if not it.get("flowdoc_cleaned")]
+                    return {
+                        "ok": False,
+                        "http_status": 409,
+                        "detail": {
+                            "code": "draft_anchor_exceeds_atomic_limit",
+                            "deletion_state": "deleting",
+                            "retryable": True,
+                            "batch_id": batch_id,
+                            "pending_conversation_ids": pending_cids,
+                            "oversized_anchor_ids": list(cres.get("oversized_anchor_ids") or []),
+                            "message": (
+                                "对话已进入删除中状态并冻结写入，但草稿区中存在内嵌子文档超过单次原子清理上限的文档，"
+                                "为防止并发转正时丢失子文档已立即中止清理且未删除该文档的任何子项；"
+                                "请先在文档目录中将该文档移出草稿区或手动清理后，再次点击删除以完成清理。"
+                            ),
+                            "drafts_cleanup_by_conversation": cleanup_by_cid,
+                        },
+                    }
                 else:
                     err_msg = str(cres.get("reason") or cres.get("error_code") or "flowdoc_cleanup_failed")
                     await asyncio.to_thread(_deletion_data.record_deletion_error, uid, cid, err_msg)
@@ -25760,6 +25782,18 @@ async def delete_conversation(
                         "code": "ambiguous_draft_nodes",
                         "message": "检测到无法可靠识别归属的歧义草稿节点，为防止误删已中止删除对话。",
                         "ambiguous_draft_node_ids": _pre_inspect.get("ambiguous_ids") or [],
+                    },
+                )
+            if _pre_inspect.get("oversized_anchor_ids"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "draft_anchor_exceeds_atomic_limit",
+                        "message": (
+                            "草稿区中存在内嵌子文档超过单次原子清理上限的文档，为防止并发转正时丢失子文档，"
+                            "已中止删除对话且未删除任何草稿或子文档；请先在文档目录中将该文档移出草稿区或手动清理后再删除对话。"
+                        ),
+                        "oversized_anchor_ids": _pre_inspect.get("oversized_anchor_ids") or [],
                     },
                 )
 

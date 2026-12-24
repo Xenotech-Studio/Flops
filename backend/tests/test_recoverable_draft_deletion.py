@@ -1620,3 +1620,466 @@ def test_real_http_unattached_subdocs_over_1000_lease_renewal_mid_chunk_killswit
         asyncio.run(_run())
     finally:
         fd_http.stop()
+
+
+@pytest.mark.skipif(
+    not (FLOWDOC_SERVER_DIR / "tree_delete.py").exists(),
+    reason="flowdoc-server repo not present alongside Flops",
+)
+def test_real_http_atomic_anchor_subdocs_never_split_and_backfill_whitelist(
+    draft_env, monkeypatch, pytestconfig
+) -> None:
+    """真实 HTTP flowdoc-server 回归：全路径单锚点内嵌子文档绝不拆块 + 6-subdoc/大meta 413 折半防残缺 + >900 超限中止 + 空 meta 白名单。
+
+    覆盖六项真实安全边界：
+    1A. 单锚点 450 个 unattached subdocs 并发转正 → 409 WATCH 拦截，锚点与全部 450 个子文档 100% 完整存活；
+    1B. 单锚点 450 个 unattached subdocs 未转正 → 作为单个 `[anchor_id]` 原子事务一次删净（0 拆分、0 次 413）；
+    2.  单锚点 950 个 unattached subdocs（> MAX_ATOMIC_ANCHOR_NODES = 900）：
+        - 预检直接 409 `draft_anchor_exceeds_atomic_limit` 拒绝且不删任何内容；
+        - 已在 `deleting` 恢复态同样 Round 0 直接中止（0 次 batch-delete、0 子项受损、保留可恢复墓碑）；
+        - 用户把超大锚点移入正式目录后重试删除 → 其余草稿与对话正常清理，正式目录中 950 个子文档完好无损；
+    3.  隐藏嵌套 unattached subdocs（`get_tree` 仅见 25 个直接 subdoc，总计 1,151 节点触发真实 FlowDoc 413）→ 立即 409 中止，0 丢失；
+    4.  历史空 `meta={}` `session-drafts-*` 直连 `PUT` 仅允许回填合法白名单 `systemRole`/`sessionId`，伪造劫持返回 403；
+    5.  1f3a814b P1 核心复现：普通 6-subdoc 文档 + 4×2.2MB 大 meta 触发真实 413 折半，绝不拆删任何 subdoc，并发转正 6/6 完整存活；
+    6.  单个 6-subdoc 锚点自身超 8 MiB `MAX_PLAN_BYTES` → 真实 FlowDoc 413 → fail-closed 409 且 6/6 subdocs 完整保留。
+    """
+    extra_sock = pytestconfig._flops_test_sandbox.start_extra_redis()
+    _fd_tree_delete, _fd_tree_write, fd_server = _load_real_flowdoc_modules(
+        extra_sock, pytestconfig._flops_test_sandbox.root
+    )
+    env = draft_env
+    monkeypatch.setattr(env.server, "_inbox_sse_broadcast_line", AsyncMock())
+    monkeypatch.setattr(env.server, "_inbox_sse_notify_conversation_awaiting_user", AsyncMock())
+    monkeypatch.setattr(env.server, "_inbox_sse_notify_sidebar_refresh", AsyncMock())
+    monkeypatch.setattr(env.server._realtime_call_manager, "has_active_call_async", AsyncMock(return_value=False))
+
+    fd_http = _IsolatedFlowDocHttpServer(fd_server, extra_sock, env.uid)
+    fd_http.start()
+    try:
+        _wire_real_http_flowdoc(monkeypatch, env, fd_http.base_url)
+
+        async def _run() -> None:
+            from agent.conversation_system.data import deletions as deletion_data
+            from agent.tools.flowdoc import draft_area
+            from fastapi import HTTPException
+
+            # ── 场景 4：历史空 meta={} session-drafts-* 直连 PUT 回填白名单 ──
+            await _fd_seed_tree(
+                extra_sock,
+                env.uid,
+                [
+                    {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                    {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                    {"id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u", "children": ["sf_leg"]},
+                    {"id": "sf_leg", "type": "folder", "name": "session-drafts-leg1", "parentId": "tmp_u", "children": [], "meta": {}},
+                ],
+                "root_u",
+            )
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                hdrs = {"Authorization": "Bearer real-isolated-token"}
+                r_hijack = await client.put(
+                    f"{fd_http.base_url}/api/tree/item/sf_leg",
+                    headers=hdrs,
+                    json={"meta": {"systemRole": "hijack", "sessionId": "other"}},
+                )
+                assert r_hijack.status_code == 403
+                assert r_hijack.json().get("error_code") == "protected_system_draft_container"
+
+                r_bad_sid = await client.put(
+                    f"{fd_http.base_url}/api/tree/item/sf_leg",
+                    headers=hdrs,
+                    json={"meta": {"systemRole": "session_draft_area", "sessionId": "wrong"}},
+                )
+                assert r_bad_sid.status_code == 403
+
+                r_ok_bf = await client.put(
+                    f"{fd_http.base_url}/api/tree/item/sf_leg",
+                    headers=hdrs,
+                    json={"meta": {"systemRole": "session_draft_area", "sessionId": "leg1"}},
+                )
+                assert r_ok_bf.status_code == 200
+
+                r_tamper_after = await client.put(
+                    f"{fd_http.base_url}/api/tree/item/sf_leg",
+                    headers=hdrs,
+                    json={"meta": {"systemRole": "other"}},
+                )
+                assert r_tamper_after.status_code == 403
+
+            # ── 场景 1A：单锚点 450 个 unattached subdocs 并发转正 → 全部 450 个子文档 100% 完整存活 ──
+            cid_450p = env.create_conv("conv_anchor_450_promote")
+            items_450: Dict[str, Dict[str, Any]] = {
+                "root_u": {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                "formal_u": {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                "tmp_u": {
+                    "id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u",
+                    "children": ["sf_450p"], "meta": {"systemRole": "session_drafts_root"},
+                },
+                "sf_450p": {
+                    "id": "sf_450p", "type": "folder", "name": f"session-drafts-{cid_450p}", "parentId": "tmp_u",
+                    "children": ["a450p", "sib450p"], "meta": {"systemRole": "session_draft_area", "sessionId": cid_450p},
+                },
+                "sib450p": {"id": "sib450p", "type": "document", "name": "Sib450", "parentId": "sf_450p", "children": []},
+            }
+            sub_entries_450 = []
+            for j in range(450):
+                sid = f"a450p_s{j}"
+                sub_entries_450.append({"id": sid, "title": f"Sub {j}"})
+                items_450[sid] = {
+                    "id": sid, "type": "document", "name": f"Sub {j}", "parentId": "a450p",
+                    "children": [], "meta": {"skipTreeAttach": True, "subdocOf": "a450p"},
+                }
+            items_450["a450p"] = {
+                "id": "a450p", "type": "paper", "name": "Paper450", "parentId": "sf_450p",
+                "children": [], "meta": {"subdocs": sub_entries_450},
+            }
+            await _fd_seed_tree(extra_sock, env.uid, list(items_450.values()), "root_u")
+
+            orig_bd = draft_area.batch_delete_items
+            promoted_flag = {"done": False}
+            seen_batches_450p: List[List[str]] = []
+
+            async def _bd_promote_before_anchor(base: str, auth: str, ids: List[str], **kw: Any) -> Dict[str, Any]:
+                seen_batches_450p.append(list(ids))
+                assert not any(str(x).startswith("a450p_s") for x in ids), f"Subdoc peeled! {ids[:5]}"
+                if "a450p" in ids and not promoted_flag["done"]:
+                    promoted_flag["done"] = True
+                    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                        rp = await client.put(
+                            f"{fd_http.base_url}/api/tree/item/a450p",
+                            headers={"Authorization": "Bearer real-isolated-token"},
+                            json={"parentId": "formal_u"},
+                        )
+                        assert rp.status_code == 200
+                return await orig_bd(base, auth, ids, **kw)
+
+            monkeypatch.setattr(draft_area, "batch_delete_items", _bd_promote_before_anchor)
+            res_450p = await env.server.delete_conversation(
+                cid_450p,
+                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_450p}"),
+                user_id=env.uid,
+                x_client_instance_id=None,
+            )
+            assert res_450p["message"] == "Conversation deleted successfully"
+            assert promoted_flag["done"] is True
+            a450p_after = await _fd_get_node(extra_sock, "a450p")
+            assert a450p_after is not None and a450p_after["parentId"] == "formal_u"
+            assert len(a450p_after["meta"]["subdocs"]) == 450
+            for j in (0, 89, 90, 225, 449):
+                assert await _fd_get_node(extra_sock, f"a450p_s{j}") is not None
+            assert await _fd_get_node(extra_sock, "sf_450p") is None
+            assert await _fd_get_node(extra_sock, "sib450p") is None
+
+            # ── 场景 1B：单锚点 450 个 unattached subdocs 未转正 → 单个原子 [a450d] 一次删净（0 拆分、0 次 413） ──
+            monkeypatch.setattr(draft_area, "batch_delete_items", orig_bd)
+            cid_450d = env.create_conv("conv_anchor_450_delete")
+            items_450d: Dict[str, Dict[str, Any]] = {
+                "root_u": {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                "formal_u": {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                "tmp_u": {
+                    "id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u",
+                    "children": ["sf_450d"], "meta": {"systemRole": "session_drafts_root"},
+                },
+                "sf_450d": {
+                    "id": "sf_450d", "type": "folder", "name": f"session-drafts-{cid_450d}", "parentId": "tmp_u",
+                    "children": ["a450d"], "meta": {"systemRole": "session_draft_area", "sessionId": cid_450d},
+                },
+            }
+            sub_entries_450d = []
+            for j in range(450):
+                sid = f"a450d_s{j}"
+                sub_entries_450d.append({"id": sid, "title": f"Sub {j}"})
+                items_450d[sid] = {
+                    "id": sid, "type": "document", "name": f"Sub {j}", "parentId": "a450d",
+                    "children": [], "meta": {"skipTreeAttach": True, "subdocOf": "a450d"},
+                }
+            items_450d["a450d"] = {
+                "id": "a450d", "type": "paper", "name": "Paper450Del", "parentId": "sf_450d",
+                "children": [], "meta": {"subdocs": sub_entries_450d},
+            }
+            await _fd_seed_tree(extra_sock, env.uid, list(items_450d.values()), "root_u")
+
+            seen_batches_450d: List[List[str]] = []
+
+            async def _bd_spy_450d(base: str, auth: str, ids: List[str], **kw: Any) -> Dict[str, Any]:
+                seen_batches_450d.append(list(ids))
+                assert not any(str(x).startswith("a450d_s") for x in ids)
+                return await orig_bd(base, auth, ids, **kw)
+
+            monkeypatch.setattr(draft_area, "batch_delete_items", _bd_spy_450d)
+            res_450d = await env.server.delete_conversation(
+                cid_450d,
+                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_450d}"),
+                user_id=env.uid,
+                x_client_instance_id=None,
+            )
+            assert res_450d["message"] == "Conversation deleted successfully"
+            assert ["a450d"] in seen_batches_450d
+            assert await _fd_get_node(extra_sock, "sf_450d") is None
+            assert await _fd_get_node(extra_sock, "a450d") is None
+            assert await _fd_get_node(extra_sock, "a450d_s0") is None
+            assert await _fd_get_node(extra_sock, "a450d_s449") is None
+
+            # ── 场景 2：单锚点 950 个 unattached subdocs（> MAX_ATOMIC_ANCHOR_NODES = 900）──
+            monkeypatch.setattr(draft_area, "batch_delete_items", orig_bd)
+            cid_950 = env.create_conv("conv_anchor_950_oversized")
+            items_950: Dict[str, Dict[str, Any]] = {
+                "root_u": {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                "formal_u": {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                "tmp_u": {
+                    "id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u",
+                    "children": ["sf_950"], "meta": {"systemRole": "session_drafts_root"},
+                },
+                "sf_950": {
+                    "id": "sf_950", "type": "folder", "name": f"session-drafts-{cid_950}", "parentId": "tmp_u",
+                    "children": ["sib_950", "a950"], "meta": {"systemRole": "session_draft_area", "sessionId": cid_950},
+                },
+                "sib_950": {"id": "sib_950", "type": "document", "name": "Sib950", "parentId": "sf_950", "children": []},
+            }
+            sub_entries_950 = []
+            for j in range(950):
+                sid = f"a950_s{j}"
+                sub_entries_950.append({"id": sid, "title": f"Sub {j}"})
+                items_950[sid] = {
+                    "id": sid, "type": "document", "name": f"Sub {j}", "parentId": "a950",
+                    "children": [], "meta": {"skipTreeAttach": True, "subdocOf": "a950"},
+                }
+            items_950["a950"] = {
+                "id": "a950", "type": "paper", "name": "Paper950", "parentId": "sf_950",
+                "children": [], "meta": {"subdocs": sub_entries_950},
+            }
+            await _fd_seed_tree(extra_sock, env.uid, list(items_950.values()), "root_u")
+
+            bd_called_950 = {"n": 0}
+
+            async def _bd_must_not_run(base: str, auth: str, ids: List[str], **kw: Any) -> Dict[str, Any]:
+                bd_called_950["n"] += 1
+                return await orig_bd(base, auth, ids, **kw)
+
+            monkeypatch.setattr(draft_area, "batch_delete_items", _bd_must_not_run)
+            with pytest.raises(HTTPException) as exc_950_pre:
+                await env.server.delete_conversation(
+                    cid_950,
+                    _make_http_request(method="DELETE", path=f"/api/conversations/{cid_950}"),
+                    user_id=env.uid,
+                    x_client_instance_id=None,
+                )
+            assert exc_950_pre.value.status_code == 409
+            assert exc_950_pre.value.detail["code"] == "draft_anchor_exceeds_atomic_limit"
+            assert exc_950_pre.value.detail["oversized_anchor_ids"] == ["a950"]
+            assert bd_called_950["n"] == 0
+            assert deletion_data.is_conversation_deleting(cid_950, user_id=env.uid) is False
+
+            batch_950 = deletion_data.begin_deletion_batch(env.uid, cid_950, [cid_950], delete_drafts=True)
+            res_exec_950 = await env.server.execute_recoverable_deletion_batch(
+                batch_950,
+                flops_authorization="Bearer real-isolated-token",
+            )
+            assert res_exec_950["ok"] is False
+            assert res_exec_950["http_status"] == 409
+            assert res_exec_950["detail"]["code"] == "draft_anchor_exceeds_atomic_limit"
+            assert res_exec_950["detail"]["deletion_state"] == "deleting"
+            assert res_exec_950["detail"]["retryable"] is True
+            assert res_exec_950["detail"]["oversized_anchor_ids"] == ["a950"]
+            assert bd_called_950["n"] == 0
+            assert deletion_data.is_conversation_deleting(cid_950, user_id=env.uid) is True
+            assert await _fd_get_node(extra_sock, "sib_950") is not None
+            assert await _fd_get_node(extra_sock, "a950") is not None
+            assert await _fd_get_node(extra_sock, "a950_s0") is not None
+            assert await _fd_get_node(extra_sock, "a950_s949") is not None
+
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                rmov = await client.put(
+                    f"{fd_http.base_url}/api/tree/item/a950",
+                    headers={"Authorization": "Bearer real-isolated-token"},
+                    json={"parentId": "formal_u"},
+                )
+                assert rmov.status_code == 200
+            monkeypatch.setattr(draft_area, "batch_delete_items", orig_bd)
+            res_950_done = await env.server.delete_conversation(
+                cid_950,
+                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_950}"),
+                user_id=env.uid,
+                x_client_instance_id=None,
+            )
+            assert res_950_done["message"] == "Conversation deleted successfully"
+            assert deletion_data.is_conversation_deleting(cid_950, user_id=env.uid) is False
+            assert await _fd_get_node(extra_sock, "sf_950") is None
+            assert await _fd_get_node(extra_sock, "sib_950") is None
+            a950_formal = await _fd_get_node(extra_sock, "a950")
+            assert a950_formal is not None and a950_formal["parentId"] == "formal_u"
+            assert len(a950_formal["meta"]["subdocs"]) == 950
+            assert await _fd_get_node(extra_sock, "a950_s0") is not None
+            assert await _fd_get_node(extra_sock, "a950_s949") is not None
+
+            # ── 场景 3：隐藏嵌套 unattached subdocs（get_tree 仅见 25 个直连 subdoc，真实共 1,151 节点触发真实 FlowDoc 413）──
+            cid_nested = env.create_conv("conv_anchor_hidden_nested_413")
+            items_nested: Dict[str, Dict[str, Any]] = {
+                "root_u": {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                "formal_u": {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                "tmp_u": {
+                    "id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u",
+                    "children": ["sf_hid"], "meta": {"systemRole": "session_drafts_root"},
+                },
+                "sf_hid": {
+                    "id": "sf_hid", "type": "folder", "name": f"session-drafts-{cid_nested}", "parentId": "tmp_u",
+                    "children": ["a_hid"], "meta": {"systemRole": "session_draft_area", "sessionId": cid_nested},
+                },
+            }
+            top_subs = []
+            for j in range(25):
+                mid_id = f"ah_m{j}"
+                top_subs.append({"id": mid_id, "title": f"Mid {j}"})
+                deep_subs = []
+                for k in range(45):
+                    deep_id = f"ah_m{j}_d{k}"
+                    deep_subs.append({"id": deep_id, "title": f"Deep {j}-{k}"})
+                    items_nested[deep_id] = {
+                        "id": deep_id, "type": "document", "name": f"Deep {j}-{k}", "parentId": mid_id,
+                        "children": [], "meta": {"skipTreeAttach": True, "subdocOf": mid_id},
+                    }
+                items_nested[mid_id] = {
+                    "id": mid_id, "type": "paper", "name": f"Mid {j}", "parentId": "a_hid",
+                    "children": [], "meta": {"skipTreeAttach": True, "subdocOf": "a_hid", "subdocs": deep_subs},
+                }
+            items_nested["a_hid"] = {
+                "id": "a_hid", "type": "paper", "name": "HiddenNestedAnchor", "parentId": "sf_hid",
+                "children": [], "meta": {"subdocs": top_subs},
+            }
+            await _fd_seed_tree(extra_sock, env.uid, list(items_nested.values()), "root_u")
+
+            cres_hid = await draft_area.cleanup_session_draft_folder(
+                base_url=fd_http.base_url,
+                auth_header="Bearer real-isolated-token",
+                user_id=env.uid,
+                conversation_id=cid_nested,
+            )
+            assert cres_hid["ok"] is False
+            assert cres_hid["http_status"] == 409
+            assert cres_hid["error_code"] == "draft_anchor_exceeds_atomic_limit"
+            assert cres_hid["oversized_anchor_ids"] == ["a_hid"]
+            assert await _fd_get_node(extra_sock, "a_hid") is not None
+            assert await _fd_get_node(extra_sock, "ah_m0") is not None
+            assert await _fd_get_node(extra_sock, "ah_m24_d44") is not None
+
+            # ── 场景 5（1f3a814b P1 核心复现）：普通 6-subdoc 文档 + 4×2.2MB 大 meta 触发真实 413 折半，绝不拆删任何 subdoc，并发转正 6/6 完整存活 ──
+            cid_6m = env.create_conv("conv_anchor_6_subdocs_large_meta")
+            big_blob = "X" * (2_200_000)
+            items_6m: Dict[str, Dict[str, Any]] = {
+                "root_u": {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                "formal_u": {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                "tmp_u": {
+                    "id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u",
+                    "children": ["sf_6m"], "meta": {"systemRole": "session_drafts_root"},
+                },
+                "sf_6m": {
+                    "id": "sf_6m", "type": "folder", "name": f"session-drafts-{cid_6m}", "parentId": "tmp_u",
+                    "children": ["paper_6m", "big_m0", "big_m1", "big_m2", "big_m3"],
+                    "meta": {"systemRole": "session_draft_area", "sessionId": cid_6m},
+                },
+            }
+            for bi in range(4):
+                items_6m[f"big_m{bi}"] = {
+                    "id": f"big_m{bi}", "type": "document", "name": f"BigMeta{bi}", "parentId": "sf_6m",
+                    "children": [], "meta": {"pad": big_blob},
+                }
+            sub6_entries = []
+            for j in range(6):
+                sid = f"s6m_{j}"
+                sub6_entries.append({"id": sid, "title": f"Sub6 {j}"})
+                items_6m[sid] = {
+                    "id": sid, "type": "document", "name": f"Sub6 {j}", "parentId": "paper_6m",
+                    "children": [], "meta": {"skipTreeAttach": True, "subdocOf": "paper_6m"},
+                }
+            items_6m["paper_6m"] = {
+                "id": "paper_6m", "type": "paper", "name": "Paper6Normal", "parentId": "sf_6m",
+                "children": [], "meta": {"subdocs": sub6_entries},
+            }
+            await _fd_seed_tree(extra_sock, env.uid, list(items_6m.values()), "root_u")
+
+            promoted_6m = {"done": False}
+            saw_413_6m = {"n": 0}
+
+            async def _bd_6m_promote(base: str, auth: str, ids: List[str], **kw: Any) -> Dict[str, Any]:
+                assert not any(str(x).startswith("s6m_") for x in ids), f"P1 REGRESSION: 6-subdoc peeled! {ids}"
+                if "paper_6m" in ids and not promoted_6m["done"]:
+                    promoted_6m["done"] = True
+                    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+                        rp = await client.put(
+                            f"{fd_http.base_url}/api/tree/item/paper_6m",
+                            headers={"Authorization": "Bearer real-isolated-token"},
+                            json={"parentId": "formal_u"},
+                        )
+                        assert rp.status_code == 200
+                try:
+                    return await orig_bd(base, auth, ids, **kw)
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 413:
+                        saw_413_6m["n"] += 1
+                    raise
+
+            monkeypatch.setattr(draft_area, "batch_delete_items", _bd_6m_promote)
+            res_6m = await env.server.delete_conversation(
+                cid_6m,
+                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_6m}"),
+                user_id=env.uid,
+                x_client_instance_id=None,
+            )
+            assert res_6m["message"] == "Conversation deleted successfully"
+            assert saw_413_6m["n"] >= 1, "Must genuinely trigger 413 MAX_PLAN_BYTES!"
+            assert promoted_6m["done"] is True
+            p6_after = await _fd_get_node(extra_sock, "paper_6m")
+            assert p6_after is not None and p6_after["parentId"] == "formal_u"
+            assert len(p6_after["meta"]["subdocs"]) == 6
+            for j in range(6):
+                assert await _fd_get_node(extra_sock, f"s6m_{j}") is not None
+            assert await _fd_get_node(extra_sock, "sf_6m") is None
+
+            # ── 场景 6：单个 6-subdoc 锚点自身超过 8 MiB MAX_PLAN_BYTES → 真实 FlowDoc 413 → fail-closed 409 且 6/6 subdocs 完整保留 ──
+            monkeypatch.setattr(draft_area, "batch_delete_items", orig_bd)
+            cid_6huge = env.create_conv("conv_anchor_6_subdocs_self_over_8mb")
+            items_6h: Dict[str, Dict[str, Any]] = {
+                "root_u": {"id": "root_u", "type": "folder", "name": "", "parentId": None, "children": ["tmp_u", "formal_u"]},
+                "formal_u": {"id": "formal_u", "type": "folder", "name": "Formal", "parentId": "root_u", "children": []},
+                "tmp_u": {
+                    "id": "tmp_u", "type": "folder", "name": "tmp", "parentId": "root_u",
+                    "children": ["sf_6h"], "meta": {"systemRole": "session_drafts_root"},
+                },
+                "sf_6h": {
+                    "id": "sf_6h", "type": "folder", "name": f"session-drafts-{cid_6huge}", "parentId": "tmp_u",
+                    "children": ["paper_6h"], "meta": {"systemRole": "session_draft_area", "sessionId": cid_6huge},
+                },
+            }
+            sub6h_entries = []
+            for j in range(6):
+                sid = f"s6h_{j}"
+                sub6h_entries.append({"id": sid, "title": f"Sub6Huge {j}"})
+                items_6h[sid] = {
+                    "id": sid, "type": "document", "name": f"Sub6Huge {j}", "parentId": "paper_6h",
+                    "children": [], "meta": {"skipTreeAttach": True, "subdocOf": "paper_6h", "pad": "Y" * 1_600_000},
+                }
+            items_6h["paper_6h"] = {
+                "id": "paper_6h", "type": "paper", "name": "Paper6HugeSelf", "parentId": "sf_6h",
+                "children": [], "meta": {"subdocs": sub6h_entries},
+            }
+            await _fd_seed_tree(extra_sock, env.uid, list(items_6h.values()), "root_u")
+
+            with pytest.raises(HTTPException) as exc_6h:
+                await env.server.delete_conversation(
+                    cid_6huge,
+                    _make_http_request(method="DELETE", path=f"/api/conversations/{cid_6huge}"),
+                    user_id=env.uid,
+                    x_client_instance_id=None,
+                )
+            assert exc_6h.value.status_code == 409
+            assert exc_6h.value.detail["code"] == "draft_anchor_exceeds_atomic_limit"
+            assert exc_6h.value.detail["deletion_state"] == "deleting"
+            assert exc_6h.value.detail["oversized_anchor_ids"] == ["paper_6h"]
+            assert deletion_data.is_conversation_deleting(cid_6huge, user_id=env.uid) is True
+            assert await _fd_get_node(extra_sock, "paper_6h") is not None
+            for j in range(6):
+                assert await _fd_get_node(extra_sock, f"s6h_{j}") is not None
+
+        asyncio.run(_run())
+    finally:
+        fd_http.stop()
