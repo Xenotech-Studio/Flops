@@ -3196,3 +3196,271 @@ def test_independent_draft_visibility_lifecycle_and_direct_doc_id_ops(draft_env,
             env.server.delete_conversation_draft_visibility(sess_a, sess_b, user_id="other_user_vis_999")
         )
     assert exc_other_del.value.status_code == 404
+
+
+# ── 16. 真实 fork_conversation 回归：绝不复活父对话手动移除的草稿可见授权 ─────────
+
+def test_fork_preserves_revoked_and_independent_draft_visibility(draft_env, monkeypatch):
+    """真实 fork_conversation 端到端回归：
+    1) 加密父对话 A 持有对 B（conversation_full）、C（conversation_full，保持有效）、
+       D（独立手动授予草稿可见）与 M（conversation_message 单条引用）的授权；
+       手动移除 B 的草稿可见授权后执行真实 fork_conversation → 子对话 A_fork：
+       - B 绝不复活（GET /draft-visibility、聊天侧栏 flowdoc_tree_api_proxy、Agent doc_get_tree 均不可见 B），
+         且不会因 A_fork 继承 authorized_conversation_granularity[B]=="full" 触发历史迁移复活；
+       - A_fork 对 B 的对话内容访问授权完整保留（resolve_ref 仍可解密读取 B 的正文）；
+       - C 与 D 的有效草稿可见授权在 A_fork 正常保留，单条引用 M 仍不授予草稿可见；
+       - 在 A_fork 上再次授予 B 仅影响 A_fork，父对话 A 仍保持撤销态；
+       - 再次 fork A_fork（多代 fork）同样保留撤销态；
+    2) 明文父对话 P 手动移除 Q 后保留独立授权 R，真实 fork_conversation → 子对话 P_fork：
+       - Q 保持撤销态不复活，R 正常保留。
+    """
+    from agent.conversation_system.fork import fork_conversation
+    from flops_agent.crypto import encrypt_with_transport_pub
+    from infra.transport_key import TRANSPORT_KEY
+
+    env = draft_env
+    key_c = b"\x33" * 32
+    key_m = b"\x44" * 32
+    key_fork_1 = b"\x55" * 32
+    key_fork_2 = b"\x66" * 32
+
+    sess_a = env.create_conv("sess_fk_a", key=KEY_A)
+    sess_b = env.create_conv("sess_fk_b", key=KEY_B)
+    sess_c = env.create_conv("sess_fk_c", key=key_c)
+    sess_d = env.create_conv("sess_fk_d")
+    sess_m = env.create_conv("sess_fk_m", key=key_m)
+    env.save_msg(sess_b, "m_fk_b0", 0, key=KEY_B, content="B 的加密正文机密")
+    env.save_msg(sess_c, "m_fk_c0", 0, key=key_c, content="C 的加密正文内容")
+    env.save_msg(sess_m, "m_fk_m0", 0, key=key_m, content="M 的单条消息内容")
+
+    # 准备 B / C / D / M 各自的草稿文档
+    tmp_node = env.store.add_node(
+        name="tmp",
+        item_type="folder",
+        parent_id="root_u1",
+        meta={"systemRole": "session_drafts_root"},
+    )
+    docs_by_sess: Dict[str, str] = {}
+    for sid, dname in (
+        (sess_b, "Fork_B草稿"),
+        (sess_c, "Fork_C草稿"),
+        (sess_d, "Fork_D独立草稿"),
+        (sess_m, "Fork_M单条草稿"),
+    ):
+        sf = env.store.add_node(
+            name=f"session-drafts-{sid}",
+            item_type="folder",
+            parent_id=tmp_node["id"],
+            meta={"systemRole": "session_draft_area", "sessionId": sid},
+        )
+        doc = env.store.add_node(name=dname, item_type="document", parent_id=sf["id"], markdown=f"body-{sid}")
+        docs_by_sess[sid] = doc["id"]
+
+    # 父对话 A 持有 B(full)、C(full)、M(message) 的加密引用凭证，以及 D 的独立草稿可见授权
+    grants.persist_grants(
+        env.r,
+        env.uid,
+        sess_a,
+        KEY_A,
+        {sess_b: KEY_B, sess_c: key_c, sess_m: key_m},
+        scope="read",
+        granularity={sess_b: "full", sess_c: "full", sess_m: "message"},
+    )
+    grants.grant_draft_visibility(env.r, env.uid, sess_a, [sess_d])
+
+    # 在父对话 A 写入携带 B(full)、C(full)、M(message) 的 flops_refs 消息（加密存储）
+    ref_msg_meta = {
+        "flops_refs": [
+            {
+                "kind": "conversation_full",
+                "source": {"conversation_id": sess_b, "encrypted": True},
+            },
+            {
+                "kind": "conversation_full",
+                "source": {"conversation_id": sess_c, "encrypted": True},
+            },
+            {
+                "kind": "conversation_message",
+                "source": {"conversation_id": sess_m, "encrypted": True, "msg_id": "m_fk_m0", "message_role": "user"},
+            },
+        ]
+    }
+    env.save_msg(sess_a, "m_fk_a0", 0, key=KEY_A, content="引用 B/C/M 的问题", metadata=ref_msg_meta)
+    env.save_msg(sess_a, "m_fk_a1", 1, key=KEY_A, role="assistant", content="已阅读引用")
+
+    # 父对话 A 手动移除 B 的草稿可见授权（不撤销对话内容授权）
+    del_b = asyncio.run(env.server.delete_conversation_draft_visibility(sess_a, sess_b, user_id=env.uid))
+    assert del_b["ok"] is True and del_b["revoked"] is True
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: Any) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.content = json.dumps(payload).encode("utf-8")
+            self.headers = {"content-type": "application/json"}
+
+        def json(self) -> Any:
+            return self._payload
+
+    class FakeTreeHttp:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def request(self, method: str, url: str, **_kw):
+            return FakeResp(200, {"ok": True, "tree": env.store.flat_tree()})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeTreeHttp)
+
+    def _sidebar_ids(cid: str, key: Optional[bytes] = None) -> Set[str]:
+        hdrs: List[tuple[bytes, bytes]] = [(b"authorization", b"Bearer test-token")]
+        if key is not None:
+            wire = base64.b64encode(encrypt_with_transport_pub(TRANSPORT_KEY, key)).decode("ascii")
+            hdrs.append((b"x-flops-k-conv-wire", wire.encode("ascii")))
+        resp = asyncio.run(
+            flowdoc_api.flowdoc_tree_api_proxy(
+                "tree",
+                _make_http_request(method="GET", path="/api/flowdoc/tx/tree", headers=hdrs),
+                user_id=env.uid,
+                conversation_id=cid,
+            )
+        )
+        assert resp.status_code == 200
+        return {n["id"] for n in json.loads(bytes(resp.body).decode())["tree"]}
+
+    # 执行真实加密 fork_conversation: A -> A_fork
+    fk1 = fork_conversation(
+        env.r,
+        env.uid,
+        sess_a,
+        k_parent=KEY_A,
+        k_child=key_fork_1,
+        k_child_blob_b64="blob_fork_1",
+        new_title_ciphertext=grants.encrypt_value("加密父对话（续）", key_fork_1),
+        new_title_plain=None,
+        wrapped_parent_kconv_b64=grants.encrypt_value(base64.b64encode(KEY_A).decode("ascii"), key_fork_1),
+    )
+    fork_cid = fk1["id"]
+
+    # 1) B 绝不在 A_fork 上复活（即使 A_fork 继承了 authorized_conversation_granularity[B]=="full"）
+    assert fk1["meta"].get("authorized_conversation_granularity", {}).get(sess_b) == "full"
+    assert sess_b in (fk1["meta"].get("draft_visibility_revoked") or [])
+    assert sess_b not in (fk1["meta"].get("draft_visibility_grants") or [])
+
+    ok_b, reason_b = grants.is_draft_visibility_granted(
+        env.r, env.uid, fork_cid, sess_b, current_key=key_fork_1
+    )
+    assert ok_b is False and reason_b == "draft_visibility_revoked"
+
+    vis_fork = asyncio.run(
+        env.server.list_conversation_draft_visibility(
+            fork_cid,
+            _make_http_request(path=f"/api/conversations/{fork_cid}/draft-visibility"),
+            user_id=env.uid,
+        )
+    )
+    vis_ids = [g["conversation_id"] for g in vis_fork["grants"]]
+    assert sess_b not in vis_ids
+    assert sess_m not in vis_ids
+    assert sess_c in vis_ids
+    assert sess_d in vis_ids
+
+    # 聊天侧栏与 Agent doc_get_tree 均不泄露已撤销的 B 与单条引用 M，同时正常显示 C 与 D
+    sb_fork = _sidebar_ids(fork_cid, key_fork_1)
+    assert docs_by_sess[sess_b] not in sb_fork
+    assert docs_by_sess[sess_m] not in sb_fork
+    assert docs_by_sess[sess_c] in sb_fork
+    assert docs_by_sess[sess_d] in sb_fork
+
+    tok_fk = set_active_kconv(key_fork_1)
+    try:
+        tree_fk = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(fork_cid, "doc_get_tree")))
+        assert "Fork_B草稿" not in tree_fk["tree"]
+        assert "Fork_M单条草稿" not in tree_fk["tree"]
+        assert "Fork_C草稿" in tree_fk["tree"]
+        assert "Fork_D独立草稿" in tree_fk["tree"]
+
+        # 2) A_fork 对 B 的对话内容访问授权仍然完整保留（resolve_ref 正常解密读取 B 的消息）
+        ref_b = refs.resolve_ref(
+            env.r,
+            env.uid,
+            fork_cid,
+            key_fork_1,
+            {"kind": "conversation_full", "source": {"conversation_id": sess_b, "encrypted": True}},
+        )
+        assert ref_b["success"] is True
+        assert any("B 的加密正文机密" in str(m.get("content") or "") for m in ref_b["messages"])
+    finally:
+        clear_active_kconv(tok_fk)
+
+    # 3) 多代 fork (A_fork -> A_fork_2) 仍保留撤销态，不复活 B
+    fk2 = fork_conversation(
+        env.r,
+        env.uid,
+        fork_cid,
+        k_parent=key_fork_1,
+        k_child=key_fork_2,
+        k_child_blob_b64="blob_fork_2",
+        new_title_ciphertext=grants.encrypt_value("加密父对话（续2）", key_fork_2),
+        new_title_plain=None,
+        wrapped_parent_kconv_b64=grants.encrypt_value(base64.b64encode(key_fork_1).decode("ascii"), key_fork_2),
+    )
+    assert docs_by_sess[sess_b] not in _sidebar_ids(fk2["id"], key_fork_2)
+    assert docs_by_sess[sess_c] in _sidebar_ids(fk2["id"], key_fork_2)
+
+    # 4) 在 A_fork 上手动再次授予 B：A_fork 恢复可见，但父对话 A 仍保持撤销态
+    regrant_fk = asyncio.run(
+        env.server.grant_conversation_draft_visibility(
+            fork_cid, {"target_conversation_id": sess_b}, user_id=env.uid
+        )
+    )
+    assert regrant_fk["ok"] is True
+    assert docs_by_sess[sess_b] in _sidebar_ids(fork_cid, key_fork_1)
+    assert docs_by_sess[sess_b] not in _sidebar_ids(sess_a, KEY_A)
+
+    # 5) 明文对话真实 fork：同样保留手动撤销态 Q 且保留有效独立授权 R
+    sess_p = env.create_conv("sess_fk_plain_p")
+    sess_q = env.create_conv("sess_fk_plain_q")
+    sess_r = env.create_conv("sess_fk_plain_r")
+    for sid, dname in ((sess_q, "Plain_Q草稿"), (sess_r, "Plain_R草稿")):
+        sf = env.store.add_node(
+            name=f"session-drafts-{sid}",
+            item_type="folder",
+            parent_id=tmp_node["id"],
+            meta={"systemRole": "session_draft_area", "sessionId": sid},
+        )
+        docs_by_sess[sid] = env.store.add_node(name=dname, item_type="document", parent_id=sf["id"], markdown="p").get("id")
+
+    grants.grant_draft_visibility(env.r, env.uid, sess_p, [sess_q, sess_r])
+    env.save_msg(
+        sess_p,
+        "m_fk_p0",
+        0,
+        content="明文引用 Q",
+        metadata={"flops_refs": [{"kind": "conversation_full", "source": {"conversation_id": sess_q, "encrypted": False}}]},
+    )
+    env.save_msg(sess_p, "m_fk_p1", 1, role="assistant", content="好的")
+    asyncio.run(env.server.delete_conversation_draft_visibility(sess_p, sess_q, user_id=env.uid))
+
+    fk_plain = fork_conversation(
+        env.r,
+        env.uid,
+        sess_p,
+        k_parent=None,
+        k_child=None,
+        k_child_blob_b64=None,
+        new_title_ciphertext=None,
+        new_title_plain="明文父对话（续）",
+        wrapped_parent_kconv_b64=None,
+    )
+    plain_fork_cid = fk_plain["id"]
+    sb_plain_fork = _sidebar_ids(plain_fork_cid)
+    assert docs_by_sess[sess_q] not in sb_plain_fork
+    assert docs_by_sess[sess_r] in sb_plain_fork
+    ok_q, reason_q = grants.is_draft_visibility_granted(env.r, env.uid, plain_fork_cid, sess_q)
+    assert ok_q is False and reason_q == "draft_visibility_revoked"

@@ -62,7 +62,11 @@ from agent.conversation_system.data import hybrid_store as _hybrid_store
 from flops_agent.seams.compaction_store import CompactionRecord
 from infra.sqlite import transaction
 from .agent_run_crypto import is_protected_run_text
-from .conversation_grants import authoritative_meta, fork_reference_grants
+from .conversation_grants import (
+    authoritative_meta,
+    fork_draft_visibility_state,
+    fork_reference_grants,
+)
 
 
 __all__ = [
@@ -657,10 +661,16 @@ def fork_conversation(
     selected_compactions = _preserved_compactions(
         plaintext_messages, trimmed_plain, selected_compactions
     )
+    src_auth_meta = authoritative_meta(r, user_id, src_cid)
     ref_grants = fork_reference_grants(
-        authoritative_meta(r, user_id, src_cid), trimmed_plain, src_cid,
+        src_auth_meta, trimmed_plain, src_cid,
         k_parent or b"", k_child or b"",
     ) if src_encrypted else {}
+    draft_vis_state = fork_draft_visibility_state(
+        src_auth_meta,
+        trimmed_plain,
+        retained_full_targets=cast(List[str], ref_grants.get("draft_visibility_grants") or []),
+    )
 
     if src_encrypted:
         from copy import deepcopy
@@ -706,6 +716,9 @@ def fork_conversation(
     child_meta["updated_at"] = now
     child_meta["message_count"] = len(final_messages)
     child_meta.update(ref_grants)
+    child_meta.pop("draft_visibility_grants", None)
+    child_meta.pop("draft_visibility_revoked", None)
+    child_meta.update(draft_vis_state)
 
     # title
     if src_encrypted:

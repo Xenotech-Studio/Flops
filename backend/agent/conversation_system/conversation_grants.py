@@ -522,7 +522,12 @@ def fork_reference_grants(
             keys[target] = base64.b64encode(key).decode("ascii")
     if not keys:
         return {}
-    full_targets = sorted(t for t in keys if target_granularity.get(t, "message") == "full")
+    parent_revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
+    full_targets = sorted(
+        t for t in keys
+        if target_granularity.get(t, "message") == "full" and t not in parent_revoked
+    )
+    revoked_targets = sorted(t for t in keys if t in parent_revoked)
     out: dict[str, Any] = {
         "authorized_conversations_ciphertext": encrypt_value(keys, child_key),
         "authorized_conversations": "[encrypted authorized_conversations]",
@@ -533,4 +538,42 @@ def fork_reference_grants(
     }
     if full_targets:
         out["draft_visibility_grants"] = full_targets
+    if revoked_targets:
+        out["draft_visibility_revoked"] = revoked_targets
+    return out
+
+
+def fork_draft_visibility_state(
+    meta: dict[str, Any],
+    messages: list[dict[str, Any]],
+    *,
+    retained_full_targets: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Fork 时保留父对话的独立草稿区可见授权与手动撤销态，绝不复活父对话已移除的授权。"""
+    parent_grants = set(_normalize_id_list(meta.get("draft_visibility_grants")))
+    parent_revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
+    retained_full: set[str] = {
+        str(t).strip() for t in retained_full_targets if str(t or "").strip()
+    }
+    for message in messages:
+        metadata = cast(dict[str, Any], message.get("metadata") or {})
+        for ref in cast(list[dict[str, Any]], metadata.get("flops_refs") or []):
+            if ref.get("kind") != "conversation_full":
+                continue
+            source = cast(dict[str, Any], ref.get("source") or {})
+            # 加密引用仅由 fork_reference_grants 在换钥成功后经 retained_full_targets 传入，
+            # 避免已失效加密引用凭消息指针复活草稿可见授权。
+            if source.get("encrypted"):
+                continue
+            tcid = str(source.get("conversation_id") or "").strip()
+            if tcid:
+                retained_full.add(tcid)
+
+    child_grants = sorted((parent_grants | retained_full) - parent_revoked)
+    child_revoked = sorted(parent_revoked)
+    out: dict[str, Any] = {}
+    if child_grants:
+        out["draft_visibility_grants"] = child_grants
+    if child_revoked:
+        out["draft_visibility_revoked"] = child_revoked
     return out
