@@ -438,7 +438,7 @@ TOOL_DOC_CREATE_FROM_MD = {
             "properties": {
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 ID（文件夹、根文件夹、另一篇文档的 id，或 \"@drafts\" 表示当前对话草稿箱 /tmp/session-drafts-<sessionid>/）。新文档将作为该节点的子项创建在侧栏树中。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
+                    "description": "父节点 ID（正式文件夹、用户根文件夹或另一篇文档的 id；**仅**存放真正临时/过程性中间资料或用户明确要求放草稿箱时才传 \"@drafts\"）。用户明确要求创建的正式交付文档应放入正式目录：优先遵从指定目录；未指定时结合上下文与 doc_get_tree 合理落位到真实正式目录（不必机械弹窗）；确实不清楚放哪时用 ask_user_question 给出从 doc_get_tree 查到的 2~4 个真实目录选项（卡片自带「其他（可自定义）」输入框支持自填路径），禁止猜测虚构目录，也不要默认塞进 \"@drafts\"。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
                 },
                 "title": {
                     "type": "string",
@@ -472,7 +472,7 @@ TOOL_DOC_CREATE_FOLDER = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 id（某文件夹、用户根文件夹，或 \"@drafts\" 表示当前对话草稿箱）；**省略或空字符串**则在用户**根**下创建。",
+                    "description": "父节点 id（某正式文件夹或用户根文件夹）；**省略或空字符串**则在用户正式**根**下创建；仅在临时/过程性草稿或用户明确要求放草稿箱时才传 \"@drafts\"。",
                 },
             },
             "required": ["name"],

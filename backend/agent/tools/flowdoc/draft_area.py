@@ -2186,10 +2186,12 @@ TOOL_DOC_GET_DRAFT_AREA: Dict[str, Any] = {
         "name": "doc_get_draft_area",
         "description": (
             "获取当前对话专属的 FlowDoc「对话草稿箱」稳定入口（逻辑路径 `/tmp/session-drafts-<sessionid>/`，别名 `@drafts`）。"
+            "**适用边界**：仅用于真正临时、过程性、用户通常无需关心的中间资料（如超长网页原文自动留存）或用户明确要求放入草稿箱时；"
+            "用户明确要求创建的正式交付文档/artifact 应放入正式目录，不要默认写入 `@drafts`。"
             "明文与加密对话均可使用（沿用 FlowDoc 明文存储）。"
             "默认 `create=false` 仅检查草稿箱是否已存在（按需创建，不空建目录）；传 `create=true` 时幂等创建并返回 `folder_id`。"
-            "也可直接在 `doc_create_from_md` / `doc_create_folder` / `doc_move` / `doc_get_tree` / `doc_search` / "
-            "`doc_transcription_create` / `flowbase_base_create` 中将 `parent_id` 或 `root_id` 设为 `\"@drafts\"`。"
+            "需写入草稿区时，也可直接在 `doc_create_from_md` / `doc_create_folder` / `doc_move` / `doc_get_tree` / `doc_search` / "
+            "`doc_transcription_create` / `flowbase_base_create` 中显式将 `parent_id` 或 `root_id` 设为 `\"@drafts\"`。"
         ),
         "parameters": {
             "type": "object",

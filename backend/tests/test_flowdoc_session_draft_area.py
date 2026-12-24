@@ -2649,3 +2649,232 @@ def test_fetch_url_rendered_real_http_oversize_draft_e2e(draft_env):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# ── 14. 正式交付文档落位策略、草稿区边界与 ask_user_question 选项/自定义路径端到端 ──
+
+def test_deliverable_formal_placement_vs_draft_boundary_and_ask_user_custom_path(draft_env):
+    """验证真实注册的提示词/工具定义 + 端到端行为：
+    1) 真实注册的 /tools/flowdoc system_prompt 与工具定义不再引导「未指定目录优先归入 @drafts」；
+    2) 用户交付文档落正式目录（推断目录 / 根目录）且不误建草稿箱；
+    3) 明确 @drafts 写入与 doc_move 转正正式目录仍正常工作；
+    4) 含糊目的地走真实 ask_user_question（提供真实目录选项）→ /ask/answer + resolve_pending_interaction
+       同时验证「点选已有目录」与「其他（可自定义）输入新路径」两条完整闭环。
+    """
+    from types import SimpleNamespace
+    from flops_agent.engine.interaction import InteractionRequest
+    from flops_agent.tools import DEFAULT_REGISTRY, PACKAGE_SYSTEM_PROMPTS
+    from agent.conversation_system.flops_runner import record_ask_user_question
+    from agent.conversation_system.interrupt_helpers import resolve_pending_interaction
+    from agent.tools.sensitive.review import (
+        _get_ask_user_question_key,
+        _get_sensitive_review_key,
+    )
+
+    env = draft_env
+
+    # 1) 真实注册表：核查实际发给模型的包提示词与工具 schema，确保误导文案已彻底消除
+    flowdoc_prompt = PACKAGE_SYSTEM_PROMPTS.get("/tools/flowdoc", "")
+    assert "未指定存放目录时优先归入" not in flowdoc_prompt
+    assert "正式目录" in flowdoc_prompt and "ask_user_question" in flowdoc_prompt and "其他（可自定义）" in flowdoc_prompt
+    for pkg_path, pkg_prompt in PACKAGE_SYSTEM_PROMPTS.items():
+        assert "未指定存放目录时优先归入" not in (pkg_prompt or ""), f"misleading copy remains in {pkg_path}"
+
+    def _registered_tool(name: str) -> Dict[str, Any]:
+        for domain in ("/tools", "/tools/flowdoc", "/tools/web_search"):
+            for t in DEFAULT_REGISTRY.tools_for_domain(domain):
+                fn = t.get("function") or {}
+                if fn.get("name") == name:
+                    return fn
+        raise AssertionError(f"tool {name} not registered")
+
+    fn_create = _registered_tool("doc_create_from_md")
+    fn_draft = _registered_tool("doc_get_draft_area")
+    fn_ask = _registered_tool("ask_user_question")
+    fn_fetch = _registered_tool("fetch_url_rendered")
+    assert "正式目录" in fn_create["parameters"]["properties"]["parent_id"]["description"]
+    assert "不要默认写入 `@drafts`" in fn_draft["description"]
+    assert "其他（可自定义）" in fn_ask["description"]
+    assert "@drafts" in fn_fetch["description"]
+
+    # 准备真实正式目录树
+    cid = env.create_conv("sess_deliverable_policy")
+    proj_a = env.store.add_node(name="工作-项目A", item_type="folder", parent_id="root_u1")
+    kb_notes = env.store.add_node(name="知识库-技术笔记", item_type="folder", parent_id="root_u1")
+
+    tree_res = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(cid, "doc_get_tree")))
+    assert tree_res["success"] is True
+    assert proj_a["id"] in tree_res["tree"] and kb_notes["id"] in tree_res["tree"]
+
+    # 2) 用户交付文档：明确指定目录 & 根目录均落正式目录，且不会空建对话草稿箱
+    r_formal = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {
+                "parent_id": proj_a["id"],
+                "title": "项目A架构方案",
+                "initial_content_from_md": "# 项目A架构方案\n\n正式交付正文",
+            },
+            env.ctx_for(cid, "doc_create_from_md"),
+        )
+    )
+    assert r_formal["success"] is True
+    assert env.store.items[r_formal["doc_id"]]["parentId"] == proj_a["id"]
+
+    r_root = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {
+                "parent_id": "",
+                "title": "个人周报",
+                "initial_content_from_md": "# 个人周报\n\n放在正式根目录",
+            },
+            env.ctx_for(cid, "doc_create_from_md"),
+        )
+    )
+    assert r_root["success"] is True
+    assert env.store.items[r_root["doc_id"]]["parentId"] == "root_u1"
+
+    # 确认以上正式交付操作未触发创建草稿箱
+    r_da_before = asyncio.run(
+        env.server._u_doc_get_draft_area({"create": False}, env.ctx_for(cid, "doc_get_draft_area"))
+    )
+    assert r_da_before["success"] is True and r_da_before["exists"] is False
+
+    # 3) 明确要求写入 @drafts 与 doc_move 转正正式目录不受影响
+    r_draft = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {
+                "parent_id": "@drafts",
+                "title": "中间临时草稿",
+                "initial_content_from_md": "TEMP_INTERMEDIATE_BODY",
+            },
+            env.ctx_for(cid, "doc_create_from_md"),
+        )
+    )
+    assert r_draft["success"] is True
+    draft_doc_id = r_draft["doc_id"]
+    assert env.store.items[env.store.items[draft_doc_id]["parentId"]]["name"] == f"session-drafts-{cid}"
+
+    r_promote = asyncio.run(
+        env.server._u_doc_move(
+            {"item_id": draft_doc_id, "parent_id": kb_notes["id"]},
+            env.ctx_for(cid, "doc_move"),
+        )
+    )
+    assert r_promote["success"] is True
+    assert env.store.items[draft_doc_id]["parentId"] == kb_notes["id"]
+    r_read_promoted = asyncio.run(
+        env.server._u_doc_read({"doc_id": draft_doc_id}, env.ctx_for(cid, "doc_read"))
+    )
+    assert r_read_promoted["success"] is True and "TEMP_INTERMEDIATE_BODY" in r_read_promoted["markdown"]
+
+    # 4) 含糊目的地：真实 execute_tool(ask_user_question) 给出从 doc_get_tree 查到的真实目录选项
+    ask_questions = [
+        {
+            "header": "保存位置",
+            "question": "这篇文档希望保存在哪个正式目录？（也可在下方「其他」自填路径或新目录名）",
+            "multiSelect": False,
+            "options": [
+                {"label": "工作-项目A", "description": f"已有目录 ({proj_a['id']})"},
+                {"label": "知识库-技术笔记", "description": f"已有目录 ({kb_notes['id']})"},
+                {"label": "文档根目录", "description": "直接放在 FlowDoc 正式根目录"},
+            ],
+        }
+    ]
+    ask_call = SimpleNamespace(
+        id="tc_ask_place_1",
+        function=SimpleNamespace(
+            name="ask_user_question",
+            arguments=json.dumps({"questions": ask_questions}, ensure_ascii=False),
+        ),
+    )
+    ask_req = asyncio.run(
+        env.server.execute_tool(
+            ask_call,
+            tool_domains=["/tools", "/tools/flowdoc"],
+            user_id=env.uid,
+            conversation_id=cid,
+            flops_authorization="Bearer tok",
+        )
+    )
+    assert isinstance(ask_req, InteractionRequest)
+    assert ask_req.kind == "ask_user_question"
+    norm_qs = ask_req.payload["questions"]
+    assert [o["label"] for o in norm_qs[0]["options"]] == ["工作-项目A", "知识库-技术笔记", "文档根目录"]
+
+    # 4a) 用户点选真实候选目录 -> 经真实 /ask/answer + resolve_pending_interaction 返回选择 -> 落对应正式目录
+    fake_runner = SimpleNamespace(user_id=env.uid, conversation_id=cid, chat_run_id="run_ask_preset", aq_created_at=None)
+    record_ask_user_question(fake_runner, norm_qs, tool_index=0, ttl_seconds=600)
+    ans_preset = [{"header": "保存位置", "question": norm_qs[0]["question"], "answer": "工作-项目A"}]
+    sub_preset = asyncio.run(
+        env.server.submit_ask_user_question_answer(cid, {"answers": ans_preset}, user_id=env.uid, x_flops_device_id=None)
+    )
+    assert sub_preset.get("ok") is True or sub_preset.get("status") in ("answered", "ok")
+    resumed_preset = asyncio.run(
+        resolve_pending_interaction(
+            {"kind": "ask_user_question", "tool_call_id": "tc_ask_place_1", "questions": norm_qs},
+            None,
+            user_id=env.uid,
+            conversation_id=cid,
+            redis_client=env.r,
+            execute_tool_fn=env.server.execute_tool,
+            tool_domains=["/tools", "/tools/flowdoc"],
+            client_ip="127.0.0.1",
+            request_id="req_preset",
+            get_sensitive_review_key=_get_sensitive_review_key,
+            get_ask_user_question_key=_get_ask_user_question_key,
+        )
+    )
+    assert resumed_preset is not None and resumed_preset["success"] is True
+    assert resumed_preset["answers"][0]["answer"] == "工作-项目A"
+
+    # 4b) 用户在「其他（可自定义）」填写不在预设中的新路径 "产品规划/Q4复盘" -> 后端无校验阻断原样回传 -> 建正式目录并落位
+    record_ask_user_question(fake_runner, norm_qs, tool_index=0, ttl_seconds=600)
+    ans_custom = [{"header": "保存位置", "question": norm_qs[0]["question"], "answer": "产品规划/Q4复盘"}]
+    sub_custom = asyncio.run(
+        env.server.submit_ask_user_question_answer(cid, {"answers": ans_custom}, user_id=env.uid, x_flops_device_id=None)
+    )
+    assert sub_custom.get("ok") is True or sub_custom.get("status") in ("answered", "ok")
+    resumed_custom = asyncio.run(
+        resolve_pending_interaction(
+            {"kind": "ask_user_question", "tool_call_id": "tc_ask_place_2", "questions": norm_qs},
+            None,
+            user_id=env.uid,
+            conversation_id=cid,
+            redis_client=env.r,
+            execute_tool_fn=env.server.execute_tool,
+            tool_domains=["/tools", "/tools/flowdoc"],
+            client_ip="127.0.0.1",
+            request_id="req_custom",
+            get_sensitive_review_key=_get_sensitive_review_key,
+            get_ask_user_question_key=_get_ask_user_question_key,
+        )
+    )
+    assert resumed_custom is not None and resumed_custom["success"] is True
+    assert resumed_custom["answers"][0]["answer"] == "产品规划/Q4复盘"
+
+    # 按用户自定义路径创建正式文件夹并落位文档
+    f_l1 = asyncio.run(
+        env.server._u_doc_create_folder({"name": "产品规划", "parent_id": ""}, env.ctx_for(cid, "doc_create_folder"))
+    )
+    f_l2 = asyncio.run(
+        env.server._u_doc_create_folder(
+            {"name": "Q4复盘", "parent_id": f_l1["folder_id"]}, env.ctx_for(cid, "doc_create_folder")
+        )
+    )
+    doc_custom = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {
+                "parent_id": f_l2["folder_id"],
+                "title": "Q4复盘总结",
+                "initial_content_from_md": "# Q4复盘总结\n\n用户自填正式路径落地",
+            },
+            env.ctx_for(cid, "doc_create_from_md"),
+        )
+    )
+    assert doc_custom["success"] is True
+    assert env.store.items[doc_custom["doc_id"]]["parentId"] == f_l2["folder_id"]
+    assert env.store.items[f_l1["folder_id"]]["parentId"] == "root_u1"
+    rd_custom = asyncio.run(
+        env.server._u_doc_read({"doc_id": doc_custom["doc_id"]}, env.ctx_for(cid, "doc_read"))
+    )
+    assert rd_custom["success"] is True and "用户自填正式路径落地" in rd_custom["markdown"]
