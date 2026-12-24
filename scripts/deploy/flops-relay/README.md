@@ -1,38 +1,33 @@
 # Flops 专用回源
 
-公网中继终止客户端 HTTPS。回源代理在专用监听上校验 mTLS，按已验证的客户端 IP 限流，并通过受保护的 Unix socket 转发给 Flops。应用依据实际监听类型识别回源请求。原有 TCP 入口可继续服务现有调用方。
+公网中继终止客户端 HTTPS。本机独立的 Nginx 回源站点在专用监听上校验来源地址、mTLS 客户端证书、SNI 与 Host，过滤跨源环境 Cookie，拦截内部与开发路径，并直接回源到由 `start.sh` 在 `screen` 内正常启动的 Flops Uvicorn（`127.0.0.1:9994`）。中继链路不以保留终端客户端真实 IP 为设计目标，原有常规站点与本地回环任务保持不变。
 
 ## 配置参数
 
-部署前按环境填写以下参数，并同步 Nginx 站点、应用入口和测试配置。随附的配置和 launcher 含具体默认值，部署者应先审阅这些值是否适用。
+部署前按环境填写以下参数，并同步 Nginx 站点与测试配置。随附的模板含具体默认值，部署者应先审阅这些值是否适用。
 
 | 参数 | 通用示例或选择依据 |
 | --- | --- |
-| 公网中继域名、回源 SNI 和 HTTP Host | `relay.example.org`，与回源证书 SAN 和应用入口的预期 Host 一致 |
-| 私有回源地址与端口 | `192.0.2.10:18443`，使用实际受控接口和专用端口 |
-| 中继固定出口 | `198.51.100.20/32`，也支持经单独验收的固定私网链路 |
-| 应用 TCP 地址、端口及常规站点 Host | 沿用本地已发布的地址、端口和域名，核对常规站点配置 |
-| 回源 socket、静态文件根及证书路径 | 部署者显式配置，确保代理与 launcher 使用同一 socket |
-| 服务用户 | 由部署者指定。按示例用单一 Unix 用户时，该 UID 下的进程都在回源信任边界内 |
+| 公网中继域名、回源 SNI 和 HTTP Host | `flops-relay.xenotech.studio`，与回源证书 SAN 一致 |
+| 私有回源地址与端口 | `172.16.16.15:18443`，使用实际受控接口和专用端口 |
+| 中继固定出口 | `198.51.100.20/32`，在防火墙与 `identity.conf` 中同时限制，禁止放行 `127.0.0.1` / `::1` |
+| 应用 TCP 地址、端口及常规站点 Host | `start.sh` 正常启动 Uvicorn 监听 `0.0.0.0:9994`，仅信任 `127.0.0.1` 代理头；常规站点保持独立 |
+| 静态文件根及证书路径 | 部署者显式配置，确保服务端证书链与专用客户端 CA 隔离保管 |
 
 ## 信任边界
 
-- 中继从可信的传输层对端取得地址。若中继前还有代理，显式配置并验证其信任范围。删除访客提交的所有 `X-Flops-Relay-Client-IP` 实例，只写入一个纯 IPv4 或 IPv6 地址，无可靠地址时拒绝。固定回源目标、Host 和 SNI，校验服务端证书链及 SAN。
-- 在网络层限制专用回源监听仅接受中继固定出口，并在回源代理校验中继的客户端证书。客户端 CA 必须专用，私钥由各自持有者保管。网络来源和客户端证书都通过后，回源代理才采用重写的 IP。
-- 回源代理移除入站身份头，并用已验证地址生成 `X-Flops-Verified-Client-IP`。应用关闭 Uvicorn 自动代理头处理，只在专用 Unix listener 上接受该头，校验唯一公网地址、Host 与路径，再设置 HTTPS/WSS 和客户端来源。TCP 入口拒绝回源 Host，外部直连使用实际传输来源。保留并明确核查本机旧代理头的信任范围和覆盖规则。
-- 回源 socket 建在服务用户持有的 `0700` 目录，socket 模式为 `0600`。root 和能以该 UID 执行的进程都在信任边界内。单 worker 同时持有 TCP 和 Unix socket，账号、会员隧道和业务状态继续由原应用管理。
-- 同源登录可使用会话 Cookie。跨源普通 API 使用显式 Bearer，浏览器使用 `credentials: "omit"`。中转过滤跨源环境 Cookie，保留应用的 Origin 检查。中继需要转发授权、Origin、Fetch Metadata、Upgrade 和流式请求，不应缓存鉴权响应或记录凭据。认证、权限和账号配额继续由应用执行。
-- 回源提供已构建的 Web、公开 API 与受鉴权的私有端口转发会话。内部和开发路径被拒绝。按需核对客户端固定域名以及 OAuth、CAPTCHA 的域名配置。会员 WSS 和状态各按真实来源限流，常规入口有独立桶，应用账号配额仍共用。
+- 网络层（如 `nftables`）与回源 Nginx `identity.conf` 双重限制专用回源监听仅接受中继固定出口，并校验专用客户端 CA 签发的 mTLS 客户端证书；同时校验 SNI 与 HTTP `Host` 均为中继域名。
+- 中继链路不再解析或透传终端客户端真实 IP：Nginx 直接清空 `X-Flops-Relay-Client-IP`、`X-Flops-Verified-Client-IP` 与 `Forwarded`，并用经验证的非回环中继对端地址 `$remote_addr` 覆盖 `X-Forwarded-For` 与 `X-Real-IP`，同时拒绝 `127.0.0.1` / `::1` 进入回源站点。
+- Flops 通过 `start.sh` 在 `screen`（会话名 `flops`）内正常启动单 worker Uvicorn（`--proxy-headers --forwarded-allow-ips 127.0.0.1`）。来自本机回源 Nginx 的请求会被 Uvicorn 识别为 `https` / `wss` 且 `client` 为中继对端地址（永不为 `127.0.0.1` / `::1`），从而保持 `/internal/*` 的本机回环隔离；非回环直连 TCP 请求的伪造代理头会被 Uvicorn 忽略。
+- 同源登录可使用会话 Cookie。跨源普通 API 使用显式 Bearer，浏览器使用 `credentials: "omit"`。回源 Nginx 过滤跨源与 `same-site`/`cross-site` 环境 Cookie 并隐藏 `Access-Control-Allow-Credentials`，保留应用的 Origin 检查。中继转发授权头、Origin、Fetch Metadata、WebSocket Upgrade 与流式响应（SSE / `file_to_url`），不记录凭据日志。认证、权限和账号配额继续由应用执行。
+- 回源仅提供已构建的 Web、公开 API、WebSocket 与受鉴权的私有端口转发会话（`/portfwd/v1/session`）。`/internal` 与 `/_dev` 路径在 Nginx 侧直接返回 404。由于不再保留终端真实 IP，会员代理 `/api/ws/member-proxy/v1` 与 `/api/member-proxy/v1/status` 在回源侧采用按中继对端聚合的限流桶，常规入口保留独立限流桶，应用层账号配额与权限校验仍共用。
 
 ## 验收与上线
 
-1. 在独立源码副本安装 CI 依赖，使用部署环境的配置副本作为测试对照，生成一次性证书及测试账号。仓库的 `backend/tests/flops_relay_nginx_harness.py` 使用真实应用、临时数据和仅回环的网络命名空间。它接受两个 Nginx 对照文件，检查直连和回源鉴别、鉴权、反伪造、会员桥数据及限流。对于部署环境不同的域名、路由或对照站点，先调整测试夹具。
-2. 保持中继的公网发布关闭。盘点 TCP 现有依赖，创建受限 socket 目录，按需准备系统启动时的目录创建规则。保持数据、配置和单 worker 约束，按 `ingress.py --help` 设置启动参数。双监听需要更新父 launcher，单独热更新子 worker 无法新增监听。安排切换并验证旧 TCP 入口和已有站点。
-3. 安装回源身份与站点配置，先启用网络来源限制，再执行 Nginx 配置检查和 graceful reload。检查其他站点、回源监听、socket 权限和防火墙规则。
-4. 从真实中继链路验证无证书或错误证书拒绝、访客提交的伪造头被替换、实际不同来源各用自己的限流额度。使用测试账号复查同源会话、权限、会员桥、上传/SSE、长连接及旧入口。两端验收通过后发布公网入口。
+1. 使用仓库的 `backend/tests/flops_relay_nginx_harness.py` 在隔离回环网络命名空间与临时沙箱数据库内验证真实 `server:app` + 标准 Uvicorn + 真实 Nginx 配置（覆盖 mTLS、来源限制、SNI/Host 固定、代理头覆盖与反伪造、`/internal` 与 `/_dev` 拦截、登录与 SRP、同源/跨源 Cookie 与权限、会员代理 WSS 数据回环与限流、SSE 流式及常规入口回归）。
+2. 在部署机核查现役 `screen`、监听端口与活跃连接，备份现役 Nginx 配置后，切换 Flops 到 `start.sh`（`screen -dmS flops`），更新 `/etc/nginx/flops-relay/identity.conf` 与 `/etc/nginx/conf.d/flops-relay-origin.conf`，执行 `nginx -t` 并 graceful reload。
+3. 核验常规入口与中继入口的 HTTP、鉴权、WebSocket、流式响应与防火墙/mTLS 拒绝策略。
 
 ## 回退和运行影响
 
-先停止中继转发并按需关闭存量 relay WSS。撤下新增站点，检查 Nginx 配置后 graceful reload，再撤销专用网络放行。保留双监听 launcher 时，旧 TCP 客户端可继续使用；如需恢复旧 launcher，先撤回源站点，再按应用关停流程切换。重启会终止当前连接，部分应用状态和字节流需要重新建立。
-
-新旧入口共享后端和会员桥容量。直连仍保有原有暴露面。升级 Uvicorn、改变传输实现、改变服务用户或监听布局后，重新验证双监听识别与转发头隔离。
+先保留原配置备份；如回源站点异常，恢复备份的 `/etc/nginx/conf.d/flops-relay-origin.conf` 与 `/etc/nginx/flops-relay/identity.conf` 并执行 `nginx -t && systemctl reload nginx`。新旧入口共享单 worker 后端和会员桥容量，切换重启进程会中断当前长连接，客户端将自动重连。

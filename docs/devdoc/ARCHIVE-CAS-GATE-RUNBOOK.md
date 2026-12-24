@@ -5,14 +5,14 @@
 在本机通过只读核查（`ps`、`ss`、`/proc/*/fd`、Nginx 配置与 SQLite `?mode=ro`）确认的真实部署形态：
 
 - **SQLite 数据库**：单库文件 `/home/ubuntu/database/flops.sqlite`（WAL 模式，`FLOPS_SQLITE_PATH` 可覆盖），已存在 `conversation_archive_revisions` 历史数据，因此新版代码启动后闸门默认 **fail-closed 停留在 `draining`**。
-- **后端写节点**：单机**单 worker**（`workers=1`，由 `/home/ubuntu/database/flops-conversation-shard-0.lock` 互斥 `flock` 强制单活）。启动入口为 `SCREEN -dmS flops-relay` 下的 `scripts/deploy/flops-relay/ingress.py --socket /run/flops-relay/origin.sock --host 0.0.0.0 --port 9994 --reload`。
+- **后端写节点**：单机**单 worker**（`workers=1`，由 `/home/ubuntu/database/flops-conversation-shard-0.lock` 互斥 `flock` 强制单活）。启动入口为 `start.sh` 创建的 `SCREEN -dmS flops` 下的标准 Uvicorn（`--host 0.0.0.0 --port 9994 --proxy-headers --forwarded-allow-ips 127.0.0.1 --reload`）。
 - **双 Nginx 入口（指向同一单 worker）**：
   1. `nginx.conf`（`flops.xenotech.studio`）→ `http://127.0.0.1:9994`
-  2. `/etc/nginx/conf.d/flops-relay-origin.conf`（`flops-relay.xenotech.studio`，`172.16.16.15:18443` mTLS 回源）→ `unix:/run/flops-relay/origin.sock`
+  2. `/etc/nginx/conf.d/flops-relay-origin.conf`（`flops-relay.xenotech.studio`，`172.16.16.15:18443` mTLS 回源）→ `http://127.0.0.1:9994`
 - **本机无法独立证明的外部边界（上线前须由运维在外部清单核实）**：
   - `flops-relay.xenotech.studio` 上游公网中继位于外部主机，本机无法核查其多上游/缓存配置；
   - 本机 `/proc` 仅能证实本机进程句柄，无法替代主机清单确认不存在其他挂载同一存储的远程旧写节点或定时任务。
-- **重要运行注意**：当前线上 `ingress.py` 带有 `--reload` 并直接监听本工作目录；正式发布切换前须确认并行开发者改动已收敛，避免热重载带入未完成代码。
+- **重要运行注意**：当前线上 `start.sh` 带有 `--reload` 并直接监听本工作目录；正式发布切换前须确认并行开发者改动已收敛，避免热重载带入未完成代码。
 
 ## 2. 为什么绝不能将「未触发 `legacy_writer_detected`」等同于已排空
 
@@ -40,7 +40,7 @@
    ```
    （如有多节点或需滚动重启，同时为新进程配置 `FLOPS_ARCHIVE_CAS_GATE=draining` 防止过早开启。）
 2. **逐写节点替换版本并收集正向排空证据**
-   - 核实主机/负载均衡清单中的所有写节点（当前单机为 `flops-relay` 单 worker；若未来扩展多节点须逐台覆盖）：
+   - 核实主机/负载均衡清单中的所有写节点（当前单机为 `flops` 单 worker；若未来扩展多节点须逐台覆盖）：
      - 确认旧版本进程全部退出，检查 `status` 输出的 `local_sqlite_holders` 与 `/home/ubuntu/database/flops-conversation-shard-0.lock` 中的 PID 均为新版本进程；
      - 在负载均衡/反向代理（`nginx.conf` 与 `flops-relay-origin.conf` 及上游公网中继）确认无旧上游后端，并等待在途旧归档 `PUT` 排空（超过单请求超时窗口 12s，建议 ≥30s 且核对访问日志无旧节点在途写）。
 3. **只读核查各库 Schema 与进程句柄**

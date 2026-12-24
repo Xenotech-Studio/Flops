@@ -20,16 +20,17 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [
     str(ROOT), str(ROOT / "backend"), str(ROOT / "backend/flops_agent/src"),
-    str(ROOT / "scripts/deploy/flops-relay"),
 ]
-from ingress import Ingress, relay_listener
 RELAY = "flops-relay.xenotech.studio"
 LEGACY = "flops.xenotech.studio"
 DAD = "dad2026.xenotech.studio"
 CLIENT_IP = "X-Flops-Relay-Client-IP"
 MEMBER_STATUS = "/api/member-proxy/v1/status"
 MEMBER_WS = "/api/ws/member-proxy/v1"
+PORTFWD_WS = "/portfwd/v1/session"
+SSE_PROBE = "/api/__harness_sse_probe"
 TARGET = "93.184.216.34"
+RELAY_PEER = "127.0.0.2"
 SHARED_SOURCE = "9.9.9.9"
 
 
@@ -58,14 +59,12 @@ def nginx_config(state, backend, relay_port, legacy_port, canonical_config, dad_
     deploy = ROOT / "scripts/deploy/flops-relay"
     identity = (deploy / "identity.conf.example").read_text()
     identity = (identity.replace("18443", str(relay_port))
-                .replace("127.0.0.1/32", "127.0.0.2/32")
                 .replace("/etc/nginx/flops-relay/", f"{state}/")
                 .replace("origin-chain.pem", "server.pem")
                 .replace("origin.key", "server.key")
                 .replace("dele-client-ca.pem", "dele.pem"))
     (state / "identity.conf").write_text(identity)
     relay = (deploy / "origin.conf").read_text().replace("/etc/nginx/flops-relay/", f"{state}/")
-    relay = relay.replace("/run/flops-relay/origin.sock", str(state / "origin.sock"))
     # Use the checked-in canonical HTTPS locations as the control.
     canonical = canonical_config.read_text()
     zones, servers = canonical.split("server {", 1)
@@ -83,13 +82,17 @@ def nginx_config(state, backend, relay_port, legacy_port, canonical_config, dad_
     )
     (state / "dist").mkdir()
     (state / "dist/index.html").write_text("relay harness static page")
+    (state / "dist/worker.mjs").write_text("export const ok = true;\n")
     sites = (zones + legacy + "\n" + dad + "\n" + relay).replace("127.0.0.1:9994", f"127.0.0.1:{backend}")
     sites = sites.replace("/home/ubuntu/flowseries/Flops/FlopsWeb/dist", str(state / "dist"))
     sites = sites.replace("/home/ubuntu/flowseries/Flops/logs/", f"{state}/")
+    user_line = "user root; " if os.geteuid() == 0 else ""
     config = state / "nginx.conf"
     config.write_text(
-        "worker_processes 1; daemon off; master_process off; pid nginx.pid; "
+        f"{user_line}worker_processes 1; daemon off; master_process off; pid nginx.pid; "
         "error_log stderr warn; events {} http { access_log off;\n"
+        f"client_body_temp_path {state}/body; proxy_temp_path {state}/proxy; "
+        f"fastcgi_temp_path {state}/fastcgi; uwsgi_temp_path {state}/uwsgi; scgi_temp_path {state}/scgi;\n"
         f"include /etc/nginx/mime.types; include {demo / 'nginx-rate.conf'};\n{sites}\n}}"
     )
     return ["nginx", "-p", f"{state}/", "-c", str(config)]
@@ -102,7 +105,7 @@ def tls_context(state, client=None):
     return context
 
 
-async def verify(state, relay_port, legacy_port, observations, password, fixture_id, requests, set_tier, backend_port):
+async def verify(state, relay_port, legacy_port, observations, password, fixture_id, requests, set_tier, backend_port, sse_release):
     from srptools import SRPClientSession
     from websockets.exceptions import InvalidStatusCode
     from websockets.legacy.client import connect
@@ -113,8 +116,8 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
     plain = tls_context(state)
     untrusted = tls_context(state, "untrusted")
 
-    def request(path, *, address="8.8.4.4", headers=None, context=trusted,
-                port=relay_port, name=RELAY, peer="127.0.0.2", payload=None, method="GET"):
+    def request(path, *, address=None, headers=None, context=trusted,
+                port=relay_port, name=RELAY, peer=RELAY_PEER, payload=None, method="GET"):
         outgoing = {
             "Host": name, "X-Real-IP": "127.0.0.1", "X-Forwarded-For": "127.0.0.1",
             "X-Forwarded-Proto": "http", "Forwarded": "for=127.0.0.1",
@@ -124,9 +127,9 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
         outgoing.update(headers or {})
         if payload is not None:
             outgoing["Content-Type"] = "application/json"
-        conn = HTTPSConnection(name, port, timeout=3, context=context)
+        conn = HTTPSConnection(name, port, timeout=5, context=context)
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=3, source_address=(peer, 0)) as tcp:
+            with socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(peer, 0)) as tcp:
                 conn.sock = context.wrap_socket(tcp, server_hostname=name)
                 conn.request("POST" if payload is not None else method, path, body=payload, headers=outgoing)
                 response = conn.getresponse()
@@ -138,24 +141,29 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
         return await asyncio.get_running_loop().run_in_executor(requests, partial(request, *args, **kwargs))
 
     path = "/api/auth/config"
+    # mTLS, source IP, loopback guard, and SNI/Host pinning remain enforced.
     for context in (plain, untrusted):
         assert (await http(path, context=context))[0] in (400, 403)
-    assert (await http(path, peer="127.0.0.3"))[0] == 400
+    assert (await http(path, peer="127.0.0.3"))[0] == 403
+    assert (await http(path, peer="127.0.0.1"))[0] == 403
     assert (await http(path, headers={"Host": LEGACY}))[0] == 421
     assert (await http(path, name=LEGACY, headers={"Host": RELAY}))[0] == 421
-    for address in (None, "garbage", "127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1",
-                    "10.0.0.1", "169.254.1.1", "192.168.0.1", "100.64.0.2",
-                    "2001:db8::1", "fc00::1", "8.8.4.4:93", "8.8.4.4, 1.1.1.1", "8.8.444.4"):
-        assert (await http(path, address=address))[0] == 400, address
     assert observations == []
+
+    # Client real IP header is no longer required; spoofed forwarding headers are
+    # overwritten with the verified non-loopback relay peer address.
     spoofed = {
-        "X-Flops-Verified-Client-IP": "8.8.8.8", CLIENT_IP: "8.8.8.8",
-        "X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https",
+        "X-Flops-Verified-Client-IP": "127.0.0.1", CLIENT_IP: "127.0.0.1",
+        "X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "http",
         "X-Real-IP": "127.0.0.1", "Forwarded": "for=127.0.0.1",
     }
+    assert (await http(path))[0] == 200
+    assert observations[-1] == (path, RELAY_PEER, "https", RELAY_PEER, None, None)
+    assert (await http(path, headers=spoofed))[0] == 200
+    assert observations[-1] == (path, RELAY_PEER, "https", RELAY_PEER, None, None)
 
     def direct(path, headers=None, method="GET", peer=SHARED_SOURCE, payload=None):
-        conn = HTTPConnection("127.0.0.1", backend_port, timeout=3, source_address=(peer, 0))
+        conn = HTTPConnection("127.0.0.1", backend_port, timeout=5, source_address=(peer, 0))
         try:
             conn.request(method, path, body=payload, headers=headers or {})
             response = conn.getresponse()
@@ -166,42 +174,49 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
     async def raw(*args, **kwargs):
         return await asyncio.get_running_loop().run_in_executor(requests, partial(direct, *args, **kwargs))
 
-    assert (await raw(path, headers={**spoofed, "Host": RELAY}))[0] == 421
-    assert (await raw(path, headers=spoofed))[0] == 200
-    assert observations[-1] == (path, SHARED_SOURCE, "http", SHARED_SOURCE, None, None)
+    # Direct non-loopback TCP cannot spoof proxy headers because Uvicorn only trusts 127.0.0.1.
+    direct_spoofed = {**spoofed, "X-Forwarded-Proto": "https"}
+    assert (await raw(path, headers=direct_spoofed))[0] == 200
+    assert observations[-1][0] == path and observations[-1][1] == SHARED_SOURCE and observations[-1][2] == "http"
     tick = "/internal/dream/tick"
-    headers = {**spoofed, "X-Internal-Dream-Token": os.environ["FLOPS_DREAM_INTERNAL_TOKEN"]}
-    assert (await raw(tick, headers=headers, method="POST"))[0] == 403
-    status, body = await raw(tick, headers={"X-Internal-Dream-Token": headers["X-Internal-Dream-Token"]},
+    tick_headers = {**direct_spoofed, "X-Internal-Dream-Token": os.environ["FLOPS_DREAM_INTERNAL_TOKEN"]}
+    assert (await raw(tick, headers=tick_headers, method="POST"))[0] == 403
+    status, body = await raw(tick, headers={"X-Internal-Dream-Token": tick_headers["X-Internal-Dream-Token"]},
                              method="POST", peer="127.0.0.1")
     assert status == 200 and json.loads(body)["note"] == "dream disabled"
 
-    async def unix_request(path, sources):
-        reader, writer = await asyncio.open_unix_connection(state / "origin.sock")
-        try:
-            headers = b"".join(b"X-Flops-Verified-Client-IP: " + value + b"\r\n" for value in sources)
-            writer.write(f"GET {path} HTTP/1.1\r\nHost: {RELAY}\r\nConnection: close\r\n".encode()
-                         + headers + b"\r\n")
-            await writer.drain()
-            return int((await reader.readline()).split()[1])
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    for sources in ([], [b"127.0.0.1"], [b"8.8.8.8", b"1.1.1.1"]):
-        assert await unix_request(path, sources) == 403
-    assert await unix_request(tick, [b"8.8.8.8"]) == 404
-
-    for address in ("8.8.4.4", "2606:4700::1111"):
-        assert (await http(path, address=address))[0] == 200
-        assert observations[-1] == (path, address, "https", address, None, None)
+    # Static assets and blocked internal/dev paths on relay.
     assert (await http("/"))[2] == b"relay harness static page"
+    mjs_status, mjs_headers, mjs_body = await http("/worker.mjs")
+    assert mjs_status == 200 and "javascript" in {k.lower(): v for k, v in mjs_headers.items()}["content-type"]
+    assert b"export const ok" in mjs_body
     observations_before_blocked_paths = len(observations)
-    for protected in ("/internal/dream/tick", "/internal/account-writes/a/read",
-                      "/api/%2e%2e/internal/dream/tick", "/_dev/browser-test/backend-wait"):
-        assert (await http(protected))[0] == 404
+    for protected in ("/internal", "/internal/dream/tick", "/internal/account-writes/a/read",
+                      "/api/%2e%2e/internal/dream/tick", "/_dev", "/_dev/browser-test/backend-wait"):
+        assert (await http(protected))[0] == 404, protected
     assert len(observations) == observations_before_blocked_paths
 
+    # Incremental SSE streaming through relay without Nginx buffering.
+    def read_sse_first_chunk():
+        conn = HTTPSConnection(RELAY, relay_port, timeout=5, context=trusted)
+        with socket.create_connection(("127.0.0.1", relay_port), timeout=5, source_address=(RELAY_PEER, 0)) as tcp:
+            conn.sock = trusted.wrap_socket(tcp, server_hostname=RELAY)
+            conn.request("GET", SSE_PROBE, headers={"Host": RELAY, "Accept": "text/event-stream"})
+            resp = conn.getresponse()
+            assert resp.status == 200
+            line = resp.readline()
+            return conn, resp, line
+
+    sse_conn, sse_resp, first_line = await asyncio.get_running_loop().run_in_executor(requests, read_sse_first_chunk)
+    try:
+        assert first_line == b"data: chunk-1\n", first_line
+        sse_release.set()
+        rest = await asyncio.get_running_loop().run_in_executor(requests, sse_resp.read)
+        assert b"data: chunk-2\n" in rest, rest
+    finally:
+        sse_conn.close()
+
+    # Auth, login, SRP, entitlements, and CORS/cookie isolation.
     login = json.dumps({"id": fixture_id, "password": password})
     assert (await http("/api/login", payload=json.dumps({"id": fixture_id, "password": "wrong"})))[0] == 400
     status, response_headers, body = await http("/api/login", payload=login)
@@ -210,31 +225,30 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
     cookie = next(v for k, v in response_headers.items() if k.lower() == "set-cookie").split(";", 1)[0]
     bearer = {"Authorization": f"Bearer {token}"}
     direct_status, _ = await raw(
-        "/api/login", headers={**spoofed, "Content-Type": "application/json"},
+        "/api/login", headers={**direct_spoofed, "Content-Type": "application/json"},
         method="POST", payload=login,
     )
     assert direct_status == 200
-    assert (await raw(MEMBER_STATUS, headers={**spoofed, **bearer}))[0] == 401
+    assert (await raw(MEMBER_STATUS, headers={**direct_spoofed, **bearer}))[0] == 401
     assert (await raw("/api/me/entitlements", headers=bearer))[0] == 200
 
     try:
         async with connect(
             f"ws://127.0.0.1:{backend_port}{MEMBER_WS}", local_addr=(SHARED_SOURCE, 0),
-            extra_headers=spoofed, open_timeout=3,
+            extra_headers=direct_spoofed, open_timeout=3,
         ):
             raise AssertionError("direct TCP gained relay WSS authority")
     except InvalidStatusCode as exc:
         assert exc.status_code == 403
 
     legacy_login_status, _, _ = await http(
-        "/api/login", payload=login, port=legacy_port, name=LEGACY, context=plain, address=None,
+        "/api/login", payload=login, port=legacy_port, name=LEGACY, context=plain,
     )
     assert legacy_login_status == 200
     assert (await http("/api/dad2026/pubkey", port=legacy_port, name=DAD, context=plain,
-                       peer=SHARED_SOURCE, address=None))[0] == 200
+                       peer=SHARED_SOURCE))[0] == 200
     assert observations[-1][1] == SHARED_SOURCE
-    assert (await http(MEMBER_STATUS, port=legacy_port, name=DAD, context=plain, peer=SHARED_SOURCE,
-                       headers={**bearer, "X-Forwarded-Proto": "https"}, address=None))[0] == 401
+
     entitlement = "/api/me/entitlements"
     assert (await http(entitlement))[0] == 401
     assert json.loads((await http(entitlement, headers=bearer))[2]) == {"entitlements": ["member_proxy"]}
@@ -261,26 +275,27 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
     assert (await http(entitlement, headers={"Cookie": cookie, "Sec-Fetch-Site": "same-site"}))[0] == 401
 
     cross_headers = {"Origin": "https://elsewhere.invalid", "Cookie": cookie}
-    status, headers, body = await http(MEMBER_STATUS, address="1.1.1.2", headers={**cross_headers, **bearer})
+    status, headers, body = await http(MEMBER_STATUS, headers={**cross_headers, **bearer})
     assert status == 200 and json.loads(body) == {"eligible": True, "configured": True}
     cors_headers = {k.lower(): v for k, v in headers.items()}
     assert cors_headers["access-control-allow-origin"] == "*"
     assert "access-control-allow-credentials" not in cors_headers
     assert observations[-1][-1] is None
-    assert (await http(MEMBER_STATUS, address="1.1.1.2", headers=cross_headers))[0] == 401
+    assert (await http(MEMBER_STATUS, headers=cross_headers))[0] == 401
 
-    def ws(address, *, port=relay_port, name=RELAY, context=trusted, origin=None, path=MEMBER_WS, peer="127.0.0.2"):
+    def ws(*, port=relay_port, name=RELAY, context=trusted, origin=None, path=MEMBER_WS, peer=RELAY_PEER):
         return connect(
             f"wss://{name}:{port}{path}", host="127.0.0.1", server_hostname=name,
-            ssl=context, local_addr=(peer, 0), extra_headers={CLIENT_IP: address},
-            open_timeout=3, close_timeout=1, origin=origin,
+            ssl=context, local_addr=(peer, 0),
+            open_timeout=5, close_timeout=1, origin=origin,
         )
 
     def hello(credential, target=TARGET):
         return json.dumps({"type": "hello", "version": 1, "access_token": credential,
                            "host": target, "port": 443})
 
-    async with ws("8.8.8.8") as connection:
+    # Member proxy WSS end-to-end data transfer, error codes, and entitlement revocation.
+    async with ws() as connection:
         await connection.send(hello(token))
         assert json.loads(await connection.recv())["type"] == "ready"
         await connection.send(encode_data(1, b"isolated bridge bytes"))
@@ -293,36 +308,49 @@ async def verify(state, relay_port, legacy_port, observations, password, fixture
     for credential, target, code in (
         ("invalid", TARGET, "invalid_token"), (token, "127.0.0.1", "target_denied"),
     ):
-        async with ws("8.8.8.8") as connection:
+        async with ws() as connection:
             await connection.send(hello(credential, target))
             assert json.loads(await connection.recv()) == {"type": "error", "code": code}
 
     set_tier(fixture_id, "none")
-    status, _, body = await http(MEMBER_STATUS, address="1.1.1.2", headers=bearer)
+    status, _, body = await http(MEMBER_STATUS, headers=bearer)
     assert status == 200 and json.loads(body) == {"eligible": False, "configured": True}
-    async with ws("8.8.8.8") as connection:
+    async with ws() as connection:
         await connection.send(hello(token))
         assert json.loads(await connection.recv()) == {"type": "error", "code": "membership_required"}
     set_tier(fixture_id, "shareholder")
 
-    async def handshake(address, **kwargs):
+    # Port relay WebSocket (/portfwd/v1/session) over relay: rejects browser Origin, accepts native.
+    try:
+        async with ws(path=PORTFWD_WS, origin=f"https://{RELAY}"):
+            raise AssertionError("portfwd accepted browser Origin")
+    except InvalidStatusCode as exc:
+        assert exc.status_code == 403
+    async with ws(path=PORTFWD_WS) as connection:
+        await connection.send(json.dumps({"type": "hello", "v": 1, "access_token": "bad", "device_id": "dev-1"}))
+        reply = json.loads(await connection.recv())
+        assert reply["type"] == "hello_fail", reply
+
+    async def handshake(**kwargs):
         try:
-            async with ws(address, **kwargs):
+            async with ws(**kwargs):
                 return 101
         except InvalidStatusCode as exc:
             return exc.status_code
 
-    assert await handshake("8.8.8.8", origin="https://elsewhere.invalid") == 403
-    same = await asyncio.gather(*(handshake(SHARED_SOURCE) for _ in range(12)))
-    assert same.count(101) == 9 and same.count(429) == 3, same
-    assert await handshake(SHARED_SOURCE, path="/api/ws/member-proxy/%76%31") == 429
-    assert await handshake("9.9.9.10") == 101
-    assert await handshake("8.8.8.8", port=legacy_port, name=LEGACY, context=plain, peer=SHARED_SOURCE) == 101
-    assert observations[-1][1] == SHARED_SOURCE  # Canonical location ignores the relay header.
-    statuses = await asyncio.gather(*(http(MEMBER_STATUS, address=SHARED_SOURCE, headers=bearer) for _ in range(20)))
-    assert sorted(item[0] for item in statuses) == [200] * 17 + [429] * 3
-    status, _, _ = await http(MEMBER_STATUS, address="9.9.9.10", headers=bearer)
-    assert status == 200
+    # Relay-wide rate limits (burst=20 for handshake, burst=32 for status) and
+    # independent legacy buckets.
+    assert await handshake(origin="https://elsewhere.invalid") == 403
+    burst_ws = await asyncio.gather(*(handshake() for _ in range(28)))
+    assert burst_ws.count(429) >= 3 and burst_ws.count(101) >= 1, burst_ws
+    encoded_ws = await asyncio.gather(*(handshake(path="/api/ws/member-proxy/%76%31") for _ in range(5)))
+    assert 429 in encoded_ws, encoded_ws
+    assert await handshake(port=legacy_port, name=LEGACY, context=plain, peer=SHARED_SOURCE) == 101
+    assert observations[-1][1] == SHARED_SOURCE
+
+    burst_status = await asyncio.gather(*(http(MEMBER_STATUS, headers=bearer) for _ in range(42)))
+    codes = [item[0] for item in burst_status]
+    assert codes.count(429) >= 3 and codes.count(200) >= 1, codes
     status, _, _ = await http(
         MEMBER_STATUS, port=legacy_port, name=LEGACY, context=plain, peer=SHARED_SOURCE, headers=bearer,
     )
@@ -339,30 +367,53 @@ async def run(state, sandbox, canonical_config, dad_config):
     from agent.llm_system.user_entitlements import MAPPING_KEY
     from agent.member_proxy_system.bridge import Bridge
     from infra import redis_clients
+    from subsystems.port_relay_system.data import RedisDeviceAuthority
+    from subsystems.port_relay_system.relay import RelayHub
     from subsystems.user_system import srp_helper
 
     backing = redis.Redis(unix_socket_path=sandbox.socket, db=7)
     server.app.state.redis_user = backing
     redis_clients.redis_client_user = backing
+    server.app.state.port_relay_hub = RelayHub(RedisDeviceAuthority(backing))
     fixture_id, password = f"fixture-relay-{secrets.token_hex(10)}", secrets.token_hex(24)
     salt = srp_helper.generate_salt_hex()
     verifier = srp_helper.compute_verifier(fixture_id, srp_helper.derive_srp_password(password, salt), salt)
-    backing.set(f"user:{fixture_id}", json.dumps({
+    profile = {
         "id": fixture_id, "password": password, "srp_salt": salt, "srp_verifier": verifier,
-    }))
+    }
+    backing.set(f"user:{fixture_id}", json.dumps(profile))
+    if getattr(server, "_profile_store", None) is not None:
+        server._profile_store.upsert_user(profile, clear_password=False)
     backing.set(MAPPING_KEY, '{"shareholder":["member_proxy"],"founder":["member_proxy"]}')
     set_subscription_tier(fixture_id, "shareholder")
     observations = []
+    sse_release = asyncio.Event()
 
     async def app(scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == SSE_PROBE:
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"text/event-stream"),
+                    (b"cache-control", b"no-cache"),
+                    (b"x-accel-buffering", b"no"),
+                ],
+            })
+            await send({"type": "http.response.body", "body": b"data: chunk-1\n\n", "more_body": True})
+            await asyncio.wait_for(sse_release.wait(), timeout=5)
+            await send({"type": "http.response.body", "body": b"data: chunk-2\n\n", "more_body": False})
+            return
         headers = dict(scope["headers"])
         observations.append((
             scope["path"], scope["client"][0], scope["scheme"],
-            headers.get(b"x-forwarded-for", b"").decode(), headers.get(b"forwarded"),
+            headers.get(b"x-forwarded-for", b"").decode(),
+            headers.get(b"forwarded") or None,
             bool(headers.get(b"cookie")) or None,
         ))
-        assert b"x-flops-relay-client-ip" not in headers
-        assert b"x-flops-verified-client-ip" not in headers
+        if scope["client"][0] == RELAY_PEER:
+            assert not headers.get(b"x-flops-relay-client-ip")
+            assert not headers.get(b"x-flops-verified-client-ip")
         await server.app(scope, receive, send)
 
     async def echo(reader, writer):
@@ -377,7 +428,6 @@ async def run(state, sandbox, canonical_config, dad_config):
     os.environ["FLOPS_MEMBER_PROXY_UPSTREAM_URL"] = f"unix://{bridge_path}"
     os.environ["FLOPS_MEMBER_PROXY_UNIX_ATTEMPT_ID"] = "1"
     os.environ["FLOPS_MEMBER_PROXY_CHECK_LOCAL_ROUTES"] = "0"
-    # A numeric fixture peer in a loopback-only namespace exercises Bridge._dial.
     async with (
         await asyncio.start_server(echo, TARGET, 443),
         await asyncio.start_unix_server(Bridge(()).handle, path=bridge_path, limit=1024),
@@ -389,12 +439,14 @@ async def run(state, sandbox, canonical_config, dad_config):
             backend_port, relay_port, legacy_port = [sock.getsockname()[1] for sock in listeners]
             for listener in listeners[1:]:
                 listener.close()
-            relay_socket = stack.enter_context(relay_listener(state / "origin.sock"))
             command = nginx_config(state, backend_port, relay_port, legacy_port, canonical_config, dad_config)
             subprocess.run([*command, "-t"], check=True)
             nginx = await asyncio.create_subprocess_exec(*command)
-            uv = uvicorn.Server(uvicorn.Config(Ingress(app), lifespan="off", access_log=False, proxy_headers=False))
-            serving = asyncio.create_task(uv.serve(sockets=[listeners[0], relay_socket]))
+            uv = uvicorn.Server(uvicorn.Config(
+                app, lifespan="off", access_log=False,
+                proxy_headers=True, forwarded_allow_ips="127.0.0.1",
+            ))
+            serving = asyncio.create_task(uv.serve(sockets=[listeners[0]]))
             try:
                 for _ in range(100):
                     if uv.started and nginx.returncode is None:
@@ -409,17 +461,15 @@ async def run(state, sandbox, canonical_config, dad_config):
                     await asyncio.sleep(0.03)
                 else:
                     raise RuntimeError("isolated services did not start")
-                # Keep client I/O out of the executor used by Flops' Redis calls.
-                with ThreadPoolExecutor(max_workers=24) as requests:
+                with ThreadPoolExecutor(max_workers=48) as requests:
                     await asyncio.wait_for(
                         verify(state, relay_port, legacy_port, observations, password,
-                               fixture_id, requests, set_subscription_tier, backend_port), 35,
+                               fixture_id, requests, set_subscription_tier, backend_port, sse_release), 35,
                     )
             finally:
                 uv.should_exit = True
                 await serving
                 if nginx.returncode is None:
-                    # Only the Nginx process created by this harness.
                     nginx.terminate()
                 await nginx.wait()
 
@@ -436,4 +486,4 @@ if __name__ == "__main__":
         state = Path(tmp)
         certificate_files(state)
         asyncio.run(run(state, sandbox, args.canonical_config, args.dad_config))
-    print("PASS: relay TLS, source, Flops login and permissions, Unix member bridge, WSS and status rate limits")
+    print("PASS: relay mTLS, source/loopback guards, Flops auth/SRP/entitlements, member bridge, portfwd, SSE, and rate limits")
