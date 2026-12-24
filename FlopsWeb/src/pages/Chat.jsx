@@ -2430,6 +2430,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleOwnedConversationIdsChange = useCallback((key, ids) => {
     setOwnedConvIdsBucket({ accountKey: key, ids });
   }, []);
+  const conversationTitleById = useMemo(() => {
+    const map = new Map();
+    if (authenticated && user?.id) {
+      const snap = readSidebarSnapshot(String(user.id));
+      const list = Array.isArray(snap?.conversations) ? snap.conversations : [];
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        const cid = String(item?.id ?? '').trim();
+        const title = typeof item?.title === 'string' ? item.title.trim() : '';
+        if (cid && title) map.set(cid, title);
+      }
+    }
+    const loadedId = conversation?.id != null ? String(conversation.id).trim() : '';
+    const loadedTitle = typeof conversation?.title === 'string' ? conversation.title.trim() : '';
+    if (loadedId && loadedTitle) map.set(loadedId, loadedTitle);
+    return map;
+  }, [authenticated, user?.id, ownedConvIdsBucket, conversation?.id, conversation?.title]);
+
   const ownedConversationIds = useMemo(() => {
     if (!archiveAccountKey) return new Set();
     const base =
@@ -10714,6 +10732,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   onOpenDocument={openDocFromExternalTree}
                   draftsSectionMode="session"
                   currentConversationId={conversationId}
+                  conversationTitleById={conversationTitleById}
                   headerSlot={
                     <SidebarModeSwitcher
                       mode={chatLayoutMode}
@@ -10814,6 +10833,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   openDocIds={cowriterOpenDocIds}
                   activeDocId={cowriterActiveDocId}
                   conversationId={conversationId}
+                  conversationTitleById={conversationTitleById}
                   getKConvWire={getCurrentConversationKConvWire}
                   serverBaseUrl=""
                   getAuthHeaders={getAuthHeaders}
@@ -11940,6 +11960,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               openDocIds={[]}
               draftsSectionMode="session"
               currentConversationId={conversationId}
+              conversationTitleById={conversationTitleById}
               onPickDocument={(id, detail) => {
                 setComposerFlowdocPickOpen(false);
                 insertFlowDocReferenceInComposer(id, detail?.label, detail?.docType);

@@ -1409,6 +1409,7 @@ export default function CowriterDocPane({
   openDocIds,
   activeDocId,
   conversationId,
+  conversationTitleById = null,
   serverBaseUrl = '',
   getAuthHeaders,
   token,
@@ -1903,6 +1904,7 @@ export default function CowriterDocPane({
           onOpenDocument={openDocFromTree}
           draftsSectionMode="session"
           currentConversationId={conversationId}
+          conversationTitleById={conversationTitleById}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">

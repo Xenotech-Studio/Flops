@@ -11,6 +11,40 @@ const EMPTY_SET = Object.freeze(new Set());
 export const FLOPS_DRAFTS_SECTION_TITLE = "Flops草稿区";
 export const DRAFT_ROOT_FOLDER_NAME = "tmp";
 export const SESSION_DRAFT_PREFIX = "session-drafts-";
+export const FALLBACK_DRAFT_CONVERSATION_TITLE = "未命名对话";
+export const CURRENT_DRAFT_CONVERSATION_TITLE = "当前对话";
+
+export function sanitizeDraftConversationTitle(raw, sessionId = "") {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (lower.startsWith("[encrypted")) return "";
+  if (s === "（加密对话）" || s === "(加密对话)") return "";
+  if (s.startsWith(SESSION_DRAFT_PREFIX)) return "";
+  if (sessionId) {
+    const sid = String(sessionId).trim();
+    if (s === sid || (sid.length >= 8 && s === `对话 · ${sid.slice(0, 8)}`)) return "";
+  }
+  return s;
+}
+
+function disambiguateDraftGroupLabels(groups) {
+  const counts = new Map();
+  for (const g of groups) {
+    counts.set(g.label, (counts.get(g.label) || 0) + 1);
+  }
+  const seen = new Map();
+  for (const g of groups) {
+    const total = counts.get(g.label) || 0;
+    if (total <= 1) continue;
+    const idx = (seen.get(g.label) || 0) + 1;
+    seen.set(g.label, idx);
+    if (idx > 1) {
+      g.label = `${g.label} (${idx})`;
+    }
+  }
+}
 
 export function itemLabel(item) {
   if (!item || typeof item !== "object") return "";
@@ -197,10 +231,13 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
       for (const did of groupDescendantIds) readOnlyNodeIds.add(did);
     }
 
-    const clientTitle = lookupConversationTitle(titleLookup, sessionId);
-    const serverTitle = typeof ds?.conversationTitle === "string" ? ds.conversationTitle.trim() : "";
-    const resolvedTitle = clientTitle || serverTitle;
-    const label = resolvedTitle || (isCurrent ? "当前对话" : `对话 · ${sessionId.slice(0, 8)}`);
+    const clientTitle = sanitizeDraftConversationTitle(
+      lookupConversationTitle(titleLookup, sessionId),
+      sessionId,
+    );
+    const serverTitle = sanitizeDraftConversationTitle(ds?.conversationTitle, sessionId);
+    const resolvedTitle = mode === "session" ? serverTitle || clientTitle : clientTitle || serverTitle;
+    const label = resolvedTitle || (isCurrent ? CURRENT_DRAFT_CONVERSATION_TITLE : FALLBACK_DRAFT_CONVERSATION_TITLE);
 
     let latestTs = primary.updatedAt || primary.createdAt || 0;
     for (const ch of directChildren) {
@@ -226,6 +263,7 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
     if (a.latestTs !== b.latestTs) return b.latestTs - a.latestTs;
     return a.sessionId.localeCompare(b.sessionId);
   });
+  disambiguateDraftGroupLabels(groups);
 
   return {
     mode,

@@ -361,4 +361,66 @@ test("partitions drafts out of normal directory into dedicated Flops草稿区 ac
   );
   assert.equal(mixedPart.groups.length, 1);
   assert.equal(mixedPart.groups[0].directChildren[0].id, "draft_m");
+  assert.equal(mixedPart.groups[0].label, "未命名对话");
+  assert.doesNotMatch(mixedPart.groups[0].label, /sess_mix/);
+});
+
+test("draft group labels show readable conversation titles, fall back to 未命名对话 without leaking IDs, and disambiguate duplicates", () => {
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "tmp", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+    {
+      id: "sf_1",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-aaaa1111bbbb",
+      createdAt: 100,
+      meta: { systemRole: "session_draft_area", sessionId: "aaaa1111bbbb" },
+    },
+    { id: "d1", type: "document", parentId: "sf_1", name: "文档1", updatedAt: 500 },
+    {
+      id: "sf_2",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-cccc2222dddd",
+      createdAt: 90,
+      meta: {
+        systemRole: "session_draft_area",
+        sessionId: "cccc2222dddd",
+        _draftSection: { role: "session", sessionId: "cccc2222dddd", conversationTitle: "[encrypted title]" },
+      },
+    },
+    { id: "d2", type: "document", parentId: "sf_2", name: "文档2", updatedAt: 400 },
+    {
+      id: "sf_3",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-eeee3333ffff",
+      createdAt: 80,
+      meta: { systemRole: "session_draft_area", sessionId: "eeee3333ffff" },
+    },
+    { id: "d3", type: "document", parentId: "sf_3", name: "文档3", updatedAt: 300 },
+    {
+      id: "sf_4",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-999944448888",
+      createdAt: 70,
+      meta: { systemRole: "session_draft_area", sessionId: "999944448888" },
+    },
+    { id: "d4", type: "document", parentId: "sf_4", name: "文档4", updatedAt: 200 },
+  ];
+  const idx = buildFlowDocTreeIndex(flat);
+  const titleMap = new Map([
+    ["aaaa1111bbbb", "周报整理"],
+    ["eeee3333ffff", "周报整理"],
+  ]);
+  const res = partitionFlowDocDrafts(idx, "root", { mode: "all", conversationTitleById: titleMap });
+  assert.deepEqual(
+    res.groups.map((g) => g.label),
+    ["周报整理", "未命名对话", "周报整理 (2)", "未命名对话 (2)"],
+  );
+  for (const g of res.groups) {
+    assert.doesNotMatch(g.label, /aaaa1111|cccc2222|eeee3333|99994444|session-drafts|encrypted/i);
+  }
 });

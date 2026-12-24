@@ -1629,11 +1629,11 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   transform: rotate(90deg);
 }
 
-/* 侧栏底部独立区域：「Flops草稿区」（位于正常用户目录下方，不混入普通目录树） */
+/* 侧栏底部独立区域：「Flops草稿区」（位于正常用户目录下方，简洁横线分界，不混入普通目录树） */
 .cowriter-flowdoc-drafts-section {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--color-border-subtle, rgba(128, 128, 128, 0.18));
+  margin: 12px 8px 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border, rgba(128, 128, 128, 0.24));
 }
 
 .cowriter-flowdoc-drafts-header {
