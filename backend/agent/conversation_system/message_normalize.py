@@ -19,7 +19,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlsplit
-from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 from fastapi import HTTPException
 from infra.upload_metadata import get_upload_metadata
@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 # ── late-bound server globals (set by server.py startup wiring) ──
 _enqueue_video_preview_job: Any = None
 _send_run_tool_and_wait_stream: Any = None
+_can_read_local_file_on_executor: Optional[Callable[[str, str], bool]] = None
 
 
 def _extract_text_from_message_content(content: Any) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被多个 conversation_system 模块及 tools/title_agent.py、tools/sensitive_review.py、server.py 引用
@@ -916,8 +917,11 @@ _ALLOWED_ASSISTANT_REF_ATTRS = frozenset(
 _MAX_CODE_REF_PATH_LEN = 4096
 _MAX_CODE_REF_LINE = 10_000_000
 _MAX_CARD_LINES = 10
+_MAX_CARD_CHARS = 4000
 _MAX_CARD_READS_PER_MESSAGE = 12
 _CARD_READ_CONCURRENCY = 4
+_CARD_READ_SINGLE_TIMEOUT_SECONDS = 6.0
+_CARD_READ_BATCH_TIMEOUT_SECONDS = 8.0
 
 _CODE_REF_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 _WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -931,9 +935,13 @@ _ASSISTANT_REF_TOKEN_RE = re.compile(
     r"|\[\[ref:(?P<legacy_body>.+?)\]\]",
     re.DOTALL,
 )
-_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-_CLOSE_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_BLOCKQUOTE_PREFIX_RE = re.compile(r"^(?:[ ]{0,3}>[ ]?)+")
+_OPEN_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_CLOSE_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+_INDENTED_CODE_LINE_RE = re.compile(r"^(?: {4}|\t)")
 _EXCERPT_NESTED_OPEN_RE = re.compile(r"<flops_ref(?=[\s/>])")
+_INCOMPLETE_REF_TAIL_RE = re.compile(r"<flops_ref(?:(?=[\s/>])[^<>]*)?$")
 
 
 def _is_valid_code_ref_path(path: str) -> bool:
@@ -996,82 +1004,174 @@ def _parse_code_ref_lines(
     return start, end
 
 
+def _strip_blockquote_prefix(line: str) -> Tuple[int, str]:
+    """返回 `(blockquote_depth, stripped_line)`，兼容 `> ```xml` 与嵌套引用块围栏。"""
+    m = _BLOCKQUOTE_PREFIX_RE.match(line)
+    if not m:
+        return 0, line
+    prefix = m.group(0)
+    return prefix.count(">"), line[len(prefix) :]
+
+
+def _is_escaped_char(text: str, pos: int, lower_bound: int) -> bool:
+    """判断 `text[pos]` 前方是否紧跟奇数个反斜杠（CommonMark 反斜杠转义规则）。"""
+    bs = 0
+    k = pos - 1
+    while k >= lower_bound and text[k] == "\\":
+        bs += 1
+        k -= 1
+    return (bs % 2) == 1
+
+
 def _iter_non_code_spans(text: str) -> List[Tuple[int, int]]:
-    """线性扫描 Markdown 文本，返回所有不在围栏代码块（``` / ~~~）及行内代码（`...`）内的字符区间。"""
+    """线性扫描 Markdown 文本，返回所有不在代码块及行内代码内的字符区间。
+
+    覆盖：
+    - 围栏代码块（``` / ~~~，含引用块内 `> ~~~`、列表缩进围栏 `    ``` ` 及未闭合围栏）；
+    - 4 空格 / Tab 缩进代码块（位于文首或空行后、且非列表项续行）；
+    - 行内代码（`...` / ``...``，遵守 CommonMark：反斜杠转义 `\\`` 不开代码段、不跨空行 `\\n\\n` 配对）。
+    """
     n = len(text)
     if n == 0:
         return []
     non_fenced: List[Tuple[int, int]] = []
     fence_char: Optional[str] = None
     fence_len = 0
+    fence_bq_depth = 0
+    in_indented_code = False
+    prev_was_blank = True
+    prev_was_list = False
     chunk_start: Optional[int] = None
     idx = 0
     while idx < n:
         nl = text.find("\n", idx)
         line_end = n if nl == -1 else nl + 1
         line_no_nl = text[idx : (nl if nl != -1 else n)].rstrip("\r")
+        bq_depth, inner = _strip_blockquote_prefix(line_no_nl)
+        is_blank = not inner.strip()
+
         if fence_char is not None:
-            m_close = _CLOSE_FENCE_RE.match(line_no_nl)
-            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+            # 引用块内围栏若退出引用块（bq_depth < fence_bq_depth），围栏随之结束、当前行按普通行重判。
+            if fence_bq_depth > 0 and bq_depth < fence_bq_depth:
                 fence_char = None
                 fence_len = 0
+                fence_bq_depth = 0
+            else:
+                m_close = _CLOSE_FENCE_RE.match(inner)
+                if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                    fence_char = None
+                    fence_len = 0
+                    fence_bq_depth = 0
+                idx = line_end
+                prev_was_blank = False
+                prev_was_list = False
+                continue
+
+        # 先判围栏开始（含缩进围栏与引用块内围栏）
+        m_open = _OPEN_FENCE_RE.match(inner)
+        if m_open:
+            marker = m_open.group(1)
+            info = m_open.group(2)
+            if marker[0] == "~" or "`" not in info:
+                if chunk_start is not None and idx > chunk_start:
+                    non_fenced.append((chunk_start, idx))
+                    chunk_start = None
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_bq_depth = bq_depth
+                in_indented_code = False
+                prev_was_blank = False
+                prev_was_list = False
+                idx = line_end
+                continue
+
+        # 再判 4 空格 / Tab 缩进代码块（仅空行/文首后且非列表续行，不吞列表内缩进段落）
+        is_indented = bool(_INDENTED_CODE_LINE_RE.match(inner)) and not is_blank
+        if in_indented_code:
+            if is_indented or is_blank:
+                idx = line_end
+                if is_blank:
+                    prev_was_blank = True
+                continue
+            in_indented_code = False
+        elif is_indented and prev_was_blank and not prev_was_list:
+            if chunk_start is not None and idx > chunk_start:
+                non_fenced.append((chunk_start, idx))
+                chunk_start = None
+            in_indented_code = True
+            prev_was_blank = False
+            idx = line_end
+            continue
+
+        if chunk_start is None:
+            chunk_start = idx
+        if is_blank:
+            prev_was_blank = True
+            prev_was_list = False
         else:
-            m_open = _OPEN_FENCE_RE.match(line_no_nl)
-            if m_open:
-                marker = m_open.group(1)
-                info = m_open.group(2)
-                if marker[0] == "~" or "`" not in info:
-                    if chunk_start is not None and idx > chunk_start:
-                        non_fenced.append((chunk_start, idx))
-                        chunk_start = None
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                    idx = line_end
-                    continue
-            if chunk_start is None:
-                chunk_start = idx
+            prev_was_blank = False
+            if _LIST_ITEM_RE.match(inner):
+                prev_was_list = True
+            elif not is_indented:
+                prev_was_list = False
         idx = line_end
     if chunk_start is not None and chunk_start < n:
         non_fenced.append((chunk_start, n))
 
+    # 行内代码扫描按段落切分（不跨空行 \n\n 配对），并尊重段外反斜杠转义 \`。
     spans: List[Tuple[int, int]] = []
+    blank_line_re = re.compile(r"\r?\n[ \t]*\r?\n")
     for cs, ce in non_fenced:
-        if "`" not in text[cs:ce]:
-            spans.append((cs, ce))
-            continue
-        i = cs
-        plain_start = cs
-        while i < ce:
-            if text[i] != "`":
-                i += 1
+        # 把非围栏块按空行拆成段落子区间，避免跨段孤立反引号误配对吞掉中间的 <flops_ref>
+        para_bounds: List[Tuple[int, int]] = []
+        p_cur = cs
+        for bm in blank_line_re.finditer(text, cs, ce):
+            if bm.start() > p_cur:
+                para_bounds.append((p_cur, bm.start()))
+            p_cur = bm.end()
+        if p_cur < ce:
+            para_bounds.append((p_cur, ce))
+
+        for ps, pe in para_bounds:
+            if "`" not in text[ps:pe]:
+                spans.append((ps, pe))
                 continue
-            j = i
-            while j < ce and text[j] == "`":
-                j += 1
-            tick_len = j - i
-            # CommonMark: 找后续长度恰好等于 tick_len 的反引号串；找不到则当前反引号按普通字面文本处理。
-            k = j
-            close_end = -1
-            while k < ce:
-                nxt = text.find("`", k, ce)
-                if nxt == -1:
-                    break
-                k2 = nxt
-                while k2 < ce and text[k2] == "`":
-                    k2 += 1
-                if k2 - nxt == tick_len:
-                    close_end = k2
-                    break
-                k = k2
-            if close_end != -1:
-                if i > plain_start:
-                    spans.append((plain_start, i))
-                i = close_end
-                plain_start = close_end
-            else:
-                i = j
-        if plain_start < ce:
-            spans.append((plain_start, ce))
+            i = ps
+            plain_start = ps
+            while i < pe:
+                if text[i] != "`":
+                    i += 1
+                    continue
+                if _is_escaped_char(text, i, ps):
+                    i += 1
+                    continue
+                j = i
+                while j < pe and text[j] == "`":
+                    j += 1
+                tick_len = j - i
+                # CommonMark: 行内代码内部反斜杠是字面字符，不转义闭合反引号；仅匹配恰好 tick_len 个反引号。
+                k = j
+                close_end = -1
+                while k < pe:
+                    nxt = text.find("`", k, pe)
+                    if nxt == -1:
+                        break
+                    k2 = nxt
+                    while k2 < pe and text[k2] == "`":
+                        k2 += 1
+                    if k2 - nxt == tick_len:
+                        close_end = k2
+                        break
+                    k = k2
+                if close_end != -1:
+                    if i > plain_start:
+                        spans.append((plain_start, i))
+                    i = close_end
+                    plain_start = close_end
+                else:
+                    i = j
+            if plain_start < pe:
+                spans.append((plain_start, pe))
     return spans
 
 
@@ -1173,16 +1273,35 @@ _REF_CARD_READ_NAV_TAIL_RE = re.compile(r"\n\n\[本次到第 \d+ 行[\s\S]*$")
 
 
 async def _read_ref_card_excerpt(
-    *, user_id: str, device_id: str, path: str, line_start: int, line_end: int
+    *,
+    user_id: str,
+    device_id: str,
+    path: str,
+    line_start: int,
+    line_end: int,
+    conversation_id: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> Optional[str]:
     """card 模式：现场 local_read_file 回读 [line_start, line_end] 行的当前内容作卡片正文（用户可见，故意重读快照）。
-    执行端离线 / 无权 / 读失败 / 命中图片 → 返回 None（调用方退化为行内 pill）。
-    RPC `limit` 上限收口到 `_MAX_CARD_LINES + 1`，避免大区间触发无界远端传输。"""
+
+    安全与性能门禁：
+    - 若已注入 `_can_read_local_file_on_executor`，先校验执行端在线、共享授权有效且具备 `executor.files.read` 能力；
+    - 显式传 `for_agent_vision=False`（阻止图片路径静默上传 COS）与 `ephemeral=True`（避免超时迟到结果污染 Redis park）；
+    - 透传 `conversation_id` / `run_id`，确保共享执行端照常走 `record_shared_dispatch` 审计登记；
+    - RPC `limit` 上限收口到 `_MAX_CARD_LINES + 1`（11 行），正文同时受行数（10 行）与字符数（`_MAX_CARD_CHARS`）双上限约束。"""
     dev = str(device_id or "").strip()
     if not dev or not _is_valid_code_ref_path(path) or not _is_valid_code_ref_device_id(dev):
         return None
     if _send_run_tool_and_wait_stream is None:
         return None
+    if _can_read_local_file_on_executor is not None:
+        try:
+            allowed = await asyncio.to_thread(_can_read_local_file_on_executor, user_id, dev)
+        except Exception as exc:
+            logger.warning(f"[flops_ref:card] 校验执行端权限失败 dev={dev}: {exc}", exc_info=False)
+            return None
+        if not allowed:
+            return None
     requested_span = int(line_end) - int(line_start) + 1
     if requested_span < 1:
         return None
@@ -1193,9 +1312,17 @@ async def _read_ref_card_excerpt(
             device_id=dev,
             task_id=uuid.uuid4().hex,
             tool_name="local_read_file",
-            arguments={"path": path, "offset": int(line_start), "limit": rpc_limit},
+            arguments={
+                "path": path,
+                "offset": int(line_start),
+                "limit": rpc_limit,
+                "for_agent_vision": False,
+            },
             stream_sink=None,
-            timeout_seconds=12.0,
+            timeout_seconds=_CARD_READ_SINGLE_TIMEOUT_SECONDS,
+            conversation_id=conversation_id,
+            ephemeral=True,
+            run_id=run_id,
         )
     except Exception as exc:
         logger.warning(f"[flops_ref:card] 回读文件失败 path={path} dev={dev}: {exc}", exc_info=False)
@@ -1214,12 +1341,18 @@ async def _read_ref_card_excerpt(
     # 极端防线：正文若含闭合/嵌套标签串会破坏前端成对标签解析，插入零宽空格隔离。
     content = content.replace("</flops_ref>", "<\u200b/flops_ref>")
     content = _EXCERPT_NESTED_OPEN_RE.sub("<\u200bflops_ref", content)
-    # card 行数硬上限：引用区间过宽时截断，避免整文件灌入卡片。
+    # card 行数 + 字符数双上限：避免引用过宽或单行压缩 JS 灌入超大正文。
     lines = content.split("\n")
+    truncated = False
     if len(lines) > _MAX_CARD_LINES:
         total_hint = requested_span if requested_span > len(lines) else len(lines)
         content = "\n".join(lines[:_MAX_CARD_LINES])
+        if len(content) > _MAX_CARD_CHARS:
+            content = content[:_MAX_CARD_CHARS].rstrip()
         content += f"\n  … 共 {total_hint} 行（截断于 {_MAX_CARD_LINES} 行），点击跳转 Cocoder 查看完整文件"
+        truncated = True
+    if not truncated and len(content) > _MAX_CARD_CHARS:
+        content = content[:_MAX_CARD_CHARS].rstrip() + "\n  … 内容过长已截断，点击跳转 Cocoder 查看完整文件"
     return content or None
 
 
@@ -1323,15 +1456,19 @@ async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunct
     fallback_device_id: str,
     user_id: str,
     allow_card_read: bool = True,
+    conversation_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> str:
     """规范化并补全 assistant 正文里的代码引用标记（主协议 `<flops_ref .../>`，兼容旧 `[[ref:...]]`）。
 
     核心不变式：
-    - **跳过所有围栏代码块（``` / ~~~）与行内代码（`...`）**，示例原样保留；
+    - **跳过围栏代码块、缩进代码块与行内代码**，示例原样保留；
     - **绝不信任模型提供的标签内文或 title/kind**：成对 `<flops_ref ...>模型正文</flops_ref>` 一律丢弃模型内文；
-      仅当属性通过严格校验且 `display="card"`（且 `allow_card_read=True`）时，才经授权执行端回读真实快照；
+      仅当调用方显式允许（`allow_card_read=True`，即非中间工具步且已打开 `/tools/on_executor/basic`）且属性通过严格校验、
+      执行端具备在线 `executor.files.read` 权限时，才经授权执行端回读真实快照；
     - **无效/恶意/不完整 `<flops_ref ...>` 绝不触发读文件**，且边界转义为 `&lt;...&gt;` 防止客户端误渲；
-    - **多个 card 回读去重并限流并发**（`_CARD_READ_CONCURRENCY` / `_MAX_CARD_READS_PER_MESSAGE`），避免串行阻塞。"""
+    - **多个 card 回读去重、限流并发且受总时间预算与取消信号约束**，超时或取消立即降级为 inline pill。"""
     del fallback_device_id  # device_id 必须由有效引用显式携带，不做隐式兜底
     if not text or ("<flops_ref" not in text and "[[ref:" not in text and "</flops_ref>" not in text):
         return text
@@ -1341,7 +1478,7 @@ async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunct
         return text
 
     card_excerpts: Dict[Tuple[str, str, int, int], Optional[str]] = {}
-    if allow_card_read and valid_items:
+    if allow_card_read and valid_items and not (is_cancelled and is_cancelled()):
         unique_card_keys: List[Tuple[str, str, int, int]] = []
         seen_card_keys: set[Tuple[str, str, int, int]] = set()
         for _, _, (path, ls, le, dev, mode) in valid_items:
@@ -1356,17 +1493,38 @@ async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunct
         if unique_card_keys:
             sem = asyncio.Semaphore(_CARD_READ_CONCURRENCY)
 
-            async def _fetch_one(ckey: Tuple[str, str, int, int]) -> Tuple[Tuple[str, str, int, int], Optional[str]]:
+            async def _fetch_one(ckey: Tuple[str, str, int, int]) -> None:
+                if is_cancelled and is_cancelled():
+                    return
                 dev, path, ls, le = ckey
                 async with sem:
+                    if is_cancelled and is_cancelled():
+                        return
                     content = await _read_ref_card_excerpt(
-                        user_id=user_id, device_id=dev, path=path, line_start=ls, line_end=le
+                        user_id=user_id,
+                        device_id=dev,
+                        path=path,
+                        line_start=ls,
+                        line_end=le,
+                        conversation_id=conversation_id,
+                        run_id=run_id,
                     )
-                return ckey, content
+                    card_excerpts[ckey] = content
 
-            fetched = await asyncio.gather(*(_fetch_one(ck) for ck in unique_card_keys))
-            for ck, excerpt in fetched:
-                card_excerpts[ck] = excerpt
+            tasks = [asyncio.create_task(_fetch_one(ck)) for ck in unique_card_keys]
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=_CARD_READ_BATCH_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[flops_ref:card] 批量回读超过总预算 %.1fs，剩余卡片降级为 inline",
+                    _CARD_READ_BATCH_TIMEOUT_SECONDS,
+                )
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
 
     return _apply_assistant_ref_edits(
         text, valid_items, static_replacements, card_excerpts=card_excerpts if allow_card_read else None

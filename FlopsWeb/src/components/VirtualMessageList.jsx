@@ -12,6 +12,7 @@ import {
   isStreamResumeContinuation,
   resolveAssistantTurnState,
 } from '../flops-chat-ui';
+import AssistantMarkdownWithRefs from '../flops-chat-ui/AssistantMarkdownWithRefs.jsx';
 import MiniSlateComposer from './MiniSlateComposer.jsx';
 import TaskEventCard from './TaskEventCard.jsx';
 import { formatAssistantUsageDisplay } from '../utils/formatUsage.js';
@@ -488,7 +489,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                         />
                       ) : null}
                       {renderBlock(
-                        block,
+                        msg.local_unverified && block.type === 'text' ? { ...block, _unverified: true } : block,
                         blockIdx,
                         `msg-${idx}`,
                         regenOpts,
@@ -542,8 +543,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                 />
               ) : null}
               <div className="assistant-text-block">
-                <MarkdownContent
+                <AssistantMarkdownWithRefs
                   deferredMarkdown={pinContinueStream ? false : undefined}
+                  unverified={Boolean(msg.local_unverified)}
                   text={msg.content || ''}
                   showCopyButton={showEndToolbar && Boolean(copyableReplyText)}
                   showRegenerateButton={canRegenerate && showEndToolbar}
@@ -600,7 +602,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     .trim();
                   return _text ? (
                     <div className="assistant-text-block assistant-continue-hint">
-                      <MarkdownContent deferredMarkdown={false} text={_text} />
+                      <AssistantMarkdownWithRefs streaming deferredMarkdown={false} text={_text} />
                     </div>
                   ) : null;
                 })()
@@ -713,7 +715,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     .trim();
                   return _text ? (
                     <div className="assistant-text-block">
-                      <MarkdownContent deferredMarkdown={false} text={_text} />
+                      <AssistantMarkdownWithRefs streaming deferredMarkdown={false} text={_text} />
                     </div>
                   ) : null;
                 })()

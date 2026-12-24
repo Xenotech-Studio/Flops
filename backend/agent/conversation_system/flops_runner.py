@@ -262,6 +262,7 @@ from agent.tools.executor_workspace import _get_workspace_root_for_local_tool_se
 from agent.conversation_system.message_normalize import (
     _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
     _build_agent_vision_inject_user_message,  # pyright: ignore[reportPrivateUsage]
+    _INCOMPLETE_REF_TAIL_RE,  # pyright: ignore[reportPrivateUsage]
     _expand_ref_markers_in_assistant,  # pyright: ignore[reportPrivateUsage]
     _normalize_ref_markers_in_assistant_sync,  # pyright: ignore[reportPrivateUsage]
     _extract_agent_vision_attachments_from_tool_result,  # pyright: ignore[reportPrivateUsage]
@@ -2193,6 +2194,19 @@ class FlopsRunner(Runner):
         except Exception as e:
             logger.warning(f"[{self.request_id}] {_time_offset(self.request_start_time)} 收尾 meta 对齐失败，使用内存中的 meta: {e}")
         final_messages = self.chat_messages
+        # 若 continue_agent 拼接前的旧尾条以半截未闭合 `<flops_ref...` 收尾，记录接缝起点，
+        # 仅在 LANDED_CONCAT 时对 `[seam_idx:]` 做一次局部规范化（绝不重扫前半段已落库的 card 快照）。
+        _concat_seam_idx: Optional[int] = None
+        if self.continue_agent and final_messages:
+            _prev_tail = final_messages[-1]
+            if (
+                _prev_tail.get("role") == "assistant"
+                and not _prev_tail.get("tool_calls")
+                and isinstance(_prev_tail.get("content"), str)
+            ):
+                _m_seam = _INCOMPLETE_REF_TAIL_RE.search(_prev_tail["content"])
+                if _m_seam is not None:
+                    _concat_seam_idx = _m_seam.start()
         _landed = _run_finalize.land_final_assistant_message(
             final_messages,
             text=assistant_message,
@@ -2202,6 +2216,27 @@ class FlopsRunner(Runner):
             build_message=lambda text: self._assistant_with_reasoning(text, reasoning_message_content),
         )
         logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} 最终 assistant 落位: {_landed}")
+        if (
+            _landed == _run_finalize.LANDED_CONCAT
+            and _concat_seam_idx is not None
+            and final_messages
+            and isinstance(final_messages[-1].get("content"), str)
+        ):
+            try:
+                _full_concat = cast(str, final_messages[-1]["content"])
+                _run_obj_fin = getattr(self, "run", None)
+                _stitched = await _expand_ref_markers_in_assistant(
+                    _full_concat[_concat_seam_idx:],
+                    fallback_device_id=self.active_device_id,
+                    user_id=self.user_id,
+                    allow_card_read=self._can_auto_read_ref_card(),
+                    conversation_id=self.conversation_id,
+                    run_id=self.chat_run_id,
+                    is_cancelled=lambda: bool(getattr(_run_obj_fin, "stop_requested", False)),
+                )
+                final_messages[-1]["content"] = _full_concat[:_concat_seam_idx] + _stitched
+            except Exception as _seam_exc:
+                logger.warning(f"[{self.request_id}] 续写接缝规范化代码引用失败: {_seam_exc}", exc_info=False)
         # 代码引用标记（<flops_ref .../> 与兼容旧 [[ref:...]]）已前移至 build_reply()（在
         # responses_metadata.pack_history 计算指纹之前）以及 _append_cancel_snapshot_messages()
         # 完成规范化与 card 回读：此处不再对尾条整段二次扫描，避免破坏原生 Responses 指纹，
@@ -5771,24 +5806,38 @@ class FlopsRunner(Runner):
                 })
         return out
 
+    def _can_auto_read_ref_card(self) -> bool:
+        """仅当本步有效工具域已打开 `/tools/on_executor/basic`（具备 local_read_file 域权限）时才允许自动回读 card。"""
+        raw: Any = self.tool_domains_current
+        return isinstance(raw, list) and "/tools/on_executor/basic" in cast(List[Any], raw)
+
     @override
     async def build_reply(self) -> Dict[str, Any]:
         """assistant 轮成型：纯文本轮（与 _assistant_with_reasoning 闭包 1:1）或
         工具调用轮（content=text or None + OpenAI dict tool_calls），键序一致。"""
         text, reasoning, tool_calls = self.assistant_text, self.reasoning_text, self.tool_calls
-        # 在成型消息与 responses_metadata.pack_history 计算指纹之前统一规范化代码引用（覆盖
-        # 中间 tool_calls 步、穿插前纯文本步、最终收尾步与 continue_agent 新增后缀），确保：
-        # 1) 模型私自输出的成对正文一律丢弃并按授权回读替换；2) 原生 Responses 指纹与最终落库正文一致。
+        # 在成型消息与 responses_metadata.pack_history 计算指纹之前统一规范化代码引用：
+        # 1) 中间 tool_calls 步严禁自动回读 card（allow_card_read=False），防止绕过工具卡/审核并把文件内容回灌给 LLM；
+        # 2) 仅最终无 tool_calls 步且已开 `/tools/on_executor/basic` 才允许经授权回读 card；
+        # 3) 模型私自输出的成对正文一律丢弃，原生 Responses 指纹与最终落库正文保持一致。
         if text and (
             "<flops_ref" in text or "[[ref:" in text or "</flops_ref>" in text
         ):
+            _allow_card_read = (not bool(tool_calls)) and self._can_auto_read_ref_card()
+            _run_obj = getattr(self, "run", None)
             try:
                 text = await _expand_ref_markers_in_assistant(
                     text,
                     fallback_device_id=self.active_device_id,
                     user_id=self.user_id,
+                    allow_card_read=_allow_card_read,
+                    conversation_id=self.conversation_id,
+                    run_id=self.chat_run_id,
+                    is_cancelled=(lambda: bool(getattr(_run_obj, "stop_requested", False))),
                 )
                 self.assistant_text = text
+                if self._emit_promoted_text:
+                    self._emit_promoted_text = text
             except Exception as _ref_exc:
                 logger.warning(f"[{self.request_id}] 规范化代码引用标记失败: {_ref_exc}", exc_info=False)
         r = (reasoning or "").strip()

@@ -3996,6 +3996,7 @@ def startup_event() -> None:
     _ts_title.get_time_offset = get_time_offset
     _ts_msgnorm._enqueue_video_preview_job = _enqueue_video_preview_job  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
     _ts_msgnorm._send_run_tool_and_wait_stream = _send_run_tool_and_wait_stream  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：模块级 helper 挂到子模块（历史接线，行为不变）
+    _ts_msgnorm._can_read_local_file_on_executor = _can_read_local_file_on_executor  # pyright: ignore[reportPrivateUsage] —— late-bound 注入：card 回读前校验执行端在线/共享授权/files.read 能力
     # 安全审核只需要一件事：审核员的 LLM 调用落盘存证。
     # 执行端相关的 6 个符号已随「查工作区根目录」一并搬到 tools.executor_workspace
     # —— 那是执行端域的知识，不该住在安全审核模块里。
@@ -16291,6 +16292,32 @@ def _strip_bg_task_heavy_fields(task: Any) -> Any:
     if not any(k in task_dict for k in _BG_TASK_HEAVY_FIELDS):
         return task_dict
     return {k: v for k, v in task_dict.items() if k not in _BG_TASK_HEAVY_FIELDS}
+
+
+def _can_read_local_file_on_executor(user_id: str, device_id: str) -> bool:
+    """校验用户对目标执行端是否具备在线、授权有效且含 `executor.files.read` 能力的只读权限。"""
+    if not user_id or not device_id or redis_client_user is None:
+        return False
+    ref = _xref(user_id, device_id)
+    if not ref.shared and _xshare.is_shared_id(device_id):
+        return False
+    executor_key = _executor_record_key(user_id, device_id)
+    raw = redis_client_user.get(executor_key)
+    if not isinstance(raw, (str, bytes)) or not raw:
+        return False
+    try:
+        parsed: Any = json.loads(raw)
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    executor_data = cast(Dict[str, Any], parsed)
+    if not _executor_online_state(executor_data).get("online"):
+        return False
+    caps = executor_data.get("capabilities")
+    if ref.shared:
+        caps = _xshare.filter_shared_capabilities(caps)
+    return isinstance(caps, list) and "executor.files.read" in cast(List[Any], caps)
 
 
 async def _send_run_tool_and_wait_stream(

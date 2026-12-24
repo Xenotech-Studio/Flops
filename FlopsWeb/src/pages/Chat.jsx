@@ -6611,7 +6611,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 if (_finBlocks.length > 0 || (assistantMessageContent && assistantMessageContent.trim())) {
                   setMessages((prev) => [
                     ...prev,
-                    { role: 'assistant', content: assistantMessageContent, blocks: _finBlocks },
+                    { role: 'assistant', content: assistantMessageContent, blocks: _finBlocks, local_unverified: true },
                   ]);
                 }
                 {
@@ -6720,7 +6720,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 setStreaming(false);
                 setStreamingFromResume(false);
                 setThinkingStatus('');
-                setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks), local_unverified: true }]);
                 setCurrentAssistantBlocks([]);
                 return;
               } else if (data.done) {
@@ -6732,7 +6732,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 setThinkingStatus('');
                 if (data.send_queue_pending > 0) pendingAutoFireQueueRef.current = true;
 
-                setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks), local_unverified: true }]);
 
                 const reloadResponse = await fetch(buildConversationGetUrl(effectConvId), {
                   headers: getAuthHeaders(),
@@ -6936,6 +6936,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             role: 'assistant',
             content: stoppedContent,
             blocks: mergeDocumentBlocks(rawStoppedBlocks),
+            local_unverified: true,
           },
         ]);
       });
@@ -7615,7 +7616,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 if (_finBlocks.length > 0 || (assistantMessageContent && assistantMessageContent.trim())) {
                   setMessages((prev) => [
                     ...prev,
-                    { role: 'assistant', content: assistantMessageContent, blocks: _finBlocks },
+                    { role: 'assistant', content: assistantMessageContent, blocks: _finBlocks, local_unverified: true },
                   ]);
                 }
                 {
@@ -7733,6 +7734,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       role: 'assistant',
                       content: assistantMessageContent,
                       blocks: mergeDocumentBlocks(localAssistantBlocks),
+                      local_unverified: true,
                     },
                   ]);
                 }
@@ -7755,6 +7757,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       role: 'assistant',
                       content: assistantMessageContent,
                       blocks: mergeDocumentBlocks(localAssistantBlocks),
+                      local_unverified: true,
                     },
                   ]);
                 }
@@ -8836,7 +8839,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     if (_finBlocks.length > 0 || (assistantMessageContent && assistantMessageContent.trim())) {
                       setMessages((prev) => [
                         ...prev,
-                        { role: 'assistant', content: assistantMessageContent, blocks: _finBlocks },
+                        { role: 'assistant', content: assistantMessageContent, blocks: _finBlocks, local_unverified: true },
                       ]);
                     }
                     {
@@ -8947,7 +8950,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     setStreaming(false);
                     setStreamingFromResume(false);
                     setThinkingStatus('');
-                    setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                    setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks), local_unverified: true }]);
                     setCurrentAssistantBlocks([]);
                     return;
                   } else if (data.done) {
@@ -8958,7 +8961,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     setStreamingFromResume(false);
                     setThinkingStatus('');
                     if (data.send_queue_pending > 0) pendingAutoFireQueueRef.current = true;
-                    setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks) }]);
+                    setMessages((prev) => [...prev, { role: 'assistant', content: assistantMessageContent, blocks: mergeDocumentBlocks(localAssistantBlocks), local_unverified: true }]);
                     const reloadResponse = await fetch(buildConversationGetUrl(streamConvId), {
                       headers: getAuthHeaders(),
                       signal: streamAc.signal,
