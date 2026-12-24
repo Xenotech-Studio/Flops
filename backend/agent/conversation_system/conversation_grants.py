@@ -95,6 +95,7 @@ def authoritative_meta(r: Any, user_id: str, conversation_id: str) -> dict[str, 
 def persist_grants(
     r: Any, user_id: str, current: str, current_key: bytes,
     targets: dict[str, bytes], *, scope: str = "read",
+    granularity: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """一次事务合并，随后镜像到根 key。读不动旧 map 则整批拒绝。"""
     if not targets:
@@ -108,6 +109,13 @@ def persist_grants(
         if not isinstance(raw_scopes, dict):
             raise ValueError("Invalid credential scopes")
         scopes = dict(cast(dict[str, Any], raw_scopes))
+        raw_gran = meta.get("authorized_conversation_granularity", {})
+        if raw_gran is not None and not isinstance(raw_gran, dict):
+            raise ValueError("Invalid credential granularity")
+        gran_map: dict[str, str] = {
+            str(k): str(v) for k, v in cast(dict[str, Any], raw_gran or {}).items()
+            if str(v) in ("full", "message")
+        }
         for target, key in targets.items():
             if len(key) != 32:
                 raise ValueError("Invalid target key")
@@ -116,10 +124,22 @@ def persist_grants(
                 raise ValueError("Invalid credential scopes")
             scopes[target] = sorted(set(cast(list[str], old)) | {"read", scope})
             keys[target] = base64.b64encode(key).decode("ascii")
+            # 显式完整对话授权（scope="send"）始终为 full；引用由调用方声明 full / message，单调升级。
+            req_g = "full" if scope == "send" else (
+                str((granularity or {}).get(target) or "full")
+            )
+            if req_g not in ("full", "message"):
+                raise ValueError("Invalid credential granularity")
+            prev_g = gran_map.get(target)
+            if prev_g == "full" or req_g == "full" or "send" in scopes[target]:
+                gran_map[target] = "full"
+            else:
+                gran_map[target] = "message"
         return {
             "authorized_conversations_ciphertext": encrypt_value(keys, current_key),
             "authorized_conversations": "[encrypted authorized_conversations]",
             "authorized_conversation_scopes": scopes,
+            "authorized_conversation_granularity": gran_map,
         }
 
     patch = conversation_data.update_conversation_grants(current, user_id, update)
@@ -157,14 +177,21 @@ def fork_reference_grants(
 ) -> dict[str, Any]:
     """仅为保留下来的 Ref 换钥，目标身份不变，所有继承授权降为 read。"""
     targets: set[str] = set()
+    target_granularity: dict[str, str] = {}
     for message in messages:
         metadata = cast(dict[str, Any], message.get("metadata") or {})
         for ref in cast(list[dict[str, Any]], metadata.get("flops_refs") or []):
-            if ref.get("kind") not in ("conversation_full", "conversation_message"):
+            kind = ref.get("kind")
+            if kind not in ("conversation_full", "conversation_message"):
                 continue
             source = cast(dict[str, Any], ref.get("source") or {})
             if source.get("encrypted") and source.get("conversation_id"):
-                targets.add(str(source["conversation_id"]))
+                tcid = str(source["conversation_id"])
+                targets.add(tcid)
+                if kind == "conversation_full":
+                    target_granularity[tcid] = "full"
+                else:
+                    target_granularity.setdefault(tcid, "message")
     if not targets:
         return {}
     # Decrypt parent credential maps ONCE outside the target loop instead of O(|targets|) times.
@@ -199,4 +226,7 @@ def fork_reference_grants(
         return {}
     return {"authorized_conversations_ciphertext": encrypt_value(keys, child_key),
             "authorized_conversations": "[encrypted authorized_conversations]",
-            "authorized_conversation_scopes": {target: ["read"] for target in keys}}
+            "authorized_conversation_scopes": {target: ["read"] for target in keys},
+            "authorized_conversation_granularity": {
+                target: target_granularity.get(target, "message") for target in keys
+            }}

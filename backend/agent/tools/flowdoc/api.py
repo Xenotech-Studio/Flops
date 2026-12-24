@@ -25,6 +25,8 @@ from agent.tools.flowdoc.gate import (
     _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
 )
 from agent.tools.flowdoc.client import get_item as flowdoc_client_get_item
+from agent.tools.flowdoc.draft_area import doc_get_draft_area_handler
+from agent.conversation_system.data import conversation as _conversation_data
 from subsystems.user_system import get_user_id_from_token
 
 router = APIRouter()
@@ -141,6 +143,37 @@ async def flowdoc_proxy_get_snapshot(
     except Exception as e:
         logging.getLogger(__name__).exception("flowdoc get snapshot proxy error")
         raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/api/flowdoc/draft-area")
+async def flowdoc_get_session_draft_area(
+    request: Request,
+    conversation_id: str = Query(...),
+    create: bool = Query(False),
+    user_id: str = Depends(get_current_user_id),
+):
+    """当前登录用户查询（或按需创建）其名下指定对话的 FlowDoc「对话草稿箱」稳定入口。"""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="missing conversation_id")
+    row = _conversation_data.get_conversation(cid)
+    if row is None or str(row.get("user_id") or "") != user_id:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    flops_auth = (request.headers.get("Authorization") or "").strip()
+    base_url, auth_header = _get_flowdoc_config(
+        user_id, cid, flops_authorization=flops_auth or None
+    )
+    if not base_url:
+        raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
+    if not auth_header:
+        raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    return await doc_get_draft_area_handler(
+        create=bool(create),
+        user_id=user_id,
+        conversation_id=cid,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
 
 
 @router.get("/api/flowdoc/tree/item/{doc_id}")

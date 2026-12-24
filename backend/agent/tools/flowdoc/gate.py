@@ -209,6 +209,23 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(  # pyright: ignore[repo
     )
     if not base_url or not auth_header:
         return False, None
+    # 防绕过：目标若位于无权/只读的草稿区域，绝不代执行 doc_read 泄密，交由下游写工具按草稿权限直接拒绝。
+    if user_id and conversation_id:
+        try:
+            from agent.tools.flowdoc.draft_area import guard_item_access
+
+            draft_err = await guard_item_access(
+                doc_id,
+                access_mode="write",
+                user_id=user_id,
+                conversation_id=conversation_id,
+                base_url=base_url,
+                auth_header=auth_header,
+            )
+            if draft_err is not None:
+                return False, None
+        except Exception:
+            return False, None
     if doc_read_handler is None:
         # 与原先直接调用 None 一样是异常路径（导入失败的部署缺陷），只是报错更明确。
         raise RuntimeError("doc_read_handler unavailable: tools.flowdoc import failed")

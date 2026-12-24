@@ -7,8 +7,25 @@
 
 const EMPTY_NODES = Object.freeze([]);
 
+const SESSION_DRAFT_PREFIX = "session-drafts-";
+const DRAFT_ROOT_DISPLAY_NAME = "对话草稿箱";
+
 export function itemLabel(item) {
   if (!item || typeof item !== "object") return "";
+  const meta = item.meta && typeof item.meta === "object" ? item.meta : null;
+  if (item.type === "folder") {
+    const rawName = String(item.name ?? "").trim();
+    if (meta?.systemRole === "session_drafts_root") {
+      return String(meta.displayName || DRAFT_ROOT_DISPLAY_NAME).trim() || DRAFT_ROOT_DISPLAY_NAME;
+    }
+    if (meta?.systemRole === "session_draft_area" || rawName.startsWith(SESSION_DRAFT_PREFIX)) {
+      const sid = String(
+        meta?.sessionId || (rawName.startsWith(SESSION_DRAFT_PREFIX) ? rawName.slice(SESSION_DRAFT_PREFIX.length) : ""),
+      ).trim();
+      const base = String(meta?.displayName || DRAFT_ROOT_DISPLAY_NAME).trim() || DRAFT_ROOT_DISPLAY_NAME;
+      return sid ? `${base} · ${sid.slice(0, 8)}` : base;
+    }
+  }
   const raw = item.name ?? item.title ?? item.display_name ?? item.label;
   if (raw == null) return String(item.id || "");
   const s = String(raw).trim();

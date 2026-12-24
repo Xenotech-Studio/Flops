@@ -87,6 +87,7 @@ FORKED_META_DROP_FIELDS = frozenset(
         "authorized_conversations",
         "authorized_conversations_ciphertext",
         "authorized_conversation_scopes",
+        "authorized_conversation_granularity",
         "subagent_children",
         "subagent_children_ciphertext",
         "authorized_agents",

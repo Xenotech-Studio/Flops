@@ -336,6 +336,7 @@ def prepare_refs(
         except Exception as exc:
             raise RefError("invalid_credentials", "引用凭证解包失败") from exc
     grants: dict[str, bytes] = {}
+    granularity: dict[str, str] = {}
     normalized: list[dict[str, Any]] = []
     for ref in refs:
         if ref.get("kind") not in KINDS:
@@ -363,8 +364,16 @@ def prepare_refs(
         normalized.append(ref)
         if encrypted and cid != current and target_k is not None:
             grants[cid] = target_k
+            if ref["kind"] == "conversation_full":
+                granularity[cid] = "full"
+            else:
+                granularity.setdefault(cid, "message")
     try:
-        patch = persist_grants(r, uid, current, key, grants) if grants and key is not None else {}
+        patch = (
+            persist_grants(r, uid, current, key, grants, granularity=granularity)
+            if grants and key is not None
+            else {}
+        )
     except Exception as exc:
         raise RefError("credential_persistence_failed", "引用凭证保存失败，本次消息未发送，请重试", 503) from exc
     return normalized, patch

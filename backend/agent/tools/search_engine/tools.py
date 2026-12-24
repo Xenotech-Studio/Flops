@@ -19,6 +19,7 @@ from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from .serpapi_search import serpapi_web_search
 from agent.tools.flowdoc.tools import doc_create_from_md_handler  # pyright: ignore[reportUnknownVariableType] —— flowdoc/tools.py 返回裸 dict，跨目录不在本次改动范围
+from agent.tools.flowdoc.draft_area import resolve_parent_id_for_write
 from agent.tools.web_reading.goal_reading import (
     _PLAIN_FULL_ABSOLUTE_MAX_CHARS,  # pyright: ignore[reportPrivateUsage]
     _PLAIN_HEAD_TAIL_DEFAULT_HEAD,  # pyright: ignore[reportPrivateUsage]
@@ -365,6 +366,8 @@ async def _fetch_url_rendered_plain(
     use_proxy: bool | None = None,
     _flowdoc_base_url: str | None = None,
     _flowdoc_auth_header: str | None = None,
+    _user_id: str | None = None,
+    _conversation_id: str | None = None,
     stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -455,19 +458,55 @@ async def _fetch_url_rendered_plain(
                     p["phase"] = "done"
                     _emit_plain_page(stream_sink, k, p)
             else:
-                await asyncio.gather(
-                    *[
-                        _fetch_pages_write_flowdoc_for_page(
-                            p,
-                            result_key=k,
-                            parent_id=parent,
-                            base_url=base_url,
-                            auth_header=auth_header,
-                            stream_sink=stream_sink,
+                # 超长网页未指定目的地（或显式传 @drafts）时自动归入当前对话草稿箱；
+                # 明确指定目的地时尊重用户选择并校验权限；任一步失败一律 fail-closed，绝不回退用户根目录。
+                target_parent = parent
+                resolve_err: str | None = None
+                uid_s = (_user_id or "").strip()
+                cid_s = (_conversation_id or "").strip()
+                if uid_s and cid_s:
+                    resolved_pid, err_dict = await resolve_parent_id_for_write(
+                        parent,
+                        user_id=uid_s,
+                        conversation_id=cid_s,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        default_to_drafts=True,
+                    )
+                    if err_dict is not None or not resolved_pid:
+                        resolve_err = str(
+                            (err_dict or {}).get("error")
+                            or "无法确定目标草稿目录，已拒绝回退写入用户根目录"
                         )
-                        for k, p in pending
-                    ]
-                )
+                    else:
+                        target_parent = resolved_pid
+                elif not parent:
+                    resolve_err = (
+                        "缺少对话上下文，无法路由到当前对话草稿箱；已拒绝回退写入用户根目录。"
+                    )
+
+                if resolve_err is not None:
+                    for k, p in pending:
+                        p.pop("text_full", None)
+                        p.pop("pending_flowdoc", None)
+                        p["flowdoc_error"] = resolve_err
+                        p["loading"] = False
+                        p["phase"] = "done"
+                        _emit_plain_page(stream_sink, k, p)
+                else:
+                    await asyncio.gather(
+                        *[
+                            _fetch_pages_write_flowdoc_for_page(
+                                p,
+                                result_key=k,
+                                parent_id=target_parent,
+                                base_url=base_url,
+                                auth_header=auth_header,
+                                stream_sink=stream_sink,
+                            )
+                            for k, p in pending
+                        ]
+                    )
     elif isinstance(pages, dict):
         pages = cast(Dict[str, Any], pages)
         for pv in pages.values():
@@ -501,6 +540,8 @@ async def fetch_url_rendered_handler(
     summarizer_model_id: str | None = None,
     _flowdoc_base_url: str | None = None,
     _flowdoc_auth_header: str | None = None,
+    _user_id: str | None = None,
+    _conversation_id: str | None = None,
     stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -542,6 +583,8 @@ async def fetch_url_rendered_handler(
         use_proxy=up,
         _flowdoc_base_url=_flowdoc_base_url,
         _flowdoc_auth_header=_flowdoc_auth_header,
+        _user_id=_user_id,
+        _conversation_id=_conversation_id,
         stream_sink=stream_sink,
     )
 
@@ -950,7 +993,7 @@ TOOL_FETCH_URL_RENDERED = {
                 },
                 "flowdoc_parent_id": {
                     "type": "string",
-                    "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id（空字符串表示根下，与 doc_create_from_md 一致）。",
+                    "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id；省略或空字符串或 \"@drafts\" 时自动归入当前对话草稿箱（/tmp/session-drafts-<sessionid>/），绝不静默回退到用户根目录；明确传入其他文件夹/文档 id 时尊重指定目的地。",
                 },
                 "use_proxy": {
                     "type": "boolean",

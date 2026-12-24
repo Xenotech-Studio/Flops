@@ -221,6 +221,10 @@ from agent.tools.flowdoc.transcription_tools import (
     doc_transcription_write_handler,
     register_transcription_tools,  # pyright: ignore[reportUnknownVariableType]
 )
+from agent.tools.flowdoc.draft_area import (
+    TOOL_DOC_GET_DRAFT_AREA,
+    doc_get_draft_area_handler,
+)
 from agent.tools.flowdoc.tools import (
     TOOL_DOC_CREATE_FROM_MD,
     TOOL_DOC_CREATE_FOLDER,
@@ -289,6 +293,10 @@ from agent.tools.flowbase.tools import (
     flowbase_app_edit_handler,  # pyright: ignore[reportUnknownVariableType]
     flowbase_app_delete_handler,  # pyright: ignore[reportUnknownVariableType]
     execute_flowbase_tool,  # pyright: ignore[reportUnknownVariableType]
+)
+from agent.tools.flowdoc.draft_area import (
+    TOOL_DOC_GET_DRAFT_AREA,
+    doc_get_draft_area_handler,
 )
 from agent.tools.flowdoc.tools import (
     TOOL_FEISHU_SYNC_LIST_TARGETS,
@@ -706,6 +714,7 @@ def init_tool_registry():
 
     # FlowDoc 文档工具包
     register_tool("/tools/flowdoc", "doc_get_tree", TOOL_DOC_GET_TREE, doc_get_tree_handler)  # pyright: ignore[reportUnknownArgumentType]
+    register_tool("/tools/flowdoc", "doc_get_draft_area", TOOL_DOC_GET_DRAFT_AREA, doc_get_draft_area_handler)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/flowdoc", "doc_create_from_md", TOOL_DOC_CREATE_FROM_MD, doc_create_from_md_handler)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/flowdoc", "doc_create_folder", TOOL_DOC_CREATE_FOLDER, doc_create_folder_handler)  # pyright: ignore[reportUnknownArgumentType]
     register_tool("/tools/flowdoc", "doc_delete", TOOL_DOC_DELETE, doc_delete_handler)  # pyright: ignore[reportUnknownArgumentType]

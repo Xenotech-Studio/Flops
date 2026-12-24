@@ -195,3 +195,37 @@ test("matches legacy full-scan traversal exactly on synthetic wide and deep tree
     legacyTraverse(deep, "root", 0, deepExpanded, deepOpen, null),
   );
 });
+
+test("renders user-friendly labels for FlowDoc session draft folders", () => {
+  assert.equal(
+    itemLabel({
+      id: "tmp_root",
+      type: "folder",
+      name: "tmp",
+      meta: { systemRole: "session_drafts_root", displayName: "对话草稿箱" },
+    }),
+    "对话草稿箱",
+  );
+  assert.equal(
+    itemLabel({
+      id: "draft_s1",
+      type: "folder",
+      name: "session-drafts-abcdef1234567890",
+      meta: { systemRole: "session_draft_area", sessionId: "abcdef1234567890" },
+    }),
+    "对话草稿箱 · abcdef12",
+  );
+  assert.equal(
+    itemLabel({
+      id: "draft_s2",
+      type: "folder",
+      name: "session-drafts-conv987654321",
+    }),
+    "对话草稿箱 · conv9876",
+  );
+  // Non-draft folders named tmp without systemRole keep their original name
+  assert.equal(
+    itemLabel({ id: "plain_tmp", type: "folder", name: "tmp" }),
+    "tmp",
+  );
+});

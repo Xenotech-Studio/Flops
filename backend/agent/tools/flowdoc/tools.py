@@ -29,6 +29,13 @@ from agent.tools.flowdoc.client import (
 )
 from agent.flowdoc_protocol import PROTOCOL
 from agent.tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
+from agent.tools.flowdoc.draft_area import (
+    DRAFT_ALIAS,
+    DRAFT_ROOT_DISPLAY_NAME,
+    filter_tree_for_session,
+    resolve_root_id_for_read,
+    session_draft_logical_path,
+)
 from agent.tools.output_truncate import MAX_TOOL_OUTPUT_LENGTH, truncate_tool_output
 from infra.flow_upload import copy_object_to_cos_url, DEFAULT_BUCKET  # pyright: ignore[reportUnknownVariableType] —— copy_object_to_cos_url 返回裸 dict（外部子模块签名，调用处已 cast）
 from infra.time_policy import DEFAULT_USER_TIME_ZONE, normalize_time_zone, zone_for
@@ -372,7 +379,7 @@ TOOL_DOC_GET_TREE: Dict[str, Any] = {
             "properties": {
                 "root_id": {
                     "type": "string",
-                    "description": "可选。若提供，只返回以该节点为根的子树（仍输出树状文本）。",
+                    "description": "可选。若提供，只返回以该节点为根的子树（仍输出树状文本）；传 \"@drafts\" 可直接查看当前对话草稿箱（/tmp/session-drafts-<sessionid>/）。",
                 },
                 "depth": {
                     "type": "integer",
@@ -403,7 +410,7 @@ TOOL_DOC_SEARCH = {
                 },
                 "root_id": {
                     "type": "string",
-                    "description": "可选。只在该节点的子树内搜索。",
+                    "description": "可选。只在该节点的子树内搜索；传 \"@drafts\" 仅在当前对话草稿箱内搜索。",
                 },
                 "max_results": {
                     "type": "integer",
@@ -431,7 +438,7 @@ TOOL_DOC_CREATE_FROM_MD = {
             "properties": {
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 ID（文件夹、根文件夹，**或另一篇文档**的 id）。新文档将作为该节点的子项创建在侧栏树中。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
+                    "description": "父节点 ID（文件夹、根文件夹、另一篇文档的 id，或 \"@drafts\" 表示当前对话草稿箱 /tmp/session-drafts-<sessionid>/）。新文档将作为该节点的子项创建在侧栏树中。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
                 },
                 "title": {
                     "type": "string",
@@ -465,7 +472,7 @@ TOOL_DOC_CREATE_FOLDER = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 id（某文件夹或用户根文件夹）；**省略或空字符串**则在用户**根**下创建。",
+                    "description": "父节点 id（某文件夹、用户根文件夹，或 \"@drafts\" 表示当前对话草稿箱）；**省略或空字符串**则在用户**根**下创建。",
                 },
             },
             "required": ["name"],
@@ -506,7 +513,7 @@ TOOL_DOC_MOVE = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "目标父节点 ID（文件夹、根文件夹，**或另一篇文档**的 id）。注意：文件夹只能移到文件夹下；文档类节点（document/transcription/webpage/paper）可移到文件夹或另一篇文档下。",
+                    "description": "目标父节点 ID（文件夹、根文件夹、另一篇文档的 id，或 \"@drafts\" 表示当前对话草稿箱）。注意：文件夹只能移到文件夹下；文档类节点（document/transcription/webpage/paper）可移到文件夹或另一篇文档下。将草稿移动到正式目录会保持文档 ID、子文档、附件与历史引用。",
                 },
             },
             "required": ["item_id", "parent_id"],
@@ -791,21 +798,54 @@ async def doc_get_tree_handler(
     base_url: str,
     auth_header: str,
     time_zone: str = DEFAULT_USER_TIME_ZONE,
+    user_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """获取文档树，返回树状文本（供模型阅读）。root_id 只返回子树；depth 限制展开层级。
+    """获取文档树，返回树状文本（供模型阅读）。root_id 只返回子树（支持 @drafts）；depth 限制展开层级。
     树过大时自动收层级折叠而不是整树丢弃（历史事故：271 节点超预算 7% → 模型一个节点都看不到）。"""
     flat = await get_tree(base_url, auth_header)
-    if root_id:
-        sub = _filter_flat_to_subtree(flat, root_id)
+    if not isinstance(flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— get_tree 标的是 List[Any]，但源头是 FlowDoc 树 HTTP 响应，运行期形状不受类型注解约束
+        flat = []
+
+    effective_root_id = root_id
+    if user_id and conversation_id:
+        resolved_root, is_empty_drafts, root_err = await resolve_root_id_for_read(
+            root_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            flat_tree=flat,
+        )
+        if root_err:
+            return root_err
+        if is_empty_drafts:
+            logical_path = session_draft_logical_path(conversation_id)
+            return {
+                "success": True,
+                "tree": f"{DRAFT_ROOT_DISPLAY_NAME} ({DRAFT_ALIAS})\n（草稿箱尚未创建或为空；逻辑路径 {logical_path}）",
+                "meta": {"node_count": 0, "root_count": 0, "draft_area_exists": False},
+                "message": (
+                    f"当前对话草稿箱尚未创建（按需创建，逻辑路径 {logical_path}）。"
+                    f"首次向 parent_id=\"{DRAFT_ALIAS}\" 写入时会自动幂等创建。"
+                ),
+            }
+        effective_root_id = resolved_root
+        filtered_flat, _, _ = filter_tree_for_session(
+            flat,
+            user_id=user_id,
+            current_conversation_id=conversation_id,
+        )
+        flat = cast(List[Any], filtered_flat)
+
+    if effective_root_id:
+        sub = _filter_flat_to_subtree(flat, effective_root_id)
         if sub is None:
             return {
                 "success": False,
                 "error": f"root_id {root_id} 不在树中（注意 root_id 须是节点 id 而非标题；按标题找节点请用 doc_search）",
             }
-        flat = sub
-
-    if not isinstance(flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— get_tree 标的是 List[Any]，但源头是 FlowDoc 树 HTTP 响应，运行期形状不受类型注解约束
-        flat = []
+        flat = cast(List[Any], sub)
 
     depth_int: Optional[int] = None
     if depth is not None:
@@ -855,10 +895,13 @@ async def doc_search_handler(
     base_url: str,
     auth_header: str,
     time_zone: str = DEFAULT_USER_TIME_ZONE,
+    user_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """文档搜索：优先代理 FlowDoc 服务端 /api/search（标题+正文全文，服务端解码 Yjs
     快照匹配正文并带命中片段）；服务端不可用（旧版/网络故障）时回落本地标题搜索。
-    匹配语义两侧一致：整串子串命中优先，其次空格拆词 AND；大小写不敏感。"""
+    匹配语义两侧一致：整串子串命中优先，其次空格拆词 AND；大小写不敏感。
+    会话上下文存在时严格按草稿区权限过滤结果与 root_id（含服务端缓存命中防绕过）。"""
     q = str(query or "").strip()
     if not q:
         return {"success": False, "error": "query 不能为空"}
@@ -870,11 +913,78 @@ async def doc_search_handler(
     except (TypeError, ValueError):
         limit = 20
 
+    session_scoped = bool(user_id and conversation_id)
+    filtered_flat: Optional[List[Dict[str, Any]]] = None
+    visible_ids: Optional[Set[str]] = None
+    filtered_by_id: Dict[str, Dict[str, Any]] = {}
+    effective_root_id = root_id
+
+    if session_scoped:
+        assert user_id is not None and conversation_id is not None
+        try:
+            raw_flat = await get_tree(base_url, auth_header)
+        except Exception as exc:
+            return {
+                "success": False,
+                "error_code": "draft_auth_check_unavailable",
+                "error": f"无法校验搜索权限，已拒绝搜索: {exc}",
+            }
+        if not isinstance(raw_flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 外部 HTTP 响应防御
+            raw_flat = []
+        resolved_root, is_empty_drafts, root_err = await resolve_root_id_for_read(
+            root_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            flat_tree=raw_flat,
+        )
+        if root_err:
+            return root_err
+        if is_empty_drafts:
+            return truncate_tool_output({
+                "success": True,
+                "query": q,
+                "mode": mode_s,
+                "results": [],
+                "total_matched": 0,
+                "message": "当前对话草稿箱尚未创建或为空，无命中。",
+            })
+        effective_root_id = resolved_root
+        filtered_flat, _, visible_ids = filter_tree_for_session(
+            raw_flat,
+            user_id=user_id,
+            current_conversation_id=conversation_id,
+        )
+        filtered_by_id = {
+            str(n["id"]): n for n in filtered_flat if n.get("id") is not None
+        }
+
+    def _filtered_path_of(nid: str) -> str:
+        parts: List[str] = []
+        seen: Set[str] = set()
+        cur = filtered_by_id.get(nid)
+        while cur is not None:
+            cid = str(cur.get("id"))
+            if cid in seen:
+                break
+            seen.add(cid)
+            parts.append(_sanitize_one_line(cur.get("name") or "(未命名)", max_len=40))
+            p = cur.get("parentId")
+            cur = filtered_by_id.get(str(p)) if p not in (None, "") else None
+        return " / ".join(reversed(parts))
+
     # ---- 首选：FlowDoc 服务端搜索 ----
     api_err: Optional[str] = None
+    upstream_limit = 50 if session_scoped else limit
     try:
         api = await search_docs_api(
-            base_url, auth_header, q=q, mode=mode_s, root_id=root_id, max_results=limit
+            base_url,
+            auth_header,
+            q=q,
+            mode=mode_s,
+            root_id=effective_root_id,
+            max_results=upstream_limit,
         )
     except Exception as e:
         api = None
@@ -883,32 +993,48 @@ async def doc_search_handler(
         results: List[Dict[str, Any]] = []
         n_title = n_content = 0
         for e in cast(List[Dict[str, Any]], api.get("results") or []):
+            eid = str(e.get("id") or "").strip()
+            if session_scoped:
+                if not eid or visible_ids is None or eid not in visible_ids:
+                    continue
+            if len(results) >= limit:
+                break
             matched: List[Any] = e.get("matched") or []
             if "title" in matched:
                 n_title += 1
             if "content" in matched:
                 n_content += 1
+            node_name = (
+                filtered_by_id[eid].get("name")
+                if (session_scoped and eid in filtered_by_id)
+                else e.get("name")
+            )
+            entry_path = (
+                _filtered_path_of(eid)
+                if (session_scoped and eid in filtered_by_id)
+                else e.get("path")
+            )
             entry: Dict[str, Any] = {
                 "id": e.get("id"),
                 "type": e.get("type"),
                 "label": _doc_node_label(
-                    {"id": e.get("id"), "type": e.get("type"), "name": e.get("name"),
+                    {"id": e.get("id"), "type": e.get("type"), "name": node_name,
                      "updatedAt": e.get("updatedAt")},
                     time_zone,
                 ),
-                "path": e.get("path"),
+                "path": entry_path,
                 "matched": matched,
             }
             if e.get("snippet"):
                 entry["snippet"] = e["snippet"]
             results.append(entry)
-        total = api.get("total_matched") or len(results)
+        total = len(results) if session_scoped else (api.get("total_matched") or len(results))
         scanned = api.get("content_docs_scanned")
         message = f"命中 {total} 个节点（标题命中 {n_title}、正文命中 {n_content}"
-        if isinstance(scanned, int) and mode_s in ("content", "both"):
+        if isinstance(scanned, int) and mode_s in ("content", "both") and not session_scoped:
             message += f"；正文扫描 {scanned} 篇"
         message += "）。"
-        if total > limit:
+        if not session_scoped and total > limit:
             message += f"仅返回前 {limit} 个。"
         if not results:
             message = "无命中。可换更短的关键词重试（多词按 AND 匹配），或 doc_get_tree 浏览层级。"
@@ -926,12 +1052,16 @@ async def doc_search_handler(
         api_err = str(api.get("error") or f"http {api.get('_status')}")
 
     # ---- 回落：本地标题搜索（旧版 FlowDoc 服务端无 /api/search 时仍可用） ----
-    flat = await get_tree(base_url, auth_header)
-    if root_id:
-        sub = _filter_flat_to_subtree(flat, root_id)
+    flat: List[Any] = (
+        cast(List[Any], filtered_flat)
+        if (session_scoped and filtered_flat is not None)
+        else await get_tree(base_url, auth_header)
+    )
+    if effective_root_id:
+        sub = _filter_flat_to_subtree(flat, effective_root_id)
         if sub is None:
             return {"success": False, "error": f"root_id {root_id} 不在树中"}
-        flat = sub
+        flat = cast(List[Any], sub)
     if not isinstance(flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— get_tree 标的是 List[Any]，但源头是 FlowDoc 树 HTTP 响应，运行期形状不受类型注解约束
         flat = []
 

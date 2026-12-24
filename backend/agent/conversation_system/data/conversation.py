@@ -23,6 +23,7 @@ from agent.conversation_system.data import archives
 CONVERSATION_GRANT_FIELDS = (
     "authorized_conversations", "authorized_conversations_ciphertext",
     "authorized_conversation_scopes",
+    "authorized_conversation_granularity",
 )
 
 
