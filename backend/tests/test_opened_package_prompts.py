@@ -2,7 +2,7 @@
 
 验证：
 1. 常驻「## 输出格式约定」段落（附件卡片、内嵌图片、勿混 FlowDoc 语法）始终出现；
-2. 本地代码引用格式说明（[[ref:...]]）单源维护，仅在 /tools/on_executor/basic 或
+2. 本地代码引用格式说明（<flops_ref .../>）单源维护，仅在 /tools/on_executor/basic 或
    /tools/subagent 任一有效打开（显式或 skill overlay）时归入同一「## 输出格式约定」
    段落且只出现一次，不新增第二个独立标题，不重复出现在【已打开工具包的注意事项】；
 3. 两包四种组合、开关切换、overlay、原包说明完整性、运行时 FlopsRunner 与管理预览一致性。
@@ -41,9 +41,9 @@ BASIC_PKG = "/tools/on_executor/basic"
 SUBAGENT_PKG = "/tools/subagent"
 SECTION_HEADING = "## 输出格式约定"
 NEXT_SECTION_HEADING = "## 如何回复用户的请求或提问"
-REF_MARKER = "[[ref:/absolute/path.js:40-52:dev_abc123]]"
-REF_CARD_MARKER = "[[ref:/absolute/path.js:40-52:dev_abc123:card]]"
-REF_LABEL = "**引用代码位置（`[[ref:]]` 代码引用格式，强制规则）**"
+REF_MARKER = '<flops_ref path="/absolute/path.js" line_start="40" line_end="52" device_id="dev_abc123"/>'
+REF_CARD_MARKER = '<flops_ref path="/absolute/path.js" line_start="40" line_end="52" device_id="dev_abc123" display="card"/>'
+REF_LABEL = "**引用代码位置（`<flops_ref .../>` 代码引用格式，强制规则）**"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -89,14 +89,21 @@ def test_single_source_and_framework_unchanged() -> None:
     assert REF_LABEL in LOCAL_CODE_REF_RULE
     assert REF_MARKER in LOCAL_CODE_REF_RULE
     assert REF_CARD_MARKER in LOCAL_CODE_REF_RULE
+    assert "[[ref:" not in LOCAL_CODE_REF_RULE
+    assert "<flops_ref" not in OUTPUT_FORMAT_BASE_SECTION
     assert "[[ref:" not in OUTPUT_FORMAT_BASE_SECTION
 
     basic_meta = next(p for p in ON_EXECUTOR_PACKAGES if p["path"] == BASIC_PKG)
     subagent_meta = next(p for p in SUBAGENT_PACKAGES if p["path"] == SUBAGENT_PKG)
+    assert "<flops_ref" not in basic_meta["system_prompt"]
+    assert "<flops_ref" not in subagent_meta["system_prompt"]
     assert "[[ref:" not in basic_meta["system_prompt"]
     assert "[[ref:" not in subagent_meta["system_prompt"]
 
-    # 框架层与产品层 get_opened_package_prompts 均不再把 [[ref:...]] 塞进【已打开工具包的注意事项】
+    # 框架层与产品层 get_opened_package_prompts 均不再把代码引用规则塞进【已打开工具包的注意事项】
+    assert "<flops_ref" not in DEFAULT_REGISTRY.opened_package_prompts([BASIC_PKG])
+    assert "<flops_ref" not in DEFAULT_REGISTRY.opened_package_prompts([SUBAGENT_PKG])
+    assert "<flops_ref" not in get_opened_package_prompts([BASIC_PKG, SUBAGENT_PKG])
     assert "[[ref:" not in DEFAULT_REGISTRY.opened_package_prompts([BASIC_PKG])
     assert "[[ref:" not in DEFAULT_REGISTRY.opened_package_prompts([SUBAGENT_PKG])
     assert "[[ref:" not in get_opened_package_prompts([BASIC_PKG, SUBAGENT_PKG])
@@ -107,6 +114,7 @@ def test_four_combinations_and_section_ownership() -> None:
     # 1. 均未打开
     sec_empty = format_output_format_rules([], [])
     _assert_permanent_rules_present(sec_empty)
+    assert "<flops_ref" not in sec_empty
     assert "[[ref:" not in sec_empty
     assert sec_empty == OUTPUT_FORMAT_BASE_SECTION
 
@@ -171,6 +179,7 @@ def test_original_package_prompts_integrity_and_order() -> None:
         < mixed.index("## Planning 工具包（已打开）")
         < mixed.index("## Subagent 工具包（已打开）")
     )
+    assert "<flops_ref" not in mixed
     assert "[[ref:" not in mixed
 
 
@@ -296,8 +305,9 @@ def test_runtime_runner_and_admin_preview_consistency(monkeypatch: pytest.Monkey
             _assert_permanent_rules_present(section)
             assert section.count(REF_LABEL) == expected
             assert section.count(REF_MARKER) == expected
-            # 确保【已打开工具包的注意事项】及段落外不出现任何 [[ref:
+            # 确保【已打开工具包的注意事项】及段落外不出现任何代码引用格式
             outside = full_text.replace(section, "")
+            assert "<flops_ref" not in outside
             assert "[[ref:" not in outside
 
     # 真实 admin_system 预览构建函数测试（无执行端仅开 subagent / 有执行端同开 basic+subagent / 过滤掉两包）
@@ -335,6 +345,7 @@ def test_runtime_runner_and_admin_preview_consistency(monkeypatch: pytest.Monkey
         assert sys_online.count(SECTION_HEADING) == 1
         assert sys_online.count(REF_LABEL) == 1
         assert sec_on.count(REF_LABEL) == 1
+        assert "<flops_ref" not in sys_online.replace(sec_on, "")
         assert "[[ref:" not in sys_online.replace(sec_on, "")
 
         # 过滤掉 basic 与 subagent 后：常驻「## 输出格式约定」仍在，但代码引用说明不出现
@@ -348,4 +359,5 @@ def test_runtime_runner_and_admin_preview_consistency(monkeypatch: pytest.Monkey
         _assert_permanent_rules_present(sec_none)
         assert sys_none.count(SECTION_HEADING) == 1
         assert sys_none.count(REF_LABEL) == 0
+        assert "<flops_ref" not in sys_none
         assert "[[ref:" not in sys_none

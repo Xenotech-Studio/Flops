@@ -263,6 +263,7 @@ from agent.conversation_system.message_normalize import (
     _append_conversation_attachment,  # pyright: ignore[reportPrivateUsage]
     _build_agent_vision_inject_user_message,  # pyright: ignore[reportPrivateUsage]
     _expand_ref_markers_in_assistant,  # pyright: ignore[reportPrivateUsage]
+    _normalize_ref_markers_in_assistant_sync,  # pyright: ignore[reportPrivateUsage]
     _extract_agent_vision_attachments_from_tool_result,  # pyright: ignore[reportPrivateUsage]
     enrich_projected_conversation_ref_meta,
     with_user_attachment_context,
@@ -2201,24 +2202,10 @@ class FlopsRunner(Runner):
             build_message=lambda text: self._assistant_with_reasoning(text, reasoning_message_content),
         )
         logger.info(f"[{self.request_id}] {_time_offset(self.request_start_time)} 最终 assistant 落位: {_landed}")
-        # [[ref:path:start-end:deviceId]] → 可点击 <flops_ref> 引用块
-        # （仅纯文本 assistant 尾条；写库前展开。inline 17568 等价）
-        try:
-            _ref_last = final_messages[-1] if final_messages else None
-            if (
-                isinstance(_ref_last, dict)
-                and _ref_last.get("role") == "assistant"
-                and not _ref_last.get("tool_calls")
-                and isinstance(_ref_last.get("content"), str)
-                and "[[ref:" in _ref_last["content"]
-            ):
-                _ref_last["content"] = await _expand_ref_markers_in_assistant(
-                    _ref_last["content"],
-                    fallback_device_id=self.active_device_id,
-                    user_id=self.user_id,
-                )
-        except Exception as _ref_exc:
-            logger.warning(f"[{self.request_id}] 展开 [[ref:]] 标记失败: {_ref_exc}", exc_info=False)
+        # 代码引用标记（<flops_ref .../> 与兼容旧 [[ref:...]]）已前移至 build_reply()（在
+        # responses_metadata.pack_history 计算指纹之前）以及 _append_cancel_snapshot_messages()
+        # 完成规范化与 card 回读：此处不再对尾条整段二次扫描，避免破坏原生 Responses 指纹，
+        # 也避免 continue_agent 拼接时重扫/降级前半段已落库的 card 快照。
         self.session.meta["messages"] = final_messages
         self.chat_messages[:] = final_messages
         final_conversation = self.session.meta
@@ -2436,6 +2423,15 @@ class FlopsRunner(Runner):
         """
         _acc = self.stream_acc
         assistant_message = (_acc.text or "") if _acc is not None else ""
+        if assistant_message and (
+            "<flops_ref" in assistant_message
+            or "[[ref:" in assistant_message
+            or "</flops_ref>" in assistant_message
+        ):
+            try:
+                assistant_message = _normalize_ref_markers_in_assistant_sync(assistant_message)
+            except Exception as _ref_exc:
+                logger.warning(f"[{self.request_id}] 打断快照规范化代码引用失败: {_ref_exc}", exc_info=False)
         reasoning_message_content = (_acc.reasoning or "") if _acc is not None else ""
         reasoning_started_ts = self.reasoning_started_ts
         reasoning_ended_ts = self.reasoning_ended_ts
@@ -5780,6 +5776,21 @@ class FlopsRunner(Runner):
         """assistant 轮成型：纯文本轮（与 _assistant_with_reasoning 闭包 1:1）或
         工具调用轮（content=text or None + OpenAI dict tool_calls），键序一致。"""
         text, reasoning, tool_calls = self.assistant_text, self.reasoning_text, self.tool_calls
+        # 在成型消息与 responses_metadata.pack_history 计算指纹之前统一规范化代码引用（覆盖
+        # 中间 tool_calls 步、穿插前纯文本步、最终收尾步与 continue_agent 新增后缀），确保：
+        # 1) 模型私自输出的成对正文一律丢弃并按授权回读替换；2) 原生 Responses 指纹与最终落库正文一致。
+        if text and (
+            "<flops_ref" in text or "[[ref:" in text or "</flops_ref>" in text
+        ):
+            try:
+                text = await _expand_ref_markers_in_assistant(
+                    text,
+                    fallback_device_id=self.active_device_id,
+                    user_id=self.user_id,
+                )
+                self.assistant_text = text
+            except Exception as _ref_exc:
+                logger.warning(f"[{self.request_id}] 规范化代码引用标记失败: {_ref_exc}", exc_info=False)
         r = (reasoning or "").strip()
         _rs, _re = self.reasoning_started_ts, self.reasoning_ended_ts
         chat_run_id = (self.chat_run_id or "")

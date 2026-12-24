@@ -11,6 +11,7 @@ Server-local deps are late-bound (injected by server.py at startup):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import mimetypes
 import os
@@ -480,6 +481,21 @@ def _flops_ref_attr_escape(value: Any) -> str:
     return s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
+def _flops_ref_attr_unescape(value: str) -> str:
+    """`_flops_ref_attr_escape` 的逆变换（与前端 `decodeAttrValue` 对偶）。
+
+    `&amp;` 最后还原，避免 `&amp;quot;` 被二次解码为 `"`。"""
+    if "&" not in value:
+        return value
+    return (
+        value.replace("&quot;", '"')
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+    )
+
+
 def _flops_ref_attr(name: str, value: Any) -> str:
     """渲染单个已转义的属性对。bool 统一成小写 true/false（`staged="False"` 对模型是噪声）。"""
     if isinstance(value, bool):
@@ -893,44 +909,264 @@ def enrich_projected_conversation_ref_meta(
     return out
 
 
-_REF_MARKER_RE = re.compile(r"\[\[ref:(.+?)\]\]", re.DOTALL)
+_REF_MARKER_MODES = frozenset(("inline", "card"))
+_ALLOWED_ASSISTANT_REF_ATTRS = frozenset(
+    ("path", "line_start", "line_end", "device_id", "display", "kind", "title")
+)
+_MAX_CODE_REF_PATH_LEN = 4096
+_MAX_CODE_REF_LINE = 10_000_000
+_MAX_CARD_LINES = 10
+_MAX_CARD_READS_PER_MESSAGE = 12
+_CARD_READ_CONCURRENCY = 4
+
+_CODE_REF_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_UNC_PATH_RE = re.compile(r"^\\\\([^\\/]+)\\([^\\/]+)(?:\\(.*))?$")
+_XML_ATTR_PAIR_RE = re.compile(r'([a-zA-Z_][\w-]*)\s*=\s*"([^"]*)"')
+_ASSISTANT_REF_TOKEN_RE = re.compile(
+    r"<flops_ref(?=[\s/>])(?P<self_attrs>[^<>]*?)/>"
+    r"|<flops_ref(?=[\s>])(?P<pair_attrs>[^<>]*?)>(?P<pair_body>(?:(?!<flops_ref(?=[\s/>]))[\s\S])*?)</flops_ref>"
+    r"|<flops_ref(?=[\s>])(?P<unclosed_attrs>[^<>]*?)>"
+    r"|(?P<stray_close></flops_ref>)"
+    r"|\[\[ref:(?P<legacy_body>.+?)\]\]",
+    re.DOTALL,
+)
+_OPEN_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_CLOSE_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
+_EXCERPT_NESTED_OPEN_RE = re.compile(r"<flops_ref(?=[\s/>])")
 
 
-_REF_MARKER_MODES = ("inline", "card")
+def _is_valid_code_ref_path(path: str) -> bool:
+    """校验本地代码引用路径：仅接受绝对 POSIX / Windows 盘符 / UNC 文件路径，拒绝相对路径、穿越与控制字符。"""
+    if not path or len(path) > _MAX_CODE_REF_PATH_LEN:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    if path.endswith(("/", "\\")):
+        return False
+    remainder: str
+    if _WIN_UNC_PATH_RE.match(path):
+        m_unc = _WIN_UNC_PATH_RE.match(path)
+        assert m_unc is not None
+        tail = m_unc.group(3) or ""
+        if not tail:
+            return False
+        remainder = tail
+    elif _WIN_DRIVE_PATH_RE.match(path):
+        remainder = path[2:]
+    elif path.startswith("/") and not path.startswith("//"):
+        remainder = path
+    else:
+        return False
+    segments = [seg for seg in re.split(r"[\\/]+", remainder) if seg]
+    if not segments:
+        return False
+    if any(seg == ".." for seg in segments):
+        return False
+    if segments[-1] in (".", ".."):
+        return False
+    return True
+
+
+def _is_valid_code_ref_device_id(device_id: str) -> bool:
+    """校验执行端 device_id（兼容普通 dev_* 与共享设备 <did>@shared:<owner>）。"""
+    if not device_id or device_id in (".", ".."):
+        return False
+    return bool(_CODE_REF_DEVICE_ID_RE.match(device_id))
+
+
+def _parse_code_ref_lines(
+    line_start_raw: Optional[str], line_end_raw: Optional[str]
+) -> Optional[Tuple[int, int]]:
+    """校验 1 基行号区间；允许省略 line_end（默认等于 line_start），限制合理上界。"""
+    if line_start_raw is None:
+        return None
+    ls_s = line_start_raw.strip()
+    if not ls_s or not re.match(r"^\d+$", ls_s):
+        return None
+    if line_end_raw is None or not line_end_raw.strip():
+        le_s = ls_s
+    else:
+        le_s = line_end_raw.strip()
+        if not re.match(r"^\d+$", le_s):
+            return None
+    start, end = int(ls_s), int(le_s)
+    if start < 1 or end < start or end > _MAX_CODE_REF_LINE:
+        return None
+    return start, end
+
+
+def _iter_non_code_spans(text: str) -> List[Tuple[int, int]]:
+    """线性扫描 Markdown 文本，返回所有不在围栏代码块（``` / ~~~）及行内代码（`...`）内的字符区间。"""
+    n = len(text)
+    if n == 0:
+        return []
+    non_fenced: List[Tuple[int, int]] = []
+    fence_char: Optional[str] = None
+    fence_len = 0
+    chunk_start: Optional[int] = None
+    idx = 0
+    while idx < n:
+        nl = text.find("\n", idx)
+        line_end = n if nl == -1 else nl + 1
+        line_no_nl = text[idx : (nl if nl != -1 else n)].rstrip("\r")
+        if fence_char is not None:
+            m_close = _CLOSE_FENCE_RE.match(line_no_nl)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+        else:
+            m_open = _OPEN_FENCE_RE.match(line_no_nl)
+            if m_open:
+                marker = m_open.group(1)
+                info = m_open.group(2)
+                if marker[0] == "~" or "`" not in info:
+                    if chunk_start is not None and idx > chunk_start:
+                        non_fenced.append((chunk_start, idx))
+                        chunk_start = None
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    idx = line_end
+                    continue
+            if chunk_start is None:
+                chunk_start = idx
+        idx = line_end
+    if chunk_start is not None and chunk_start < n:
+        non_fenced.append((chunk_start, n))
+
+    spans: List[Tuple[int, int]] = []
+    for cs, ce in non_fenced:
+        if "`" not in text[cs:ce]:
+            spans.append((cs, ce))
+            continue
+        i = cs
+        plain_start = cs
+        while i < ce:
+            if text[i] != "`":
+                i += 1
+                continue
+            j = i
+            while j < ce and text[j] == "`":
+                j += 1
+            tick_len = j - i
+            # CommonMark: 找后续长度恰好等于 tick_len 的反引号串；找不到则当前反引号按普通字面文本处理。
+            k = j
+            close_end = -1
+            while k < ce:
+                nxt = text.find("`", k, ce)
+                if nxt == -1:
+                    break
+                k2 = nxt
+                while k2 < ce and text[k2] == "`":
+                    k2 += 1
+                if k2 - nxt == tick_len:
+                    close_end = k2
+                    break
+                k = k2
+            if close_end != -1:
+                if i > plain_start:
+                    spans.append((plain_start, i))
+                i = close_end
+                plain_start = close_end
+            else:
+                i = j
+        if plain_start < ce:
+            spans.append((plain_start, ce))
+    return spans
+
+
+def _parse_flops_ref_tag_attrs(attr_str: str) -> Optional[Tuple[str, int, int, str, str]]:
+    """严格解析 `<flops_ref .../>` 属性串，返回 (path, start, end, device_id, mode)。
+
+    规则：
+    - 仅接受白名单属性（path/line_start/line_end/device_id/display/kind/title），双引号包裹，不允许重复键或杂项 token；
+    - kind 若存在必须为 `local_file_lines`；title 即使模型抄自历史也会被忽略并由服务端重算；
+    - path / line_start / line_end / device_id 全部走强校验（含 XML 实体反转义）。
+    """
+    if not attr_str or not attr_str.strip():
+        return None
+    attrs: Dict[str, str] = {}
+    pos = 0
+    length = len(attr_str)
+    while pos < length:
+        while pos < length and attr_str[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        m = _XML_ATTR_PAIR_RE.match(attr_str, pos)
+        if not m:
+            return None
+        key = m.group(1)
+        if key not in _ALLOWED_ASSISTANT_REF_ATTRS or key in attrs:
+            return None
+        attrs[key] = _flops_ref_attr_unescape(m.group(2))
+        pos = m.end()
+    kind_val = attrs.get("kind")
+    if kind_val is not None and kind_val.strip() != "local_file_lines":
+        return None
+    display_raw = attrs.get("display")
+    if display_raw is None or not display_raw.strip():
+        mode = "inline"
+    else:
+        mode_norm = display_raw.strip().lower()
+        if mode_norm not in _REF_MARKER_MODES:
+            return None
+        mode = mode_norm
+    path = (attrs.get("path") or "").strip()
+    device_id = (attrs.get("device_id") or "").strip()
+    if not _is_valid_code_ref_path(path) or not _is_valid_code_ref_device_id(device_id):
+        return None
+    lines = _parse_code_ref_lines(attrs.get("line_start"), attrs.get("line_end"))
+    if not lines:
+        return None
+    return path, lines[0], lines[1], device_id, mode
+
+
+def _escape_invalid_flops_ref_tag(raw_tag: str) -> str:
+    """将无效/不可信的 `<flops_ref ...>` 标签边界转义，防止新旧前端将其误渲为 pill 或伪造卡片。"""
+    return raw_tag.replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _parse_ref_marker_body(body: str) -> Optional[Tuple[str, int, int, str, str]]:
-    """从 [[ref:...]] 内文解析 (path, start, end, device_id, mode)。路径可含冒号（Windows 盘符），故从右往左切。
+    """兼容旧版 `[[ref:...]]` 内文解析 → (path, start, end, device_id, mode)。
 
-    支持可选的第 5 段「显示模式」后缀：
-      [[ref:/p:40-52:devId]]        → mode='inline'（默认，行内 pill）
-      [[ref:/p:40-52:devId:card]]   → mode='card'（代码片段卡片）
-    先看末段是否是已知 mode 关键字（card/inline）；是则剥掉它、mode 取之，剩下按老口径切
-    device_id / range / path；否则末段即 device_id、mode 退化为 inline。
-    解析/校验失败返回 None（标记原样保留）。device_id 恰为 'card'/'inline' 的极端情形不支持（设备 ID 皆 dev_ 前缀）。"""
+    路径可含冒号（Windows 盘符），共享设备 ID 可含 `@shared:<owner>`，故从右往左切：
+      [[ref:/p:40-52:devId]]        → mode='inline'
+      [[ref:/p:40:devId]]           → 单行兼容（start=end=40）
+      [[ref:/p:40-52:devId:card]]   → mode='card'
+    与尖括号协议复用同一套路径 / 行号 / device_id 安全校验。"""
     s = str(body or "").strip()
+    if not s:
+        return None
     mode = "inline"
     i_tail = s.rfind(":")
-    if i_tail > 0 and s[i_tail + 1:].strip().lower() in _REF_MARKER_MODES:
-        mode = s[i_tail + 1:].strip().lower()
+    if i_tail > 0 and s[i_tail + 1 :].strip().lower() in _REF_MARKER_MODES:
+        mode = s[i_tail + 1 :].strip().lower()
         s = s[:i_tail]
-    i_dev = s.rfind(":")
+    # 共享设备 ID 形如 `<did>@shared:<owner>`，需先把整个 shared ID 作为末段切出。
+    shared_idx = s.rfind("@shared:")
+    if shared_idx > 0:
+        i_dev = s.rfind(":", 0, shared_idx)
+    else:
+        i_dev = s.rfind(":")
     if i_dev <= 0:
         return None
-    device_id = s[i_dev + 1:].strip()
+    device_id = s[i_dev + 1 :].strip()
     rest = s[:i_dev]
     i_rng = rest.rfind(":")
     if i_rng <= 0:
         return None
-    rng = rest[i_rng + 1:].strip()
+    rng = rest[i_rng + 1 :].strip()
     path = rest[:i_rng].strip()
-    mm = re.match(r"^(\d+)\s*-\s*(\d+)$", rng)
-    if not path or not device_id or not mm:
+    if not _is_valid_code_ref_path(path) or not _is_valid_code_ref_device_id(device_id):
         return None
-    start, end = int(mm.group(1)), int(mm.group(2))
-    if start < 1 or end < start:
+    mm = re.match(r"^(\d+)(?:\s*-\s*(\d+))?$", rng)
+    if not mm:
         return None
-    return path, start, end, device_id, mode
+    lines = _parse_code_ref_lines(mm.group(1), mm.group(2))
+    if not lines:
+        return None
+    return path, lines[0], lines[1], device_id, mode
 
 
 _REF_CARD_READ_NAV_TAIL_RE = re.compile(r"\n\n\[本次到第 \d+ 行[\s\S]*$")
@@ -940,22 +1176,29 @@ async def _read_ref_card_excerpt(
     *, user_id: str, device_id: str, path: str, line_start: int, line_end: int
 ) -> Optional[str]:
     """card 模式：现场 local_read_file 回读 [line_start, line_end] 行的当前内容作卡片正文（用户可见，故意重读快照）。
-    执行端离线 / 读失败 / 命中图片 → 返回 None（调用方退化为行内 pill）。"""
+    执行端离线 / 无权 / 读失败 / 命中图片 → 返回 None（调用方退化为行内 pill）。
+    RPC `limit` 上限收口到 `_MAX_CARD_LINES + 1`，避免大区间触发无界远端传输。"""
     dev = str(device_id or "").strip()
-    if not dev:
+    if not dev or not _is_valid_code_ref_path(path) or not _is_valid_code_ref_device_id(dev):
         return None
+    if _send_run_tool_and_wait_stream is None:
+        return None
+    requested_span = int(line_end) - int(line_start) + 1
+    if requested_span < 1:
+        return None
+    rpc_limit = min(requested_span, _MAX_CARD_LINES + 1)
     try:
         result = await _send_run_tool_and_wait_stream(
             user_id=user_id,
             device_id=dev,
             task_id=uuid.uuid4().hex,
             tool_name="local_read_file",
-            arguments={"path": path, "offset": int(line_start), "limit": int(line_end) - int(line_start) + 1},
+            arguments={"path": path, "offset": int(line_start), "limit": rpc_limit},
             stream_sink=None,
             timeout_seconds=12.0,
         )
     except Exception as exc:
-        logger.warning(f"[[ref:card]] 回读文件失败 path={path} dev={dev}: {exc}", exc_info=False)
+        logger.warning(f"[flops_ref:card] 回读文件失败 path={path} dev={dev}: {exc}", exc_info=False)
         return None
     if not isinstance(result, dict):
         return None
@@ -968,40 +1211,79 @@ async def _read_ref_card_excerpt(
     if not isinstance(content, str) or not content:
         return None
     content = _REF_CARD_READ_NAV_TAIL_RE.sub("", content)
-    # 极端防线：正文若含闭合串会截断前端成对标签解析，替换成等宽占位符。
-    content = content.replace("</flops_ref>", "<​/flops_ref>")
+    # 极端防线：正文若含闭合/嵌套标签串会破坏前端成对标签解析，插入零宽空格隔离。
+    content = content.replace("</flops_ref>", "<\u200b/flops_ref>")
+    content = _EXCERPT_NESTED_OPEN_RE.sub("<\u200bflops_ref", content)
     # card 行数硬上限：引用区间过宽时截断，避免整文件灌入卡片。
-    _MAX_CARD_LINES = 10
     lines = content.split("\n")
     if len(lines) > _MAX_CARD_LINES:
+        total_hint = requested_span if requested_span > len(lines) else len(lines)
         content = "\n".join(lines[:_MAX_CARD_LINES])
-        content += f"\n  … 共 {len(lines)} 行（截断于 {_MAX_CARD_LINES} 行），点击跳转 Cocoder 查看完整文件"
+        content += f"\n  … 共 {total_hint} 行（截断于 {_MAX_CARD_LINES} 行），点击跳转 Cocoder 查看完整文件"
     return content or None
 
 
-async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / server.py 引用
-    text: str, *, fallback_device_id: str, user_id: str
-) -> str:
-    """把 assistant 正文里所有 [[ref:...]] 标记替换成 <flops_ref> 标签。
-
-    两种显示模式（末段 mode 后缀，见 `_parse_ref_marker_body`）：
-      - inline（默认）：纯元信息自闭合 `<flops_ref ... display="inline"/>`，前端渲染行内 pill；不读远端文件、不嵌 excerpt
-        （快照会过期、污染历史正文、每轮复读增 token——详见上方段落）。
-      - card：现场 local_read_file 回读该行段当前内容，emit 成对 `<flops_ref ... display="card">excerpt</flops_ref>`
-        代码片段卡片。excerpt 是用户可见内容，重读是刻意为之；回读失败则退化为 inline pill。
-    解析失败的标记原样保留。"""
-    if not text or "[[ref:" not in text:
-        return text
-    matches = list(_REF_MARKER_RE.finditer(text))
-    if not matches:
-        return text
-    replacements: List[Tuple[int, int, str]] = []  # (start_idx, end_idx, replacement_str)
-    for mk in matches:
-        parsed = _parse_ref_marker_body(mk.group(1))
-        if not parsed:
+def _collect_assistant_ref_edits(
+    text: str,
+) -> Tuple[
+    List[Tuple[int, int, Tuple[str, int, int, str, str]]],
+    List[Tuple[int, int, str]],
+]:
+    """扫描非代码区域，拆出通过校验的代码引用与需转义中和的无效/不可信 `<flops_ref>` 标签。"""
+    valid_items: List[Tuple[int, int, Tuple[str, int, int, str, str]]] = []
+    static_replacements: List[Tuple[int, int, str]] = []
+    non_code_spans = _iter_non_code_spans(text)
+    for span_start, span_end in non_code_spans:
+        segment = text[span_start:span_end]
+        if "<flops_ref" not in segment and "[[ref:" not in segment and "</flops_ref>" not in segment:
             continue
-        path, ls, le, device_id, mode = parsed
-        dev = device_id or str(fallback_device_id or "").strip()
+        for mk in _ASSISTANT_REF_TOKEN_RE.finditer(segment):
+            abs_start = span_start + mk.start()
+            abs_end = span_start + mk.end()
+            if mk.group("legacy_body") is not None:
+                parsed = _parse_ref_marker_body(mk.group("legacy_body"))
+                if parsed is not None:
+                    valid_items.append((abs_start, abs_end, parsed))
+                continue
+            if mk.group("self_attrs") is not None:
+                parsed = _parse_flops_ref_tag_attrs(mk.group("self_attrs"))
+                if parsed is not None:
+                    valid_items.append((abs_start, abs_end, parsed))
+                else:
+                    static_replacements.append((abs_start, abs_end, _escape_invalid_flops_ref_tag(mk.group(0))))
+                continue
+            if mk.group("pair_attrs") is not None:
+                # 无论模型是否在成对标签里塞了正文，都只解析属性、完全丢弃模型提供的 pair_body。
+                parsed = _parse_flops_ref_tag_attrs(mk.group("pair_attrs"))
+                if parsed is not None:
+                    valid_items.append((abs_start, abs_end, parsed))
+                else:
+                    open_end = mk.group(0).find(">")
+                    raw_open = mk.group(0)[: open_end + 1]
+                    inner_body = mk.group("pair_body") or ""
+                    static_replacements.append(
+                        (
+                            abs_start,
+                            abs_end,
+                            f"{_escape_invalid_flops_ref_tag(raw_open)}{inner_body}&lt;/flops_ref&gt;",
+                        )
+                    )
+                continue
+            if mk.group("unclosed_attrs") is not None or mk.group("stray_close") is not None:
+                static_replacements.append((abs_start, abs_end, _escape_invalid_flops_ref_tag(mk.group(0))))
+    return valid_items, static_replacements
+
+
+def _apply_assistant_ref_edits(
+    text: str,
+    valid_items: List[Tuple[int, int, Tuple[str, int, int, str, str]]],
+    static_replacements: List[Tuple[int, int, str]],
+    card_excerpts: Optional[Dict[Tuple[str, str, int, int], Optional[str]]] = None,
+) -> str:
+    if not valid_items and not static_replacements:
+        return text
+    replacements: List[Tuple[int, int, str]] = list(static_replacements)
+    for abs_start, abs_end, (path, ls, le, dev, mode) in valid_items:
         filename = re.split(r"[\\/]", path)[-1] or path
         r = {
             "kind": "local_file_lines",
@@ -1009,18 +1291,14 @@ async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunct
             "source": {"path": path, "line_start": ls, "line_end": le, "device_id": dev},
         }
         attrs = _flops_ref_assistant_attrs(r)
-        excerpt = None
-        if mode == "card":
-            excerpt = await _read_ref_card_excerpt(
-                user_id=user_id, device_id=dev, path=path, line_start=ls, line_end=le
-            )
+        excerpt = card_excerpts.get((dev, path, ls, le)) if (card_excerpts is not None and mode == "card") else None
         if excerpt is not None:
             block = f'<flops_ref {attrs} display="card">{excerpt}</flops_ref>'
         else:
             block = f'<flops_ref {attrs} display="inline"/>'
-        replacements.append((mk.start(), mk.end(), block))
-    if not replacements:
-        return text
+        replacements.append((abs_start, abs_end, block))
+
+    replacements.sort(key=lambda item: item[0])
     out: List[str] = []
     cursor = 0
     for s_idx, e_idx, rep in replacements:
@@ -1029,6 +1307,70 @@ async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunct
         cursor = e_idx
     out.append(text[cursor:])
     return "".join(out)
+
+
+def _normalize_ref_markers_in_assistant_sync(text: str) -> str:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py 打断快照路径引用
+    """零 I/O 同步规范化（用于打断/取消快照）：补全有效引用为自闭合 inline、剥弃模型私自输出的正文、中和无效标签。"""
+    if not text or ("<flops_ref" not in text and "[[ref:" not in text and "</flops_ref>" not in text):
+        return text
+    valid_items, static_replacements = _collect_assistant_ref_edits(text)
+    return _apply_assistant_ref_edits(text, valid_items, static_replacements, card_excerpts=None)
+
+
+async def _expand_ref_markers_in_assistant(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / server.py 引用
+    text: str,
+    *,
+    fallback_device_id: str,
+    user_id: str,
+    allow_card_read: bool = True,
+) -> str:
+    """规范化并补全 assistant 正文里的代码引用标记（主协议 `<flops_ref .../>`，兼容旧 `[[ref:...]]`）。
+
+    核心不变式：
+    - **跳过所有围栏代码块（``` / ~~~）与行内代码（`...`）**，示例原样保留；
+    - **绝不信任模型提供的标签内文或 title/kind**：成对 `<flops_ref ...>模型正文</flops_ref>` 一律丢弃模型内文；
+      仅当属性通过严格校验且 `display="card"`（且 `allow_card_read=True`）时，才经授权执行端回读真实快照；
+    - **无效/恶意/不完整 `<flops_ref ...>` 绝不触发读文件**，且边界转义为 `&lt;...&gt;` 防止客户端误渲；
+    - **多个 card 回读去重并限流并发**（`_CARD_READ_CONCURRENCY` / `_MAX_CARD_READS_PER_MESSAGE`），避免串行阻塞。"""
+    del fallback_device_id  # device_id 必须由有效引用显式携带，不做隐式兜底
+    if not text or ("<flops_ref" not in text and "[[ref:" not in text and "</flops_ref>" not in text):
+        return text
+
+    valid_items, static_replacements = _collect_assistant_ref_edits(text)
+    if not valid_items and not static_replacements:
+        return text
+
+    card_excerpts: Dict[Tuple[str, str, int, int], Optional[str]] = {}
+    if allow_card_read and valid_items:
+        unique_card_keys: List[Tuple[str, str, int, int]] = []
+        seen_card_keys: set[Tuple[str, str, int, int]] = set()
+        for _, _, (path, ls, le, dev, mode) in valid_items:
+            if mode != "card":
+                continue
+            ckey = (dev, path, ls, le)
+            if ckey in seen_card_keys:
+                continue
+            seen_card_keys.add(ckey)
+            if len(unique_card_keys) < _MAX_CARD_READS_PER_MESSAGE:
+                unique_card_keys.append(ckey)
+        if unique_card_keys:
+            sem = asyncio.Semaphore(_CARD_READ_CONCURRENCY)
+
+            async def _fetch_one(ckey: Tuple[str, str, int, int]) -> Tuple[Tuple[str, str, int, int], Optional[str]]:
+                dev, path, ls, le = ckey
+                async with sem:
+                    content = await _read_ref_card_excerpt(
+                        user_id=user_id, device_id=dev, path=path, line_start=ls, line_end=le
+                    )
+                return ckey, content
+
+            fetched = await asyncio.gather(*(_fetch_one(ck) for ck in unique_card_keys))
+            for ck, excerpt in fetched:
+                card_excerpts[ck] = excerpt
+
+    return _apply_assistant_ref_edits(
+        text, valid_items, static_replacements, card_excerpts=card_excerpts if allow_card_read else None
+    )
 
 
 def _is_standalone_user_turn(m: Any) -> bool:

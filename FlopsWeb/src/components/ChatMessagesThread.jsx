@@ -165,6 +165,7 @@ function ChatMessagesThreadInner({
         >
           <AssistantMarkdownWithRefs
             text={block.content}
+            streaming={keyPrefix === 'stream' || keyPrefix === 'stream-cont'}
             showCopyButton={regenOpts?.showCopyButton ?? false}
             showRegenerateButton={regenOpts?.showRegenerateButton ?? false}
             onRegenerate={regenOpts?.onRegenerate}
