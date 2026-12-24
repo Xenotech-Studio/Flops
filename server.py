@@ -16328,6 +16328,12 @@ async def _send_run_tool_and_wait_stream(
         _cu = _shared_computer_use_refusal(user_id, device_id, tool_name)
         if _cu:
             return {"success": False, "error": _cu, "error_code": "shared_executor_computer_use_disabled"}
+        if tool_name == "_flops_uninstall_skill":
+            return {
+                "success": False,
+                "error": "共享执行端不允许卸载机主本地技能",
+                "error_code": "shared_executor_skill_uninstall_disabled",
+            }
     elif _xshare.is_shared_id(device_id):
         # 组合 id 却没有授权（已撤权 / 伪造）：与「未注册」同一种失败，不说明原因。
         return {"success": False, "error": f"Executor {device_id} is not available", "error_code": "executor_not_registered"}
@@ -18181,6 +18187,8 @@ async def api_skill_registry_uninstall_from_executor(
     skill_md_relative = str(body.get("skill_md_relative") or "").strip()
     if not device_id:
         raise HTTPException(status_code=400, detail="device_id is required")
+    if _xshare.is_shared_id(device_id):
+        raise HTTPException(status_code=403, detail="共享执行端不允许卸载机主本地技能")
     if not skill_slug and not skill_md_relative:
         raise HTTPException(status_code=400, detail="skill_slug or skill_md_relative is required")
     resolved = _resolve_executor_id(user_id, device_id)
@@ -18198,6 +18206,8 @@ async def api_skill_registry_uninstall_from_executor(
             ),
         )
     active_device_id = str(resolved.get("device_id") or "").strip()
+    if _xshare.is_shared_id(active_device_id):
+        raise HTTPException(status_code=403, detail="共享执行端不允许卸载机主本地技能")
     executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {active_device_id} is offline")

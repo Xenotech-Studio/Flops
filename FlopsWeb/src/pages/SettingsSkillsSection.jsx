@@ -403,10 +403,15 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
   const installedEntryKey = (en) => `${en._device_id || ''}::${en.skill_slug || ''}::${en.skill_md_relative || ''}`;
 
   const doUninstall = async (en) => {
+    if (uninstallingKey) return;
     const slug = String(en.skill_slug || '').trim();
     const did = String(en._device_id || '').trim();
     const mdRel = String(en.skill_md_relative || '').trim();
     if (!did) { setInstalledActionMsg({ ok: false, text: '缺少设备信息' }); return; }
+    if (sharedDeviceIds.has(did) || did.includes('@shared:')) {
+      setInstalledActionMsg({ ok: false, text: '共享执行端不允许卸载机主本地技能' });
+      return;
+    }
     if (!slug && !mdRel) { setInstalledActionMsg({ ok: false, text: '缺少技能标识' }); return; }
     if (!en._online) { setInstalledActionMsg({ ok: false, text: '执行端离线，无法卸载' }); return; }
     const label = slug || mdRel || '该技能';
@@ -534,6 +539,14 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     () => buildInstalledSkillEntries(devices),
     [devices],
   );
+  const sharedDeviceIds = useMemo(() => {
+    const set = new Set();
+    for (const d of devices) {
+      const did = String(d?.device_id || '').trim();
+      if (did && (d?.shared || did.includes('@shared:'))) set.add(did);
+    }
+    return set;
+  }, [devices]);
 
   useEffect(() => {
     if (!routeManageTarget || !routeManageTarget.slug) return;
@@ -751,6 +764,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
           {mainTab === 'installed' && (
             <InstalledPanel
               installedEntries={installedEntries}
+              sharedDeviceIds={sharedDeviceIds}
               installedActionMsg={installedActionMsg}
               uninstallingKey={uninstallingKey}
               transferringKey={transferringKey}
@@ -1193,7 +1207,7 @@ function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActio
   );
 }
 
-function InstalledPanel({ installedEntries, installedActionMsg, uninstallingKey, transferringKey, transferMsgs, highlightedInstalledKey, installedCardRefs, onUninstall, onTransfer, onOpenDetail, installedEntryKey }) {
+function InstalledPanel({ installedEntries, sharedDeviceIds, installedActionMsg, uninstallingKey, transferringKey, transferMsgs, highlightedInstalledKey, installedCardRefs, onUninstall, onTransfer, onOpenDetail, installedEntryKey }) {
   return (
     <>
       <p className="skills-hub-section-desc">
@@ -1262,8 +1276,20 @@ function InstalledPanel({ installedEntries, installedActionMsg, uninstallingKey,
                   <button
                     type="button"
                     className="skills-hub-uninstall-btn"
-                    disabled={!en._online || isUninstalling || isTransferring}
-                    title={en._online ? '从该设备工作区删除此技能文件夹' : '执行端离线'}
+                    disabled={
+                      !en._online ||
+                      sharedDeviceIds?.has(en._device_id) ||
+                      String(en._device_id || '').includes('@shared:') ||
+                      isUninstalling ||
+                      isTransferring
+                    }
+                    title={
+                      sharedDeviceIds?.has(en._device_id) || String(en._device_id || '').includes('@shared:')
+                        ? '共享执行端不允许卸载机主本地技能'
+                        : en._online
+                          ? '从该设备工作区删除此技能文件夹'
+                          : '执行端离线'
+                    }
                     onClick={() => onUninstall(en)}
                   >
                     {isUninstalling ? <Loader2 className="skills-hub-spin" size={16} aria-hidden /> : <Trash2 size={16} aria-hidden />}
