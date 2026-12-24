@@ -1,23 +1,29 @@
 """FlowDoc 对话级独立草稿区域（/tmp/session-drafts-<sessionid>/）。
 
-安全边界与核心契约：
+核心契约与访问隔离边界：
 - 逻辑路径位于用户 FlowDoc 根目录下：`/tmp/session-drafts-<sessionid>/`（非 OS `/tmp`）。
-- 面向用户展示名：「对话草稿箱」；按稳定 `conversation_id` 绑定。
-- **加密对话保密边界（Fail-Closed）**：FlowDoc 与 COS 附件当前均为明文存储，无法提供
-  `K_conv` 端到端加密保护。在 FlowDoc 真正具备会话密钥加密存储前，对**所有加密对话**
-  （`encrypted=True`）保守禁用草稿箱创建、写入、`@drafts`、超长网页自动归草稿与草稿读取，
-  绝不以普通用户登录态当作加密授权，也绝不删除用户既有草稿数据。
-- **明文对话**：按需创建、同会话并发幂等（有界进程内锁 + 非阻塞 Redis 分布式锁，Redis 异常时
-  fail-closed）、跨轮保留；本对话自主读写，其他明文对话沿用既有正文免授权可读语义且严格只读；
-  空 `conversation_id` / `test_tool` 一律拒绝访问任何草稿区。
-- **全路径防绕过**：覆盖目录、搜索（含 50 条截断标题补全）、直接按 ID 读写删移改 meta、
+- 面向用户展示名：「对话草稿箱」；按稳定 `conversation_id` 绑定，支持明文对话与加密对话。
+- **明文存储事实**：FlowDoc 文档与 COS 附件沿用既有明文存储架构（不对草稿额外做 `K_conv` 加密），
+  不削弱既有正式 FlowDoc 的读写体验。
+- **按需创建与并发幂等**：首次写入前不空建目录；并发初始化使用有界进程内锁 + 非阻塞 Redis 分布式锁
+  （Redis 异常时 fail-closed，绝不回退写入用户根目录）；跨轮保留。
+- **同用户跨对话访问授权语义**：
+  - 当前对话（明文或加密）：对自有草稿区正常读写（仍校验对话归属当前用户，空 `conversation_id` /
+    `test_tool` / `test_tool_stream` 拒绝访问草稿区）。
+  - 其他对话：严格只读；明文目标沿用既有正文免授权可读语义；加密目标仅在当前对话持有有效的
+    **完整正文访问授权**（`conversation_full` 引用、显式 `send+read` 全量授权、或自 spawn 加密子对话
+    父镜像密钥，且目标密钥仍与权威密文匹配）时可见且只读；仅标题解密或仅单条消息引用
+    （`conversation_message`）一律拒绝；撤权、改密或删对话立即生效（不缓存跨请求正向授权）。
+- **全路径防绕过与系统容器保护**：覆盖目录、搜索（含 50 条截断标题补全）、直接按 ID 读写删移改 meta、
   多跳嵌套 subdoc 与 `get_item` 异常 fail-closed、FlowBase / Sync / Transcription / Paper、
-  附件 `DOC_ATTACHMENTS/<doc_id>/` URL 跨工具拦截、read-gate 缓存防代读、系统目录命名劫持防护，
-  以及 Flops HTTP/WS 代理层的加密草稿屏蔽与系统容器防误删/防误改名保护。
+  附件 `DOC_ATTACHMENTS/<doc_id>/` URL 路径规范化与 HTTP 重定向逐跳校验、read-gate 缓存防代读、
+  系统目录命名劫持防护，以及 Flops 代理层对 `/tmp`（含混存既有正式文档的 `/tmp`）与
+  `session-drafts-*` 容器的防误删/防误改名/防 `meta` 篡改保护。
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 import logging
@@ -30,7 +36,11 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 
+from agent.conversation_system import conversation_grants as _grants
+from agent.conversation_system import conversation_refs as _refs
 from agent.conversation_system.data import conversation as _conversation_data
+from agent.conversation_system.data.hybrid_store import get_conv_messages
+from agent.crypto_system.crypto_context import get_active_kconv
 from agent.tools.flowdoc.client import (
     create_tree_item,
     delete_item,
@@ -124,18 +134,6 @@ def conversation_encryption_status(user_id: str, conversation_id: Optional[str])
     if bool(row.get("encrypted")):
         return "encrypted"
     return "plaintext"
-
-
-def _encrypted_draft_disabled_error() -> Dict[str, Any]:
-    return {
-        "success": False,
-        "error_code": "encrypted_conversation_draft_disabled",
-        "error": (
-            "加密对话已禁用 FlowDoc 草稿区创建与读取（FlowDoc 与 COS 附件当前为明文存储，"
-            "无法满足 K_conv 端到端保密要求）。既有草稿不会被删除；如需使用草稿区请改用非加密对话，"
-            "或由用户明确指定正式文档目录。"
-        ),
-    }
 
 
 def session_draft_folder_name(session_id: str) -> str:
@@ -570,6 +568,90 @@ def classify_draft_tree(flat: List[Any]) -> DraftTreeIndex:
     )
 
 
+def _has_legacy_conversation_full_ref(
+    user_id: str,
+    current_conversation_id: str,
+    target_session_id: str,
+    current_key: bytes,
+) -> bool:
+    """兼容历史已存 `authorized_conversation_scopes[target] == ['read']` 但尚未写入
+    `authorized_conversation_granularity` 的会话：仅当本对话权威消息历史中确实存在指向
+    `target_session_id` 的 `conversation_full` 引用时返回 True，否则 fail-closed 返回 False。"""
+    try:
+        rows = get_conv_messages(current_conversation_id)
+    except Exception:
+        return False
+    for msg in rows:
+        if msg.get("user_id") != user_id:
+            continue
+        meta_raw = msg.get("metadata")
+        if not isinstance(meta_raw, dict):
+            continue
+        meta = cast(Dict[str, Any], meta_raw)
+        ref_list: Optional[List[Any]] = None
+        ct = meta.get("flops_refs_ciphertext")
+        if isinstance(ct, str) and ct:
+            try:
+                dec = _grants.decrypt_value(ct, current_key)
+                if isinstance(dec, list):
+                    ref_list = cast(List[Any], dec)
+            except Exception:
+                continue
+        elif isinstance(meta.get("flops_refs"), list):
+            ref_list = cast(List[Any], meta.get("flops_refs"))
+        if not ref_list:
+            continue
+        for item in ref_list:
+            if not isinstance(item, dict):
+                continue
+            item_d = cast(Dict[str, Any], item)
+            if item_d.get("kind") != "conversation_full":
+                continue
+            src = item_d.get("source")
+            if isinstance(src, dict) and str(cast(Dict[str, Any], src).get("conversation_id") or "") == target_session_id:
+                return True
+    return False
+
+
+def _validate_target_key_against_row(
+    target_row: Dict[str, Any], target_session_id: str, target_key: Optional[bytes]
+) -> bool:
+    """用目标对话的权威 SQLite 密文校验 target_key 真实有效（撤权或轮换密钥立即失败）。"""
+    target_meta: Dict[str, Any] = {
+        **cast(Dict[str, Any], target_row.get("meta") or {}),
+        **{k: v for k, v in target_row.items() if k != "meta"},
+    }
+    try:
+        _refs._validate_key(target_meta, target_session_id, target_key)  # pyright: ignore[reportPrivateUsage]
+    except Exception:
+        return False
+    return True
+
+
+def _resolve_encrypted_child_key(
+    current_meta: Dict[str, Any],
+    current_key: bytes,
+    target_meta: Dict[str, Any],
+    current_conversation_id: str,
+    target_session_id: str,
+) -> Optional[bytes]:
+    parent_ptr = str(target_meta.get("k_conv_parent") or "").strip()
+    if parent_ptr != current_conversation_id:
+        return None
+    try:
+        child_map = _grants.credential_map(current_meta, current_key, "subagent_children")
+    except Exception:
+        return None
+    b64 = child_map.get(target_session_id)
+    if not b64:
+        return None
+    try:
+        key = base64.b64decode(b64, validate=True)
+    except Exception:
+        return None
+    return key if len(key) == 32 else None
+
+
 def authorize_session_draft_access(
     *,
     user_id: str,
@@ -580,33 +662,101 @@ def authorize_session_draft_access(
 ) -> Tuple[bool, str]:
     """实时判定 `current_conversation_id` 对 `target_session_id` 草稿区的访问权限。
 
-    安全红线：
-    - 任意**加密目标对话**一律 fail-closed 拒绝（FlowDoc 为明文存储，无法提供 K_conv 保护）。
-    - 空 `conversation_id`（如 `/api/tools/test`）一律拒绝。
-    - 明文目标对话：本会话可读写；其他会话沿用既有正文免授权可读语义且严格只读。
-    - 已删除 / 跨用户 / 查询失败的对话一律默认拒绝。
+    权限语义：
+    - 空 `conversation_id`（如 `/api/tools/test` / `/api/tools/test/stream`）一律拒绝。
+    - 当前对话自身（明文或加密）：经权威 SQLite 核实归属当前用户后，允许正常读写。
+    - 其他对话草稿区严格只读，任何写操作直接拒绝。
+    - 明文目标对话（同用户）：沿用既有正文免授权可读语义且严格只读。
+    - 加密目标对话（同用户）：必须持有当前对话有效 ambient `K_conv` 及对目标对话的**完整正文访问授权**
+      （`conversation_full` / 显式 `send+read` 全量授权 / 自 spawn 加密子对话父镜像密钥），
+      且目标密钥经权威 SQLite 密文实时验真；仅标题或单条消息引用拒绝；撤权/改密/删对话立即生效。
     """
-    _ = redis_client
     uid = (user_id or "").strip()
     cur_cid = _normalize_session_id(current_conversation_id)
     tgt_cid = _normalize_session_id(target_session_id)
     if not uid or not cur_cid or not tgt_cid:
         return False, "missing_identity"
 
-    target_status = conversation_encryption_status(uid, tgt_cid)
-    if target_status == "missing":
+    # 权威查询目标对话（仅信 SQLite，不信客户端或过期缓存）
+    try:
+        target_row = _conversation_data.get_conversation(tgt_cid)
+    except Exception:
+        return False, "target_lookup_failed"
+    if target_row is None or str(target_row.get("user_id") or "") != uid:
         return False, "target_conversation_unavailable"
-    if target_status == "encrypted":
-        return False, "encrypted_conversation_draft_disabled"
 
-    # 目标为已验证的同用户明文对话
+    # 当前对话自身草稿区（明文与加密对话均可自主读写）
     if tgt_cid == cur_cid:
         return True, "self_session"
 
+    # 其他对话草稿区严格只读，任何写操作直接拒绝
     if access_mode != "read":
         return False, "other_session_draft_read_only"
 
-    return True, "plaintext_own_readonly"
+    # 明文自有对话：沿用既有正文免授权可读性（对草稿区仍严格只读）
+    if not bool(target_row.get("encrypted")):
+        return True, "plaintext_own_readonly"
+
+    # 加密目标对话：必须持有当前对话有效 ambient K_conv + 完整正文读取授权
+    current_key = get_active_kconv()
+    if current_key is None or len(current_key) != 32:
+        return False, "current_kconv_missing"
+
+    r = redis_client if redis_client is not None else redis_clients.redis_client_user
+    if r is None:
+        return False, "storage_unavailable"
+
+    if _refs.validated_self_key(r, uid, cur_cid, current_key) is None:
+        return False, "current_kconv_invalid"
+
+    try:
+        current_meta = _grants.authoritative_meta(r, uid, cur_cid)
+    except Exception:
+        return False, "grant_lookup_failed"
+
+    target_meta: Dict[str, Any] = {
+        **cast(Dict[str, Any], target_row.get("meta") or {}),
+        **{k: v for k, v in target_row.items() if k != "meta"},
+    }
+
+    # 路径 1：本对话自 spawn 的加密子对话（父镜像密钥，具备完整正文访问权）
+    child_k = _resolve_encrypted_child_key(current_meta, current_key, target_meta, cur_cid, tgt_cid)
+    if child_k is not None and _validate_target_key_against_row(target_row, tgt_cid, child_k):
+        return True, "own_subagent_child_readonly"
+
+    # 路径 2：持久化 authorized_conversations 完整正文读取授权
+    try:
+        granted_k = _grants.grant_key(current_meta, current_key, tgt_cid, scope="read")
+    except Exception:
+        granted_k = None
+    if granted_k is None:
+        return False, "no_full_content_grant"
+
+    # 严格区分完整正文授权 vs 仅单条/单轮引用（conversation_message 不足以开放草稿区）
+    scopes_raw = current_meta.get("authorized_conversation_scopes")
+    full_granularity = False
+    if not isinstance(scopes_raw, dict) or tgt_cid not in cast(Dict[str, Any], scopes_raw):
+        # 历史无 scopes 记录的持久化授权（原 read/send 完整访问语义）
+        full_granularity = True
+    else:
+        allowed_scopes = cast(Dict[str, Any], scopes_raw).get(tgt_cid)
+        if isinstance(allowed_scopes, list) and "send" in cast(List[Any], allowed_scopes):
+            full_granularity = True
+        else:
+            gran_raw = current_meta.get("authorized_conversation_granularity")
+            if isinstance(gran_raw, dict) and tgt_cid in cast(Dict[str, Any], gran_raw):
+                full_granularity = str(cast(Dict[str, Any], gran_raw).get(tgt_cid) or "") == "full"
+            else:
+                # 历史未记录 granularity 的 read-only 授权：核查权威消息里是否存在 conversation_full
+                full_granularity = _has_legacy_conversation_full_ref(uid, cur_cid, tgt_cid, current_key)
+
+    if not full_granularity:
+        return False, "single_message_grant_insufficient"
+
+    if not _validate_target_key_against_row(target_row, tgt_cid, granted_k):
+        return False, "target_key_revoked_or_invalid"
+
+    return True, "authorized_full_content_readonly"
 
 
 def _make_request_authorizer(
@@ -659,18 +809,12 @@ async def find_session_draft_folder(
     conversation_id: str,
     flat_tree: Optional[List[Any]] = None,
 ) -> Tuple[Optional[str], DraftTreeIndex]:
-    """按需只读查找当前对话的草稿文件夹（不创建）；加密对话直接 fail-closed。"""
+    """按需只读查找当前对话的草稿文件夹（不创建；支持明文与加密对话）。"""
     uid = (user_id or "").strip()
     sid = _normalize_session_id(conversation_id)
     if not uid or not sid:
         raise DraftAreaError("缺少有效的 conversation_id，无法定位草稿区域", code="invalid_session_id")
-    status = conversation_encryption_status(uid, sid)
-    if status == "encrypted":
-        raise DraftAreaError(
-            str(_encrypted_draft_disabled_error()["error"]),
-            code="encrypted_conversation_draft_disabled",
-        )
-    if status == "missing":
+    if conversation_encryption_status(uid, sid) == "missing":
         raise DraftAreaError("目标对话不存在或无权定位草稿区域", code="invalid_session_id")
 
     flat = flat_tree if flat_tree is not None else await get_tree(base_url, auth_header)
@@ -696,20 +840,15 @@ async def ensure_session_draft_folder(
 ) -> Dict[str, Any]:
     """按需、并发幂等地确保 `/tmp/session-drafts-<sessionid>/` 存在并返回其信息。
 
-    加密对话与无效会话严格 fail-closed，绝不创建明文草稿，也绝不回退用户根目录。
+    支持明文与加密对话（FlowDoc 草稿沿用明文存储）；无效/跨用户会话或创建失败严格 fail-closed，
+    绝不回退写入用户根目录。
     """
     uid = (user_id or "").strip()
     sid = _normalize_session_id(conversation_id)
     if not uid or not sid:
         raise DraftAreaError("缺少有效的用户或对话身份，无法创建对话草稿箱", code="invalid_identity")
 
-    status = conversation_encryption_status(uid, sid)
-    if status == "encrypted":
-        raise DraftAreaError(
-            str(_encrypted_draft_disabled_error()["error"]),
-            code="encrypted_conversation_draft_disabled",
-        )
-    if status == "missing":
+    if conversation_encryption_status(uid, sid) == "missing":
         raise DraftAreaError("目标对话不存在或不属于当前用户，已拒绝创建草稿箱", code="invalid_identity")
 
     folder_name = session_draft_folder_name(sid)
@@ -1150,18 +1289,22 @@ async def guard_item_access(
         redis_client=redis_client,
     )
     if not allowed:
-        if reason == "encrypted_conversation_draft_disabled":
-            return _encrypted_draft_disabled_error()
         if reason == "other_session_draft_read_only":
             return {
                 "success": False,
                 "error_code": "draft_read_only",
                 "error": "其他对话的草稿区域为严格只读，禁止写入、编辑、删除或移动。",
             }
+        if reason == "single_message_grant_insufficient":
+            return {
+                "success": False,
+                "error_code": "draft_access_denied",
+                "error": "仅单条消息引用授权不足以访问该对话草稿区域，需要对该对话的完整正文读取授权。",
+            }
         return {
             "success": False,
             "error_code": "draft_access_denied",
-            "error": "无权访问该对话草稿区域。",
+            "error": "无权访问该对话草稿区域（需要对该对话具备有效的完整正文读取授权）。",
         }
 
     if (
@@ -1254,10 +1397,7 @@ async def resolve_root_id_for_read(
         sid = _normalize_session_id(conversation_id)
         if not sid:
             return None, False, {"success": False, "error_code": "invalid_session_id", "error": "缺少有效对话 ID"}
-        status = conversation_encryption_status(user_id, sid)
-        if status == "encrypted":
-            return None, False, _encrypted_draft_disabled_error()
-        if status == "missing":
+        if conversation_encryption_status(user_id, sid) == "missing":
             return None, False, {"success": False, "error_code": "invalid_session_id", "error": "对话不存在或无权访问"}
         folder_id = index.primary_session_folder_by_session.get(sid)
         if not folder_id:
@@ -1274,8 +1414,12 @@ async def resolve_root_id_for_read(
             redis_client=redis_client,
         )
         if not ok:
-            if reason == "encrypted_conversation_draft_disabled":
-                return None, False, _encrypted_draft_disabled_error()
+            if reason == "single_message_grant_insufficient":
+                return None, False, {
+                    "success": False,
+                    "error_code": "draft_access_denied",
+                    "error": "仅单条消息引用授权不足以访问该对话草稿区域，需要完整正文读取授权。",
+                }
             return None, False, {
                 "success": False,
                 "error_code": "draft_access_denied",
@@ -1537,7 +1681,7 @@ async def guard_attach_file(
     auth_header: str,
     redis_client: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """校验附件挂载：目标 doc 必须可写，且源 URL 若指向草稿区附件则仅允许本明文会话自身（禁止跨对话附件搬运）。"""
+    """校验附件挂载：目标 doc 必须可写，且源 URL 若指向 `DOC_ATTACHMENTS/<src_id>/` 则源 doc 必须具备读权限。"""
     try:
         flat = await get_tree(base_url, auth_header)
     except Exception as exc:
@@ -1564,7 +1708,7 @@ async def guard_attach_file(
         auth_header=auth_header,
         flat_tree=flat,
         redis_client=redis_client,
-        require_draft_write=True,
+        require_draft_write=False,
     )
 
 
@@ -1601,32 +1745,17 @@ async def filter_sync_overview_docs(
     return out
 
 
-# ── Flops HTTP/WS 代理层安全边界（保护用户本人路径：屏蔽加密草稿 + 保护系统容器）────
+# ── Flops HTTP/WS 代理层安全边界（保护系统容器与异常冲突节点，不限制用户本人读写草稿）────
 
 def filter_proxy_tree_nodes(flat: List[Any], *, user_id: str) -> List[Dict[str, Any]]:
     """供 Flops 代理 `GET /api/flowdoc/tx/tree` 使用：
-    - 屏蔽所有**加密对话**的草稿箱及其后代（绝不以普通用户登录态暴露加密草稿，亦不删除数据）；
-    - 保留用户明文对话草稿与全部正式文档。
+    - 保留用户本人全部正式文档及明文/加密对话草稿；
+    - 仅剔除归属冲突或元信息损坏的异常草稿节点（`ambiguous_draft_node_ids`）。
     """
+    _ = user_id
     index = classify_draft_tree(flat)
-    blocked_sessions: Set[str] = set()
-    for sid in index.session_folder_ids_by_session.keys():
-        if conversation_encryption_status(user_id, sid) == "encrypted":
-            blocked_sessions.add(sid)
-
-    if not blocked_sessions and not index.ambiguous_draft_node_ids:
+    if not index.ambiguous_draft_node_ids:
         return [cast(Dict[str, Any], n) for n in flat if isinstance(n, dict)]
-
-    visible_tmp_roots: Set[str] = set(index.tmp_has_legacy_formal_children)
-    for sid, fids in index.session_folder_ids_by_session.items():
-        if sid in blocked_sessions:
-            continue
-        for fid in fids:
-            node = index.by_id.get(fid)
-            if node is not None:
-                pid = str(node.get("parentId") or "").strip()
-                if pid in index.tmp_root_ids:
-                    visible_tmp_roots.add(pid)
 
     visible_ids: Set[str] = set()
     kept: List[Dict[str, Any]] = []
@@ -1635,14 +1764,7 @@ def filter_proxy_tree_nodes(flat: List[Any], *, user_id: str) -> List[Dict[str, 
             continue
         node = cast(Dict[str, Any], raw)
         nid = str(node.get("id") or "").strip()
-        if not nid:
-            continue
-        if nid in index.ambiguous_draft_node_ids:
-            continue
-        if nid in index.tmp_root_ids and nid not in visible_tmp_roots:
-            continue
-        owner_sid = index.node_owner_session.get(nid)
-        if owner_sid is not None and owner_sid in blocked_sessions:
+        if not nid or nid in index.ambiguous_draft_node_ids:
             continue
         visible_ids.add(nid)
         kept.append(node)
@@ -1658,18 +1780,13 @@ def filter_proxy_tree_nodes(flat: List[Any], *, user_id: str) -> List[Dict[str, 
 
 
 def list_proxy_blocked_draft_ids(flat: List[Any], *, user_id: str) -> Tuple[Set[str], Set[str]]:
-    """返回代理层必须屏蔽的加密/异常草稿节点集合 `(blocked_node_ids, blocked_base_ids)`。"""
+    """返回代理层应屏蔽的异常冲突草稿节点集合 `(blocked_node_ids, blocked_base_ids)`。
+
+    正常归属的明文与加密对话草稿均允许用户本人通过代理读写，不在此集合中。
+    """
+    _ = user_id
     index = classify_draft_tree(flat)
-    blocked_sessions: Set[str] = set()
-    for sid in index.session_folder_ids_by_session.keys():
-        if conversation_encryption_status(user_id, sid) == "encrypted":
-            blocked_sessions.add(sid)
-
     blocked_nodes: Set[str] = set(index.ambiguous_draft_node_ids)
-    for nid, owner_sid in index.node_owner_session.items():
-        if owner_sid in blocked_sessions:
-            blocked_nodes.add(nid)
-
     blocked_bases: Set[str] = set()
     for bid, nid in index.flowbase_node_by_base_id.items():
         if nid in blocked_nodes:
@@ -1681,12 +1798,11 @@ def list_proxy_blocked_draft_ids(flat: List[Any], *, user_id: str) -> Tuple[Set[
 def is_protected_proxy_meta_mutation(
     meta_dict: Dict[str, Any], *, is_draft_or_container: bool
 ) -> Optional[str]:
-    """阻止经代理直接篡改草稿系统元信息（systemRole / sessionId）或公开分享草稿（publicShare）。"""
+    """阻止经代理直接篡改草稿系统元信息（systemRole / sessionId），防止命名/归属劫持。"""
+    _ = is_draft_or_container
     for reserved_key in ("systemRole", "sessionId"):
         if reserved_key in meta_dict:
             return f"禁止经代理直接写入或篡改草稿系统元信息字段 {reserved_key}。"
-    if is_draft_or_container and "publicShare" in meta_dict and meta_dict.get("publicShare"):
-        return "禁止经代理为对话草稿区域节点开启 publicShare 公开分享。"
     return None
 
 
@@ -1698,7 +1814,7 @@ async def guard_proxy_attachment_urls(
     auth_header: str,
     flat_tree: Optional[List[Any]] = None,
 ) -> Optional[Tuple[int, str, str]]:
-    """供 Flops 代理路由（如 `/api/paper/debug-extract-meta`）校验外部 `pdf_url`/`url` 不指向加密/异常草稿附件。"""
+    """供 Flops 代理路由（如 `/api/paper/debug-extract-meta`）拦截畸形/路径穿越或异常草稿附件链接。"""
     src_doc_ids: List[str] = []
     for u in urls:
         norm, mentions = _canonicalize_attachment_url_path(u)
@@ -1747,10 +1863,11 @@ async def guard_proxy_item_access(
     """供 Flops 代理路由（`/api/flowdoc/*`, `/api/base/*`, `/api/paper/*`, `/api/feishu/*`）使用。
 
     返回 `None` 表示允许放行；否则返回 `(http_status, error_code, error_message)`：
-    - 任何**加密对话**草稿节点（读/写/WS/删除）一律 403 fail-closed，不以普通登录态放行；
+    - 用户本人可正常读写自己名下的正式文档及明文/加密对话草稿；
     - 任何对 `/tmp` 草稿根（含混存既有正式文档与草稿箱的 `/tmp`）或 `session-drafts-*` 容器本身的删/改名/移位一律 403 拦截；
-    - 归属校验上游失败一律 503 fail-closed。
+    - 归属冲突/异常草稿节点 403 拦截；上游校验失败 503 fail-closed。
     """
+    _ = user_id
     iid = str(item_id or "").strip()
     if not iid:
         return None
@@ -1777,7 +1894,7 @@ async def guard_proxy_item_access(
                 return (
                     403,
                     "draft_root_protected",
-                    "该 /tmp 目录内包含对话草稿箱（含可能存在的加密草稿），禁止经代理删除、重命名或移动 /tmp 本身。",
+                    "该 /tmp 目录内包含对话草稿箱，禁止经代理删除、重命名或移动 /tmp 本身。",
                 )
         return None
 
@@ -1788,13 +1905,6 @@ async def guard_proxy_item_access(
         return (403, "draft_access_denied", "目标草稿归属异常或无法校验，已拒绝访问。")
     if owner_sid is None:
         return None
-
-    if conversation_encryption_status(user_id, owner_sid) == "encrypted":
-        return (
-            403,
-            "encrypted_conversation_draft_disabled",
-            str(_encrypted_draft_disabled_error()["error"]),
-        )
 
     if is_mutation and is_container and not allow_session_container_as_parent:
         return (
@@ -1866,7 +1976,7 @@ TOOL_DOC_GET_DRAFT_AREA: Dict[str, Any] = {
         "name": "doc_get_draft_area",
         "description": (
             "获取当前对话专属的 FlowDoc「对话草稿箱」稳定入口（逻辑路径 `/tmp/session-drafts-<sessionid>/`，别名 `@drafts`）。"
-            "仅支持非加密对话（加密对话因 FlowDoc 明文存储而保守禁用）。"
+            "明文与加密对话均可使用（沿用 FlowDoc 明文存储）。"
             "默认 `create=false` 仅检查草稿箱是否已存在（按需创建，不空建目录）；传 `create=true` 时幂等创建并返回 `folder_id`。"
             "也可直接在 `doc_create_from_md` / `doc_create_folder` / `doc_move` / `doc_get_tree` / `doc_search` / "
             "`doc_transcription_create` / `flowbase_base_create` 中将 `parent_id` 或 `root_id` 设为 `\"@drafts\"`。"
@@ -1899,10 +2009,7 @@ async def doc_get_draft_area_handler(
     if not uid or not sid:
         return {"success": False, "error_code": "invalid_session_id", "error": "缺少有效的 conversation_id"}
 
-    status = conversation_encryption_status(uid, sid)
-    if status == "encrypted":
-        return _encrypted_draft_disabled_error()
-    if status == "missing":
+    if conversation_encryption_status(uid, sid) == "missing":
         return {"success": False, "error_code": "invalid_session_id", "error": "对话不存在或不属于当前用户"}
 
     logical_path = session_draft_logical_path(sid)

@@ -31,7 +31,6 @@ from agent.tools.flowdoc.client import (
 )
 from agent.tools.flowdoc.draft_area import (
     classify_draft_tree,
-    conversation_encryption_status,
     doc_get_draft_area_handler,
     filter_proxy_tree_nodes,
     guard_proxy_attachment_urls,
@@ -185,14 +184,6 @@ async def flowdoc_get_session_draft_area(
     row = _conversation_data.get_conversation(cid)
     if row is None or str(row.get("user_id") or "") != user_id:
         raise HTTPException(status_code=404, detail="conversation not found")
-    if conversation_encryption_status(user_id, cid) == "encrypted":
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error_code": "encrypted_conversation_draft_disabled",
-                "message": "加密对话已禁用 FlowDoc 明文草稿箱入口，不以普通登录态替代 K_conv 授权。",
-            },
-        )
     flops_auth = (request.headers.get("Authorization") or "").strip()
     base_url, auth_header = _get_flowdoc_config(
         user_id, cid, flops_authorization=flops_auth or None
@@ -793,7 +784,7 @@ async def flowdoc_feishu_api_proxy(
                                     tid_val = str(t_dict.get("target_id") or t_dict.get("id") or "").strip()
                                     if tid_val == target_id_check:
                                         return JSONResponse(
-                                            {"ok": False, "error_code": "encrypted_conversation_draft_disabled", "error": "禁止经代理操作加密对话草稿的飞书同步目标。"},
+                                            {"ok": False, "error_code": "draft_access_denied", "error": "禁止经代理操作归属异常的受保护草稿飞书同步目标。"},
                                             status_code=403,
                                         )
                         elif tr.status_code != 404:
@@ -965,7 +956,7 @@ async def flowdoc_base_api_proxy(
                     ret_bid = str(fb_dict.get("base_id") or "").strip()
                     if ret_bid and ret_bid in blocked_all_fb:
                         return JSONResponse(
-                            {"ok": False, "error_code": "encrypted_conversation_draft_disabled", "error": "禁止经代理访问加密对话草稿关联的 FlowBase。"},
+                            {"ok": False, "error_code": "draft_access_denied", "error": "禁止经代理访问归属异常的受保护草稿 FlowBase。"},
                             status_code=403,
                         )
                     return JSONResponse(content=fb_dict, status_code=200)
@@ -1089,7 +1080,7 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
                             if isinstance(tlist, list):
                                 for tb in cast(List[Any], tlist):
                                     if isinstance(tb, dict) and str(cast(Dict[str, Any], tb).get("id") or "").strip() == str(table_id).strip():
-                                        await websocket.close(code=4403, reason="encrypted_conversation_draft_disabled")
+                                        await websocket.close(code=4403, reason="draft_access_denied")
                                         return
                         elif tr.status_code != 404:
                             raise RuntimeError(f"upstream base tables check HTTP {tr.status_code}")
