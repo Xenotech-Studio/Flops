@@ -6,30 +6,226 @@
  */
 
 const EMPTY_NODES = Object.freeze([]);
+const EMPTY_SET = Object.freeze(new Set());
 
-const SESSION_DRAFT_PREFIX = "session-drafts-";
-const DRAFT_ROOT_DISPLAY_NAME = "对话草稿箱";
+export const FLOPS_DRAFTS_SECTION_TITLE = "Flops草稿区";
+export const DRAFT_ROOT_FOLDER_NAME = "tmp";
+export const SESSION_DRAFT_PREFIX = "session-drafts-";
 
 export function itemLabel(item) {
   if (!item || typeof item !== "object") return "";
-  const meta = item.meta && typeof item.meta === "object" ? item.meta : null;
-  if (item.type === "folder") {
-    const rawName = String(item.name ?? "").trim();
-    if (meta?.systemRole === "session_drafts_root") {
-      return String(meta.displayName || DRAFT_ROOT_DISPLAY_NAME).trim() || DRAFT_ROOT_DISPLAY_NAME;
-    }
-    if (meta?.systemRole === "session_draft_area" || rawName.startsWith(SESSION_DRAFT_PREFIX)) {
-      const sid = String(
-        meta?.sessionId || (rawName.startsWith(SESSION_DRAFT_PREFIX) ? rawName.slice(SESSION_DRAFT_PREFIX.length) : ""),
-      ).trim();
-      const base = String(meta?.displayName || DRAFT_ROOT_DISPLAY_NAME).trim() || DRAFT_ROOT_DISPLAY_NAME;
-      return sid ? `${base} · ${sid.slice(0, 8)}` : base;
-    }
-  }
   const raw = item.name ?? item.title ?? item.display_name ?? item.label;
   if (raw == null) return String(item.id || "");
   const s = String(raw).trim();
   return s || String(item.id || "");
+}
+
+function getNodeMeta(node) {
+  return node && typeof node.meta === "object" && node.meta !== null ? node.meta : null;
+}
+
+export function extractSessionDraftId(node) {
+  if (!node || typeof node !== "object" || node.type !== "folder") return "";
+  const meta = getNodeMeta(node);
+  const ds = meta?._draftSection && typeof meta._draftSection === "object" ? meta._draftSection : null;
+  if (ds?.role === "session" && typeof ds.sessionId === "string" && ds.sessionId.trim()) {
+    return ds.sessionId.trim();
+  }
+  const rawName = String(node.name ?? "").trim();
+  const metaSid = typeof meta?.sessionId === "string" ? meta.sessionId.trim() : "";
+  if (meta?.systemRole === "session_draft_area" && metaSid) return metaSid;
+  if (rawName.startsWith(SESSION_DRAFT_PREFIX)) {
+    const rest = rawName.slice(SESSION_DRAFT_PREFIX.length).trim();
+    if (rest) return rest;
+  }
+  return "";
+}
+
+function isDraftRootNode(node, rootId, index) {
+  if (!node || typeof node !== "object" || node.type !== "folder") return false;
+  if (rootId != null && !idEq(node.parentId, rootId)) return false;
+  const meta = getNodeMeta(node);
+  const ds = meta?._draftSection && typeof meta._draftSection === "object" ? meta._draftSection : null;
+  if (ds?.role === "root") return true;
+  if (meta?.systemRole === "session_drafts_root") return true;
+  if (String(node.name ?? "").trim() !== DRAFT_ROOT_FOLDER_NAME) return false;
+  const kids = getSortedChildren(index, node.id);
+  if (!kids.length) return true;
+  return kids.some((ch) => Boolean(extractSessionDraftId(ch)));
+}
+
+function lookupConversationTitle(conversationTitleById, sessionId) {
+  if (!conversationTitleById || !sessionId) return "";
+  if (conversationTitleById instanceof Map) {
+    const v = conversationTitleById.get(sessionId);
+    return typeof v === "string" ? v.trim() : "";
+  }
+  if (typeof conversationTitleById === "object") {
+    const v = conversationTitleById[sessionId];
+    return typeof v === "string" ? v.trim() : "";
+  }
+  return "";
+}
+
+function countDescendantItems(index, folderIds) {
+  let count = 0;
+  const seen = new Set();
+  const stack = [];
+  for (const fid of folderIds) {
+    const kids = getSortedChildren(index, fid);
+    for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+  }
+  while (stack.length) {
+    const cur = stack.pop();
+    if (!cur || cur.id == null) continue;
+    const sid = String(cur.id);
+    if (seen.has(sid)) continue;
+    seen.add(sid);
+    count += 1;
+    const kids = getSortedChildren(index, cur.id);
+    for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+  }
+  return count;
+}
+
+/**
+ * Partition FlowDoc flat tree into:
+ * - Normal user directory (by excluding `hiddenInMainTreeIds` — pure `/tmp` drafts root & `session-drafts-*`)
+ * - Independent bottom 「Flops草稿区」 section grouped by conversation (`groups`)
+ *
+ * Perspectives:
+ * - `mode === "session"` (Chat sidebar): `showSection` is true ONLY when accessible draft items exist (`totalItems > 0`).
+ * - `mode === "all"` (Standalone FlowDoc & Desktop Docs mode): `showSection` is ALWAYS true (collapsed by default in UI).
+ */
+export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
+  const index = Array.isArray(flatOrIndex) ? buildFlowDocTreeIndex(flatOrIndex) : flatOrIndex;
+  const mode = options.mode === "all" ? "all" : "session";
+  const currentCid = String(options.currentConversationId || "").trim();
+  const titleLookup = options.conversationTitleById || null;
+
+  const hiddenInMainTreeIds = new Set();
+  const protectedContainerIds = new Set();
+  const draftNodeIds = new Set();
+  const sessionFolderMap = new Map();
+
+  if (!index?.byId || !index.byId.size) {
+    return {
+      mode,
+      showSection: mode === "all",
+      groups: [],
+      totalItems: 0,
+      hiddenInMainTreeIds,
+      protectedContainerIds,
+      draftNodeIds,
+    };
+  }
+
+  for (const node of index.byId.values()) {
+    if (isDraftRootNode(node, rootId, index)) {
+      const nid = String(node.id);
+      protectedContainerIds.add(nid);
+      const kids = getSortedChildren(index, node.id);
+      const meta = getNodeMeta(node);
+      const explicitLegacy = Boolean(meta?._draftSection?.hasLegacyFormalChildren);
+      const hasNonDraftChild = explicitLegacy || kids.some((ch) => !extractSessionDraftId(ch));
+      if (!hasNonDraftChild) {
+        hiddenInMainTreeIds.add(nid);
+      }
+    }
+    const sid = extractSessionDraftId(node);
+    if (sid) {
+      const nid = String(node.id);
+      hiddenInMainTreeIds.add(nid);
+      protectedContainerIds.add(nid);
+      draftNodeIds.add(nid);
+      let entry = sessionFolderMap.get(sid);
+      if (!entry) {
+        entry = { sessionId: sid, folderNodes: [] };
+        sessionFolderMap.set(sid, entry);
+      }
+      entry.folderNodes.push(node);
+    }
+  }
+
+  const groups = [];
+  let totalItems = 0;
+
+  for (const { sessionId, folderNodes } of sessionFolderMap.values()) {
+    // Stable canonical folder first
+    folderNodes.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const folderIds = folderNodes.map((n) => String(n.id));
+    const directChildren = [];
+    const seenChild = new Set();
+    for (const fnode of folderNodes) {
+      const kids = getSortedChildren(index, fnode.id);
+      for (const ch of kids) {
+        const chId = String(ch.id);
+        if (seenChild.has(chId)) continue;
+        seenChild.add(chId);
+        directChildren.push(ch);
+      }
+    }
+
+    // Collect every descendant ID inside this session's drafts for active-doc reveal & lookup
+    const stack = [...directChildren];
+    while (stack.length) {
+      const cur = stack.pop();
+      if (!cur || cur.id == null) continue;
+      const cid = String(cur.id);
+      if (draftNodeIds.has(cid)) continue;
+      draftNodeIds.add(cid);
+      const kids = getSortedChildren(index, cur.id);
+      for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+    }
+
+    const itemCount = countDescendantItems(index, folderIds);
+    if (itemCount === 0) continue;
+    totalItems += itemCount;
+
+    const primary = folderNodes[0];
+    const ds = getNodeMeta(primary)?._draftSection || null;
+    const isCurrent = mode === "session" && (Boolean(ds?.isCurrent) || (Boolean(currentCid) && sessionId === currentCid));
+    const readOnly = mode === "session" ? (typeof ds?.readOnly === "boolean" ? ds.readOnly : !isCurrent) : false;
+
+    const clientTitle = lookupConversationTitle(titleLookup, sessionId);
+    const serverTitle = typeof ds?.conversationTitle === "string" ? ds.conversationTitle.trim() : "";
+    const resolvedTitle = clientTitle || serverTitle;
+    const label = resolvedTitle || (isCurrent ? "当前对话" : `对话 · ${sessionId.slice(0, 8)}`);
+
+    let latestTs = primary.updatedAt || primary.createdAt || 0;
+    for (const ch of directChildren) {
+      const ts = ch.updatedAt || ch.createdAt || 0;
+      if (ts > latestTs) latestTs = ts;
+    }
+
+    groups.push({
+      sessionId,
+      folderId: folderIds[0],
+      folderIds,
+      label,
+      isCurrent,
+      readOnly,
+      itemCount,
+      directChildren,
+      latestTs,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+    if (a.latestTs !== b.latestTs) return b.latestTs - a.latestTs;
+    return a.sessionId.localeCompare(b.sessionId);
+  });
+
+  return {
+    mode,
+    showSection: mode === "all" ? true : totalItems > 0,
+    groups,
+    totalItems,
+    hiddenInMainTreeIds,
+    protectedContainerIds,
+    draftNodeIds,
+  };
 }
 
 export function idEq(a, b) {
@@ -97,14 +293,23 @@ export function getSortedChildren(index, parentId) {
   return index.childrenByParent.get(idKey(parentId)) ?? EMPTY_NODES;
 }
 
-export function getVisibleChildren(index, parentId, visibleIds) {
+export function getVisibleChildren(index, parentId, visibleIds, excludeIds = null) {
   const all = getSortedChildren(index, parentId);
-  if (!visibleIds || !all.length) return all;
-  return all.filter((n) => visibleIds.has(String(n.id)));
+  if (!all.length) return all;
+  if (!visibleIds && (!excludeIds || !excludeIds.size)) return all;
+  return all.filter((n) => {
+    const sid = String(n.id);
+    if (excludeIds && excludeIds.has(sid)) return false;
+    if (visibleIds && !visibleIds.has(sid)) return false;
+    return true;
+  });
 }
 
-export function treeNodeHasChildren(index, nodeId) {
-  return getSortedChildren(index, nodeId).length > 0;
+export function treeNodeHasChildren(index, nodeId, excludeIds = null) {
+  const all = getSortedChildren(index, nodeId);
+  if (!all.length) return false;
+  if (!excludeIds || !excludeIds.size) return true;
+  return all.some((n) => !excludeIds.has(String(n.id)));
 }
 
 /** 会话树根之下含带子文档的文档等非文件夹节点，也需计入路径展开 id（沿用原名导出 callers）。 */
@@ -181,7 +386,7 @@ export function shouldShowOpenDotMarker(index, node, expanded, subtreeContainsOp
 }
 
 /** 搜索：实时按节点名称过滤树；匹配命中后保留祖先路径，自动展开。 */
-export function computeFilterSets(index, flat, rootId, query) {
+export function computeFilterSets(index, flat, rootId, query, draftPartition = null) {
   const q = String(query || "").trim().toLowerCase();
   if (!q || !Array.isArray(flat) || !flat.length) return null;
   const byId = index?.byId || buildFlowDocTreeIndex(flat).byId;
@@ -189,8 +394,20 @@ export function computeFilterSets(index, flat, rootId, query) {
   for (let i = 0; i < flat.length; i++) {
     const n = flat[i];
     if (!n) continue;
+    const nid = String(n.id);
+    if (draftPartition?.protectedContainerIds?.has(nid)) continue;
     const name = itemLabel(n).toLowerCase();
-    if (name && name.includes(q)) matched.add(String(n.id));
+    if (name && name.includes(q)) matched.add(nid);
+  }
+  // If a draft conversation group title matches the query, include its children in matches
+  const matchedDraftGroups = new Set();
+  if (draftPartition?.groups?.length) {
+    for (const g of draftPartition.groups) {
+      if (String(g.label || "").toLowerCase().includes(q) || String(g.sessionId || "").toLowerCase().includes(q)) {
+        matchedDraftGroups.add(g.sessionId);
+        for (const ch of g.directChildren) matched.add(String(ch.id));
+      }
+    }
   }
   const visible = new Set(matched);
   for (const mid of matched) {
@@ -204,5 +421,5 @@ export function computeFilterSets(index, flat, rootId, query) {
     }
   }
   if (rootId != null) visible.add(String(rootId));
-  return { matched, visible };
+  return { matched, visible, matchedDraftGroups };
 }

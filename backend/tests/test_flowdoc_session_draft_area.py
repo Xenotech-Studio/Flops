@@ -2173,3 +2173,170 @@ def test_proxy_feishu_base_ws_empty_parent_fail_closed_and_mixed_tmp(draft_env, 
     asyncio.run(flowdoc_api.flowdoc_base_proxy_websocket(FakeBaseWS(), "tbl_bad_999"))  # type: ignore[arg-type]
     assert ws_accepted is False
     assert ws_closed and ws_closed[0] == (4403, "draft_access_denied")
+
+
+# ── 12. 双视角 GET /api/flowdoc/tx/tree：Docs 全量视角 vs 聊天内按对话授权过滤 ───
+
+def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
+    from flops_agent.crypto import encrypt_with_transport_pub
+    from infra.transport_key import TRANSPORT_KEY
+
+    env = draft_env
+    sess_plain_a = env.create_conv("sess_tree_plain_a")
+    sess_plain_b = env.create_conv("sess_tree_plain_b")
+    sess_enc_a = env.create_conv("sess_tree_enc_a", key=KEY_A)
+    sess_enc_b = env.create_conv("sess_tree_enc_b", key=KEY_B)
+    sess_empty = env.create_conv("sess_tree_empty", key=KEY_CHILD)
+
+    tmp_node = env.store.add_node(
+        name="tmp",
+        item_type="folder",
+        parent_id="root_u1",
+        meta={"systemRole": "session_drafts_root", "displayName": "对话草稿箱"},
+    )
+    sf_pa = env.store.add_node(
+        name=f"session-drafts-{sess_plain_a}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_plain_a},
+    )
+    doc_pa = env.store.add_node(name="明文A草稿", item_type="document", parent_id=sf_pa["id"], markdown="pa")
+
+    sf_pb = env.store.add_node(
+        name=f"session-drafts-{sess_plain_b}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_plain_b},
+    )
+    doc_pb = env.store.add_node(name="明文B草稿", item_type="document", parent_id=sf_pb["id"], markdown="pb")
+
+    sf_ea = env.store.add_node(
+        name=f"session-drafts-{sess_enc_a}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_enc_a},
+    )
+    doc_ea = env.store.add_node(name="加密A自有草稿", item_type="document", parent_id=sf_ea["id"], markdown="ea")
+
+    sf_eb = env.store.add_node(
+        name=f"session-drafts-{sess_enc_b}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_enc_b},
+    )
+    doc_eb = env.store.add_node(name="加密B机密草稿", item_type="document", parent_id=sf_eb["id"], markdown="eb")
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: Any) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {"content-type": "application/json"}
+            self.content = json.dumps(payload).encode("utf-8")
+
+        def json(self) -> Any:
+            return self._payload
+
+    class FakeTreeHttp:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def request(self, method: str, url: str, **_kw):
+            assert method == "GET" and url.endswith("/api/tree/tree")
+            return FakeResp(200, {"ok": True, "tree": env.store.flat_tree()})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeTreeHttp)
+
+    def _fetch_tree(cid: Optional[str], wire_b64: Optional[str] = None) -> List[Dict[str, Any]]:
+        hdrs: List[tuple[bytes, bytes]] = [(b"authorization", b"Bearer test-token")]
+        if wire_b64:
+            hdrs.append((b"x-flops-k-conv-wire", wire_b64.encode("ascii")))
+        resp = asyncio.run(
+            flowdoc_api.flowdoc_tree_api_proxy(
+                "tree",
+                _make_http_request(method="GET", path="/api/flowdoc/tx/tree", headers=hdrs),
+                user_id=env.uid,
+                conversation_id=cid,
+            )
+        )
+        assert resp.status_code == 200
+        body = json.loads(bytes(resp.body).decode())
+        assert body["ok"] is True
+        return body["tree"]
+
+    # 1) Perspective B（Docs 模式，无 conversation_id）：返回用户全部草稿，不以聊天授权过滤，且保持原名 + 附 _draftSection
+    all_nodes = _fetch_tree(None)
+    all_by_id = {n["id"]: n for n in all_nodes}
+    assert {doc_pa["id"], doc_pb["id"], doc_ea["id"], doc_eb["id"], "formal_doc"} <= set(all_by_id.keys())
+    assert all_by_id[tmp_node["id"]]["name"] == "tmp"
+    assert all_by_id[tmp_node["id"]]["meta"]["_draftSection"]["role"] == "root"
+    assert all_by_id[sf_pa["id"]]["meta"]["_draftSection"]["conversationTitle"] == f"明文对话 {sess_plain_a}"
+    assert all_by_id[sf_eb["id"]]["meta"]["_draftSection"]["conversationTitle"] is None
+
+    # 2) Perspective A（明文聊天 sess_plain_a）：可见自己 + 同用户明文 B（只读），彻底剔除未授权加密 A/B
+    plain_a_nodes = _fetch_tree(sess_plain_a)
+    plain_a_by_id = {n["id"]: n for n in plain_a_nodes}
+    assert doc_pa["id"] in plain_a_by_id and doc_pb["id"] in plain_a_by_id
+    assert doc_ea["id"] not in plain_a_by_id and doc_eb["id"] not in plain_a_by_id
+    assert sf_ea["id"] not in plain_a_by_id and sf_eb["id"] not in plain_a_by_id
+    assert plain_a_by_id[sf_pa["id"]]["meta"]["_draftSection"]["isCurrent"] is True
+    assert plain_a_by_id[sf_pa["id"]]["meta"]["_draftSection"]["readOnly"] is False
+    assert plain_a_by_id[sf_pb["id"]]["meta"]["_draftSection"]["isCurrent"] is False
+    assert plain_a_by_id[sf_pb["id"]]["meta"]["_draftSection"]["readOnly"] is True
+
+    # 3) Perspective A（加密聊天 sess_enc_a）：未授权前不可见 sess_enc_b，即使带 K_conv wire
+    wire_a = base64.b64encode(encrypt_with_transport_pub(TRANSPORT_KEY, KEY_A)).decode("ascii")
+    enc_a_before = _fetch_tree(sess_enc_a, wire_b64=wire_a)
+    enc_a_before_ids = {n["id"] for n in enc_a_before}
+    assert doc_ea["id"] in enc_a_before_ids
+    assert doc_eb["id"] not in enc_a_before_ids and sf_eb["id"] not in enc_a_before_ids
+
+    # 4) 授予 sess_enc_a 对 sess_enc_b 的完整正文授权后，携带 X-Flops-K-Conv-Wire 可见且标只读 + 解出标题
+    wire_b = [{"conversation_id": sess_enc_b, "target_k_conv_wire": base64.b64encode(KEY_B).decode()}]
+    refs.prepare_refs(
+        env.r,
+        env.uid,
+        sess_enc_a,
+        KEY_A,
+        _extract_flops_refs_from_request_body({"flops_refs": [_ref_pointer(sess_enc_b)]}),
+        wire_b,
+        lambda b: b,
+    )
+    enc_a_after = _fetch_tree(sess_enc_a, wire_b64=wire_a)
+    enc_a_after_by_id = {n["id"]: n for n in enc_a_after}
+    assert doc_eb["id"] in enc_a_after_by_id
+    assert enc_a_after_by_id[sf_eb["id"]]["meta"]["_draftSection"]["readOnly"] is True
+    assert enc_a_after_by_id[sf_eb["id"]]["meta"]["_draftSection"]["conversationTitle"] == f"秘密标题 {sess_enc_b}"
+    # 不带 wire 时 fail-closed 不泄露加密 B
+    enc_a_nowire_ids = {n["id"] for n in _fetch_tree(sess_enc_a, wire_b64=None)}
+    assert doc_ea["id"] in enc_a_nowire_ids and doc_eb["id"] not in enc_a_nowire_ids
+
+    # 5) 撤销授权后立即不可见
+    conversations.update_conversation_grants(
+        sess_enc_a,
+        env.uid,
+        lambda _m: {
+            "authorized_conversations_ciphertext": grants.encrypt_value({}, KEY_A),
+            "authorized_conversations": "[encrypted authorized_conversations]",
+            "authorized_conversation_scopes": {},
+            "authorized_conversation_granularity": {},
+        },
+    )
+    enc_a_revoked_ids = {n["id"] for n in _fetch_tree(sess_enc_a, wire_b64=wire_a)}
+    assert doc_eb["id"] not in enc_a_revoked_ids and sf_eb["id"] not in enc_a_revoked_ids
+
+    # 6) 若某会话名下既无自有草稿也无可访问其他草稿，整个纯 /tmp 对该会话隐藏
+    env.store.items.pop(doc_pa["id"], None)
+    env.store.items.pop(sf_pa["id"], None)
+    env.store.items.pop(doc_pb["id"], None)
+    env.store.items.pop(sf_pb["id"], None)
+    empty_nodes = _fetch_tree(sess_empty)
+    empty_ids = {n["id"] for n in empty_nodes}
+    assert "formal_doc" in empty_ids
+    assert tmp_node["id"] not in empty_ids
+    assert sf_ea["id"] not in empty_ids and sf_eb["id"] not in empty_ids

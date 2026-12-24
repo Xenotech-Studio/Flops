@@ -12,6 +12,7 @@ import {
   FileTextWithChildrenOpened,
 } from "../icons/Icons.jsx";
 import {
+  FLOPS_DRAFTS_SECTION_TITLE,
   ancestorFolderIdsToReveal,
   buildFlowDocTreeIndex,
   buildSubtreeContainsOpenDocLookup,
@@ -19,6 +20,7 @@ import {
   getVisibleChildren,
   idEq,
   itemLabel,
+  partitionFlowDocDrafts,
   shouldShowOpenDotMarker,
   treeNodeHasChildren,
 } from "./cowriterFlowDocTreeModel.js";
@@ -61,10 +63,11 @@ function FlowDocTreeRows({
   selection,
   onRowContextMenu,
   visibleIds,
+  excludeIds = null,
 }) {
   const children = useMemo(
-    () => getVisibleChildren(treeIndex, parentId, visibleIds),
-    [treeIndex, parentId, visibleIds],
+    () => getVisibleChildren(treeIndex, parentId, visibleIds, excludeIds),
+    [treeIndex, parentId, visibleIds, excludeIds],
   );
 
   return (
@@ -72,7 +75,7 @@ function FlowDocTreeRows({
       {children.map((node) => {
         const isOpenableDoc = isOpenableDocType(node.type);
         const open = expanded.has(String(node.id));
-        const hasKids = treeNodeHasChildren(treeIndex, node.id);
+        const hasKids = treeNodeHasChildren(treeIndex, node.id, excludeIds);
         const label = itemLabel(node);
         const active = isOpenableDoc && idEq(node.id, activeDocId);
         const isOpenTab = isOpenableDoc && openDocIdSet.has(String(node.id));
@@ -152,6 +155,7 @@ function FlowDocTreeRows({
                 onRowContextMenu={onRowContextMenu}
                 onPickDocument={onPickDocument}
                 visibleIds={visibleIds}
+                excludeIds={excludeIds}
               />
             ) : null}
           </React.Fragment>
@@ -182,6 +186,10 @@ export default function CowriterFlowDocTreeSidebar({
   autoRevealActive = true,
   revealTarget = null,
   onRevealed = null,
+  // 草稿区视角：聊天内侧栏传 "session"（空时整段隐藏，仅显示本对话可访问草稿）；Docs 全量模式传 "all"（常驻且默认折叠）。
+  draftsSectionMode = "session",
+  currentConversationId = "",
+  conversationTitleById = null,
 }) {
   const [flat, setFlat] = useState([]);
   const [rootId, setRootId] = useState(null);
@@ -288,11 +296,48 @@ export default function CowriterFlowDocTreeSidebar({
 
   const treeIndex = useMemo(() => buildFlowDocTreeIndex(flat), [flat]);
 
+  const draftPartition = useMemo(
+    () =>
+      partitionFlowDocDrafts(treeIndex, rootId, {
+        mode: draftsSectionMode,
+        currentConversationId,
+        conversationTitleById,
+      }),
+    [treeIndex, rootId, draftsSectionMode, currentConversationId, conversationTitleById],
+  );
+
+  // Docs 全量视角默认折叠；聊天内侧栏有内容显示时默认展开（用户可手动折叠/展开）。
+  const [draftsSectionOpen, setDraftsSectionOpen] = useState(() => draftsSectionMode !== "all");
+  const [collapsedDraftGroups, setCollapsedDraftGroups] = useState(() => new Set());
+  useEffect(() => {
+    setDraftsSectionOpen(draftsSectionMode !== "all");
+  }, [draftsSectionMode]);
+
+  const toggleDraftGroup = useCallback((sessionId) => {
+    setCollapsedDraftGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }, []);
+
   /** 搜索：实时按节点名称过滤树；匹配命中后保留祖先路径，自动展开。 */
   const filterSets = useMemo(
-    () => computeFilterSets(treeIndex, flat, rootId, query),
-    [treeIndex, flat, rootId, query],
+    () => computeFilterSets(treeIndex, flat, rootId, query, draftPartition),
+    [treeIndex, flat, rootId, query, draftPartition],
   );
+
+  const visibleDraftGroups = useMemo(() => {
+    if (!draftPartition.groups.length) return [];
+    if (!filterSets) return draftPartition.groups;
+    return draftPartition.groups.filter((g) => {
+      if (filterSets.matchedDraftGroups?.has(g.sessionId)) return true;
+      return g.folderIds.some((fid) =>
+        getVisibleChildren(treeIndex, fid, filterSets.visible).length > 0,
+      );
+    });
+  }, [draftPartition.groups, filterSets, treeIndex]);
 
   useEffect(() => {
     if (!filterSets) return;
@@ -301,7 +346,17 @@ export default function CowriterFlowDocTreeSidebar({
       for (const id of filterSets.visible) next.add(id);
       return next;
     });
-  }, [filterSets]);
+    if (visibleDraftGroups.length > 0) {
+      setDraftsSectionOpen(true);
+    }
+  }, [filterSets, visibleDraftGroups.length]);
+
+  useEffect(() => {
+    if (!activeDocId) return;
+    if (draftPartition.draftNodeIds.has(String(activeDocId))) {
+      setDraftsSectionOpen(true);
+    }
+  }, [activeDocId, draftPartition.draftNodeIds]);
 
   /** 侧边栏打开时：初次加载；已打开标签集合变化时重新拉树，否则 flat 可能不含新文档节点，路径 · 会不准 */
   useEffect(() => {
@@ -356,9 +411,14 @@ export default function CowriterFlowDocTreeSidebar({
   }, [selectionMenu]);
   const onRowContextMenu = (event, id) => {
     if (onPickDocument) return;
+    if (draftPartition.protectedContainerIds.has(String(id))) return;
     event.preventDefault();
     event.stopPropagation();
-    setSelectionMenu({ ids: selection.contextIds(id),
+    const safeIds = selection.contextIds(id).filter(
+      (x) => !draftPartition.protectedContainerIds.has(String(x)),
+    );
+    if (!safeIds.length) return;
+    setSelectionMenu({ ids: safeIds,
       x: Math.max(0, Math.min(event.clientX, window.innerWidth - 280)),
       y: Math.max(0, Math.min(event.clientY, window.innerHeight - 240)) });
   };
@@ -490,7 +550,96 @@ export default function CowriterFlowDocTreeSidebar({
                   onRowContextMenu={onRowContextMenu}
                   onPickDocument={onPickDocument}
                   visibleIds={filterSets?.visible || null}
+                  excludeIds={draftPartition.hiddenInMainTreeIds}
                 />
+                {draftPartition.showSection && (!filterSets || visibleDraftGroups.length > 0) ? (
+                  <section
+                    className="cowriter-flowdoc-drafts-section"
+                    data-drafts-mode={draftPartition.mode}
+                    aria-label={FLOPS_DRAFTS_SECTION_TITLE}
+                  >
+                    <button
+                      type="button"
+                      className="cowriter-flowdoc-drafts-header"
+                      aria-expanded={draftsSectionOpen}
+                      onClick={() => setDraftsSectionOpen((v) => !v)}
+                    >
+                      <span
+                        className={`cowriter-flowdoc-tree-chevron${draftsSectionOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
+                        aria-hidden
+                      >
+                        <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={14} strokeWidth={2} />
+                      </span>
+                      <span className="cowriter-flowdoc-drafts-title">{FLOPS_DRAFTS_SECTION_TITLE}</span>
+                      {draftPartition.totalItems > 0 ? (
+                        <span className="cowriter-flowdoc-drafts-count">{draftPartition.totalItems}</span>
+                      ) : null}
+                    </button>
+                    {draftsSectionOpen ? (
+                      <div className="cowriter-flowdoc-drafts-body">
+                        {visibleDraftGroups.length === 0 ? (
+                          <div className="cowriter-flowdoc-drafts-empty">暂无对话草稿</div>
+                        ) : (
+                          visibleDraftGroups.map((group) => {
+                            const groupOpen = Boolean(filterSets) || !collapsedDraftGroups.has(group.sessionId);
+                            const groupVisibleIds =
+                              filterSets && !filterSets.matchedDraftGroups?.has(group.sessionId)
+                                ? filterSets.visible
+                                : null;
+                            return (
+                              <div
+                                key={group.sessionId}
+                                className="cowriter-flowdoc-drafts-group"
+                                data-draft-session-id={group.sessionId}
+                              >
+                                <button
+                                  type="button"
+                                  className="cowriter-flowdoc-drafts-group-header"
+                                  aria-expanded={groupOpen}
+                                  onClick={() => toggleDraftGroup(group.sessionId)}
+                                  title={group.label}
+                                >
+                                  <span
+                                    className={`cowriter-flowdoc-tree-chevron${groupOpen ? " cowriter-flowdoc-tree-chevron--open" : ""}`}
+                                    aria-hidden
+                                  >
+                                    <ChevronRight className="cowriter-flowdoc-tree-chevron-icon" size={13} strokeWidth={2} />
+                                  </span>
+                                  <span className="cowriter-flowdoc-drafts-group-label">{group.label}</span>
+                                  {group.isCurrent ? (
+                                    <span className="cowriter-flowdoc-drafts-badge cowriter-flowdoc-drafts-badge--current">当前</span>
+                                  ) : group.readOnly ? (
+                                    <span className="cowriter-flowdoc-drafts-badge">只读</span>
+                                  ) : null}
+                                </button>
+                                {groupOpen
+                                  ? group.folderIds.map((fid) => (
+                                      <FlowDocTreeRows
+                                        key={fid}
+                                        treeIndex={treeIndex}
+                                        parentId={fid}
+                                        depth={1}
+                                        expanded={expanded}
+                                        toggle={toggle}
+                                        activeDocId={activeDocId}
+                                        openDocIdSet={openDocIdSet}
+                                        subtreeContainsOpenDoc={subtreeContainsOpenDoc}
+                                        onOpenDocument={onOpenDocument}
+                                        selection={selection}
+                                        onRowContextMenu={onRowContextMenu}
+                                        onPickDocument={onPickDocument}
+                                        visibleIds={groupVisibleIds}
+                                      />
+                                    ))
+                                  : null}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
               </div>
             )
           ) : null}

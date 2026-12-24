@@ -4164,14 +4164,20 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     cowriterChatMainLayoutOuterPx,
   ]);
 
+  const getCurrentConversationKConvWire = useCallback(
+    () => makeKConvWire(conversationId),
+    [makeKConvWire, conversationId],
+  );
+
   const cowriterExternalTreeManager = useMemo(() => {
     if (!cowriterVisible) return null;
     return new DocTreeManager({
       getAuthHeaders,
       getConversationId: () => String(conversationId || '').trim(),
+      getKConvWire: getCurrentConversationKConvWire,
       baseUrl: '/api/flowdoc/tx',
     });
-  }, [cowriterVisible, getAuthHeaders, conversationId]);
+  }, [cowriterVisible, getAuthHeaders, conversationId, getCurrentConversationKConvWire]);
 
   /** 跟踪当前活跃 Cowriter 文档的类型（document/paper/flowbase），用于决定 pane 宽度方案 */
   useEffect(() => {
@@ -4203,9 +4209,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       new DocTreeManager({
         getAuthHeaders,
         getConversationId: () => String(conversationId || '').trim(),
+        getKConvWire: getCurrentConversationKConvWire,
         baseUrl: '/api/flowdoc/tx',
       }),
-    [getAuthHeaders, conversationId],
+    [getAuthHeaders, conversationId, getCurrentConversationKConvWire],
   );
 
   const openDocFromExternalTree = useCallback(
@@ -10690,6 +10697,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   activeDocId={cowriterActiveDocId}
                   openDocIds={cowriterOpenDocIds}
                   onOpenDocument={openDocFromExternalTree}
+                  draftsSectionMode="session"
+                  currentConversationId={conversationId}
                   headerSlot={
                     <SidebarModeSwitcher
                       mode={chatLayoutMode}
@@ -10790,6 +10799,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   openDocIds={cowriterOpenDocIds}
                   activeDocId={cowriterActiveDocId}
                   conversationId={conversationId}
+                  getKConvWire={getCurrentConversationKConvWire}
                   serverBaseUrl=""
                   getAuthHeaders={getAuthHeaders}
                   token={token}
@@ -11913,6 +11923,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               treeManager={flowdocPickTreeManager}
               activeDocId=""
               openDocIds={[]}
+              draftsSectionMode="session"
+              currentConversationId={conversationId}
               onPickDocument={(id, detail) => {
                 setComposerFlowdocPickOpen(false);
                 insertFlowDocReferenceInComposer(id, detail?.label, detail?.docType);

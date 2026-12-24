@@ -1745,16 +1745,201 @@ async def filter_sync_overview_docs(
     return out
 
 
-# ── Flops HTTP/WS 代理层安全边界（保护系统容器与异常冲突节点，不限制用户本人读写草稿）────
+# ── Flops HTTP/WS 代理层安全边界（双视角目录树 + 系统容器与异常冲突节点保护）────
 
-def filter_proxy_tree_nodes(flat: List[Any], *, user_id: str) -> List[Dict[str, Any]]:
-    """供 Flops 代理 `GET /api/flowdoc/tx/tree` 使用：
-    - 保留用户本人全部正式文档及明文/加密对话草稿；
-    - 仅剔除归属冲突或元信息损坏的异常草稿节点（`ambiguous_draft_node_ids`）。
+def _decrypt_title_ciphertext(raw_ct: Any, key: bytes) -> Optional[str]:
+    if not isinstance(raw_ct, str) or not raw_ct.strip():
+        return None
+    try:
+        dec = _grants.decrypt_value(raw_ct.strip(), key)
+        if isinstance(dec, str) and dec.strip():
+            return dec.strip()
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_draft_session_title(
+    user_id: str,
+    session_id: str,
+    *,
+    current_conversation_id: Optional[str] = None,
+    redis_client: Any = None,
+) -> Optional[str]:
+    """解析草稿分组对应的对话标题（仅用于 UI 展示，解密失败安全回退 None）。
+
+    - 明文对话：读取 SQLite `title`。
+    - 加密对话：仅当当前请求上下文已通过 `X-Flops-K-Conv-Wire` 提供有效 `K_conv` 且
+      为本对话自身或已获完整正文授权（含自 spawn 加密子对话）时，用已验真密钥解密 `title_ciphertext`。
     """
-    _ = user_id
+    uid = (user_id or "").strip()
+    sid = _normalize_session_id(session_id)
+    if not uid or not sid:
+        return None
+    try:
+        row = _conversation_data.get_conversation(sid)
+    except Exception:
+        return None
+    if row is None or str(row.get("user_id") or "") != uid:
+        return None
+    if not bool(row.get("encrypted")):
+        title = str(row.get("title") or "").strip()
+        return title or None
+
+    cur_cid = _normalize_session_id(current_conversation_id)
+    if not cur_cid:
+        return None
+    current_key = get_active_kconv()
+    if current_key is None or len(current_key) != 32:
+        return None
+    r = redis_client if redis_client is not None else redis_clients.redis_client_user
+    if r is None:
+        return None
+    if _refs.validated_self_key(r, uid, cur_cid, current_key) is None:
+        return None
+
+    if sid == cur_cid:
+        return _decrypt_title_ciphertext(row.get("title_ciphertext"), current_key)
+
+    try:
+        current_meta = _grants.authoritative_meta(r, uid, cur_cid)
+    except Exception:
+        return None
+    target_meta: Dict[str, Any] = {
+        **cast(Dict[str, Any], row.get("meta") or {}),
+        **{k: v for k, v in row.items() if k != "meta"},
+    }
+    child_k = _resolve_encrypted_child_key(current_meta, current_key, target_meta, cur_cid, sid)
+    if child_k is not None and _validate_target_key_against_row(row, sid, child_k):
+        return _decrypt_title_ciphertext(row.get("title_ciphertext"), child_k)
+    try:
+        granted_k = _grants.grant_key(current_meta, current_key, sid, scope="read")
+    except Exception:
+        granted_k = None
+    if granted_k is not None and _validate_target_key_against_row(row, sid, granted_k):
+        return _decrypt_title_ciphertext(row.get("title_ciphertext"), granted_k)
+    return None
+
+
+def _attach_draft_section_meta(node: Dict[str, Any], section_info: Dict[str, Any]) -> Dict[str, Any]:
+    """在节点浅拷贝的 `meta._draftSection` 上写入草稿区结构化元信息，不改写原始 `name`。"""
+    copy_node = dict(node)
+    raw_meta = copy_node.get("meta")
+    meta_copy: Dict[str, Any] = dict(cast(Dict[str, Any], raw_meta)) if isinstance(raw_meta, dict) else {}
+    meta_copy["_draftSection"] = section_info
+    copy_node["meta"] = meta_copy
+    return copy_node
+
+
+def filter_proxy_tree_for_session(
+    flat: List[Any],
+    *,
+    user_id: str,
+    current_conversation_id: str,
+    redis_client: Any = None,
+) -> List[Dict[str, Any]]:
+    """聊天内文档侧栏视角（Perspective A）：供 `GET /api/flowdoc/tx/tree?conversation_id=<cid>` 使用。
+
+    - 严格按 `authorize_session_draft_access` 服务端过滤：仅保留当前对话自有草稿与当前对话
+      已获有效完整正文访问授权的其他对话草稿（只读）；未授权对话草稿彻底剔除，不返回给前端；
+    - 不改写节点原始 `name`，通过 `meta._draftSection` 提供结构化草稿区元信息，由前端在
+      正常用户目录下方独立渲染「Flops草稿区」；
+    - 当无任何可访问草稿且 `/tmp` 不含既有正式文档时，连同 `/tmp` 一并隐藏。
+    """
+    cur_cid = _normalize_session_id(current_conversation_id)
     index = classify_draft_tree(flat)
-    if not index.ambiguous_draft_node_ids:
+    check_read = _make_request_authorizer(user_id, current_conversation_id, "read", redis_client)
+
+    allowed_sessions: Set[str] = set()
+    for sid in index.session_folder_ids_by_session.keys():
+        ok, _ = check_read(sid)
+        if ok:
+            allowed_sessions.add(sid)
+
+    visible_tmp_roots: Set[str] = set(index.tmp_has_legacy_formal_children)
+    for sid in allowed_sessions:
+        for fid in index.session_folder_ids_by_session.get(sid, ()):
+            node = index.by_id.get(fid)
+            if node is None:
+                continue
+            pid = str(node.get("parentId") or "").strip()
+            if pid in index.tmp_root_ids:
+                visible_tmp_roots.add(pid)
+
+    filtered: List[Dict[str, Any]] = []
+    visible_ids: Set[str] = set()
+    for raw in flat:
+        if not isinstance(raw, dict):
+            continue
+        node = cast(Dict[str, Any], raw)
+        nid = str(node.get("id") or "").strip()
+        if not nid or nid in index.ambiguous_draft_node_ids:
+            continue
+        if nid in index.tmp_root_ids:
+            if nid not in visible_tmp_roots:
+                continue
+        else:
+            owner_sid = index.node_owner_session.get(nid)
+            if owner_sid is not None and owner_sid not in allowed_sessions:
+                continue
+        visible_ids.add(nid)
+        filtered.append(node)
+
+    title_cache: Dict[str, Optional[str]] = {}
+    out: List[Dict[str, Any]] = []
+    for node in filtered:
+        nid = str(node.get("id") or "").strip()
+        copy_node = dict(node)
+        raw_ch = copy_node.get("children")
+        if isinstance(raw_ch, list):
+            copy_node["children"] = [c for c in cast(List[Any], raw_ch) if str(c).strip() in visible_ids]
+        if nid in index.tmp_root_ids:
+            copy_node = _attach_draft_section_meta(
+                copy_node,
+                {
+                    "role": "root",
+                    "hasLegacyFormalChildren": nid in index.tmp_has_legacy_formal_children,
+                },
+            )
+        elif nid in index.session_folder_owner:
+            sid = index.session_folder_owner[nid]
+            if sid not in title_cache:
+                title_cache[sid] = _resolve_draft_session_title(
+                    user_id,
+                    sid,
+                    current_conversation_id=cur_cid,
+                    redis_client=redis_client,
+                )
+            is_cur = bool(cur_cid and sid == cur_cid)
+            copy_node = _attach_draft_section_meta(
+                copy_node,
+                {
+                    "role": "session",
+                    "sessionId": sid,
+                    "isCurrent": is_cur,
+                    "readOnly": not is_cur,
+                    "conversationTitle": title_cache[sid],
+                },
+            )
+        out.append(copy_node)
+    return out
+
+
+def filter_proxy_tree_nodes(
+    flat: List[Any],
+    *,
+    user_id: str,
+    annotate_draft_sections: bool = False,
+) -> List[Dict[str, Any]]:
+    """Docs 全量视角（Perspective B）：供 `GET /api/flowdoc/tx/tree`（无 conversation_id）使用。
+
+    - 保留用户本人全部正式文档及明文/加密对话草稿（不以某条聊天授权筛选）；
+    - 仅剔除归属冲突或元信息损坏的异常草稿节点（`ambiguous_draft_node_ids`）；
+    - `annotate_draft_sections=True` 时，为 `/tmp` 与 `session-drafts-*` 附加 `meta._draftSection`
+      （含明文对话标题），供 Docs 模式底部独立「Flops草稿区」按对话分组展示。
+    """
+    index = classify_draft_tree(flat)
+    if not index.ambiguous_draft_node_ids and not annotate_draft_sections:
         return [cast(Dict[str, Any], n) for n in flat if isinstance(n, dict)]
 
     visible_ids: Set[str] = set()
@@ -1769,12 +1954,37 @@ def filter_proxy_tree_nodes(flat: List[Any], *, user_id: str) -> List[Dict[str, 
         visible_ids.add(nid)
         kept.append(node)
 
+    title_cache: Dict[str, Optional[str]] = {}
     out: List[Dict[str, Any]] = []
     for node in kept:
+        nid = str(node.get("id") or "").strip()
         copy_node = dict(node)
         raw_ch = copy_node.get("children")
         if isinstance(raw_ch, list):
             copy_node["children"] = [c for c in cast(List[Any], raw_ch) if str(c).strip() in visible_ids]
+        if annotate_draft_sections:
+            if nid in index.tmp_root_ids:
+                copy_node = _attach_draft_section_meta(
+                    copy_node,
+                    {
+                        "role": "root",
+                        "hasLegacyFormalChildren": nid in index.tmp_has_legacy_formal_children,
+                    },
+                )
+            elif nid in index.session_folder_owner:
+                sid = index.session_folder_owner[nid]
+                if sid not in title_cache:
+                    title_cache[sid] = _resolve_draft_session_title(user_id, sid)
+                copy_node = _attach_draft_section_meta(
+                    copy_node,
+                    {
+                        "role": "session",
+                        "sessionId": sid,
+                        "isCurrent": False,
+                        "readOnly": False,
+                        "conversationTitle": title_cache[sid],
+                    },
+                )
         out.append(copy_node)
     return out
 

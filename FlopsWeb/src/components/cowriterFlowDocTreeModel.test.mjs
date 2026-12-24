@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  FLOPS_DRAFTS_SECTION_TITLE,
   ancestorFolderIdsToReveal,
   buildFlowDocTreeIndex,
   buildSubtreeContainsOpenDocLookup,
@@ -10,6 +11,7 @@ import {
   getVisibleChildren,
   idEq,
   itemLabel,
+  partitionFlowDocDrafts,
   shouldShowOpenDotMarker,
   sortSiblings,
   treeNodeHasChildren,
@@ -196,36 +198,127 @@ test("matches legacy full-scan traversal exactly on synthetic wide and deep tree
   );
 });
 
-test("renders user-friendly labels for FlowDoc session draft folders", () => {
-  assert.equal(
-    itemLabel({
+test("partitions drafts out of normal directory into dedicated Flops草稿区 across both perspectives", () => {
+  assert.equal(FLOPS_DRAFTS_SECTION_TITLE, "Flops草稿区");
+
+  // 1) Pure /tmp with two session draft folders -> excluded from normal user tree, grouped by session
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "formal_dir", type: "folder", parentId: "root", name: "项目文档", createdAt: 1 },
+    { id: "formal_doc", type: "document", parentId: "root", name: "产品规划", createdAt: 2 },
+    {
       id: "tmp_root",
       type: "folder",
+      parentId: "root",
       name: "tmp",
-      meta: { systemRole: "session_drafts_root", displayName: "对话草稿箱" },
-    }),
-    "对话草稿箱",
-  );
-  assert.equal(
-    itemLabel({
-      id: "draft_s1",
+      meta: { systemRole: "session_drafts_root", _draftSection: { role: "root", hasLegacyFormalChildren: false } },
+    },
+    {
+      id: "sf_cur",
       type: "folder",
-      name: "session-drafts-abcdef1234567890",
-      meta: { systemRole: "session_draft_area", sessionId: "abcdef1234567890" },
-    }),
-    "对话草稿箱 · abcdef12",
-  );
-  assert.equal(
-    itemLabel({
-      id: "draft_s2",
+      parentId: "tmp_root",
+      name: "session-drafts-conv_cur_1234",
+      createdAt: 10,
+      meta: {
+        systemRole: "session_draft_area",
+        sessionId: "conv_cur_1234",
+        _draftSection: {
+          role: "session",
+          sessionId: "conv_cur_1234",
+          isCurrent: true,
+          readOnly: false,
+          conversationTitle: "当前重构方案",
+        },
+      },
+    },
+    { id: "d_cur", type: "document", parentId: "sf_cur", name: "草稿笔记", createdAt: 11 },
+    {
+      id: "sf_other",
       type: "folder",
-      name: "session-drafts-conv987654321",
-    }),
-    "对话草稿箱 · conv9876",
+      parentId: "tmp_root",
+      name: "session-drafts-conv_other_5678",
+      createdAt: 20,
+      meta: {
+        systemRole: "session_draft_area",
+        sessionId: "conv_other_5678",
+        _draftSection: {
+          role: "session",
+          sessionId: "conv_other_5678",
+          isCurrent: false,
+          readOnly: true,
+          conversationTitle: "授权对话B",
+        },
+      },
+    },
+    { id: "d_other", type: "document", parentId: "sf_other", name: "外部参考稿", createdAt: 21 },
+  ];
+  const index = buildFlowDocTreeIndex(flat);
+
+  // itemLabel keeps original node names (replaces old inline 对话草稿箱 renaming)
+  assert.equal(itemLabel(index.byId.get("tmp_root")), "tmp");
+  assert.equal(itemLabel(index.byId.get("sf_cur")), "session-drafts-conv_cur_1234");
+
+  // Perspective A (Chat mode): shows section because drafts exist, current session first, other marked readOnly
+  const chatPart = partitionFlowDocDrafts(index, "root", {
+    mode: "session",
+    currentConversationId: "conv_cur_1234",
+  });
+  assert.equal(chatPart.showSection, true);
+  assert.equal(chatPart.totalItems, 2);
+  assert.deepEqual(
+    getVisibleChildren(index, "root", null, chatPart.hiddenInMainTreeIds).map((n) => n.id),
+    ["formal_dir", "formal_doc"],
   );
-  // Non-draft folders named tmp without systemRole keep their original name
-  assert.equal(
-    itemLabel({ id: "plain_tmp", type: "folder", name: "tmp" }),
-    "tmp",
+  assert.equal(chatPart.groups.length, 2);
+  assert.equal(chatPart.groups[0].sessionId, "conv_cur_1234");
+  assert.equal(chatPart.groups[0].isCurrent, true);
+  assert.equal(chatPart.groups[0].readOnly, false);
+  assert.equal(chatPart.groups[0].label, "当前重构方案");
+  assert.equal(chatPart.groups[1].sessionId, "conv_other_5678");
+  assert.equal(chatPart.groups[1].isCurrent, false);
+  assert.equal(chatPart.groups[1].readOnly, true);
+  assert.equal(chatPart.groups[1].label, "授权对话B");
+
+  // Perspective A (Chat mode) with NO accessible drafts -> entire section hidden!
+  const emptyFlat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "formal_doc", type: "document", parentId: "root", name: "产品规划", createdAt: 2 },
+    { id: "tmp_root", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+    { id: "sf_empty", type: "folder", parentId: "tmp_root", name: "session-drafts-conv_empty" },
+  ];
+  const emptyIdx = buildFlowDocTreeIndex(emptyFlat);
+  const emptyChat = partitionFlowDocDrafts(emptyIdx, "root", {
+    mode: "session",
+    currentConversationId: "conv_empty",
+  });
+  assert.equal(emptyChat.showSection, false);
+  assert.equal(emptyChat.totalItems, 0);
+  assert.deepEqual(
+    getVisibleChildren(emptyIdx, "root", null, emptyChat.hiddenInMainTreeIds).map((n) => n.id),
+    ["formal_doc"],
   );
+
+  // Perspective B (Docs / Standalone mode) even when empty -> section STILL shown (collapsed by default in UI)
+  const emptyDocs = partitionFlowDocDrafts(emptyIdx, "root", { mode: "all" });
+  assert.equal(emptyDocs.showSection, true);
+  assert.equal(emptyDocs.groups.length, 0);
+
+  // Legacy user /tmp containing BOTH a formal doc and session-drafts-* -> /tmp stays in main tree with formal doc, while session-drafts-* moves to Flops草稿区
+  const mixedFlat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "tmp_legacy", type: "folder", parentId: "root", name: "tmp" },
+    { id: "legacy_doc", type: "document", parentId: "tmp_legacy", name: "我的旧临时表" },
+    { id: "sf_m", type: "folder", parentId: "tmp_legacy", name: "session-drafts-sess_mix" },
+    { id: "draft_m", type: "document", parentId: "sf_m", name: "会话草稿" },
+  ];
+  const mixedIdx = buildFlowDocTreeIndex(mixedFlat);
+  const mixedPart = partitionFlowDocDrafts(mixedIdx, "root", { mode: "all" });
+  assert.equal(mixedPart.hiddenInMainTreeIds.has("tmp_legacy"), false);
+  assert.equal(mixedPart.hiddenInMainTreeIds.has("sf_m"), true);
+  assert.deepEqual(
+    getVisibleChildren(mixedIdx, "tmp_legacy", null, mixedPart.hiddenInMainTreeIds).map((n) => n.id),
+    ["legacy_doc"],
+  );
+  assert.equal(mixedPart.groups.length, 1);
+  assert.equal(mixedPart.groups[0].directChildren[0].id, "draft_m");
 });

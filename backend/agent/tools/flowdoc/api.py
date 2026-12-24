@@ -19,8 +19,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse, StreamingResponse
 from urllib.parse import urlencode, quote
 
+from flops_agent.crypto import decrypt_with_transport_priv
 from infra import redis_clients
+from infra.transport_key import TRANSPORT_KEY
 from subsystems.auth_system.current_user import get_current_user_id, ws_access_token
+from agent.conversation_system.request_keys import unwrap_key
+from agent.crypto_system.crypto_context import clear_active_kconv, set_active_kconv
 from agent.tools.flowdoc.gate import (
     _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage]
     _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
@@ -32,6 +36,7 @@ from agent.tools.flowdoc.client import (
 from agent.tools.flowdoc.draft_area import (
     classify_draft_tree,
     doc_get_draft_area_handler,
+    filter_proxy_tree_for_session,
     filter_proxy_tree_nodes,
     guard_proxy_attachment_urls,
     guard_proxy_item_access,
@@ -457,13 +462,46 @@ async def flowdoc_tree_api_proxy(
                     raise ValueError("unexpected tree response payload")
                 tp = cast(Dict[str, Any], tree_payload)
                 if tp.get("ok") and isinstance(tp.get("tree"), list):
-                    tp["tree"] = filter_proxy_tree_nodes(cast(List[Any], tp["tree"]), user_id=user_id)
+                    raw_tree = cast(List[Any], tp["tree"])
+                    if cid:
+                        # 聊天内文档侧栏（Perspective A）：按当前对话授权服务端过滤草稿区；
+                        # 若客户端在请求头携带当前对话 K_conv wire，则瞬时解包供跨加密对话授权校验。
+                        kconv_tok: Any = None
+                        wire_hdr = (request.headers.get("X-Flops-K-Conv-Wire") or "").strip()
+                        if wire_hdr:
+                            try:
+                                kc_bytes = unwrap_key(
+                                    wire_hdr,
+                                    label="K_conv",
+                                    decrypt=lambda ct: decrypt_with_transport_priv(TRANSPORT_KEY, ct),
+                                )
+                                kconv_tok = set_active_kconv(kc_bytes)
+                            except Exception as exc_kw:
+                                logging.getLogger(__name__).warning(
+                                    "flowdoc tree proxy X-Flops-K-Conv-Wire unwrap failed: %s",
+                                    exc_kw,
+                                )
+                        try:
+                            tp["tree"] = filter_proxy_tree_for_session(
+                                raw_tree,
+                                user_id=user_id,
+                                current_conversation_id=cid,
+                            )
+                        finally:
+                            clear_active_kconv(kconv_tok)
+                    else:
+                        # FlopsDesktop Docs 模式（Perspective B）：不按聊天授权筛选，返回用户全部草稿并附加分组元信息。
+                        tp["tree"] = filter_proxy_tree_nodes(
+                            raw_tree,
+                            user_id=user_id,
+                            annotate_draft_sections=True,
+                        )
                     return JSONResponse(content=tp, status_code=200)
                 return JSONResponse(content=tp, status_code=200)
             except Exception as exc_tf:
                 logging.getLogger(__name__).warning("flowdoc tree proxy filter failed (fail-closed): %s", exc_tf)
                 return JSONResponse(
-                    {"ok": False, "error_code": "draft_auth_check_unavailable", "error": "无法过滤加密草稿节点，已拒绝返回原始目录树。"},
+                    {"ok": False, "error_code": "draft_auth_check_unavailable", "error": "无法过滤草稿节点，已拒绝返回原始目录树。"},
                     status_code=503,
                 )
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"

@@ -1629,6 +1629,115 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   transform: rotate(90deg);
 }
 
+/* 侧栏底部独立区域：「Flops草稿区」（位于正常用户目录下方，不混入普通目录树） */
+.cowriter-flowdoc-drafts-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border-subtle, rgba(128, 128, 128, 0.18));
+}
+
+.cowriter-flowdoc-drafts-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.cowriter-flowdoc-drafts-header:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.cowriter-flowdoc-drafts-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cowriter-flowdoc-drafts-count {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  opacity: 0.85;
+}
+
+.cowriter-flowdoc-drafts-body {
+  padding-top: 2px;
+}
+
+.cowriter-flowdoc-drafts-empty {
+  padding: 6px 14px 8px 26px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  opacity: 0.8;
+}
+
+.cowriter-flowdoc-drafts-group {
+  margin-bottom: 2px;
+}
+
+.cowriter-flowdoc-drafts-group-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 1px 10px 1px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.cowriter-flowdoc-drafts-group-header:hover {
+  background: var(--color-bg-muted);
+  color: var(--color-text);
+}
+
+.cowriter-flowdoc-drafts-group-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cowriter-flowdoc-drafts-badge {
+  flex-shrink: 0;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  background: var(--color-bg-muted, rgba(128, 128, 128, 0.16));
+  color: var(--color-text-muted);
+}
+
+.cowriter-flowdoc-drafts-badge--current {
+  color: var(--color-text);
+}
+
 .cowriter-flowdoc-tree-chevron-spacer {
   flex-shrink: 0;
   width: 22px;
