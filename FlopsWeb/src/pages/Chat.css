@@ -4549,14 +4549,60 @@ html[data-theme="dark"] .assistant-doc-block {
   border-radius: 14px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.06);
   z-index: 200;
-  padding: 6px;
+  padding: 6px 0 6px 6px;
   backdrop-filter: blur(8px);
 }
 
+/* 与 Desktop 聊天区 .chat-area-scroll 一致的无轨道滚动条，菜单无 padding-right */
 .slash-skill-menu__list {
   overflow-y: auto;
+  overflow-x: hidden;
   max-height: 244px;
   min-height: 0;
+  padding-right: 0;
+  --slash-menu-scrollbar-thumb: transparent;
+  --slash-menu-scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+  scrollbar-width: thin;
+  scrollbar-color: var(--slash-menu-scrollbar-thumb) transparent;
+}
+
+.slash-skill-menu:hover .slash-skill-menu__list,
+.slash-skill-menu__list:hover,
+.slash-skill-menu__list:focus-within {
+  --slash-menu-scrollbar-thumb: rgba(0, 0, 0, 0.22);
+}
+
+.slash-skill-menu__list::-webkit-scrollbar {
+  width: 9px;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-track,
+.slash-skill-menu__list::-webkit-scrollbar-track-piece {
+  background: transparent;
+  border: none;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.slash-skill-menu__list::-webkit-scrollbar-thumb {
+  background-color: var(--slash-menu-scrollbar-thumb, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+.slash-skill-menu:hover .slash-skill-menu__list::-webkit-scrollbar-thumb:hover,
+.slash-skill-menu__list:hover::-webkit-scrollbar-thumb:hover,
+.slash-skill-menu__list:focus-within::-webkit-scrollbar-thumb:hover {
+  background-color: var(--slash-menu-scrollbar-thumb-hover, rgba(0, 0, 0, 0.32));
 }
 
 .slash-skill-menu__more {
@@ -4659,6 +4705,7 @@ html[data-theme="dark"] .assistant-doc-block {
   justify-content: space-between;
   gap: 8px;
   padding: 4px 10px 6px;
+  margin-right: 6px;
   border-bottom: 1px solid var(--color-border, #e2e4e9);
   margin-bottom: 4px;
 }
@@ -4694,6 +4741,7 @@ html[data-theme="dark"] .assistant-doc-block {
 
 .slash-skill-menu__notice {
   padding: 5px 10px;
+  margin-right: 6px;
   margin-bottom: 4px;
   border-radius: 7px;
   font-size: 11.5px;
@@ -4736,6 +4784,28 @@ html[data-theme="dark"] .slash-skill-menu {
   background: var(--color-bg-elevated, #1e1e21);
   border-color: var(--color-border, rgba(255,255,255,0.1));
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+html[data-theme="dark"] .slash-skill-menu__list {
+  --slash-menu-scrollbar-thumb: transparent;
+  --slash-menu-scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
+  scrollbar-color: var(--slash-menu-scrollbar-thumb) transparent;
+}
+
+html[data-theme="dark"] .slash-skill-menu:hover .slash-skill-menu__list,
+html[data-theme="dark"] .slash-skill-menu__list:hover,
+html[data-theme="dark"] .slash-skill-menu__list:focus-within {
+  --slash-menu-scrollbar-thumb: rgba(255, 255, 255, 0.22);
+}
+
+html[data-theme="dark"] .slash-skill-menu__list::-webkit-scrollbar-thumb {
+  background-color: var(--slash-menu-scrollbar-thumb, transparent);
+}
+
+html[data-theme="dark"] .slash-skill-menu:hover .slash-skill-menu__list::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .slash-skill-menu__list:hover::-webkit-scrollbar-thumb:hover,
+html[data-theme="dark"] .slash-skill-menu__list:focus-within::-webkit-scrollbar-thumb:hover {
+  background-color: var(--slash-menu-scrollbar-thumb-hover, rgba(255, 255, 255, 0.34));
 }
 
 /* 确保 chat-input-container 有定位上下文供弹出层 absolute */
