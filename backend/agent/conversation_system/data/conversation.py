@@ -24,6 +24,8 @@ CONVERSATION_GRANT_FIELDS = (
     "authorized_conversations", "authorized_conversations_ciphertext",
     "authorized_conversation_scopes",
     "authorized_conversation_granularity",
+    "draft_visibility_grants",
+    "draft_visibility_revoked",
 )
 
 

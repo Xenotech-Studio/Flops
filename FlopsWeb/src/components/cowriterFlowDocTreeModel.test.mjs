@@ -603,5 +603,14 @@ test("Chat sidebar session mode separates single-level current folder (本对话
   assert.match(sidebarSrc, /CURRENT_SESSION_DRAFTS_FOLDER_TITLE/);
   assert.match(sidebarSrc, /data-draft-shared-readonly="true"/);
   assert.match(sidebarSrc, /data-draft-readonly-group="true"/);
+  assert.match(sidebarSrc, /data-draft-revoke-btn="true"/);
+  assert.match(sidebarSrc, /\/draft-visibility\//);
   assert.match(sidebarSrc, /FLOPS_DRAFTS_SECTION_TITLE/);
+
+  const infoModalSrc = fs.readFileSync(path.join(dir, "ConversationInfoModal.jsx"), "utf8");
+  assert.match(infoModalSrc, /ConversationDraftVisibility/);
+  const visPanelSrc = fs.readFileSync(path.join(dir, "ConversationDraftVisibility.jsx"), "utf8");
+  assert.match(visPanelSrc, /\/api\/conversations\/.*\/draft-visibility/);
+  assert.match(visPanelSrc, /method:\s*'DELETE'/);
+  assert.match(visPanelSrc, /method:\s*'POST'/);
 });

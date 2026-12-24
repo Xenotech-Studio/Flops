@@ -10492,6 +10492,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         summary={conversationInfoSummary}
         agentIds={agentIds}
         getAuthHeaders={getAuthHeaders}
+        conversationTitleById={conversationTitleById}
       />
       <MessageDetailsModal
         open={Boolean(messageDetailsTarget)}
@@ -10747,6 +10748,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   draftsSectionMode="session"
                   currentConversationId={conversationId}
                   conversationTitleById={conversationTitleById}
+                  getAuthHeaders={getAuthHeaders}
                   headerSlot={
                     <SidebarModeSwitcher
                       mode={chatLayoutMode}
@@ -11975,6 +11977,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               draftsSectionMode="session"
               currentConversationId={conversationId}
               conversationTitleById={conversationTitleById}
+              getAuthHeaders={getAuthHeaders}
               onPickDocument={(id, detail) => {
                 setComposerFlowdocPickOpen(false);
                 insertFlowDocReferenceInComposer(id, detail?.label, detail?.docType);

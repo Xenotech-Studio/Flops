@@ -10,6 +10,7 @@ import {
   setCachedKAgent,
 } from '../flops-chat-ui';
 import ConversationSubscriptions from './ConversationSubscriptions.jsx';
+import ConversationDraftVisibility from './ConversationDraftVisibility.jsx';
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
 import { formatUserDateTime } from '../utils/userTime.js';
 import './ConversationInfoModal.css';
@@ -69,7 +70,14 @@ function _decryptImpressionSegments(segs, kAgent) {
  * @param {object | null} props.summary — { id, title, updated_at, created_at?, message_count?, bound_agent_id?, agent_profile?, memory_impressions? }
  * @param {string[]} props.agentIds — 字母序 agent 列表，与后端缺省绑定一致
  */
-export default function ConversationInfoModal({ open, onClose, summary, agentIds, getAuthHeaders }) {
+export default function ConversationInfoModal({
+  open,
+  onClose,
+  summary,
+  agentIds,
+  getAuthHeaders,
+  conversationTitleById = null,
+}) {
   const navigate = useNavigate();
   const { timeZone } = useDisplaySettings();
 
@@ -184,6 +192,12 @@ export default function ConversationInfoModal({ open, onClose, summary, agentIds
           <ConversationSubscriptions
             conversationId={summary.id}
             getAuthHeaders={getAuthHeaders}
+          />
+
+          <ConversationDraftVisibility
+            conversationId={summary.id}
+            getAuthHeaders={getAuthHeaders}
+            conversationTitleById={conversationTitleById}
           />
 
           <p className="conversation-info-memory-hint">

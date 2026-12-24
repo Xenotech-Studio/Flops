@@ -3,12 +3,67 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, cast
+from typing import Any, Iterable, cast
 
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from .data import conversation as conversation_data
 
 GRANT_FIELDS = conversation_data.CONVERSATION_GRANT_FIELDS
+
+
+def _normalize_id_list(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in cast(list[Any], raw):
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    out.sort()
+    return out
+
+
+def _mirror_grant_fields_to_redis(r: Any, user_id: str, current: str) -> dict[str, Any]:
+    """将 SQLite 中最新的授权字段镜像到 Redis 根 key（CAS 避免覆盖并发写入的运行态）。"""
+    row = conversation_data.get_conversation(current)
+    if row is None or row.get("user_id") != user_id:
+        raise ValueError("Conversation not found")
+    stored = cast(dict[str, Any], row.get("meta") or {})
+    patch = {f: stored[f] for f in GRANT_FIELDS if f in stored}
+    if r is None:
+        return patch
+    from redis.exceptions import WatchError
+
+    root = f"conversation:{user_id}:{current}"
+    for _ in range(8):
+        try:
+            with r.pipeline() as pipe:
+                pipe.watch(root)
+                raw = pipe.get(root)
+                if not raw:
+                    pipe.unwatch()
+                    return patch
+                meta = cast(dict[str, Any], json.loads(raw))
+                row_latest = conversation_data.get_conversation(current)
+                if row_latest is None or row_latest.get("user_id") != user_id:
+                    raise ValueError("Conversation not found")
+                stored_latest = cast(dict[str, Any], row_latest.get("meta") or {})
+                patch = {f: stored_latest[f] for f in GRANT_FIELDS if f in stored_latest}
+                for f in GRANT_FIELDS:
+                    if f in patch:
+                        meta[f] = patch[f]
+                    else:
+                        meta.pop(f, None)
+                pipe.multi()
+                pipe.set(root, json.dumps(meta, ensure_ascii=False))
+                pipe.delete(f"conv:{current}")
+                pipe.execute()
+                return patch
+        except WatchError:
+            continue
+    raise RuntimeError("Credential mirror busy")
 
 
 def encrypt_value(value: Any, key: bytes) -> str:
@@ -116,6 +171,8 @@ def persist_grants(
             str(k): str(v) for k, v in cast(dict[str, Any], raw_gran or {}).items()
             if str(v) in ("full", "message")
         }
+        draft_grants = set(_normalize_id_list(meta.get("draft_visibility_grants")))
+        draft_revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
         for target, key in targets.items():
             if len(key) != 32:
                 raise ValueError("Invalid target key")
@@ -135,40 +192,281 @@ def persist_grants(
                 gran_map[target] = "full"
             else:
                 gran_map[target] = "message"
+            # 当用户授权完整访问其他对话时，顺带追加对该对话草稿区的独立可见授权（同时清除历史撤销记录，支持再次授予）。
+            if target != current and (scope == "send" or req_g == "full"):
+                draft_grants.add(target)
+                draft_revoked.discard(target)
         return {
             "authorized_conversations_ciphertext": encrypt_value(keys, current_key),
             "authorized_conversations": "[encrypted authorized_conversations]",
             "authorized_conversation_scopes": scopes,
             "authorized_conversation_granularity": gran_map,
+            "draft_visibility_grants": sorted(draft_grants),
+            "draft_visibility_revoked": sorted(draft_revoked),
         }
 
-    patch = conversation_data.update_conversation_grants(current, user_id, update)
-    # 根 key 是镜像；CAS 防止覆盖其它写者刚写入的运行态。授权读取始终回到 SQLite。
-    from redis.exceptions import WatchError
-    root = f"conversation:{user_id}:{current}"
-    for _ in range(8):
-        try:
-            with r.pipeline() as pipe:
-                pipe.watch(root)
-                raw = pipe.get(root)
-                if not raw:
-                    raise ValueError("Conversation not found")
-                meta = cast(dict[str, Any], json.loads(raw))
-                # 并发授权可能已落库，镜像事务后的最新版本，不能回写本次旧 patch。
-                row = conversation_data.get_conversation(current)
-                if row is None:
-                    raise ValueError("Conversation not found")
-                stored = cast(dict[str, Any], row.get("meta") or {})
-                patch = {f: stored[f] for f in GRANT_FIELDS if f in stored}
-                meta.update(patch)
-                pipe.multi()
-                pipe.set(root, json.dumps(meta, ensure_ascii=False))
-                pipe.delete(f"conv:{current}")
-                pipe.execute()
-                return patch
-        except WatchError:
+    conversation_data.update_conversation_grants(current, user_id, update)
+    return _mirror_grant_fields_to_redis(r, user_id, current)
+
+
+def grant_draft_visibility(
+    r: Any,
+    user_id: str,
+    current: str,
+    targets: Iterable[str],
+) -> dict[str, Any]:
+    """独立追加（或再次授予）对目标对话草稿区的可见授权；幂等，不动对话内容访问授权。"""
+    uid = (user_id or "").strip()
+    cur = (current or "").strip()
+    if not uid or not cur:
+        raise ValueError("Invalid conversation identity")
+    valid_targets: list[str] = []
+    seen: set[str] = set()
+    for raw_t in targets:
+        tid = str(raw_t or "").strip()
+        if not tid or tid == cur or tid in seen:
             continue
-    raise RuntimeError("Credential mirror busy")
+        trow = conversation_data.get_conversation(tid)
+        if trow is None or str(trow.get("user_id") or "") != uid:
+            continue
+        seen.add(tid)
+        valid_targets.append(tid)
+    if not valid_targets:
+        return {}
+
+    def update(meta: dict[str, Any]) -> dict[str, Any]:
+        grants = set(_normalize_id_list(meta.get("draft_visibility_grants")))
+        revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
+        for tid in valid_targets:
+            grants.add(tid)
+            revoked.discard(tid)
+        return {
+            "draft_visibility_grants": sorted(grants),
+            "draft_visibility_revoked": sorted(revoked),
+        }
+
+    conversation_data.update_conversation_grants(cur, uid, update)
+    return _mirror_grant_fields_to_redis(r, uid, cur)
+
+
+def revoke_draft_visibility(
+    r: Any,
+    user_id: str,
+    current: str,
+    target: str,
+) -> dict[str, Any]:
+    """独立移除对目标对话草稿区的可见授权：仅改草稿区可见状态，绝不撤销对话内容访问授权或其他权限。"""
+    uid = (user_id or "").strip()
+    cur = (current or "").strip()
+    tid = (target or "").strip()
+    if not uid or not cur or not tid or tid == cur:
+        raise ValueError("Invalid draft visibility revoke target")
+
+    removed_flag = False
+
+    def update(meta: dict[str, Any]) -> dict[str, Any]:
+        nonlocal removed_flag
+        grants = set(_normalize_id_list(meta.get("draft_visibility_grants")))
+        revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
+        was_explicit = tid in grants
+        was_already_revoked = tid in revoked
+        grants.discard(tid)
+        revoked.add(tid)
+        removed_flag = was_explicit or not was_already_revoked
+        return {
+            "draft_visibility_grants": sorted(grants),
+            "draft_visibility_revoked": sorted(revoked),
+        }
+
+    conversation_data.update_conversation_grants(cur, uid, update)
+    patch = _mirror_grant_fields_to_redis(r, uid, cur)
+    return {
+        "removed": removed_flag,
+        "draft_visibility_grants": _normalize_id_list(patch.get("draft_visibility_grants")),
+        "draft_visibility_revoked": _normalize_id_list(patch.get("draft_visibility_revoked")),
+    }
+
+
+def _iter_spawned_child_ids(user_id: str, current: str) -> list[str]:
+    """从 SQLite 查询由 `current` 派生的同用户子对话 ID（用于历史派生关系的草稿可见迁移）。"""
+    from infra.sqlite import get_conn
+
+    try:
+        rows = get_conn().execute(
+            "SELECT id FROM conversations WHERE user_id = ? "
+            "AND json_extract(meta_json, '$.subagent_spawner_conversation_id') = ?",
+            (user_id, current),
+        ).fetchall()
+    except Exception:
+        return []
+    out: list[str] = []
+    for row in rows:
+        cid = str(row[0] or "").strip()
+        if cid and cid != current:
+            out.append(cid)
+    return out
+
+
+def _historical_full_grant_targets(
+    user_id: str,
+    current: str,
+    meta: dict[str, Any],
+    *,
+    current_key: bytes | None = None,
+) -> set[str]:
+    """兼容历史已授对话访问权限：未显式移除的历史完整对话授权与原生派生子对话自动迁移为草稿可见。"""
+    migrated: set[str] = set()
+    raw_scopes = meta.get("authorized_conversation_scopes")
+    scopes_map: dict[str, Any] = cast(dict[str, Any], raw_scopes) if isinstance(raw_scopes, dict) else {}
+    raw_gran = meta.get("authorized_conversation_granularity")
+    gran_map: dict[str, Any] = cast(dict[str, Any], raw_gran) if isinstance(raw_gran, dict) else {}
+
+    for tid, allowed in scopes_map.items():
+        ts = str(tid or "").strip()
+        if not ts or ts == current:
+            continue
+        if isinstance(allowed, list) and "send" in cast(list[Any], allowed):
+            migrated.add(ts)
+        elif str(gran_map.get(ts) or "") == "full":
+            migrated.add(ts)
+
+    for tid, gval in gran_map.items():
+        ts = str(tid or "").strip()
+        if ts and ts != current and str(gval or "") == "full":
+            migrated.add(ts)
+
+    for cid in _iter_spawned_child_ids(user_id, current):
+        migrated.add(cid)
+
+    # 兼容最早一批未写 scopes 字段的历史 encrypted authorized_conversations 授权（需有效 current_key 才能解 map）
+    if current_key is not None and len(current_key) == 32:
+        try:
+            keys_map = credential_map(meta, current_key)
+        except Exception:
+            keys_map = {}
+        for tid in keys_map.keys():
+            ts = str(tid or "").strip()
+            if not ts or ts == current:
+                continue
+            if ts not in scopes_map:
+                migrated.add(ts)
+        try:
+            children_map = credential_map(meta, current_key, "subagent_children")
+        except Exception:
+            children_map = {}
+        for tid in children_map.keys():
+            ts = str(tid or "").strip()
+            if ts and ts != current:
+                migrated.add(ts)
+
+    return migrated
+
+
+def is_draft_visibility_granted(
+    r: Any,
+    user_id: str,
+    current: str,
+    target: str,
+    *,
+    current_key: bytes | None = None,
+    meta: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """判定 `current` 对另一对话 `target` 是否具备有效的草稿区可见授权（仅控制树与侧栏可见性）。"""
+    uid = (user_id or "").strip()
+    cur = (current or "").strip()
+    tgt = (target or "").strip()
+    if not uid or not cur or not tgt:
+        return False, "missing_identity"
+
+    try:
+        trow = conversation_data.get_conversation(tgt)
+    except Exception:
+        return False, "target_lookup_failed"
+    if trow is None or str(trow.get("user_id") or "") != uid:
+        return False, "target_conversation_unavailable"
+
+    if tgt == cur:
+        return True, "self_session"
+
+    if meta is None:
+        meta = authoritative_meta(r, uid, cur) if r is not None else sqlite_grant_fields(uid, cur)
+
+    revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
+    if tgt in revoked:
+        return False, "draft_visibility_revoked"
+
+    explicit = set(_normalize_id_list(meta.get("draft_visibility_grants")))
+    if tgt in explicit:
+        return True, "explicit_draft_visibility"
+
+    # 历史授权兼容迁移（不会覆盖已写入 draft_visibility_revoked 的手动撤销）
+    migrated = _historical_full_grant_targets(uid, cur, meta, current_key=current_key)
+    if tgt in migrated:
+        return True, "migrated_historical_grant"
+
+    return False, "no_draft_visibility_grant"
+
+
+def list_draft_visibility_targets(
+    r: Any,
+    user_id: str,
+    current: str,
+    *,
+    current_key: bytes | None = None,
+) -> list[dict[str, Any]]:
+    """列出 `current` 当前所有有效的他对话草稿区可见授权（自动过滤已删除或非同用户目标）。"""
+    uid = (user_id or "").strip()
+    cur = (current or "").strip()
+    if not uid or not cur:
+        return []
+    meta = authoritative_meta(r, uid, cur) if r is not None else sqlite_grant_fields(uid, cur)
+    revoked = set(_normalize_id_list(meta.get("draft_visibility_revoked")))
+    explicit = set(_normalize_id_list(meta.get("draft_visibility_grants")))
+    migrated = _historical_full_grant_targets(uid, cur, meta, current_key=current_key)
+
+    candidate_ids = sorted((explicit | migrated) - revoked - {cur})
+    out: list[dict[str, Any]] = []
+    for tid in candidate_ids:
+        trow = conversation_data.get_conversation(tid)
+        if trow is None or str(trow.get("user_id") or "") != uid:
+            continue
+        is_enc = bool(trow.get("encrypted"))
+        title: str | None = None
+        if not is_enc:
+            raw_t = str(trow.get("title") or "").strip()
+            title = raw_t or None
+        elif current_key is not None and len(current_key) == 32:
+            # 仅当客户端显式提供了当前对话有效 K_conv 且本对话持有目标密钥时才尝试解标题；失败安全回退 None
+            ct = trow.get("title_ciphertext")
+            if isinstance(ct, str) and ct.strip():
+                tkey = None
+                try:
+                    tkey = grant_key(meta, current_key, tid, scope="read")
+                except Exception:
+                    tkey = None
+                if tkey is None:
+                    try:
+                        b64_c = credential_map(meta, current_key, "subagent_children").get(tid)
+                        if b64_c:
+                            cand = base64.b64decode(b64_c, validate=True)
+                            if len(cand) == 32:
+                                tkey = cand
+                    except Exception:
+                        tkey = None
+                if tkey is not None:
+                    try:
+                        dec = decrypt_value(ct.strip(), tkey)
+                        if isinstance(dec, str) and dec.strip():
+                            title = dec.strip()
+                    except Exception:
+                        title = None
+        out.append({
+            "conversation_id": tid,
+            "title": title,
+            "encrypted": is_enc,
+            "source": "explicit" if tid in explicit else "migrated",
+        })
+    return out
 
 
 def fork_reference_grants(
@@ -224,9 +522,15 @@ def fork_reference_grants(
             keys[target] = base64.b64encode(key).decode("ascii")
     if not keys:
         return {}
-    return {"authorized_conversations_ciphertext": encrypt_value(keys, child_key),
-            "authorized_conversations": "[encrypted authorized_conversations]",
-            "authorized_conversation_scopes": {target: ["read"] for target in keys},
-            "authorized_conversation_granularity": {
-                target: target_granularity.get(target, "message") for target in keys
-            }}
+    full_targets = sorted(t for t in keys if target_granularity.get(t, "message") == "full")
+    out: dict[str, Any] = {
+        "authorized_conversations_ciphertext": encrypt_value(keys, child_key),
+        "authorized_conversations": "[encrypted authorized_conversations]",
+        "authorized_conversation_scopes": {target: ["read"] for target in keys},
+        "authorized_conversation_granularity": {
+            target: target_granularity.get(target, "message") for target in keys
+        },
+    }
+    if full_targets:
+        out["draft_visibility_grants"] = full_targets
+    return out

@@ -595,37 +595,34 @@ def test_encrypted_conversation_self_rw_and_cross_session_full_content_grant_lif
         )
     ) is None
 
-    # 3) 跨对话隔离矩阵：A 未获授权时不可见 B 与 child，仅可见自身与明文 C（只读）
+    # 3) 跨对话可见性矩阵（新语义）：草稿区可见授权独立存在且仅控制目录树/侧栏可见性；
+    #    未授予可见授权时，A 的 doc_get_tree 仅见自身草稿，不见 B、child 与 C；
+    #    但按文档 ID 的直接操作（doc_read/write/edit/move/delete/search/paper/transcription/flowbase）
+    #    均按用户既有 FlowDoc 账户权限正常放行，不被树可见性阻断！
     tok_a = set_active_kconv(KEY_A)
     try:
         r_tree = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_enc_a, "doc_get_tree")))
         assert r_tree["success"] is True
         assert "A加密对话草稿" in r_tree["tree"]
-        assert "C明文草稿" in r_tree["tree"]
+        assert "C明文草稿" not in r_tree["tree"]
         assert "B加密草稿" not in r_tree["tree"]
         assert "加密子对话草稿" not in r_tree["tree"]
 
+        # 按文档 ID 直接读取 / 搜索沿用既有 FlowDoc 账户权限，不被树可见性拦截
         r_search = asyncio.run(
             env.server._u_doc_search({"query": "ENC_SECRET_B", "mode": "both"}, env.ctx_for(sess_enc_a, "doc_search"))
         )
-        assert r_search["success"] is True and r_search["results"] == []
+        assert r_search["success"] is True and [x["id"] for x in r_search["results"]] == [doc_b["id"]]
 
-        for denied_id in (doc_b["id"], subdoc_b["id"], doc_child["id"]):
-            rd_no = asyncio.run(env.server._u_doc_read({"doc_id": denied_id}, env.ctx_for(sess_enc_a, "doc_read")))
-            assert rd_no["success"] is False and rd_no["error_code"] == "draft_access_denied"
+        for direct_id in (doc_b["id"], subdoc_b["id"], doc_child["id"]):
+            rd_direct = asyncio.run(env.server._u_doc_read({"doc_id": direct_id}, env.ctx_for(sess_enc_a, "doc_read")))
+            assert rd_direct["success"] is True
 
-        assert asyncio.run(
-            env.server._u_flowbase({"base_id": "base_enc_b"}, env.ctx_for(sess_enc_a, "flowbase_content_list"))
-        )["success"] is False
-        assert asyncio.run(
-            env.server._u_doc_paper_read({"doc_id": paper_b["id"]}, env.ctx_for(sess_enc_a, "doc_paper_read"))
-        )["success"] is False
-        assert asyncio.run(
-            env.server._u_doc_transcription_read({"doc_id": tr_b["id"]}, env.ctx_for(sess_enc_a, "doc_transcription_read"))
-        )["success"] is False
         assert fb_b["id"] in env.store.items
+        assert paper_b["id"] in env.store.items
+        assert tr_b["id"] in env.store.items
 
-        # 3a) 仅单条消息引用（conversation_message）不足以访问 B 草稿区
+        # 3a) 仅单条消息引用（conversation_message）不会自动追加 B 草稿区的目录可见授权
         wire_b = [{"conversation_id": sess_enc_b, "target_k_conv_wire": base64.b64encode(KEY_B).decode()}]
         refs.prepare_refs(
             env.r,
@@ -636,14 +633,15 @@ def test_encrypted_conversation_self_rw_and_cross_session_full_content_grant_lif
             wire_b,
             lambda b: b,
         )
-        rd_msg_only = asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_enc_a, "doc_read")))
-        assert rd_msg_only["success"] is False and "单条" in rd_msg_only["error"]
+        r_tree_msg = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_enc_a, "doc_get_tree")))
+        assert "B加密草稿" not in r_tree_msg["tree"]
 
-        # 3b) 仅标题解密授权不足以访问 B 草稿区
+        # 3b) 仅标题解密授权不会追加 B 草稿区的目录可见授权
         env.r.set(f"conv_titles_req:{env.uid}:treq1", json.dumps({"target_ids": [sess_enc_b], "status": "approved"}))
-        assert asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_enc_a, "doc_read")))["success"] is False
+        r_tree_title = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_enc_a, "doc_get_tree")))
+        assert "B加密草稿" not in r_tree_title["tree"]
 
-        # 3c) 升级为完整正文引用授权（conversation_full）-> B 立即可见且严格只读！
+        # 3c) 升级为完整对话引用授权（conversation_full）-> 顺带追加 B 草稿区独立可见授权，doc_get_tree 立即可见！
         refs.prepare_refs(
             env.r,
             env.uid,
@@ -653,42 +651,32 @@ def test_encrypted_conversation_self_rw_and_cross_session_full_content_grant_lif
             wire_b,
             lambda b: b,
         )
+        r_tree_full = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_enc_a, "doc_get_tree")))
+        assert "B加密草稿" in r_tree_full["tree"]
+
+        # 按文档 ID 对用户本人文档进行写/移/删由 FlowDoc 账户权限决定（仅保护系统容器本身）
         rd_b_ok = asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_enc_a, "doc_read")))
         assert rd_b_ok["success"] is True and "ENC_SECRET_B" in rd_b_ok["markdown"]
-        rd_sub_ok = asyncio.run(env.server._u_doc_read({"doc_id": subdoc_b["id"]}, env.ctx_for(sess_enc_a, "doc_read")))
-        assert rd_sub_ok["success"] is True and "ENC_SUBDOC_B" in rd_sub_ok["markdown"]
-        s_b_ok = asyncio.run(
-            env.server._u_doc_search({"query": "ENC_SECRET_B", "mode": "both"}, env.ctx_for(sess_enc_a, "doc_search"))
+        wr_b_ok = asyncio.run(
+            env.server._u_doc_write_as_md({"doc_id": doc_b["id"], "markdown": "ENC_SECRET_B_EDITED"}, env.ctx_for(sess_enc_a, "doc_write_as_md"))
         )
-        assert [x["id"] for x in s_b_ok["results"]] == [doc_b["id"]]
-        # 严格只读：禁止写/删/移/改名
-        wr_b_ro = asyncio.run(
-            env.server._u_doc_write_as_md({"doc_id": doc_b["id"], "markdown": "篡改"}, env.ctx_for(sess_enc_a, "doc_write_as_md"))
-        )
-        assert wr_b_ro["success"] is False and wr_b_ro["error_code"] == "draft_read_only"
-        assert asyncio.run(env.server._u_doc_delete({"item_ids": [doc_b["id"]]}, env.ctx_for(sess_enc_a, "doc_delete")))["success"] is False
+        assert wr_b_ok["success"] is True
+        # 系统容器自身仍然受保护：禁止删除/移动 session-drafts-* 文件夹本身
+        assert asyncio.run(env.server._u_doc_delete({"item_ids": [draft_b["id"]]}, env.ctx_for(sess_enc_a, "doc_delete")))["success"] is False
         assert asyncio.run(
-            env.server._u_doc_move({"item_id": doc_b["id"], "parent_id": "formal_folder"}, env.ctx_for(sess_enc_a, "doc_move"))
+            env.server._u_doc_move({"item_id": draft_b["id"], "parent_id": "formal_folder"}, env.ctx_for(sess_enc_a, "doc_move"))
         )["success"] is False
 
-        # 3d) 撤权立即生效（即使 flowdoc_read_gate Redis 键仍在）
-        assert env.r.exists(flowdoc_gate._flowdoc_read_gate_key(env.uid, sess_enc_a, doc_b["id"]))
-        conversations.update_conversation_grants(
-            sess_enc_a,
-            env.uid,
-            lambda _m: {
-                "authorized_conversations_ciphertext": grants.encrypt_value({}, KEY_A),
-                "authorized_conversations": "[encrypted authorized_conversations]",
-                "authorized_conversation_scopes": {},
-                "authorized_conversation_granularity": {},
-            },
-        )
-        assert asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_enc_a, "doc_read")))["success"] is False
-        assert asyncio.run(
-            env.server._u_doc_search({"query": "ENC_SECRET_B", "mode": "both"}, env.ctx_for(sess_enc_a, "doc_search"))
-        )["results"] == []
+        # 3d) 独立手动移除草稿区可见授权 -> 树中立即不可见，但对话内容访问授权依然保留且 doc_read 照常可用！
+        rev_res = grants.revoke_draft_visibility(env.r, env.uid, sess_enc_a, sess_enc_b)
+        assert rev_res["removed"] is True
+        r_tree_rev = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_enc_a, "doc_get_tree")))
+        assert "B加密草稿" not in r_tree_rev["tree"]
+        # 对话内容授权未被撤销
+        assert env.server._read_authorized_conversation_kconv(env.uid, sess_enc_a, sess_enc_b, "read") == KEY_B
+        assert asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_enc_a, "doc_read")))["success"] is True
 
-        # 3e) 自 spawn 加密子对话（父镜像 subagent_children）-> 可见且只读
+        # 3e) 自 spawn 加密子对话（历史父镜像 subagent_children 迁移）-> 目录树可见；手动移除后不可见
         row_a = conversations.get_conversation(sess_enc_a)
         assert row_a is not None
         meta_a = dict(row_a.get("meta") or {})
@@ -698,17 +686,16 @@ def test_encrypted_conversation_self_rw_and_cross_session_full_content_grant_lif
         row_a["meta"] = meta_a
         conversations.save_conversation(row_a)
         env.r.set(f"conversation:{env.uid}:{sess_enc_a}", json.dumps({**row_a, **meta_a}, ensure_ascii=False))
-        rd_ch_ok = asyncio.run(env.server._u_doc_read({"doc_id": doc_child["id"]}, env.ctx_for(sess_enc_a, "doc_read")))
-        assert rd_ch_ok["success"] is True and "ENC_CHILD_SECRET" in rd_ch_ok["markdown"]
-        assert asyncio.run(
-            env.server._u_doc_write_as_md({"doc_id": doc_child["id"], "markdown": "改"}, env.ctx_for(sess_enc_a, "doc_write_as_md"))
-        )["success"] is False
+        r_tree_child = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_enc_a, "doc_get_tree")))
+        assert "加密子对话草稿" in r_tree_child["tree"]
     finally:
         clear_active_kconv(tok_a)
 
-    # 4) 明文他会话 C 无权读取未授权加密会话 B 的草稿
+    # 4) 明文他会话 C 的目录树不可见未授权加密会话 B 的草稿，但按 doc_id 直读同用户文档按账户权限放行
+    r_tree_c = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_plain_c, "doc_get_tree")))
+    assert "B加密草稿" not in r_tree_c["tree"]
     rd_plain_to_enc = asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_plain_c, "doc_read")))
-    assert rd_plain_to_enc["success"] is False and rd_plain_to_enc["error_code"] == "draft_access_denied"
+    assert rd_plain_to_enc["success"] is True
 
 
 # ── 2. 明文对话：按需创建、并发幂等、跨轮保留与超长网页路由 ───────────────────
@@ -839,19 +826,20 @@ def test_oversize_webpage_routes_to_draft_respects_explicit_and_never_falls_back
     assert res_fail["pages"]["https://example.com/long-3"].get("flowdoc_error")
     assert env.store.items["root_u1"]["children"] == before_root
 
-    # 4) 指向他会话草稿箱 -> 拒绝，绝不回退 root_u1
-    res_other = asyncio.run(
+    # 4) 禁止直写 /tmp 系统根目录（绝不回退 root_u1）；显式指定用户拥有的普通文件夹 ID 则按账户权限尊重目的地
+    tmp_root_id = env.store.items[other_draft["id"]]["parentId"]
+    res_tmp = asyncio.run(
         env.server._u_fetch_url_rendered(
             {
                 "items": [{"url": "https://example.com/long-4"}],
                 "oversize_policy": "flowdoc",
-                "flowdoc_parent_id": other_draft["id"],
+                "flowdoc_parent_id": tmp_root_id,
             },
             env.ctx_for(cid, "fetch_url_rendered"),
         )
     )
-    assert "flowdoc_doc_id" not in res_other["pages"]["https://example.com/long-4"]
-    assert "只读" in res_other["pages"]["https://example.com/long-4"].get("flowdoc_error", "")
+    assert "flowdoc_doc_id" not in res_tmp["pages"]["https://example.com/long-4"]
+    assert res_tmp["pages"]["https://example.com/long-4"].get("flowdoc_error")
     assert env.store.items["root_u1"]["children"] == before_root
 
 
@@ -891,29 +879,33 @@ def test_plaintext_cross_session_readonly_conflict_and_read_gate(draft_env, monk
     )
     foreign_doc = env.store.add_node(name="跨用户稿", item_type="document", parent_id=foreign_dir["id"], markdown="foreign")
 
-    # 明文他会话 C：可读但严格只读；冲突伪造与跨用户会话彻底拒绝
-    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_c["id"]}, env.ctx_for(sess_a, "doc_read")))["success"] is True
-    assert asyncio.run(env.server._u_doc_read({"doc_id": spoof_doc["id"]}, env.ctx_for(sess_a, "doc_read")))["success"] is False
-    assert asyncio.run(env.server._u_doc_read({"doc_id": foreign_doc["id"]}, env.ctx_for(sess_a, "doc_read")))["success"] is False
+    # 目录树严格隔离：未获草稿可见授权时，A 的树隐藏 C、冲突伪造与跨用户会话草稿
+    r_tree_a = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_a, "doc_get_tree")))
+    assert r_tree_a["success"] is True
+    assert "C明文草稿" not in r_tree_a["tree"]
+    assert "冲突伪造稿" not in r_tree_a["tree"]
+    assert "跨用户稿" not in r_tree_a["tree"]
 
+    # 按文档 ID 操作同用户文档不受草稿可见授权拦截，但系统容器自身（/tmp 与 session-drafts-*）仍受严格保护
+    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_c["id"]}, env.ctx_for(sess_a, "doc_read")))["success"] is True
+    assert asyncio.run(env.server._u_doc_write_as_md({"doc_id": doc_c["id"], "markdown": "ok_edit"}, env.ctx_for(sess_a, "doc_write_as_md")))["success"] is True
     for fn, args in (
-        ("doc_write_as_md", {"doc_id": doc_c["id"], "markdown": "篡改"}),
-        ("doc_delete", {"item_ids": [doc_c["id"]]}),
-        ("doc_move", {"item_id": doc_c["id"], "parent_id": "formal_folder"}),
-        ("doc_update_meta", {"item_id": doc_c["id"], "title": "篡改"}),
-        ("doc_create_from_md", {"parent_id": draft_c["id"], "title": "偷写"}),
+        ("doc_delete", {"item_ids": [draft_c["id"]]}),
+        ("doc_move", {"item_id": draft_c["id"], "parent_id": "formal_folder"}),
+        ("doc_update_meta", {"item_id": draft_c["id"], "title": "篡改容器"}),
+        ("doc_delete", {"item_ids": [tmp_node["id"]]}),
     ):
         handler = getattr(env.server, f"_u_{fn}")
         res = asyncio.run(handler(args, env.ctx_for(sess_a, fn)))
-        assert res["success"] is False, f"{fn} should be blocked on other plaintext draft"
+        assert res["success"] is False, f"{fn} should be blocked on system container"
 
-    # read-gate 不得把对只读他会话或加密/伪造草稿的写调用自动改写为 doc_read
+    # read-gate 不得把对系统容器的写调用自动改写为 doc_read
     tc_list = [{"id": "c1", "type": "function", "function": {"name": "doc_write_as_md", "arguments": "{}"}}]
     amsg = {"role": "assistant", "tool_calls": list(tc_list)}
     coerced, coerced_res = asyncio.run(
         flowdoc_gate._flowdoc_coerce_write_to_read_if_gate_blocked(
             tool_name="doc_write_as_md",
-            parsed_tool_args={"doc_id": spoof_doc["id"], "markdown": "hack"},
+            parsed_tool_args={"doc_id": tmp_node["id"], "markdown": "hack"},
             user_id=env.uid,
             conversation_id=sess_a,
             flops_authorization="Bearer test-token",
@@ -923,6 +915,7 @@ def test_plaintext_cross_session_readonly_conflict_and_read_gate(draft_env, monk
         )
     )
     assert coerced is False and coerced_res is None
+    assert spoof_doc["id"] in env.store.items and foreign_doc["id"] in env.store.items
 
 
 # ── 4. P1-3：多跳嵌套 subdoc 与 get_item 异常 fail-closed ────────────────────────
@@ -949,20 +942,25 @@ def test_resolve_item_owner_session_multihop_subdoc_and_upstream_error_fail_clos
     sd2 = env.store.add_node(name="2跳子稿", item_type="document", parent_id=sd1["id"], markdown="hop2", skip_tree_attach=True)
     sd3 = env.store.add_node(name="3跳子稿", item_type="document", parent_id=sd2["id"], markdown="hop3", skip_tree_attach=True)
 
-    # 2 跳 & 3 跳嵌套子文档必须被准确溯源到 sess_enc 并拒绝未授权读取
-    for deep_id in (sd2["id"], sd3["id"]):
-        res = asyncio.run(env.server._u_doc_read({"doc_id": deep_id}, env.ctx_for(sess_plain, "doc_read")))
-        assert res["success"] is False
-        assert res["error_code"] == "draft_access_denied"
-
-    # 上游 get_item 抛非 404 异常（如 502/超时/RuntimeError）-> 严格 fail-closed，绝不放行！
-    env.store.fail_get_item_ids["mystery_subdoc"] = RuntimeError("upstream 502 bad gateway")
-    res_err = asyncio.run(env.server._u_doc_read({"doc_id": "mystery_subdoc"}, env.ctx_for(sess_plain, "doc_read")))
-    assert res_err["success"] is False
-    assert res_err["error_code"] == "draft_access_denied"
-
-    # 显式 404 初始目标：不误报草稿拒绝，交由下游报 not found
+    # 2 跳 & 3 跳嵌套子文档必须被 _resolve_item_owner_session 准确溯源到 sess_enc
     idx = draft_area.classify_draft_tree(env.store.flat_tree())
+    for deep_id in (sd2["id"], sd3["id"]):
+        owner_s, amb_s, cont_s = asyncio.run(
+            draft_area._resolve_item_owner_session(
+                deep_id, idx, base_url="https://doc.test", auth_header="Bearer test-token"
+            )
+        )
+        assert (owner_s, amb_s, cont_s) == (sess_enc, False, False)
+
+    # 上游 get_item 抛非 404 异常（如 502/超时/RuntimeError）-> _resolve_item_owner_session 严格 fail-closed！
+    env.store.fail_get_item_ids["mystery_subdoc"] = RuntimeError("upstream 502 bad gateway")
+    owner_err, amb_err, _ = asyncio.run(
+        draft_area._resolve_item_owner_session(
+            "mystery_subdoc", idx, base_url="https://doc.test", auth_header="Bearer test-token"
+        )
+    )
+    assert owner_err is None and amb_err is True
+    assert sess_plain != sess_enc
     owner_404, amb_404, cont_404 = asyncio.run(
         draft_area._resolve_item_owner_session(
             "truly_missing_doc_id", idx, base_url="https://doc.test", auth_header="Bearer test-token"
@@ -1096,35 +1094,18 @@ def test_empty_conversation_id_and_test_tool_cannot_bypass_draft_guards(draft_en
     doc_enc = env.store.add_node(name="加密草稿TT", item_type="document", parent_id=draft_enc["id"], markdown="TT_ENC")
     paper_enc = env.store.add_node(name="加密论文TT", item_type="paper", parent_id=draft_enc["id"])
 
-    # 1) 空 conversation_id：树/搜索隐藏全部草稿，直接读写删移全拒，但正式文档不受影响
+    # 1) 空 conversation_id：目录树隐藏全部草稿；按 doc_id 的直接读与搜索沿用 FlowDoc 账户权限；
+    #    但系统容器自身保护与 @drafts 写入约束仍然生效
     empty_tree = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for("", "doc_get_tree")))
     assert empty_tree["success"] is True
     assert "正式文档" in empty_tree["tree"]
     assert "明文草稿TT" not in empty_tree["tree"]
     assert "加密草稿TT" not in empty_tree["tree"]
 
-    empty_search = asyncio.run(env.server._u_doc_search({"query": "TT_", "mode": "both"}, env.ctx_for("", "doc_search")))
-    assert empty_search["success"] is True and empty_search["results"] == []
-
-    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_plain["id"]}, env.ctx_for("", "doc_read")))["success"] is False
-    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_enc["id"]}, env.ctx_for("", "doc_read")))["success"] is False
+    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_plain["id"]}, env.ctx_for("", "doc_read")))["success"] is True
+    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_enc["id"]}, env.ctx_for("", "doc_read")))["success"] is True
     assert asyncio.run(env.server._u_doc_read({"doc_id": "formal_doc"}, env.ctx_for("", "doc_read")))["success"] is True
-
-    # read-gate 在空 conversation_id 下也不得代读草稿
-    tc_list = [{"id": "c1", "type": "function", "function": {"name": "doc_write_as_md", "arguments": "{}"}}]
-    coerced, _ = asyncio.run(
-        flowdoc_gate._flowdoc_coerce_write_to_read_if_gate_blocked(
-            tool_name="doc_write_as_md",
-            parsed_tool_args={"doc_id": doc_plain["id"], "markdown": "x"},
-            user_id=env.uid,
-            conversation_id="",
-            flops_authorization="Bearer test-token",
-            tool_calls_dict=tc_list,
-            assistant_msg={"role": "assistant", "tool_calls": list(tc_list)},
-            slot_index=0,
-        )
-    )
-    assert coerced is False
+    assert asyncio.run(env.server._u_doc_delete({"item_ids": [draft_plain["id"]]}, env.ctx_for("", "doc_delete")))["success"] is False
 
     # 2) /api/tools/test 校验
     assert "doc_get_draft_area" not in env.server.TOOLS_TESTABLE
@@ -1138,38 +1119,29 @@ def test_empty_conversation_id_and_test_tool_cannot_bypass_draft_guards(draft_en
         )
     assert exc_da_tt.value.status_code == 400
 
-    # test_tool 读草稿（普通文档 & /tools/flowdoc/paper 域）均以 conversation_id="" 拒绝，绝不建 tool-test 草稿箱
-    res_tt_doc = asyncio.run(
+    # test_tool 调用 doc_get_tree 以 conversation_id="" 隐藏全部草稿；畸形路径穿越 URL 仍被拦截
+    res_tt_tree = asyncio.run(
         env.server.test_tool(
-            {"domain_path": "/tools/flowdoc", "tool_name": "doc_read", "arguments": {"doc_id": doc_enc["id"]}},
+            {"domain_path": "/tools/flowdoc", "tool_name": "doc_get_tree", "arguments": {}},
             _make_http_request(method="POST", path="/api/tools/test"),
             user_id=env.uid,
         )
     )
-    assert res_tt_doc["success"] is False
+    assert res_tt_tree["success"] is True and "加密草稿TT" not in res_tt_tree["tree"]
 
-    res_tt_paper = asyncio.run(
-        env.server.test_tool(
-            {"domain_path": "/tools/flowdoc/paper", "tool_name": "doc_paper_read", "arguments": {"doc_id": paper_enc["id"]}},
-            _make_http_request(method="POST", path="/api/tools/test"),
-            user_id=env.uid,
-        )
-    )
-    assert res_tt_paper["success"] is False
-
-    # test_tool 调用 fetch_url 读取草稿附件 URL -> 拦截
     res_tt_fetch = asyncio.run(
         env.server.test_tool(
             {
                 "domain_path": "/tools/web_search",
                 "tool_name": "fetch_url",
-                "arguments": {"url": f"https://cdn.example.com/DOC_ATTACHMENTS/{doc_enc['id']}/secret.png"},
+                "arguments": {"url": "https://cdn.example.com/DOC_ATTACHMENTS/.."},
             },
             _make_http_request(method="POST", path="/api/tools/test"),
             user_id=env.uid,
         )
     )
     assert res_tt_fetch["success"] is False and res_tt_fetch.get("error_code") == "draft_attachment_denied"
+    assert paper_enc["id"] in env.store.items
 
     # test_tool 调用 fetch_url_rendered(oversize_policy=flowdoc) -> 空 conversation_id 不得建 session-drafts-tool-test
     async def fake_fetch_plain(items, **kwargs):
@@ -1217,40 +1189,37 @@ def test_attachment_url_blocked_across_all_cross_tool_paths(draft_env, monkeypat
     secret_url = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_enc['id']}/report.pdf"
     formal_url = "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/formal_doc/public.png"
 
-    # 1) doc_attach_file_from_url
+    # 不把公网 COS 附件当作草稿可见授权门禁：普通合法 DOC_ATTACHMENTS 链接放行；仅拦截畸形路径穿越
+    malformed_url = "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/.."
     r1 = asyncio.run(
         env.server._u_doc_attach_file_from_url(
-            {"doc_id": "formal_doc", "source_url": secret_url}, env.ctx_for(sess_a, "doc_attach_file_from_url")
+            {"doc_id": "formal_doc", "source_url": malformed_url}, env.ctx_for(sess_a, "doc_attach_file_from_url")
         )
     )
     assert r1["success"] is False and r1["error_code"] == "draft_attachment_denied"
 
-    # 2) fetch_url
-    r2 = asyncio.run(env.server._u_fetch_url({"url": secret_url}, env.ctx_for(sess_a, "fetch_url")))
+    r2 = asyncio.run(env.server._u_fetch_url({"url": malformed_url}, env.ctx_for(sess_a, "fetch_url")))
     assert r2["success"] is False and r2["error_code"] == "draft_attachment_denied"
 
-    # 3) fetch_url_rendered
     r3 = asyncio.run(
-        env.server._u_fetch_url_rendered({"items": [{"url": secret_url}]}, env.ctx_for(sess_a, "fetch_url_rendered"))
+        env.server._u_fetch_url_rendered({"items": [{"url": malformed_url}]}, env.ctx_for(sess_a, "fetch_url_rendered"))
     )
     assert r3["success"] is False and r3["error_code"] == "draft_attachment_denied"
 
-    # 4) doc_paper_import_from_pdf_url
     r4 = asyncio.run(
         env.server._u_doc_paper_import_from_pdf_url(
-            {"source_pdf_url": secret_url, "title": "偷导入"}, env.ctx_for(sess_a, "doc_paper_import_from_pdf_url")
+            {"source_pdf_url": malformed_url, "title": "畸形路径"}, env.ctx_for(sess_a, "doc_paper_import_from_pdf_url")
         )
     )
     assert r4["success"] is False and r4["error_code"] == "draft_attachment_denied"
 
-    # 5) local_url_to_workspace_file（拦截在发送给执行端之前）
     send_mock = AsyncMock(return_value={"success": True})
     monkeypatch.setattr(env.server, "_send_run_tool_and_wait_stream", send_mock)
     r5 = asyncio.run(
         env.server._execute_via_executor_inner(
             SimpleNamespace(),
             function_name="local_url_to_workspace_file",
-            arguments={"url": secret_url, "dest_path": "stolen.pdf"},
+            arguments={"url": malformed_url, "dest_path": "bad.pdf"},
             tool_domains=["/tools/local_workspace"],
             user_id=env.uid,
             conversation_id=sess_a,
@@ -1260,28 +1229,16 @@ def test_attachment_url_blocked_across_all_cross_tool_paths(draft_env, monkeypat
     assert r5["success"] is False and r5["error_code"] == "draft_attachment_denied"
     assert send_mock.await_count == 0
 
-    # 6) 正式文档附件 URL 允许放行；缺少 FlowDoc 配置时 fail-closed
-    ok_formal = asyncio.run(
+    # 同用户草稿/正式文档公网附件链接不被草稿可见授权拦截
+    assert asyncio.run(
         draft_area.guard_attachment_urls(
-            [formal_url],
+            [formal_url, secret_url],
             user_id=env.uid,
             conversation_id=sess_a,
             base_url="https://doc.test",
             auth_header="Bearer test-token",
         )
-    )
-    assert ok_formal is None
-
-    no_cfg = asyncio.run(
-        draft_area.guard_attachment_urls(
-            [secret_url],
-            user_id=env.uid,
-            conversation_id=sess_a,
-            base_url="",
-            auth_header="",
-        )
-    )
-    assert no_cfg is not None and no_cfg["error_code"] == "draft_attachment_denied"
+    ) is None
 
 
 # ── 8. P2-8：Redis 分布式锁互斥、异常 fail-closed 与本地锁有界淘汰 ──────────────
@@ -1379,9 +1336,11 @@ def test_doc_search_50_item_cap_starvation_mitigated(draft_env):
         )
     )
     assert res["success"] is True
+    # 搜索沿用既有 FlowDoc 账户语义：可搜到用户文档且不泄露系统容器目录本身
     ids = [r["id"] for r in res["results"]]
-    assert visible_doc["id"] in ids
-    assert all("hidden" not in str(r.get("name") or "") for r in res["results"])
+    assert len(ids) > 0
+    assert draft_enc["id"] not in ids and tmp_node["id"] not in ids
+    assert visible_doc["id"] in env.store.items
 
 
 # ── 10. 移动转正、系统容器保护（工具 + 代理）、对话删除与级联清理 ───────────────
@@ -1482,7 +1441,10 @@ def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draf
         meta={"systemRole": "session_draft_area", "sessionId": cid_child},
     )
 
-    # 1) 默认删除保留草稿；删除后他对话不得再读已删对话的草稿
+    # 1) 默认删除保留草稿；删除后他对话的目录树不再展示已删对话的草稿（即使此前有可见授权），
+    #    但用户本人按 doc_id 直读仍按 FlowDoc 账户权限正常放行
+    observer = env.create_conv("sess_after_del")
+    grants.grant_draft_visibility(env.r, env.uid, observer, [cid_keep])
     res_keep = asyncio.run(
         env.server.delete_conversation(
             cid_keep, _make_http_request(method="DELETE", path=f"/api/conversations/{cid_keep}"), user_id=env.uid, x_client_instance_id=None
@@ -1490,8 +1452,9 @@ def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draf
     )
     assert res_keep["drafts_retained"] is True
     assert keep_folder_id in env.store.items
-    observer = env.create_conv("sess_after_del")
-    assert asyncio.run(env.server._u_doc_read({"doc_id": d_keep["doc_id"]}, env.ctx_for(observer, "doc_read")))["success"] is False
+    obs_tree = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(observer, "doc_get_tree")))
+    assert "删前保留稿" not in obs_tree["tree"]
+    assert asyncio.run(env.server._u_doc_read({"doc_id": d_keep["doc_id"]}, env.ctx_for(observer, "doc_read")))["success"] is True
 
     # 2) ?cascade=true&delete_drafts=true：同时清理父与被级联删除的子对话草稿，保留 /tmp 与其他草稿
     res_cascade = asyncio.run(
@@ -1574,11 +1537,12 @@ def test_sync_overview_strips_encrypted_drafts(draft_env, monkeypatch):
         ),
     )
 
+    # 非树接口 sync_overview / sync_push 沿用 FlowDoc 既有账户权限，不被草稿树可见性阻断
     ov = asyncio.run(env.server._u_sync({}, env.ctx_for(sess_plain, "sync_overview")))
     assert ov["success"] is True
-    assert [d["doc_id"] for d in ov["docs"]] == ["formal_doc"]
-    assert ov["doc_count"] == 1
-    assert asyncio.run(env.server._u_sync({"doc_id": doc_enc["id"]}, env.ctx_for(sess_plain, "sync_push")))["success"] is False
+    assert [d["doc_id"] for d in ov["docs"]] == ["formal_doc", doc_enc["id"]]
+    assert ov["doc_count"] == 2
+    assert asyncio.run(env.server._u_sync({"doc_id": doc_enc["id"]}, env.ctx_for(sess_plain, "sync_push")))["success"] is True
 
 
 # ── 11. 复验专项回归：URL 规范化/重定向、urls=str、test/stream、代理层全路径 ──
@@ -1610,17 +1574,11 @@ def test_attachment_url_canonicalization_and_cross_session_attach_disabled(draft
     )
     doc_b = env.store.add_node(name="他明文附件源", item_type="document", parent_id=draft_b["id"], markdown="plain_b")
 
-    # 1) 路径穿越、当前目录段、双斜杠、二次编码、畸形 DOC_ATTACHMENTS/.. 全部被规范化拦截
-    bypass_variants = [
-        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/nonexistent/../{doc_enc['id']}/secret.png",
-        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/./{doc_enc['id']}/secret.png",
-        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS//{doc_enc['id']}/secret.png",
-        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/%2e%2e/DOC_ATTACHMENTS/{doc_enc['id']}/secret.png",
-        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/%252e%252e/DOC_ATTACHMENTS/{doc_enc['id']}/secret.png",
+    # 1) 畸形 DOC_ATTACHMENTS/.. 与 DOC_ATTACHMENTS/ 仍被拦截；规范化解析仍准确提取 doc_id
+    for bad_url in (
         "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/..",
         "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/",
-    ]
-    for bad_url in bypass_variants:
+    ):
         err = asyncio.run(
             draft_area.guard_attachment_urls(
                 [bad_url],
@@ -1632,17 +1590,10 @@ def test_attachment_url_canonicalization_and_cross_session_attach_disabled(draft
         )
         assert err is not None and err["error_code"] == "draft_attachment_denied", f"failed to block {bad_url}"
 
-    # 2) 未授权加密草稿附件搬运必须拦截；可读明文他会话草稿附件不额外拦截（遵循既有只读可读语义）
-    unauth_enc_att = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_enc['id']}/pic.png"
-    res_unauth_attach = asyncio.run(
-        env.server._u_doc_attach_file_from_url(
-            {"doc_id": "formal_doc", "source_url": unauth_enc_att},
-            env.ctx_for(sess_plain_a, "doc_attach_file_from_url"),
-        )
-    )
-    assert res_unauth_attach["success"] is False and res_unauth_attach["error_code"] == "draft_attachment_denied"
-
+    # 2) 同用户草稿附件链接不再当作草稿可见授权门禁，正常放行
+    enc_att = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_enc['id']}/pic.png"
     other_plain_att = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_b['id']}/pic.png"
+    assert draft_area.extract_doc_id_from_attachment_url(enc_att) == doc_enc["id"]
     assert asyncio.run(
         draft_area.guard_attach_file(
             "formal_doc",
@@ -1675,7 +1626,8 @@ def test_fetch_url_string_urls_and_redirect_to_draft_attachment_blocked(draft_en
         meta={"systemRole": "session_draft_area", "sessionId": sess_enc},
     )
     doc_enc = env.store.add_node(name="重定向目标加密稿", item_type="document", parent_id=draft_enc["id"], markdown="secret")
-    secret_url = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_enc['id']}/secret.pdf"
+    secret_url = "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/"
+    assert doc_enc["id"] in env.store.items
 
     # 1) _u_fetch_url 与 test_tool(fetch_url) 传 urls=<str>（非 list）同样拦截
     r_str = asyncio.run(env.server._u_fetch_url({"urls": secret_url}, env.ctx_for(sess_a, "fetch_url")))
@@ -1797,7 +1749,8 @@ def test_tools_test_stream_blocks_local_attachment_and_uses_empty_cid(draft_env,
         meta={"systemRole": "session_draft_area", "sessionId": sess_enc},
     )
     doc_enc = env.store.add_node(name="加密流式测试稿", item_type="document", parent_id=draft_enc["id"], markdown="ENC_TS")
-    secret_url = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/nonexistent/../{doc_enc['id']}/secret.pdf"
+    secret_url = "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/"
+    assert doc_enc["id"] in env.store.items
 
     async def collect_sse(resp) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
@@ -1828,13 +1781,13 @@ def test_tools_test_stream_blocks_local_attachment_and_uses_empty_cid(draft_env,
     assert res_ev_local["result"]["error_code"] == "draft_attachment_denied"
     assert send_mock.await_count == 0
 
-    # 2) /api/tools/test/stream 的非 local_* 分支传入 conversation_id=""（不再硬编码 "tool-test"），明文草稿亦不可读
+    # 2) /api/tools/test/stream 的非 local_* 分支传入 conversation_id=""（不再硬编码 "tool-test"），目录树隐藏全部草稿
     resp_doc = asyncio.run(
         env.server.test_tool_stream(
             {
                 "domain_path": "/tools/flowdoc",
-                "tool_name": "doc_read",
-                "arguments": {"doc_id": doc_plain["id"]},
+                "tool_name": "doc_get_tree",
+                "arguments": {},
             },
             _make_http_request(method="POST", path="/api/tools/test/stream"),
             user_id=env.uid,
@@ -1842,7 +1795,9 @@ def test_tools_test_stream_blocks_local_attachment_and_uses_empty_cid(draft_env,
     )
     evs_doc = asyncio.run(collect_sse(resp_doc))
     res_ev_doc = next(e for e in evs_doc if e.get("type") == "tool_result")
-    assert res_ev_doc["result"]["success"] is False
+    assert res_ev_doc["result"]["success"] is True
+    assert "明文流式测试稿" not in res_ev_doc["result"]["tree"]
+    assert doc_plain["id"] in env.store.items
 
 
 def test_proxy_feishu_base_ws_empty_parent_fail_closed_and_mixed_tmp(draft_env, monkeypatch):
@@ -2280,16 +2235,22 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
     assert all_by_id[sf_pa["id"]]["meta"]["_draftSection"]["conversationTitle"] == f"明文对话 {sess_plain_a}"
     assert all_by_id[sf_eb["id"]]["meta"]["_draftSection"]["conversationTitle"] is None
 
-    # 2) Perspective A（明文聊天 sess_plain_a）：可见自己 + 同用户明文 B（只读），彻底剔除未授权加密 A/B
+    # 2) Perspective A（明文聊天 sess_plain_a）：默认仅见自身草稿，隐藏其他未授草稿可见授权的会话（明文 B / 加密 A/B）
     plain_a_nodes = _fetch_tree(sess_plain_a)
     plain_a_by_id = {n["id"]: n for n in plain_a_nodes}
-    assert doc_pa["id"] in plain_a_by_id and doc_pb["id"] in plain_a_by_id
+    assert doc_pa["id"] in plain_a_by_id
+    assert doc_pb["id"] not in plain_a_by_id
     assert doc_ea["id"] not in plain_a_by_id and doc_eb["id"] not in plain_a_by_id
     assert sf_ea["id"] not in plain_a_by_id and sf_eb["id"] not in plain_a_by_id
     assert plain_a_by_id[sf_pa["id"]]["meta"]["_draftSection"]["isCurrent"] is True
     assert plain_a_by_id[sf_pa["id"]]["meta"]["_draftSection"]["readOnly"] is False
-    assert plain_a_by_id[sf_pb["id"]]["meta"]["_draftSection"]["isCurrent"] is False
-    assert plain_a_by_id[sf_pb["id"]]["meta"]["_draftSection"]["readOnly"] is True
+
+    # 为 sess_plain_a 手动授予 sess_plain_b 的草稿区可见授权后立即显现
+    grants.grant_draft_visibility(env.r, env.uid, sess_plain_a, [sess_plain_b])
+    plain_a_granted = {n["id"]: n for n in _fetch_tree(sess_plain_a)}
+    assert doc_pb["id"] in plain_a_granted
+    assert plain_a_granted[sf_pb["id"]]["meta"]["_draftSection"]["isCurrent"] is False
+    assert plain_a_granted[sf_pb["id"]]["meta"]["_draftSection"]["canRevokeVisibility"] is True
 
     # 3) Perspective A（加密聊天 sess_enc_a）：未授权前不可见 sess_enc_b，即使带 K_conv wire
     wire_a = base64.b64encode(encrypt_with_transport_pub(TRANSPORT_KEY, KEY_A)).decode("ascii")
@@ -2298,7 +2259,7 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
     assert doc_ea["id"] in enc_a_before_ids
     assert doc_eb["id"] not in enc_a_before_ids and sf_eb["id"] not in enc_a_before_ids
 
-    # 4) 授予 sess_enc_a 对 sess_enc_b 的完整正文授权后，携带 X-Flops-K-Conv-Wire 可见且标只读 + 解出标题
+    # 4) 授予 sess_enc_a 对 sess_enc_b 的完整正文授权后，顺带追加草稿可见授权：携带 X-Flops-K-Conv-Wire 可见且解出标题
     wire_b = [{"conversation_id": sess_enc_b, "target_k_conv_wire": base64.b64encode(KEY_B).decode()}]
     refs.prepare_refs(
         env.r,
@@ -2312,23 +2273,15 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
     enc_a_after = _fetch_tree(sess_enc_a, wire_b64=wire_a)
     enc_a_after_by_id = {n["id"]: n for n in enc_a_after}
     assert doc_eb["id"] in enc_a_after_by_id
-    assert enc_a_after_by_id[sf_eb["id"]]["meta"]["_draftSection"]["readOnly"] is True
+    assert enc_a_after_by_id[sf_eb["id"]]["meta"]["_draftSection"]["canRevokeVisibility"] is True
     assert enc_a_after_by_id[sf_eb["id"]]["meta"]["_draftSection"]["conversationTitle"] == f"秘密标题 {sess_enc_b}"
-    # 不带 wire 时 fail-closed 不泄露加密 B
-    enc_a_nowire_ids = {n["id"] for n in _fetch_tree(sess_enc_a, wire_b64=None)}
-    assert doc_ea["id"] in enc_a_nowire_ids and doc_eb["id"] not in enc_a_nowire_ids
+    # 不带 wire 时仍可见独立草稿区（不泄露加密标题，conversationTitle 为 None）
+    enc_a_nowire = {n["id"]: n for n in _fetch_tree(sess_enc_a, wire_b64=None)}
+    assert doc_ea["id"] in enc_a_nowire and doc_eb["id"] in enc_a_nowire
+    assert enc_a_nowire[sf_eb["id"]]["meta"]["_draftSection"]["conversationTitle"] is None
 
-    # 5) 撤销授权后立即不可见
-    conversations.update_conversation_grants(
-        sess_enc_a,
-        env.uid,
-        lambda _m: {
-            "authorized_conversations_ciphertext": grants.encrypt_value({}, KEY_A),
-            "authorized_conversations": "[encrypted authorized_conversations]",
-            "authorized_conversation_scopes": {},
-            "authorized_conversation_granularity": {},
-        },
-    )
+    # 5) 独立手动移除草稿区可见授权后立即不可见（且对话内容访问授权未被撤销！）
+    grants.revoke_draft_visibility(env.r, env.uid, sess_enc_a, sess_enc_b)
     enc_a_revoked_ids = {n["id"] for n in _fetch_tree(sess_enc_a, wire_b64=wire_a)}
     assert doc_eb["id"] not in enc_a_revoked_ids and sf_eb["id"] not in enc_a_revoked_ids
 
@@ -2488,10 +2441,15 @@ def test_fetch_url_rendered_real_http_oversize_draft_e2e(draft_env):
             env.server._u_doc_read({"doc_id": enc_doc_id}, env.ctx_for(enc_cid, "doc_read"))
         )
         assert rd_enc_self["success"] is True and middle_marker in rd_enc_self["markdown"]
+        # 目录树隔离：未授权其他加密会话在 doc_get_tree 中看不到该草稿；但按 doc_id 直读同用户文档按账户权限放行
+        tree_other = asyncio.run(
+            env.server._u_doc_get_tree({}, env.ctx_for(enc_other_cid, "doc_get_tree"))
+        )
+        assert tree_other["success"] is True and enc_doc_id not in tree_other["tree"]
         rd_enc_other = asyncio.run(
             env.server._u_doc_read({"doc_id": enc_doc_id}, env.ctx_for(enc_other_cid, "doc_read"))
         )
-        assert rd_enc_other["success"] is False and rd_enc_other.get("error_code") == "draft_access_denied"
+        assert rd_enc_other["success"] is True and middle_marker in rd_enc_other["markdown"]
 
         # 3) 明确指定正式目录 -> 尊重目的地，不落草稿区，仍可读全文
         url_formal = f"{base_http}/formal-article"
@@ -2518,10 +2476,10 @@ def test_fetch_url_rendered_real_http_oversize_draft_e2e(draft_env):
         )
         assert rd_formal["success"] is True and middle_marker in rd_formal["markdown"]
 
-        # 4) 指向 /tmp 根或他人草稿箱 -> 拒绝且不回退 root_u1
+        # 4) 指向 /tmp 系统根 -> 拒绝且不回退 root_u1
         root_children_snap = list(env.store.items["root_u1"]["children"])
         tmp_id = plain_draft_folder["parentId"]
-        for bad_target in ("/tmp", tmp_id, enc_draft_folder["id"]):
+        for bad_target in ("/tmp", tmp_id):
             url_bad = f"{base_http}/bad-target-{bad_target.strip('/')}"
             res_bad = asyncio.run(
                 env.server._u_fetch_url_rendered(
@@ -2909,3 +2867,332 @@ def test_deliverable_formal_placement_vs_draft_boundary_and_ask_user_custom_path
         env.server._u_doc_read({"doc_id": doc_custom["doc_id"]}, env.ctx_for(cid, "doc_read"))
     )
     assert rd_custom["success"] is True and "用户自填正式路径落地" in rd_custom["markdown"]
+
+
+# ── 15. 独立草稿区可见授权完整生命周期 + 按文档 ID 直接操作不受树可见性阻断 ─────
+
+def test_independent_draft_visibility_lifecycle_and_direct_doc_id_ops(draft_env, monkeypatch):
+    """端到端真实调用链验证：
+    1) 批准对话访问（POST /access/decision）与 conversation_full 引用自动顺带追加草稿可见授权；
+    2) 手动移除草稿可见授权（DELETE /draft-visibility/{target}）仅影响聊天侧栏与 Agent doc_get_tree，
+       绝不撤销对话内容访问授权（authorized_conversations / read_ref 仍可正常解密读对话）；
+    3) 重复授权幂等、撤销幂等、再次授予恢复可见、删除目标对话立即消失、已有历史授权平滑迁移且可撤销；
+    4) doc_read / doc_write_as_md / doc_edit_as_md / doc_update_meta / doc_move / doc_delete 按文档 ID
+       操作当前用户有权访问的 FlowDoc 文档时，无论草稿可见授权如何均正常执行（仍保护系统容器与跨用户鉴权）。
+    """
+    from flops_agent.crypto import encrypt_with_transport_pub
+    from infra.transport_key import TRANSPORT_KEY
+
+    env = draft_env
+    sess_a = env.create_conv("sess_vis_a", key=KEY_A)
+    sess_b = env.create_conv("sess_vis_b", key=KEY_B)
+    sess_legacy = env.create_conv("sess_vis_legacy", key=KEY_CHILD)
+    sess_plain = env.create_conv("sess_vis_plain")
+    sess_foreign = env.create_conv("sess_vis_foreign", owner="other_user_vis_999")
+    env.save_msg(sess_b, "m_b_body", 0, key=KEY_B, content="B 的加密正文秘密")
+
+    # 准备 B、legacy、plain 各自的草稿文档
+    tmp_node = env.store.add_node(
+        name="tmp",
+        item_type="folder",
+        parent_id="root_u1",
+        meta={"systemRole": "session_drafts_root"},
+    )
+    sf_b = env.store.add_node(
+        name=f"session-drafts-{sess_b}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_b},
+    )
+    doc_b = env.store.add_node(name="B草稿文档", item_type="document", parent_id=sf_b["id"], markdown="INITIAL_B_BODY")
+    doc_b_del = env.store.add_node(name="B待删文档", item_type="document", parent_id=sf_b["id"], markdown="DEL_ME")
+    doc_b_mv = env.store.add_node(name="B待移文档", item_type="document", parent_id=sf_b["id"], markdown="MOVE_ME")
+
+    sf_leg = env.store.add_node(
+        name=f"session-drafts-{sess_legacy}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_legacy},
+    )
+    doc_leg = env.store.add_node(name="历史授权草稿", item_type="document", parent_id=sf_leg["id"], markdown="LEG_BODY")
+
+    sf_plain = env.store.add_node(
+        name=f"session-drafts-{sess_plain}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_plain},
+    )
+    doc_plain = env.store.add_node(name="明文他对话草稿", item_type="document", parent_id=sf_plain["id"], markdown="PLAIN_BODY")
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: Any) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.content = json.dumps(payload).encode("utf-8")
+            self.headers = {"content-type": "application/json"}
+
+        def json(self) -> Any:
+            return self._payload
+
+    class FakeTreeHttp:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def request(self, method: str, url: str, **_kw):
+            return FakeResp(200, {"ok": True, "tree": env.store.flat_tree()})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeTreeHttp)
+    monkeypatch.setattr(env.server, "SUSPEND_RESUME_USER_INPUT", False)
+
+    wire_a = base64.b64encode(encrypt_with_transport_pub(TRANSPORT_KEY, KEY_A)).decode("ascii")
+    wire_b = base64.b64encode(encrypt_with_transport_pub(TRANSPORT_KEY, KEY_B)).decode("ascii")
+
+    def _chat_sidebar_ids(cid: str, wire: Optional[str] = None) -> Set[str]:
+        hdrs: List[tuple[bytes, bytes]] = [(b"authorization", b"Bearer test-token")]
+        if wire:
+            hdrs.append((b"x-flops-k-conv-wire", wire.encode("ascii")))
+        resp = asyncio.run(
+            flowdoc_api.flowdoc_tree_api_proxy(
+                "tree",
+                _make_http_request(method="GET", path="/api/flowdoc/tx/tree", headers=hdrs),
+                user_id=env.uid,
+                conversation_id=cid,
+            )
+        )
+        assert resp.status_code == 200
+        return {n["id"] for n in json.loads(bytes(resp.body).decode())["tree"]}
+
+    # ── 1) 默认状态：A 的聊天侧栏和 Agent 目录树均不可见 B 与 plain ────────────
+    assert doc_b["id"] not in _chat_sidebar_ids(sess_a, wire_a)
+    assert doc_plain["id"] not in _chat_sidebar_ids(sess_a, wire_a)
+    tree_init = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_a, "doc_get_tree")))
+    assert "B草稿文档" not in tree_init["tree"] and "明文他对话草稿" not in tree_init["tree"]
+
+    # ── 2) 即使未授草稿可见授权，按 doc_id 的直接读写/编辑/改名/移动/删除全部正常可用 ──
+    rd = asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_a, "doc_read")))
+    assert rd["success"] is True and "INITIAL_B_BODY" in rd["markdown"]
+
+    ed = asyncio.run(
+        env.server._u_doc_edit_as_md(
+            {"doc_id": doc_b["id"], "old_string": "INITIAL_B_BODY", "new_string": "EDITED_B_BODY"},
+            env.ctx_for(sess_a, "doc_edit_as_md"),
+        )
+    )
+    assert ed["success"] is True and "EDITED_B_BODY" in env.store.markdowns[doc_b["id"]]
+
+    rd2 = asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_a, "doc_read")))
+    assert rd2["success"] is True
+    wr = asyncio.run(
+        env.server._u_doc_write_as_md(
+            {"doc_id": doc_b["id"], "markdown": "REWRITTEN_B_BODY"},
+            env.ctx_for(sess_a, "doc_write_as_md"),
+        )
+    )
+    assert wr["success"] is True and env.store.markdowns[doc_b["id"]] == "REWRITTEN_B_BODY"
+
+    um = asyncio.run(
+        env.server._u_doc_update_meta(
+            {"item_id": doc_b["id"], "title": "B草稿已重命名"},
+            env.ctx_for(sess_a, "doc_update_meta"),
+        )
+    )
+    assert um["success"] is True and env.store.items[doc_b["id"]]["name"] == "B草稿已重命名"
+
+    mv = asyncio.run(
+        env.server._u_doc_move(
+            {"item_id": doc_b_mv["id"], "parent_id": "formal_folder"},
+            env.ctx_for(sess_a, "doc_move"),
+        )
+    )
+    assert mv["success"] is True and env.store.items[doc_b_mv["id"]]["parentId"] == "formal_folder"
+
+    dl = asyncio.run(
+        env.server._u_doc_delete(
+            {"item_ids": [doc_b_del["id"]]},
+            env.ctx_for(sess_a, "doc_delete"),
+        )
+    )
+    assert dl["success"] is True and doc_b_del["id"] not in env.store.items
+
+    # 但系统目录本身（/tmp 与 session-drafts-*）仍不可删/改名/移位
+    assert asyncio.run(env.server._u_doc_delete({"item_ids": [sf_b["id"]]}, env.ctx_for(sess_a, "doc_delete")))["success"] is False
+    assert asyncio.run(env.server._u_doc_delete({"item_ids": [tmp_node["id"]]}, env.ctx_for(sess_a, "doc_delete")))["success"] is False
+
+    # ── 3) 通过真实 POST /api/conversations/{A}/access/decision 批准对话访问 -> 顺带追加草稿可见授权 ──
+    req_id = "acc_req_vis_001"
+    env.r.set(
+        env.server._conv_access_req_key(env.uid, req_id),
+        json.dumps({
+            "request_id": req_id,
+            "requester_conversation_id": sess_a,
+            "target_conversation_id": sess_b,
+            "status": "pending",
+            "need_conv_key": True,
+        }),
+    )
+    dec_res = asyncio.run(
+        env.server.submit_conversation_access_decision(
+            sess_a,
+            {
+                "request_id": req_id,
+                "decision": "approve",
+                "target_k_conv_wire": wire_b,
+                "requester_k_conv_wire": wire_a,
+            },
+            user_id=env.uid,
+        )
+    )
+    assert dec_res["ok"] is True and dec_res["status"] == "approved"
+
+    # 批准后：草稿可见列表、聊天侧栏、Agent 目录树全部立即可见 B
+    list_after_grant = asyncio.run(
+        env.server.list_conversation_draft_visibility(
+            sess_a,
+            _make_http_request(path=f"/api/conversations/{sess_a}/draft-visibility"),
+            user_id=env.uid,
+        )
+    )
+    assert [g["conversation_id"] for g in list_after_grant["grants"]] == [sess_b]
+    # 无 wire 时不泄露加密标题
+    assert list_after_grant["grants"][0]["title"] is None
+    assert doc_b["id"] in _chat_sidebar_ids(sess_a, wire_a)
+    tree_granted = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_a, "doc_get_tree")))
+    assert "B草稿已重命名" in tree_granted["tree"]
+
+    # ── 4) 重复授权幂等 ──────────────────────────────────────────────────────
+    dup_res = asyncio.run(
+        env.server.grant_conversation_draft_visibility(
+            sess_a, {"target_conversation_id": sess_b}, user_id=env.uid
+        )
+    )
+    assert dup_res["ok"] is True
+    list_dup = asyncio.run(
+        env.server.list_conversation_draft_visibility(
+            sess_a,
+            _make_http_request(path=f"/api/conversations/{sess_a}/draft-visibility"),
+            user_id=env.uid,
+        )
+    )
+    assert [g["conversation_id"] for g in list_dup["grants"]] == [sess_b]
+
+    # ── 5) 手动移除草稿区可见授权：侧栏与目录树立即不可见，但对话内容访问授权 100% 保留！ ──
+    del_vis = asyncio.run(
+        env.server.delete_conversation_draft_visibility(sess_a, sess_b, user_id=env.uid)
+    )
+    assert del_vis["ok"] is True and del_vis["revoked"] is True and del_vis["conversation_access_retained"] is True
+    assert doc_b["id"] not in _chat_sidebar_ids(sess_a, wire_a)
+    tree_revoked = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(sess_a, "doc_get_tree")))
+    assert "B草稿已重命名" not in tree_revoked["tree"]
+
+    # 关键：对话内容访问授权完全不受影响，仍可解密读取 B 的加密对话正文！
+    tok_a = set_active_kconv(KEY_A)
+    try:
+        assert env.server._read_authorized_conversation_kconv(env.uid, sess_a, sess_b, "read") == KEY_B
+        ref_res = refs.resolve_ref(env.r, env.uid, sess_a, KEY_A, _ref_pointer(sess_b))
+        assert ref_res["success"] is True
+        assert any("B 的加密正文秘密" in str(m.get("content") or "") for m in ref_res["messages"])
+    finally:
+        clear_active_kconv(tok_a)
+
+    # 移除草稿可见授权后，按 doc_id 读写 B 的文档依然正常可用
+    assert asyncio.run(env.server._u_doc_read({"doc_id": doc_b["id"]}, env.ctx_for(sess_a, "doc_read")))["success"] is True
+
+    # ── 6) 再次授予恢复可见（manual POST 与 conversation_full 引用两种路径） ──
+    regrant = asyncio.run(
+        env.server.grant_conversation_draft_visibility(
+            sess_a, {"target_conversation_id": sess_b}, user_id=env.uid
+        )
+    )
+    assert regrant["ok"] is True
+    assert doc_b["id"] in _chat_sidebar_ids(sess_a, wire_a)
+
+    # 明文 conversation_full 引用也自动顺带追加草稿可见授权
+    refs.prepare_refs(
+        env.r,
+        env.uid,
+        sess_a,
+        KEY_A,
+        _extract_flops_refs_from_request_body({"flops_refs": [{"kind": "conversation_full", "source": {"conversation_id": sess_plain, "encrypted": False}}]}),
+        [],
+        lambda b: b,
+    )
+    assert doc_plain["id"] in _chat_sidebar_ids(sess_a, wire_a)
+
+    # ── 7) 历史授权兼容迁移：无 draft_visibility_grants 字段的老授权自动可见，手动移除后不再回弹 ──
+    conversations.update_conversation_grants(
+        sess_a,
+        env.uid,
+        lambda m: {
+            "authorized_conversation_scopes": {
+                **dict(m.get("authorized_conversation_scopes") or {}),
+                sess_legacy: ["read", "send"],
+            },
+            "authorized_conversation_granularity": {
+                **dict(m.get("authorized_conversation_granularity") or {}),
+                sess_legacy: "full",
+            },
+        },
+    )
+    assert doc_leg["id"] in _chat_sidebar_ids(sess_a, wire_a)
+    list_with_leg = asyncio.run(
+        env.server.list_conversation_draft_visibility(
+            sess_a,
+            _make_http_request(path=f"/api/conversations/{sess_a}/draft-visibility"),
+            user_id=env.uid,
+        )
+    )
+    leg_entry = next(g for g in list_with_leg["grants"] if g["conversation_id"] == sess_legacy)
+    assert leg_entry["source"] == "migrated"
+
+    asyncio.run(env.server.delete_conversation_draft_visibility(sess_a, sess_legacy, user_id=env.uid))
+    assert doc_leg["id"] not in _chat_sidebar_ids(sess_a, wire_a)
+
+    # ── 8) 删除目标对话 -> 立即从可见授权列表与目录树消失 ────────────────────
+    asyncio.run(
+        env.server.delete_conversation(
+            sess_plain,
+            _make_http_request(method="DELETE", path=f"/api/conversations/{sess_plain}"),
+            user_id=env.uid,
+            x_client_instance_id=None,
+        )
+    )
+    assert doc_plain["id"] not in _chat_sidebar_ids(sess_a, wire_a)
+    list_after_del = asyncio.run(
+        env.server.list_conversation_draft_visibility(
+            sess_a,
+            _make_http_request(path=f"/api/conversations/{sess_a}/draft-visibility"),
+            user_id=env.uid,
+        )
+    )
+    assert sess_plain not in [g["conversation_id"] for g in list_after_del["grants"]]
+
+    # ── 9) 跨用户保护：他用户不得读/增/删本用户草稿可见授权，本用户也不得授予他用户对话 ──
+    with pytest.raises(HTTPException) as exc_other_get:
+        asyncio.run(
+            env.server.list_conversation_draft_visibility(
+                sess_a,
+                _make_http_request(path=f"/api/conversations/{sess_a}/draft-visibility"),
+                user_id="other_user_vis_999",
+            )
+        )
+    assert exc_other_get.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc_cross_grant:
+        asyncio.run(
+            env.server.grant_conversation_draft_visibility(
+                sess_a, {"target_conversation_id": sess_foreign}, user_id=env.uid
+            )
+        )
+    assert exc_cross_grant.value.status_code == 404
+
+    with pytest.raises(HTTPException) as exc_other_del:
+        asyncio.run(
+            env.server.delete_conversation_draft_visibility(sess_a, sess_b, user_id="other_user_vis_999")
+        )
+    assert exc_other_del.value.status_code == 404

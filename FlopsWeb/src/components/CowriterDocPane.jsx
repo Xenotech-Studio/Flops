@@ -1905,6 +1905,7 @@ export default function CowriterDocPane({
           draftsSectionMode="session"
           currentConversationId={conversationId}
           conversationTitleById={conversationTitleById}
+          getAuthHeaders={getAuthHeaders}
         />
       ) : null}
       <div className="cowriter-doc-floating-bar">

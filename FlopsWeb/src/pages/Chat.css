@@ -1678,6 +1678,29 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   opacity: 0.85;
 }
 
+.cowriter-flowdoc-drafts-revoke-btn {
+  flex-shrink: 0;
+  padding: 0 5px;
+  height: 18px;
+  line-height: 16px;
+  border-radius: 4px;
+  border: 1px solid var(--color-border, rgba(128, 128, 128, 0.28));
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.cowriter-flowdoc-drafts-revoke-btn:hover:not(:disabled) {
+  color: var(--color-text);
+  border-color: var(--color-text-muted);
+}
+
+.cowriter-flowdoc-drafts-revoke-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .cowriter-flowdoc-drafts-header {
   width: 100%;
   display: flex;

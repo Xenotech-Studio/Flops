@@ -375,7 +375,6 @@ from agent.tools.flowdoc.transcription_tools import (
 from agent.tools.flowdoc.draft_area import (
     cleanup_session_draft_folder,
     doc_get_draft_area_handler,
-    filter_sync_overview_docs,
     guard_attach_file,
     guard_attachment_urls,
     guard_item_access,
@@ -5900,6 +5899,14 @@ async def _spawn_flops_subagent(
     except Exception:
         log.exception("[flops-subagent] 建子对话失败 spawner=%s", spawner_conversation_id)
         return {"success": False, "error": "创建子对话失败", "tool_name": "subagent_start"}
+
+    # 派生子对话时顺带为父对话追加该子对话草稿区的独立可见授权（用户后续可单独移除而不影响子对话访问）
+    try:
+        _conversation_grants.grant_draft_visibility(
+            redis_client_user, user_id, spawner_conversation_id, [child_cid]
+        )
+    except Exception:
+        log.warning("[flops-subagent] 追加子对话草稿区可见授权失败 spawner=%s child=%s", spawner_conversation_id, child_cid)
 
     # S9：加密 child → 把 child_K_conv 存进 spawner meta 的加密 map（受 spawner K_conv 保护）
     if _child_encrypted:
@@ -12576,27 +12583,6 @@ async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
         base_url=fs_base_url,
         auth_header=fs_auth_header,
     )
-    if (
-        ctx.function_name == "sync_overview"
-        and fs_base_url
-        and fs_auth_header
-        and isinstance(res, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 外部回包防御
-        and res.get("success")
-        and isinstance(res.get("docs"), list)
-    ):
-        filtered_docs = await filter_sync_overview_docs(
-            cast(List[Dict[str, Any]], res["docs"]),
-            user_id=ctx.user_id or "",
-            conversation_id=ctx.conversation_id or "",
-            base_url=fs_base_url,
-            auth_header=fs_auth_header,
-        )
-        res = {
-            **res,
-            "docs": filtered_docs,
-            "doc_count": len(filtered_docs),
-            "message": f"共有 {len(filtered_docs)} 篇文档配置了飞书同步。",
-        }
     return res
 
 
@@ -24276,6 +24262,102 @@ async def delete_conversation_subscription(
     }
 
 
+@app.get("/api/conversations/{conversation_id}/draft-visibility")
+async def list_conversation_draft_visibility(
+    conversation_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    """列出本对话当前有效的他对话草稿区可见授权（独立于对话内容访问授权，仅控制侧栏与目录树可见性）。"""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="missing conversation_id")
+    row = _conversation_grants.conversation_data.get_conversation(cid)
+    if row is None or str(row.get("user_id") or "") != user_id:
+        raise HTTPException(status_code=404, detail="conversation not found")
+
+    cur_key: Optional[bytes] = None
+    wire_hdr = (request.headers.get("X-Flops-K-Conv-Wire") or "").strip()
+    if wire_hdr and redis_client_user is not None:
+        try:
+            raw_k = _conversation_refs.unwrap_key(
+                wire_hdr,
+                label="K_conv",
+                decrypt=lambda ct: decrypt_with_transport_priv(TRANSPORT_KEY, ct),
+            )
+            cur_key = _conversation_refs.validated_self_key(redis_client_user, user_id, cid, raw_k)
+        except Exception:
+            cur_key = None
+
+    grants = _conversation_grants.list_draft_visibility_targets(
+        redis_client_user, user_id, cid, current_key=cur_key
+    )
+    return {
+        "ok": True,
+        "conversation_id": cid,
+        "grants": grants,
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/draft-visibility")
+async def grant_conversation_draft_visibility(
+    conversation_id: str,
+    request: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+):
+    """手动追加（或再次授予）某同用户对话草稿区在本对话中的目录可见授权；幂等，不动对话内容授权。"""
+    cid = (conversation_id or "").strip()
+    target_id = str(request.get("target_conversation_id") or "").strip()
+    if not cid or not target_id:
+        raise HTTPException(status_code=400, detail="target_conversation_id 必填")
+    if target_id == cid:
+        raise HTTPException(status_code=400, detail="不能对自己单独追加草稿区可见授权")
+    cur_row = _conversation_grants.conversation_data.get_conversation(cid)
+    if cur_row is None or str(cur_row.get("user_id") or "") != user_id:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    tgt_row = _conversation_grants.conversation_data.get_conversation(target_id)
+    if tgt_row is None or str(tgt_row.get("user_id") or "") != user_id:
+        raise HTTPException(status_code=404, detail="target conversation not found")
+
+    _conversation_grants.grant_draft_visibility(redis_client_user, user_id, cid, [target_id])
+    return {
+        "ok": True,
+        "conversation_id": cid,
+        "target_conversation_id": target_id,
+        "granted": True,
+    }
+
+
+@app.delete("/api/conversations/{conversation_id}/draft-visibility/{target_id}")
+async def delete_conversation_draft_visibility(
+    conversation_id: str,
+    target_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """用户手动移除某目标对话在本对话中的草稿区可见授权。
+
+    仅修改独立草稿区可见状态，绝不撤销对话内容访问授权（authorized_conversations）、订阅关系
+    或任何按文档 ID 的 FlowDoc 账户操作权限。无需密钥，纯服务端即可完成。
+    """
+    cid = (conversation_id or "").strip()
+    tid = (target_id or "").strip()
+    if not cid or not tid or tid == cid:
+        raise HTTPException(status_code=400, detail="invalid target_id")
+    cur_row = _conversation_grants.conversation_data.get_conversation(cid)
+    if cur_row is None or str(cur_row.get("user_id") or "") != user_id:
+        raise HTTPException(status_code=404, detail="conversation not found")
+
+    res = _conversation_grants.revoke_draft_visibility(redis_client_user, user_id, cid, tid)
+    return {
+        "ok": True,
+        "conversation_id": cid,
+        "target_conversation_id": tid,
+        "revoked": True,
+        "removed": bool(res.get("removed")),
+        "conversation_access_retained": True,
+    }
+
+
 @app.post("/api/conversations/{conversation_id}/access/decision")
 async def submit_conversation_access_decision(
     conversation_id: str,
@@ -24386,16 +24468,25 @@ async def submit_conversation_access_decision(
         # 「记住凭证」（用户拍板）：把 D 的 K_conv 用**发起方 A 自己的 K_conv 加密**持久化进 A 的 meta，
         # 此后 A 读 D / 给 D 发消息就像自己 spawn 的 child 一样免授权直通（档 A-3）。需 requester_wire 才
         # 拿得到 A 的 K_conv 来加密；缺则跳过持久化（仍有 keystash 一次性凭据兜底本次续跑，不回归）。
+        _stored_conv_grant = False
         if requester_wire and d_kconv is not None:
             try:
                 _req_kconv = decrypt_with_transport_priv(TRANSPORT_KEY, base64.b64decode(requester_wire))
                 if _store_authorized_conversation_kconv(user_id, requester, bytes(_req_kconv), target, bytes(d_kconv)):
+                    _stored_conv_grant = True
                     logging.getLogger(__name__).info(
                         "[conv-access] 已持久化授权凭证 requester=%s target=%s（此后免授权直通）", requester, target)
             except Exception:
                 logging.getLogger(__name__).exception(
                     "[conv-access] 持久化授权凭证失败（不影响本次续跑，一次性凭据仍在） requester=%s target=%s",
                     requester, target)
+        # 无论是否持久化了加密凭证（例如明文目标或缺 requester_wire），批准对话访问时顺带追加独立草稿区可见授权
+        if not _stored_conv_grant and requester and target and requester != target:
+            try:
+                _conversation_grants.grant_draft_visibility(redis_client_user, user_id, requester, [target])
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "[conv-access] 追加草稿区可见授权失败 requester=%s target=%s", requester, target)
 
         # ── 目标 bound agent 的 K_agent（与上面 K_conv 完全对称的两处落点）──────────────
         # ① keystash 一次性凭据 kagent:access:{A}:{target|agent:aid}（600s、take 即删）

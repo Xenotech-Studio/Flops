@@ -196,6 +196,7 @@ export default function CowriterFlowDocTreeSidebar({
   draftsSectionMode = "session",
   currentConversationId = "",
   conversationTitleById = null,
+  getAuthHeaders = null,
 }) {
   const [flat, setFlat] = useState([]);
   const [rootId, setRootId] = useState(null);
@@ -364,6 +365,38 @@ export default function CowriterFlowDocTreeSidebar({
       return next;
     });
   }, []);
+
+  const [revokingDraftSid, setRevokingDraftSid] = useState("");
+  const handleRevokeDraftVisibility = useCallback(
+    async (e, targetSessionId) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const cid = String(currentConversationId || "").trim();
+      const tid = String(targetSessionId || "").trim();
+      if (!cid || !tid || cid === tid || typeof getAuthHeaders !== "function") return;
+      setRevokingDraftSid(tid);
+      try {
+        const res = await fetch(
+          `/api/conversations/${encodeURIComponent(cid)}/draft-visibility/${encodeURIComponent(tid)}`,
+          {
+            method: "DELETE",
+            headers: { ...(getAuthHeaders() || {}) },
+          },
+        );
+        if (res.ok) {
+          void load();
+          try {
+            window.dispatchEvent(new CustomEvent("flowdocDocTreeChanged"));
+          } catch { /* noop */ }
+        }
+      } catch {
+        // 静默忽略网络抖动，不改变对话内容授权
+      } finally {
+        setRevokingDraftSid("");
+      }
+    },
+    [currentConversationId, getAuthHeaders, load],
+  );
 
   /** 搜索：实时按节点名称过滤树；匹配命中后保留祖先路径，自动展开。 */
   const filterSets = useMemo(
@@ -802,7 +835,22 @@ export default function CowriterFlowDocTreeSidebar({
                                       </span>
                                     ) : null}
                                   </div>
-                                  <span className="cowriter-flowdoc-drafts-badge">只读</span>
+                                  {group.readOnly ? (
+                                    <span className="cowriter-flowdoc-drafts-badge">只读</span>
+                                  ) : null}
+                                  {typeof getAuthHeaders === "function" && currentConversationId ? (
+                                    <button
+                                      type="button"
+                                      className="cowriter-flowdoc-drafts-revoke-btn"
+                                      data-draft-revoke-btn="true"
+                                      disabled={revokingDraftSid === group.sessionId}
+                                      onClick={(e) => handleRevokeDraftVisibility(e, group.sessionId)}
+                                      title="从本对话草稿区移除显示（不撤销对话内容访问授权）"
+                                      aria-label={`移除 ${group.label} 草稿区可见授权`}
+                                    >
+                                      {revokingDraftSid === group.sessionId ? "…" : "移除"}
+                                    </button>
+                                  ) : null}
                                 </div>
                                 {groupOpen
                                   ? group.folderIds.map((fid) => (

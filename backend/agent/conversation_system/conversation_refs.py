@@ -9,7 +9,8 @@ from fastapi import HTTPException
 
 from .chatv2_state_impl import ChatV2RunStore
 from .conversation_grants import (
-    authoritative_meta, credential_map, decrypt_value, grant_key, persist_grants,
+    authoritative_meta, credential_map, decrypt_value, grant_draft_visibility,
+    grant_key, persist_grants,
 )
 from .data import conversation as conversation_data, message as message_data
 from .data.hybrid_store import get_conv_messages
@@ -337,6 +338,7 @@ def prepare_refs(
             raise RefError("invalid_credentials", "引用凭证解包失败") from exc
     grants: dict[str, bytes] = {}
     granularity: dict[str, str] = {}
+    plaintext_full_draft_targets: list[str] = []
     normalized: list[dict[str, Any]] = []
     for ref in refs:
         if ref.get("kind") not in KINDS:
@@ -368,12 +370,18 @@ def prepare_refs(
                 granularity[cid] = "full"
             else:
                 granularity.setdefault(cid, "message")
+        elif not encrypted and cid != current and ref["kind"] == "conversation_full":
+            plaintext_full_draft_targets.append(cid)
     try:
         patch = (
             persist_grants(r, uid, current, key, grants, granularity=granularity)
             if grants and key is not None
             else {}
         )
+        if plaintext_full_draft_targets:
+            draft_patch = grant_draft_visibility(r, uid, current, plaintext_full_draft_targets)
+            if draft_patch:
+                patch = {**patch, **draft_patch}
     except Exception as exc:
         raise RefError("credential_persistence_failed", "引用凭证保存失败，本次消息未发送，请重试", 503) from exc
     return normalized, patch

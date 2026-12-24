@@ -657,106 +657,78 @@ def authorize_session_draft_access(
     user_id: str,
     current_conversation_id: str,
     target_session_id: str,
-    access_mode: AccessMode,
+    access_mode: AccessMode = "read",
     redis_client: Any = None,
 ) -> Tuple[bool, str]:
-    """实时判定 `current_conversation_id` 对 `target_session_id` 草稿区的访问权限。
+    """实时判定 `current_conversation_id` 对 `target_session_id` 草稿区的**目录可见性**。
 
-    权限语义：
-    - 空 `conversation_id`（如 `/api/tools/test` / `/api/tools/test/stream`）一律拒绝。
-    - 当前对话自身（明文或加密）：经权威 SQLite 核实归属当前用户后，允许正常读写。
-    - 其他对话草稿区严格只读，任何写操作直接拒绝。
-    - 明文目标对话（同用户）：沿用既有正文免授权可读语义且严格只读。
-    - 加密目标对话（同用户）：必须持有当前对话有效 ambient `K_conv` 及对目标对话的**完整正文访问授权**
-      （`conversation_full` / 显式 `send+read` 全量授权 / 自 spawn 加密子对话父镜像密钥），
-      且目标密钥经权威 SQLite 密文实时验真；仅标题或单条消息引用拒绝；撤权/改密/删对话立即生效。
+    产品语义（仅控制聊天侧栏草稿区列表与 Agent 目录树可见性，不用于按文档 ID 的文件操作准入）：
+    - 空 `conversation_id` 一律不可见（不回退全量）。
+    - 当前对话自身（经 SQLite 核实归属当前用户）：始终可见。
+    - 其他对话：依赖独立草稿区可见授权状态（`draft_visibility_grants` / `draft_visibility_revoked`），
+      并兼容历史已授完整对话访问权限 / 原生派生子对话的平滑迁移；用户手动移除后立即不可见，
+      且不影响对话内容访问授权或按文档 ID 的 FlowDoc 读写。
+    - 目标对话已删除或不属于当前用户时，立即不可见（跨用户与删除保护）。
     """
+    _ = access_mode
     uid = (user_id or "").strip()
     cur_cid = _normalize_session_id(current_conversation_id)
     tgt_cid = _normalize_session_id(target_session_id)
     if not uid or not cur_cid or not tgt_cid:
         return False, "missing_identity"
 
-    # 权威查询目标对话（仅信 SQLite，不信客户端或过期缓存）
-    try:
-        target_row = _conversation_data.get_conversation(tgt_cid)
-    except Exception:
-        return False, "target_lookup_failed"
-    if target_row is None or str(target_row.get("user_id") or "") != uid:
-        return False, "target_conversation_unavailable"
-
-    # 当前对话自身草稿区（明文与加密对话均可自主读写）
-    if tgt_cid == cur_cid:
-        return True, "self_session"
-
-    # 其他对话草稿区严格只读，任何写操作直接拒绝
-    if access_mode != "read":
-        return False, "other_session_draft_read_only"
-
-    # 明文自有对话：沿用既有正文免授权可读性（对草稿区仍严格只读）
-    if not bool(target_row.get("encrypted")):
-        return True, "plaintext_own_readonly"
-
-    # 加密目标对话：必须持有当前对话有效 ambient K_conv + 完整正文读取授权
-    current_key = get_active_kconv()
-    if current_key is None or len(current_key) != 32:
-        return False, "current_kconv_missing"
-
     r = redis_client if redis_client is not None else redis_clients.redis_client_user
-    if r is None:
-        return False, "storage_unavailable"
+    validated_cur_key: Optional[bytes] = None
+    active_k = get_active_kconv()
+    if active_k is not None and len(active_k) == 32 and r is not None:
+        validated_cur_key = _refs.validated_self_key(r, uid, cur_cid, active_k)
 
-    if _refs.validated_self_key(r, uid, cur_cid, current_key) is None:
-        return False, "current_kconv_invalid"
+    ok, reason = _grants.is_draft_visibility_granted(
+        r,
+        uid,
+        cur_cid,
+        tgt_cid,
+        current_key=validated_cur_key,
+    )
+    if ok or reason != "no_draft_visibility_grant":
+        return ok, reason
 
-    try:
-        current_meta = _grants.authoritative_meta(r, uid, cur_cid)
-    except Exception:
-        return False, "grant_lookup_failed"
-
-    target_meta: Dict[str, Any] = {
-        **cast(Dict[str, Any], target_row.get("meta") or {}),
-        **{k: v for k, v in target_row.items() if k != "meta"},
-    }
-
-    # 路径 1：本对话自 spawn 的加密子对话（父镜像密钥，具备完整正文访问权）
-    child_k = _resolve_encrypted_child_key(current_meta, current_key, target_meta, cur_cid, tgt_cid)
-    if child_k is not None and _validate_target_key_against_row(target_row, tgt_cid, child_k):
-        return True, "own_subagent_child_readonly"
-
-    # 路径 2：持久化 authorized_conversations 完整正文读取授权
-    try:
-        granted_k = _grants.grant_key(current_meta, current_key, tgt_cid, scope="read")
-    except Exception:
-        granted_k = None
-    if granted_k is None:
-        return False, "no_full_content_grant"
-
-    # 严格区分完整正文授权 vs 仅单条/单轮引用（conversation_message 不足以开放草稿区）
-    scopes_raw = current_meta.get("authorized_conversation_scopes")
-    full_granularity = False
-    if not isinstance(scopes_raw, dict) or tgt_cid not in cast(Dict[str, Any], scopes_raw):
-        # 历史无 scopes 记录的持久化授权（原 read/send 完整访问语义）
-        full_granularity = True
-    else:
-        allowed_scopes = cast(Dict[str, Any], scopes_raw).get(tgt_cid)
-        if isinstance(allowed_scopes, list) and "send" in cast(List[Any], allowed_scopes):
-            full_granularity = True
-        else:
+    # 额外兼容：最早一批未写 granularity 字段的 read-only 授权，若当前有效 K_conv 可核实消息中存在 conversation_full 引用则迁为可见
+    if validated_cur_key is not None and r is not None:
+        try:
+            current_meta = _grants.authoritative_meta(r, uid, cur_cid)
+            scopes_raw = current_meta.get("authorized_conversation_scopes")
             gran_raw = current_meta.get("authorized_conversation_granularity")
-            if isinstance(gran_raw, dict) and tgt_cid in cast(Dict[str, Any], gran_raw):
-                full_granularity = str(cast(Dict[str, Any], gran_raw).get(tgt_cid) or "") == "full"
-            else:
-                # 历史未记录 granularity 的 read-only 授权：核查权威消息里是否存在 conversation_full
-                full_granularity = _has_legacy_conversation_full_ref(uid, cur_cid, tgt_cid, current_key)
+            has_scope_entry = isinstance(scopes_raw, dict) and tgt_cid in cast(Dict[str, Any], scopes_raw)
+            has_gran_entry = isinstance(gran_raw, dict) and tgt_cid in cast(Dict[str, Any], gran_raw)
+            if (
+                has_scope_entry
+                and not has_gran_entry
+                and _grants.grant_key(current_meta, validated_cur_key, tgt_cid, scope="read") is not None
+                and _has_legacy_conversation_full_ref(uid, cur_cid, tgt_cid, validated_cur_key)
+            ):
+                return True, "migrated_legacy_full_ref"
+        except Exception:
+            pass
 
-    if not full_granularity:
-        return False, "single_message_grant_insufficient"
+    return False, reason
 
-    if not _validate_target_key_against_row(target_row, tgt_cid, granted_k):
-        return False, "target_key_revoked_or_invalid"
 
-    return True, "authorized_full_content_readonly"
+def is_draft_session_visible(
+    *,
+    user_id: str,
+    current_conversation_id: str,
+    target_session_id: str,
+    redis_client: Any = None,
+) -> Tuple[bool, str]:
+    """语义清晰的草稿区目录可见性判定入口（等价于 `authorize_session_draft_access(..., access_mode="read")`）。"""
+    return authorize_session_draft_access(
+        user_id=user_id,
+        current_conversation_id=current_conversation_id,
+        target_session_id=target_session_id,
+        access_mode="read",
+        redis_client=redis_client,
+    )
 
 
 def _make_request_authorizer(
@@ -989,9 +961,9 @@ def friendly_draft_display_name(
     owner_sid = index.session_folder_owner.get(nid)
     if owner_sid:
         if owner_sid == _normalize_session_id(current_conversation_id):
-            return f"当前{DRAFT_ROOT_DISPLAY_NAME} ({DRAFT_ALIAS})"
+            return f"本对话草稿区 ({DRAFT_ALIAS})"
         short_sid = owner_sid[:8]
-        return f"{DRAFT_ROOT_DISPLAY_NAME} · {short_sid} (只读)"
+        return f"{DRAFT_ROOT_DISPLAY_NAME} · {short_sid}"
     return None
 
 
@@ -1233,91 +1205,45 @@ async def guard_item_access(
     allow_own_session_container_as_parent: bool = False,
     redis_client: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """校验对任意节点的读/写权限；合法返回 None，拒绝返回 `{success: False, error, error_code}`。
+    """系统目录保护（不作为按文档 ID 文件操作的草稿可见性准入）。
 
-    注意：空 `conversation_id` 不跳过校验——任何草稿节点在空 `conversation_id` 下均被拒绝。
+    - `access_mode == "read"`：直接按文档 ID 读取由 FlowDoc 账户鉴权负责，不受草稿区可见授权限制。
+    - `access_mode == "write"`：普通文档无论位于正式目录还是任意草稿目录内，均按既有 FlowDoc 账户权限正常读写/移动/删除；
+      仅保护草稿系统容器本身（`/tmp` 草稿根与 `session-drafts-*` 文件夹自身不可被删除、重命名或移位）。
     """
+    _ = user_id, conversation_id, redis_client
     iid = str(item_id or "").strip()
     if not iid:
         return None
+    if access_mode == "read":
+        return None
+
     try:
         flat = flat_tree if flat_tree is not None else await get_tree(base_url, auth_header)
     except Exception as exc:
         return {
             "success": False,
             "error_code": "draft_auth_check_unavailable",
-            "error": f"无法校验文档草稿权限，已拒绝访问: {exc}",
+            "error": f"无法校验草稿系统目录保护约束，已拒绝写入: {exc}",
         }
     index = classify_draft_tree(flat)
 
     if index.is_tmp_root(iid):
-        if access_mode == "write":
-            return {
-                "success": False,
-                "error_code": "draft_root_protected",
-                "error": "禁止直接修改或写入 /tmp 草稿根目录；请写入当前对话草稿箱（@drafts）。",
-            }
-        if iid in index.tmp_has_legacy_formal_children:
+        return {
+            "success": False,
+            "error_code": "draft_root_protected",
+            "error": "禁止直接修改、删除或写入 /tmp 草稿根目录；请写入当前对话草稿区（@drafts）。",
+        }
+
+    if iid in index.session_folder_owner:
+        if allow_system_container_write or allow_own_session_container_as_parent:
             return None
-        check_read = _make_request_authorizer(user_id, conversation_id, "read", redis_client)
-        has_any = any(check_read(sid)[0] for sid in index.session_folder_ids_by_session.keys())
-        if not has_any:
-            return {
-                "success": False,
-                "error_code": "draft_access_denied",
-                "error": "草稿区域不存在或无权访问。",
-            }
-        return None
-
-    owner_sid, is_ambiguous, is_container = await _resolve_item_owner_session(
-        iid, index, base_url=base_url, auth_header=auth_header
-    )
-    if is_ambiguous:
-        return {
-            "success": False,
-            "error_code": "draft_access_denied",
-            "error": "目标位于受保护草稿区域或归属无法安全校验，已默认拒绝。",
-        }
-    if owner_sid is None:
-        return None
-
-    allowed, reason = authorize_session_draft_access(
-        user_id=user_id,
-        current_conversation_id=conversation_id,
-        target_session_id=owner_sid,
-        access_mode=access_mode,
-        redis_client=redis_client,
-    )
-    if not allowed:
-        if reason == "other_session_draft_read_only":
-            return {
-                "success": False,
-                "error_code": "draft_read_only",
-                "error": "其他对话的草稿区域为严格只读，禁止写入、编辑、删除或移动。",
-            }
-        if reason == "single_message_grant_insufficient":
-            return {
-                "success": False,
-                "error_code": "draft_access_denied",
-                "error": "仅单条消息引用授权不足以访问该对话草稿区域，需要对该对话的完整正文读取授权。",
-            }
-        return {
-            "success": False,
-            "error_code": "draft_access_denied",
-            "error": "无权访问该对话草稿区域（需要对该对话具备有效的完整正文读取授权）。",
-        }
-
-    if (
-        access_mode == "write"
-        and is_container
-        and not allow_system_container_write
-        and not allow_own_session_container_as_parent
-    ):
         return {
             "success": False,
             "error_code": "draft_container_protected",
-            "error": "禁止删除、移动或重命名对话草稿箱根文件夹本身；请操作其内部文档或将文档移动到正式目录。",
+            "error": "禁止删除、移动或重命名对话草稿区根文件夹本身；请操作其内部文档或将文档移动到正式目录。",
         }
+
     return None
 
 
@@ -1331,7 +1257,7 @@ async def resolve_parent_id_for_write(
     default_to_drafts: bool = False,
     redis_client: Any = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-    """解析写入目标 `parent_id`（明文与加密对话均支持本会话草稿箱；空 conversation_id、越权目标及创建失败均严格 fail-closed）。"""
+    """解析写入目标 `parent_id`（支持 `@drafts` 路由到本对话草稿区；禁止直写 `/tmp` 系统根，普通文档/目录按 FlowDoc 账户权限放行）。"""
     val = str(raw_parent_id or "").strip()
     if is_draft_alias(val, conversation_id) or (default_to_drafts and not val):
         try:
@@ -1345,18 +1271,11 @@ async def resolve_parent_id_for_write(
             return None, {"success": False, "error_code": exc.code, "error": exc.message}
         return str(info["folder_id"]), None
 
-    logical_other = _extract_logical_session_path(val)
-    if logical_other is not None:
-        return None, {
-            "success": False,
-            "error_code": "draft_read_only",
-            "error": "禁止向其他对话的草稿区域写入。",
-        }
     if val.rstrip("/") in (f"/{DRAFT_ROOT_FOLDER_NAME}", DRAFT_ROOT_FOLDER_NAME):
         return None, {
             "success": False,
             "error_code": "draft_root_protected",
-            "error": "禁止直接写入 /tmp 草稿根目录；请使用 @drafts 写入当前对话草稿箱。",
+            "error": "禁止直接写入 /tmp 草稿根目录；请使用 @drafts 写入当前对话草稿区。",
         }
 
     if not val:
@@ -1386,8 +1305,14 @@ async def resolve_root_id_for_read(
     auth_header: str,
     flat_tree: List[Any],
     redis_client: Any = None,
+    enforce_tree_visibility: bool = True,
 ) -> Tuple[Optional[str], bool, Optional[Dict[str, Any]]]:
-    """解析 `doc_get_tree` / `doc_search` 的 `root_id`。"""
+    """解析 `doc_get_tree` / `doc_search` 的 `root_id`。
+
+    - `enforce_tree_visibility=True`（`doc_get_tree`）：受草稿区目录可见授权控制。
+    - `enforce_tree_visibility=False`（`doc_search`）：仅解析 `@drafts` 别名，不把树可见性升级为全局搜索门禁。
+    """
+    _ = base_url, auth_header
     val = str(raw_root_id or "").strip()
     if not val:
         return None, False, None
@@ -1406,42 +1331,50 @@ async def resolve_root_id_for_read(
 
     logical_sid = _extract_logical_session_path(val)
     if logical_sid is not None:
-        ok, reason = authorize_session_draft_access(
-            user_id=user_id,
-            current_conversation_id=conversation_id,
-            target_session_id=logical_sid,
-            access_mode="read",
-            redis_client=redis_client,
-        )
-        if not ok:
-            if reason == "single_message_grant_insufficient":
+        if enforce_tree_visibility:
+            ok, _ = is_draft_session_visible(
+                user_id=user_id,
+                current_conversation_id=conversation_id,
+                target_session_id=logical_sid,
+                redis_client=redis_client,
+            )
+            if not ok:
                 return None, False, {
                     "success": False,
                     "error_code": "draft_access_denied",
-                    "error": "仅单条消息引用授权不足以访问该对话草稿区域，需要完整正文读取授权。",
+                    "error": "当前对话未获得该对话草稿区的目录可见授权。",
                 }
-            return None, False, {
-                "success": False,
-                "error_code": "draft_access_denied",
-                "error": "无权访问该对话草稿区域。",
-            }
         folder_id = index.primary_session_folder_by_session.get(logical_sid)
         if not folder_id:
             return None, True, None
         return folder_id, False, None
 
-    err = await guard_item_access(
-        val,
-        access_mode="read",
-        user_id=user_id,
-        conversation_id=conversation_id,
-        base_url=base_url,
-        auth_header=auth_header,
-        flat_tree=flat_tree,
-        redis_client=redis_client,
-    )
-    if err:
-        return None, False, err
+    if enforce_tree_visibility:
+        if index.is_tmp_root(val):
+            if val not in index.tmp_has_legacy_formal_children:
+                check_vis = _make_request_authorizer(user_id, conversation_id, "read", redis_client)
+                if not any(check_vis(sid)[0] for sid in index.session_folder_ids_by_session.keys()):
+                    return None, False, {
+                        "success": False,
+                        "error_code": "draft_access_denied",
+                        "error": "当前对话无可查看的草稿区域。",
+                    }
+        else:
+            owner_sid = index.node_owner_session.get(val)
+            if owner_sid is not None:
+                ok, _ = is_draft_session_visible(
+                    user_id=user_id,
+                    current_conversation_id=conversation_id,
+                    target_session_id=owner_sid,
+                    redis_client=redis_client,
+                )
+                if not ok:
+                    return None, False, {
+                        "success": False,
+                        "error_code": "draft_access_denied",
+                        "error": "当前对话未获得该对话草稿区的目录可见授权。",
+                    }
+
     return val, False, None
 
 
@@ -1610,13 +1543,8 @@ async def guard_attachment_urls(
     redis_client: Any = None,
     require_draft_write: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """跨工具统一拦截对未授权草稿 `DOC_ATTACHMENTS/<src_doc_id>/` URL 的读取/下载/导入。
-
-    - 先对每条 URL 执行循环解码 + `posixpath.normpath` + 折叠 `//` 规范化，防止 `..`/`.`/`//` 绕过；
-    - 若 URL 提及 `DOC_ATTACHMENTS` 但无法规范解析出有效 `doc_id`，直接 fail-closed 拒绝；
-    - 当 `require_draft_write=True`（如 `doc_attach_file_from_url` 跨文档搬运）时，禁止从任意他会话草稿搬运附件。
-    """
-    src_doc_ids: List[str] = []
+    """结构化校验 `DOC_ATTACHMENTS` 链接，仅拦截畸形路径穿越；不将公网附件当作草稿可见授权门禁。"""
+    _ = user_id, conversation_id, base_url, auth_header, flat_tree, redis_client, require_draft_write
     for u in urls:
         norm, mentions = _canonicalize_attachment_url_path(u)
         if not mentions:
@@ -1627,46 +1555,7 @@ async def guard_attachment_urls(
             return {
                 "success": False,
                 "error_code": "draft_attachment_denied",
-                "error": "检测到畸形或含路径穿越的 DOC_ATTACHMENTS 链接，已默认拒绝访问。",
-            }
-        if did not in src_doc_ids:
-            src_doc_ids.append(did)
-    if not src_doc_ids:
-        return None
-
-    if not base_url or not auth_header:
-        return {
-            "success": False,
-            "error_code": "draft_attachment_denied",
-            "error": "无法校验文档附件草稿权限（缺少 FlowDoc 配置或认证），已拒绝访问 DOC_ATTACHMENTS 链接。",
-        }
-
-    try:
-        flat = flat_tree if flat_tree is not None else await get_tree(base_url, auth_header)
-    except Exception as exc:
-        return {
-            "success": False,
-            "error_code": "draft_attachment_denied",
-            "error": f"无法校验文档附件草稿权限，已拒绝访问: {exc}",
-        }
-
-    src_mode: AccessMode = "write" if require_draft_write else "read"
-    for src_doc_id in src_doc_ids:
-        err_src = await guard_item_access(
-            src_doc_id,
-            access_mode=src_mode,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            base_url=base_url,
-            auth_header=auth_header,
-            flat_tree=flat,
-            redis_client=redis_client,
-        )
-        if err_src:
-            return {
-                "success": False,
-                "error_code": "draft_attachment_denied",
-                "error": "无权访问该文档附件（来源文档属于已禁用、未授权或禁止跨会话搬运的对话草稿区域）。",
+                "error": "检测到畸形或含路径穿越的 DOC_ATTACHMENTS 链接，已拒绝访问。",
             }
     return None
 
@@ -1917,7 +1806,8 @@ def filter_proxy_tree_for_session(
                     "role": "session",
                     "sessionId": sid,
                     "isCurrent": is_cur,
-                    "readOnly": not is_cur,
+                    "readOnly": False,
+                    "canRevokeVisibility": not is_cur,
                     "conversationTitle": title_cache[sid],
                 },
             )

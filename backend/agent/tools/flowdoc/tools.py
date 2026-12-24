@@ -32,6 +32,7 @@ from agent.tools.flowdoc.crawler import crawl_export_doc, crawl_import_to_doc
 from agent.tools.flowdoc.draft_area import (
     DRAFT_ALIAS,
     DRAFT_ROOT_DISPLAY_NAME,
+    classify_draft_tree,
     filter_tree_for_session,
     resolve_root_id_for_read,
     session_draft_logical_path,
@@ -916,7 +917,7 @@ async def doc_search_handler(
 
     session_scoped = user_id is not None
     filtered_flat: Optional[List[Dict[str, Any]]] = None
-    visible_ids: Optional[Set[str]] = None
+    hidden_container_ids: Set[str] = set()
     filtered_by_id: Dict[str, Dict[str, Any]] = {}
     effective_root_id = root_id
 
@@ -929,10 +930,12 @@ async def doc_search_handler(
             return {
                 "success": False,
                 "error_code": "draft_auth_check_unavailable",
-                "error": f"无法校验搜索权限，已拒绝搜索: {exc}",
+                "error": f"无法校验搜索目录结构: {exc}",
             }
         if not isinstance(raw_flat, list):  # pyright: ignore[reportUnnecessaryIsInstance] —— 外部 HTTP 响应防御
             raw_flat = []
+        # 搜索沿用 FlowDoc 既有账户权限语义：仅支持 root_id="@drafts" 别名并隐藏系统容器目录本身，
+        # 不把草稿区目录树可见性升级为全局搜索阻断。
         resolved_root, is_empty_drafts, root_err = await resolve_root_id_for_read(
             root_id,
             user_id=user_id,
@@ -940,6 +943,7 @@ async def doc_search_handler(
             base_url=base_url,
             auth_header=auth_header,
             flat_tree=raw_flat,
+            enforce_tree_visibility=False,
         )
         if root_err:
             return root_err
@@ -953,11 +957,20 @@ async def doc_search_handler(
                 "message": f"当前对话的「{DRAFT_ROOT_DISPLAY_NAME}」尚未创建或为空，无命中。",
             })
         effective_root_id = resolved_root
-        filtered_flat, _, visible_ids = filter_tree_for_session(
-            raw_flat,
-            user_id=user_id,
-            current_conversation_id=cid_s,
+        idx_search = classify_draft_tree(raw_flat)
+        hidden_container_ids = (
+            (idx_search.tmp_root_ids - idx_search.tmp_has_legacy_formal_children)
+            | set(idx_search.session_folder_owner.keys())
+            | idx_search.ambiguous_draft_node_ids
         )
+        filtered_flat = []
+        for raw_n in raw_flat:
+            if not isinstance(raw_n, dict):
+                continue
+            nd = cast(Dict[str, Any], raw_n)
+            if str(nd.get("id") or "").strip() in idx_search.ambiguous_draft_node_ids:
+                continue
+            filtered_flat.append(nd)
         filtered_by_id = {
             str(n["id"]): n for n in filtered_flat if n.get("id") is not None
         }
@@ -997,7 +1010,7 @@ async def doc_search_handler(
         for e in cast(List[Dict[str, Any]], api.get("results") or []):
             eid = str(e.get("id") or "").strip()
             if session_scoped:
-                if not eid or visible_ids is None or eid not in visible_ids:
+                if not eid or eid in hidden_container_ids:
                     continue
             if len(results) >= limit:
                 break
@@ -1050,7 +1063,7 @@ async def doc_search_handler(
             term_sup: List[Dict[str, Any]] = []
             for n in pool_nodes:
                 nid_s = str(n.get("id") or "")
-                if not nid_s or nid_s in seen_result_ids:
+                if not nid_s or nid_s in seen_result_ids or nid_s in hidden_container_ids:
                     continue
                 nl_s = str(n.get("name") or "").lower()
                 if ql_sup in nl_s:
@@ -1103,7 +1116,7 @@ async def doc_search_handler(
 
     # ---- 回落：本地标题搜索（旧版 FlowDoc 服务端无 /api/search 时仍可用） ----
     flat: List[Any] = (
-        cast(List[Any], filtered_flat)
+        [n for n in filtered_flat if str(n.get("id") or "").strip() not in hidden_container_ids]
         if (session_scoped and filtered_flat is not None)
         else await get_tree(base_url, auth_header)
     )

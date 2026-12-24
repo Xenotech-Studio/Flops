@@ -234,7 +234,7 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
     const primary = folderNodes[0];
     const ds = getNodeMeta(primary)?._draftSection || null;
     const isCurrent = mode === "session" && (Boolean(ds?.isCurrent) || (Boolean(currentCid) && sessionId === currentCid));
-    const readOnly = mode === "session" ? (typeof ds?.readOnly === "boolean" ? ds.readOnly : !isCurrent) : false;
+    const readOnly = mode === "session" && typeof ds?.readOnly === "boolean" ? ds.readOnly : false;
     if (readOnly) {
       for (const did of groupDescendantIds) readOnlyNodeIds.add(did);
     }
