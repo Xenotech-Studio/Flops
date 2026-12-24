@@ -25,7 +25,7 @@ import {
   isParentMetaChildConv,
   base64ToBytes,
   aesGcmDecrypt,
-} from '../flops-chat-ui';
+} from '../flops-chat-ui/crypto/index.js';
 
 export function decryptConvListTitles(list) {
   if (!Array.isArray(list) || list.length === 0) return list;

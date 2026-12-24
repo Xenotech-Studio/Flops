@@ -24,25 +24,30 @@ export function sanitizeDraftConversationTitle(raw, sessionId = "") {
   if (s.startsWith(SESSION_DRAFT_PREFIX)) return "";
   if (sessionId) {
     const sid = String(sessionId).trim();
-    if (s === sid || (sid.length >= 8 && s === `对话 · ${sid.slice(0, 8)}`)) return "";
+    if (s === sid || s === `对话 · ${sid.slice(0, 8)}`) return "";
   }
   return s;
 }
 
 function disambiguateDraftGroupLabels(groups) {
-  const counts = new Map();
+  const reserved = new Set(groups.map((g) => g.label));
+  const claimed = new Set();
+  const nextIdxByBase = new Map();
   for (const g of groups) {
-    counts.set(g.label, (counts.get(g.label) || 0) + 1);
-  }
-  const seen = new Map();
-  for (const g of groups) {
-    const total = counts.get(g.label) || 0;
-    if (total <= 1) continue;
-    const idx = (seen.get(g.label) || 0) + 1;
-    seen.set(g.label, idx);
-    if (idx > 1) {
-      g.label = `${g.label} (${idx})`;
+    const base = g.label;
+    if (!claimed.has(base)) {
+      claimed.add(base);
+      continue;
     }
+    let n = nextIdxByBase.get(base) || 2;
+    let candidate = `${base} (${n})`;
+    while (claimed.has(candidate) || reserved.has(candidate)) {
+      n += 1;
+      candidate = `${base} (${n})`;
+    }
+    nextIdxByBase.set(base, n + 1);
+    claimed.add(candidate);
+    g.label = candidate;
   }
 }
 

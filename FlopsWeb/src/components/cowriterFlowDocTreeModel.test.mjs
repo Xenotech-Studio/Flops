@@ -424,3 +424,98 @@ test("draft group labels show readable conversation titles, fall back to 未命�
     assert.doesNotMatch(g.label, /aaaa1111|cccc2222|eeee3333|99994444|session-drafts|encrypted/i);
   }
 });
+
+test("partitionFlowDocDrafts prevents duplicate collision with literal '周报 (2)' and strips short-ID legacy labels", () => {
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "tmp", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+    { id: "sf_1", type: "folder", parentId: "tmp", name: "session-drafts-s1", meta: { systemRole: "session_draft_area", sessionId: "s1" } },
+    { id: "d1", type: "document", parentId: "sf_1", name: "稿1", updatedAt: 400 },
+    { id: "sf_2", type: "folder", parentId: "tmp", name: "session-drafts-s2", meta: { systemRole: "session_draft_area", sessionId: "s2" } },
+    { id: "d2", type: "document", parentId: "sf_2", name: "稿2", updatedAt: 300 },
+    { id: "sf_3", type: "folder", parentId: "tmp", name: "session-drafts-s3", meta: { systemRole: "session_draft_area", sessionId: "s3" } },
+    { id: "d3", type: "document", parentId: "sf_3", name: "稿3", updatedAt: 200 },
+    {
+      id: "sf_short",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-abc",
+      meta: { systemRole: "session_draft_area", sessionId: "abc", _draftSection: { role: "session", sessionId: "abc", conversationTitle: "对话 · abc" } },
+    },
+    { id: "d4", type: "document", parentId: "sf_short", name: "稿4", updatedAt: 100 },
+  ];
+  const idx = buildFlowDocTreeIndex(flat);
+  const res = partitionFlowDocDrafts(idx, "root", {
+    mode: "all",
+    conversationTitleById: new Map([
+      ["s1", "周报"],
+      ["s2", "周报"],
+      ["s3", "周报 (2)"],
+    ]),
+  });
+  assert.deepEqual(res.groups.map((g) => g.label), ["周报", "周报 (3)", "周报 (2)", "未命名对话"]);
+  assert.equal(new Set(res.groups.map((g) => g.label)).size, res.groups.length);
+});
+
+test("Web Chat.jsx decrypts ciphertext sidebar snapshot via decryptConvListTitles and listens to KCONV_CACHE_UPDATED_EVENT", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const chatSrc = fs.readFileSync(path.join(dir, "../pages/Chat.jsx"), "utf8");
+  assert.match(chatSrc, /decryptConvListTitles\s*\(\s*rawList\s*\)/);
+  assert.match(chatSrc, /KCONV_CACHE_UPDATED_EVENT/);
+
+  // Real AES-GCM ciphertext snapshot -> decryptConvListTitles -> partitionFlowDocDrafts
+  const {
+    bytesToBase64,
+    clearCachedKConv,
+    encryptTitleWithKConv,
+    generateKConvAndBlob,
+  } = await import("../flops-chat-ui/crypto/index.js");
+  const { decryptConvListTitles } = await import("../utils/convTitleDecrypt.js");
+
+  clearCachedKConv();
+  const kUser = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) kUser[i] = (i * 13 + 5) & 0xff;
+  const { kConvBytes, kConvBlobB64 } = generateKConvAndBlob(kUser);
+  const ct = encryptTitleWithKConv("Web加密草稿标题", kConvBytes);
+
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      localStorage: {
+        getItem: (k) => (k === "flops_kUser" ? bytesToBase64(kUser) : null),
+      },
+    };
+    const rawSnapshot = [
+      {
+        id: "web_enc_1",
+        title: "[encrypted title]",
+        encrypted: true,
+        title_ciphertext: ct,
+        k_conv_blob: kConvBlobB64,
+      },
+    ];
+    const decrypted = decryptConvListTitles(rawSnapshot);
+    const titleMap = new Map();
+    for (const item of decrypted) {
+      if (!item.locked_reason && item.title) titleMap.set(item.id, item.title);
+    }
+    const flat = [
+      { id: "root", type: "folder", parentId: null, name: "Root" },
+      { id: "tmp", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+      { id: "sf_1", type: "folder", parentId: "tmp", name: "session-drafts-web_enc_1", meta: { systemRole: "session_draft_area", sessionId: "web_enc_1" } },
+      { id: "d1", type: "document", parentId: "sf_1", name: "草稿1", updatedAt: 100 },
+    ];
+    const res = partitionFlowDocDrafts(buildFlowDocTreeIndex(flat), "root", {
+      mode: "all",
+      conversationTitleById: titleMap,
+    });
+    assert.deepEqual(res.groups.map((g) => g.label), ["Web加密草稿标题"]);
+  } finally {
+    clearCachedKConv();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});

@@ -128,7 +128,11 @@ import {
   computeSlideTrackMax,
   createMicHoldDragController,
 } from '../flops-chat-ui';
-import { notifyKConvCacheUpdated } from '../utils/convTitleDecrypt.js';
+import {
+  decryptConvListTitles,
+  KCONV_CACHE_UPDATED_EVENT,
+  notifyKConvCacheUpdated,
+} from '../utils/convTitleDecrypt.js';
 import {
   SUBAGENT_CHILD_SPAWNED_EVENT,
 } from '../utils/subagentAccessEvents.js';
@@ -2430,13 +2434,23 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleOwnedConversationIdsChange = useCallback((key, ids) => {
     setOwnedConvIdsBucket({ accountKey: key, ids });
   }, []);
+  const [kConvCacheTick, setKConvCacheTick] = useState(0);
+  useEffect(() => {
+    const onCacheUpdated = () => setKConvCacheTick((t) => t + 1);
+    window.addEventListener(KCONV_CACHE_UPDATED_EVENT, onCacheUpdated);
+    return () => window.removeEventListener(KCONV_CACHE_UPDATED_EVENT, onCacheUpdated);
+  }, []);
   const conversationTitleById = useMemo(() => {
     const map = new Map();
     if (authenticated && user?.id) {
       const snap = readSidebarSnapshot(String(user.id));
-      const list = Array.isArray(snap?.conversations) ? snap.conversations : [];
+      const rawList = Array.isArray(snap?.conversations) ? snap.conversations : [];
+      // 快照存的是服务端密文形态（title_ciphertext + k_conv_blob），需经既有
+      // decryptConvListTitles 用本机已解锁的 K_user / K_conv 缓存静默解密（不弹窗、不触发批量授权）
+      const list = decryptConvListTitles(rawList);
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i];
+        if (item?.locked_reason) continue;
         const cid = String(item?.id ?? '').trim();
         const title = typeof item?.title === 'string' ? item.title.trim() : '';
         if (cid && title) map.set(cid, title);
@@ -2444,9 +2458,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
     const loadedId = conversation?.id != null ? String(conversation.id).trim() : '';
     const loadedTitle = typeof conversation?.title === 'string' ? conversation.title.trim() : '';
-    if (loadedId && loadedTitle) map.set(loadedId, loadedTitle);
+    if (loadedId && loadedTitle && !conversation?.locked_reason) map.set(loadedId, loadedTitle);
     return map;
-  }, [authenticated, user?.id, ownedConvIdsBucket, conversation?.id, conversation?.title]);
+  }, [authenticated, user?.id, ownedConvIdsBucket, kConvCacheTick, conversation?.id, conversation?.title, conversation?.locked_reason]);
 
   const ownedConversationIds = useMemo(() => {
     if (!archiveAccountKey) return new Set();
