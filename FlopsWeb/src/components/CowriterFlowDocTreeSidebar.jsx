@@ -5,7 +5,7 @@ import TreeSelectionActions from "./TreeSelectionActions.jsx";
 import "./treeSelection.css";
 import { useTreeReveal } from "./useTreeReveal.js";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Folder, Link2, Search, X } from "lucide-react";
+import { Check, ChevronRight, Folder, Inbox, Link2, Search, X } from "lucide-react";
 import {
   FileText as FlowDocFileTextIcon,
   FileTextWithChildren,
@@ -38,7 +38,16 @@ function isOpenableDocType(type) {
   );
 }
 
-function FlowDocTreeDocGlyph({ nodeType, hasKids, branchOpen }) {
+const COOPERATE_INBOX_FOLDER_ID = "__flowdoc_coop_inbox__";
+
+function isCooperateInboxNode(nodeType, nodeId) {
+  return nodeType === "cooperateInbox" || idEq(nodeId, COOPERATE_INBOX_FOLDER_ID);
+}
+
+function FlowDocTreeDocGlyph({ nodeType, nodeId, hasKids, branchOpen }) {
+  if (isCooperateInboxNode(nodeType, nodeId)) {
+    return <Inbox size={14} strokeWidth={2} />;
+  }
   if (nodeType === "folder") {
     return <Folder size={14} strokeWidth={2} />;
   }
@@ -120,7 +129,7 @@ function FlowDocTreeRows({
                 <span className="cowriter-flowdoc-tree-chevron-spacer" aria-hidden />
               )}
               <span className="cowriter-flowdoc-tree-icon" aria-hidden>
-                <FlowDocTreeDocGlyph nodeType={node.type} hasKids={hasKids} branchOpen={open} />
+                <FlowDocTreeDocGlyph nodeType={node.type} nodeId={node.id} hasKids={hasKids} branchOpen={open} />
               </span>
               <div className="cowriter-flowdoc-tree-label-with-marker">
                 {isOpenableDoc ? (

@@ -614,3 +614,21 @@ test("Chat sidebar session mode separates single-level current folder (本对话
   assert.match(visPanelSrc, /method:\s*'DELETE'/);
   assert.match(visPanelSrc, /method:\s*'POST'/);
 });
+
+test("CowriterFlowDocTreeSidebar renders lucide Inbox glyph for cooperateInbox node without altering folder/doc icons", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sidebarSrc = fs.readFileSync(path.join(dir, "CowriterFlowDocTreeSidebar.jsx"), "utf8");
+
+  assert.match(sidebarSrc, /import\s*\{[^}]*\bInbox\b[^}]*\}\s*from\s*"lucide-react"/);
+  assert.match(sidebarSrc, /nodeType === "cooperateInbox"/);
+  assert.match(sidebarSrc, /__flowdoc_coop_inbox__/);
+  assert.match(sidebarSrc, /<Inbox size=\{14\} strokeWidth=\{2\} \/>/);
+  assert.match(sidebarSrc, /<FlowDocTreeDocGlyph nodeType=\{node\.type\} nodeId=\{node\.id\} hasKids=\{hasKids\} branchOpen=\{open\} \/>/);
+  assert.match(sidebarSrc, /<Folder size=\{14\} strokeWidth=\{2\} \/>/);
+  assert.match(sidebarSrc, /<FileTextWithChildrenOpened size=\{14\} \/>/);
+  assert.match(sidebarSrc, /<FileTextWithChildren size=\{14\} \/>/);
+  assert.match(sidebarSrc, /<FlowDocFileTextIcon size=\{14\} \/>/);
+});
