@@ -209,7 +209,7 @@ import {
   modelConfigSnapshotFromApiData,
   resolveLandingLanguage,
 } from '../utils/modelLandingState.js';
-import { Paperclip, ListTree, Monitor, ExternalLink } from 'lucide-react';
+import { Paperclip, ListTree, Monitor, Settings } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
@@ -11447,7 +11447,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                         }}
                                         onFocus={() => setSlashMenuActiveIdx(idx)}
                                       >
-                                        <ExternalLink size={13} strokeWidth={1.9} aria-hidden="true" />
+                                        <Settings size={13} strokeWidth={1.9} aria-hidden="true" />
                                       </button>
                                     </div>
                                   );
