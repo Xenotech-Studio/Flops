@@ -229,3 +229,120 @@ def test_flops_runner_suspend_and_sync_serialize_through_runtime_lane(monkeypatc
         assert op_starts[-1] == "start:patch:updated_at"
 
     asyncio.run(go())
+
+
+def test_cleanup_failed_interaction_resume_and_x_research_shielded_under_cancel(monkeypatch: Any) -> None:
+    import pytest
+    from agent.conversation_system import flops_runner
+    from agent.conversation_system.x_research_runner import XResearchRunner
+    from flops_agent.engine.execution import RunStatus
+
+    class BlockingDB(InMemoryDatabase):
+        def __init__(self) -> None:
+            super().__init__()
+            self._guard = threading.Lock()
+            self.active = 0
+            self.max_concurrent = 0
+            self.block_next_patch: Optional[tuple[threading.Event, threading.Event]] = None
+
+        def patch_meta(
+            self, session_id: str, fields: Dict[str, Any], *,
+            owner_id: str = "", keys: Optional[Mapping[str, Any]] = None,
+        ) -> None:
+            with self._guard:
+                self.active += 1
+                self.max_concurrent = max(self.max_concurrent, self.active)
+                blocker = self.block_next_patch
+                self.block_next_patch = None
+            try:
+                if blocker is not None:
+                    entered, release = blocker
+                    entered.set()
+                    assert release.wait(5.0)
+                super().patch_meta(session_id, fields, owner_id=owner_id, keys=keys)
+            finally:
+                with self._guard:
+                    self.active -= 1
+
+    async def go() -> None:
+        db = BlockingDB()
+        rt = Runtime(database=db)
+        session = Session("test-conv-resume-clean", owner_id="test-owner-clean")
+        expected = {"kind": "sensitive_review", "review_id": "rev_old", "tool_call_id": "tc_old"}
+        await rt.mark_session_suspended_async(session, expected)
+
+        monkeypatch.setattr(flops_runner, "is_interaction_still_pending", lambda *a, **kw: False)
+        monkeypatch.setattr(flops_runner, "cleanup_interaction_record", lambda *a, **kw: None)
+
+        runner = SimpleNamespace(
+            runtime=rt,
+            session=session,
+            user_id="test-owner-clean",
+            conversation_id="test-conv-resume-clean",
+            request_id="req-clean",
+            chat_run_id="run-clean",
+            resume_user_interaction=True,
+            _interaction_resume_marker=expected,
+            _interaction_resume_cleaned=False,
+            _error_message="boom",
+        )
+
+        entered = threading.Event()
+        release = threading.Event()
+        db.block_next_patch = (entered, release)
+
+        clean_task = asyncio.create_task(
+            flops_runner.FlopsRunner._cleanup_failed_interaction_resume(runner)  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage]
+        )
+        assert await asyncio.to_thread(entered.wait, 3.0)
+        # Concurrent marker write arrives while cleanup is mid-patch and gets cancelled repeatedly.
+        new_marker = {"kind": "sensitive_review", "review_id": "rev_new", "tool_call_id": "tc_new"}
+        mark_task = asyncio.create_task(rt.mark_session_suspended_async(session, new_marker))
+        for _ in range(3):
+            clean_task.cancel()
+            await asyncio.sleep(0.01)
+        assert not clean_task.done()
+        assert not mark_task.done()
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(clean_task, 3.0)
+        await asyncio.wait_for(mark_task, 3.0)
+
+        assert db.max_concurrent == 1
+        final_marker = (db.load_meta("test-conv-resume-clean", owner_id="test-owner-clean") or {}).get(
+            session.suspended_field
+        )
+        assert final_marker == new_marker
+
+        # Also verify XResearchRunner.finalize routes patch_meta through Runtime.patch_session_meta.
+        xsess = Session("test-x-conv", owner_id="test-owner-clean")
+        xsess.messages.append({"role": "assistant", "content": "result"})
+        called_via_runtime: List[Dict[str, Any]] = []
+        orig_patch = rt.patch_session_meta
+
+        async def _spy_patch(sess: Session, patch: Mapping[str, Any], *, keys: Optional[Mapping[str, Any]] = None) -> None:
+            called_via_runtime.append(dict(patch))
+            await orig_patch(sess, patch, keys=keys)
+
+        monkeypatch.setattr(rt, "patch_session_meta", _spy_patch)
+        xrunner = SimpleNamespace(
+            runtime=rt,
+            session=xsess,
+            keys={},
+            reply_saved=True,
+            stream_acc=None,
+            assistant_text="",
+            reasoning_text="",
+            upstream_status="completed",
+            research_usage={"cost_status": "known"},
+            search_performed=True,
+            run=SimpleNamespace(id="xrun-1"),
+            persist=lambda: rt.persist_session_delta(xsess, keys={}),
+        )
+        await XResearchRunner.finalize(xrunner, RunStatus.DONE)  # type: ignore[arg-type]
+        assert len(called_via_runtime) == 1
+        assert called_via_runtime[0]["x_research_execution_status"] == "done"
+        assert called_via_runtime[0]["x_research_last_run_id"] == "xrun-1"
+
+    asyncio.run(go())

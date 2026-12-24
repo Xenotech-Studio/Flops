@@ -294,8 +294,11 @@ async def _execute(function_name: str, arguments: dict[str, Any], *, user_id: st
         previous = previous_options(session.messages, user_id=user_id, model=config["model"], k_conv=key)
         options = x_research.search_options(a.get("search_options"), previous)
         if title is not None and not starting:
-            await asyncio.to_thread(database.patch_meta, cid,
-                {"title": title, "title_source": "grok.research.explicit", "title_user_set": True}, owner_id=user_id, keys=keys)
+            await runtime.patch_session_meta(
+                session,
+                {"title": title, "title_source": "grok.research.explicit", "title_user_set": True},
+                keys=keys,
+            )
         patch_conversation_root_meta(r, f"conversation:{user_id}:{cid}",
             {"subagent_track": track, "subagent_spawner_conversation_id": parent_id, "x_research_execution_status": "running", "x_research_last_usage": {"cost_status": "unknown"}, "x_research_search_performed": False})
         session.meta.update(subagent_track=track, subagent_spawner_conversation_id=parent_id)

@@ -218,10 +218,12 @@ class XResearchRunner(Runner):
         database = self.runtime.database
         if database is None:
             raise RuntimeError("Research requires persistent storage")
-        await asyncio.to_thread(database.patch_meta, self.session.session_id,
+        await self.runtime.patch_session_meta(
+            self.session,
             {k: self.session.meta[k] for k in ("x_research_execution_status", "x_research_last_usage",
                                               "x_research_search_performed", "x_research_last_run_id")},
-            owner_id=self.session.owner_id, keys=self.keys)
+            keys=self.keys,
+        )
 
     @override
     async def on_run_end(self, status: RunStatus) -> None:

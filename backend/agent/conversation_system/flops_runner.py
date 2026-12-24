@@ -1534,7 +1534,13 @@ class FlopsRunner(Runner):
         return out
 
     def _land_arrivals(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Resolve durable references at both step and turn boundaries before history/wire."""
+        """Resolve durable references at synchronous ``append_arrivals`` boundaries.
+
+        Note: ``Runner.append_arrivals`` is a synchronous framework hook, so
+        synchronous hook call sites cannot ``await`` the async session I/O lane
+        without breaking subclass compatibility; async callers (e.g.
+        ``_turn_end``) should use :meth:`_land_arrivals_async`.
+        """
         out: List[Dict[str, Any]] = []
         for message in arrived:
             durable_id = message.get("_durable_input_id")
@@ -1542,6 +1548,20 @@ class FlopsRunner(Runner):
                 # Flush the preceding tool step before admitting input at its exact tail.
                 # The admission itself and its receipt share a single SQLite transaction.
                 _kernel_sync_session(self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] -- production runtime always has a database
+                delivered = self._deliver_durable_input(str(durable_id), expected_arrival="injection")
+                out.extend(super().append_arrivals(delivered))
+            else:
+                out.extend(super().append_arrivals([message]))
+        return out
+
+    async def _land_arrivals_async(self, arrived: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Async counterpart for ``_turn_end``: flushes via Runtime's serialized,
+        cancel-shielded session I/O lane before admitting durable input."""
+        out: List[Dict[str, Any]] = []
+        for message in arrived:
+            durable_id = message.get("_durable_input_id")
+            if durable_id:
+                await self.runtime.persist_session_delta(self.session, keys=self.keys)
                 delivered = self._deliver_durable_input(str(durable_id), expected_arrival="injection")
                 out.extend(super().append_arrivals(delivered))
             else:
@@ -2992,54 +3012,27 @@ class FlopsRunner(Runner):
             return
 
         db: Any = getattr(getattr(self, "runtime", None), "database", None)
-        lock_fn: Any = getattr(getattr(self, "runtime", None), "_database_lock", None)
 
-        async def _load_stored_marker() -> Any:
-            if db is not None and callable(getattr(db, "load_meta", None)):
-                meta_now: Any = await asyncio.to_thread(
-                    functools.partial(db.load_meta, self.conversation_id, owner_id=self.user_id)
-                )
-                if isinstance(meta_now, dict):
-                    return cast(Dict[str, Any], meta_now).get(self.session.suspended_field)
-            from_redis = get_pending_user_interaction(self.user_id, self.conversation_id)
-            if from_redis is not None:
-                return from_redis
-            return (self.session.meta or {}).get(self.session.suspended_field)
+        def _matches_expected(stored: Any) -> bool:
+            return interaction_markers_match(stored, expected)
 
         matched = False
         try:
-            if callable(lock_fn):
-                db_lock: Any = lock_fn(self.session)
-                async with db_lock:
-                    stored = await _load_stored_marker()
-                    if interaction_markers_match(stored, expected):
-                        matched = True
-                        self.session.clear_pending_interaction()
-                        patch = getattr(db, "patch_meta", None) if db is not None else None
-                        if callable(patch):
-                            await asyncio.to_thread(
-                                functools.partial(
-                                    patch,
-                                    self.conversation_id,
-                                    {self.session.suspended_field: None},
-                                    owner_id=self.user_id,
-                                )
-                            )
+            if db is not None and self.runtime is not None:  # pyright: ignore[reportUnnecessaryComparison] -- runtime may be absent on synthetic test stubs
+                matched = await self.runtime.clear_session_suspended_if(
+                    self.session,
+                    _matches_expected,
+                )
             else:
-                stored = await _load_stored_marker()
+                from_redis = get_pending_user_interaction(self.user_id, self.conversation_id)
+                stored = (
+                    from_redis
+                    if from_redis is not None
+                    else (self.session.meta or {}).get(self.session.suspended_field)
+                )
                 if interaction_markers_match(stored, expected):
                     matched = True
                     self.session.clear_pending_interaction()
-                    patch = getattr(db, "patch_meta", None) if db is not None else None
-                    if callable(patch):
-                        await asyncio.to_thread(
-                            functools.partial(
-                                patch,
-                                self.conversation_id,
-                                {self.session.suspended_field: None},
-                                owner_id=self.user_id,
-                            )
-                        )
         except Exception:
             logger.warning(
                 "[%s] failed interaction resume compare-and-clear error conv=%s",
@@ -4761,9 +4754,8 @@ class FlopsRunner(Runner):
                 _proj_l1["as_of"] = _proj_snap["as_of"]
                 _db = getattr(self.runtime, "database", None)
                 if _db is not None:
-                    await asyncio.to_thread(
-                        functools.partial(_db.patch_meta,
-                            self.conversation_id, {"context_projection_snapshot": _proj_snap}, owner_id=self.user_id),
+                    await self.runtime.patch_session_meta(
+                        self.session, {"context_projection_snapshot": _proj_snap},
                     )
             except Exception:
                 pass
@@ -5857,9 +5849,10 @@ class FlopsRunner(Runner):
         穿插优先于任务事件：它是用户显式的「现在就要」，排在自动化事件之前。
         待发队列不在此消费 —— 它起新一轮（见 pending_input 文档）。"""
         # 1) 穿插队列：本 run 就地消费、续跑回应（arrival=injection，内联进工作块）
-        # Inbox entries can be durable references, not messages. Use the same
-        # admission path as tool steps; never append or emit a reference shell.
-        arrived = self._land_arrivals(await self.pending_input())
+        # Inbox entries can be durable references, not messages. Use the async
+        # admission path so flushing stays inside Runtime's serialized,
+        # cancel-shielded session I/O lane.
+        arrived = await self._land_arrivals_async(await self.pending_input())
         if arrived:
             try:
                 # run 内落库：框架细粒度 persist，纯尾部追加，同 on_step_end 落库同款原语。
@@ -6536,17 +6529,13 @@ async def execute_manual_compaction(
             if stored_count == len(display_messages):
                 session.meta["context_projection_snapshot"] = proj_snap
                 session.meta[context_usage.SNAPSHOT_KEY] = usage_snap
-                await asyncio.to_thread(
-                    functools.partial(
-                        db.patch_meta,
-                        conversation_id,
-                        {
-                            "active_context_summary_id": aid,
-                            "context_projection_snapshot": proj_snap,
-                            context_usage.SNAPSHOT_KEY: usage_snap,
-                        },
-                        owner_id=user_id,
-                    ),
+                await runtime.patch_session_meta(
+                    session,
+                    {
+                        "active_context_summary_id": aid,
+                        "context_projection_snapshot": proj_snap,
+                        context_usage.SNAPSHOT_KEY: usage_snap,
+                    },
                 )
 
         public_usage = context_usage.context_usage_for_api(
