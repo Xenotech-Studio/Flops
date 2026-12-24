@@ -2016,6 +2016,79 @@ async def guard_proxy_item_access(
     return None
 
 
+async def inspect_session_draft_folders(
+    *,
+    base_url: str,
+    auth_header: str,
+    user_id: str,
+    conversation_ids: Iterable[str],
+) -> Dict[str, Any]:
+    """只读检查给定对话集合在 FlowDoc 中是否存在会话草稿目录或歧义草稿节点（绝不执行任何删除）。
+
+    用于安全止血期 fail-closed 护栏：
+    - 未配置 `base_url`（非 FlowDoc 环境/隔离单测）→ `ok=True, has_drafts=False`；
+    - 配置了 `base_url` 但缺 `auth_header` 或 `get_tree` 异常 → `ok=False, has_drafts=True`（保守拒绝）；
+    - 任一目标对话存在草稿目录，或树中存在歧义草稿节点导致无法可靠识别草稿归属 → `ok=True, has_drafts=True`（保守拒绝）。
+    """
+    uid = (user_id or "").strip()
+    cids: List[str] = []
+    seen: Set[str] = set()
+    for raw_cid in conversation_ids:
+        sid = _normalize_session_id(raw_cid)
+        if sid and sid not in seen:
+            seen.add(sid)
+            cids.append(sid)
+    if not uid or not cids:
+        return {
+            "ok": False,
+            "has_drafts": True,
+            "error_code": "invalid_identity",
+            "http_status": 400,
+            "reason": "invalid_identity",
+            "draft_cids": [],
+            "ambiguous_ids": [],
+        }
+    if not base_url:
+        return {
+            "ok": True,
+            "has_drafts": False,
+            "reason": "flowdoc_unconfigured",
+            "draft_cids": [],
+            "ambiguous_ids": [],
+        }
+    if not auth_header:
+        return {
+            "ok": False,
+            "has_drafts": True,
+            "error_code": "flowdoc_auth_unavailable",
+            "http_status": 503,
+            "reason": "FlowDoc auth header unavailable",
+            "draft_cids": [],
+            "ambiguous_ids": [],
+        }
+    try:
+        flat = await get_tree(base_url, auth_header)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "has_drafts": True,
+            "error_code": "flowdoc_tree_unavailable",
+            "http_status": 503,
+            "reason": str(exc),
+            "draft_cids": [],
+            "ambiguous_ids": [],
+        }
+    index = classify_draft_tree(flat)
+    draft_cids = [sid for sid in cids if bool(index.session_folder_ids_by_session.get(sid))]
+    ambiguous_ids = sorted(index.ambiguous_draft_node_ids)
+    return {
+        "ok": True,
+        "has_drafts": bool(draft_cids or ambiguous_ids),
+        "draft_cids": draft_cids,
+        "ambiguous_ids": ambiguous_ids,
+    }
+
+
 async def cleanup_session_draft_folder(
     *,
     base_url: str,
