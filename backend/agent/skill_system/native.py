@@ -14,7 +14,14 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, List, Optional, Set
+import re
+import textwrap
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
+
+try:
+    import yaml as _yaml
+except ImportError:  # pragma: no cover
+    _yaml = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -78,33 +85,120 @@ def load_native_skills(skills_dir: Optional[str] = None) -> int:
 
 # ── 内部工具函数 ─────────────────────────────────────────────────────────────
 
-def _extract_description(raw: str) -> str:
-    """从 SKILL.md frontmatter 提取 description 字段。"""
+_FM_OPEN_RE = re.compile(r"^---[ \t]*(?:\r?\n)")
+_FM_CLOSE_RE = re.compile(r"^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)", re.MULTILINE)
+_BLOCK_SCALAR_HEADER_RE = re.compile(r"^([>|])([+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$")
+_TOP_LEVEL_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+)[ \t]*:(.*)$")
+
+
+def _split_frontmatter(raw: str) -> Tuple[Optional[str], str]:
     text = (raw or "").lstrip("\ufeff")
-    if not text.startswith("---"):
+    m_open = _FM_OPEN_RE.match(text)
+    if not m_open:
+        return None, text
+    rest = text[m_open.end():]
+    m_close = _FM_CLOSE_RE.search(rest)
+    if not m_close:
+        return None, text
+    return rest[:m_close.start()], rest[m_close.end():]
+
+
+def _extract_description_from_mapping(data: Any) -> Optional[str]:
+    if not isinstance(data, dict):
+        return None
+    mapping = cast(Dict[Any, Any], data)
+    if "description" in mapping:
+        val: Any = mapping["description"]
+    else:
+        val = None
+        for k, v in mapping.items():
+            if isinstance(k, str) and k.strip().lower() == "description":
+                val = v
+                break
+        else:
+            return None
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _isolate_description_snippet(fm_block: str) -> Optional[str]:
+    lines = fm_block.splitlines()
+    for idx, line in enumerate(lines):
+        if line != line.lstrip(" \t"):
+            continue
+        m = _TOP_LEVEL_KEY_RE.match(line)
+        if not m or m.group(1).lower() != "description":
+            continue
+        collected = [line]
+        for nxt in lines[idx + 1:]:
+            if nxt.strip() == "" or nxt[0] in (" ", "\t"):
+                collected.append(nxt)
+            else:
+                break
+        return "\n".join(collected)
+    return None
+
+
+def _extract_description(raw: str) -> str:
+    """从 SKILL.md frontmatter 使用标准安全 YAML 解析（yaml.safe_load）提取 description 字段。"""
+    fm_block, _ = _split_frontmatter(raw)
+    if fm_block is None:
         return ""
-    parts = text.split("---", 2)
-    if len(parts) < 3:
+    if _yaml is not None:
+        try:
+            desc = _extract_description_from_mapping(_yaml.safe_load(fm_block))
+            if desc is not None:
+                return desc
+        except Exception:
+            pass
+    snippet = _isolate_description_snippet(fm_block)
+    if snippet is None:
         return ""
-    for line in parts[1].splitlines():
-        stripped = line.strip().lower()
-        if stripped.startswith("description:"):
-            v = line.split(":", 1)[1].strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-                v = v[1:-1]
-            return v.strip()
-    return ""
+    if _yaml is not None:
+        try:
+            desc_one = _extract_description_from_mapping(_yaml.safe_load(snippet))
+            if desc_one is not None:
+                return desc_one
+        except Exception:
+            pass
+    lines = snippet.splitlines()
+    _, _, rhs_raw = lines[0].partition(":")
+    rhs = rhs_raw.strip()
+    cont = lines[1:]
+    m_block = _BLOCK_SCALAR_HEADER_RE.match(rhs)
+    if m_block:
+        style = m_block.group(1)
+        body_lines = textwrap.dedent("\n".join(cont)).splitlines()
+        while body_lines and not body_lines[0].strip():
+            body_lines.pop(0)
+        while body_lines and not body_lines[-1].strip():
+            body_lines.pop()
+        if style == "|":
+            return "\n".join(body_lines).strip()
+        paragraphs: List[str] = []
+        buf: List[str] = []
+        for ln in body_lines:
+            if not ln.strip():
+                if buf:
+                    paragraphs.append(" ".join(buf))
+                    buf = []
+            else:
+                buf.append(ln.strip())
+        if buf:
+            paragraphs.append(" ".join(buf))
+        return "\n".join(paragraphs).strip()
+    val = " ".join(([rhs] if rhs else []) + [ln.strip() for ln in cont if ln.strip()]).strip() if cont else rhs
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        inner = val[1:-1]
+        return (inner.replace("''", "'") if val[0] == "'" else inner).strip()
+    return val.strip()
 
 
 def _strip_frontmatter(raw: str) -> str:
     """去掉 --- frontmatter ---，返回正文。"""
-    text = (raw or "").lstrip("\ufeff")
-    if not text.startswith("---"):
-        return text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return text
-    return parts[2].lstrip("\n")
+    fm_block, body = _split_frontmatter(raw)
+    if fm_block is None:
+        return body
+    return body.lstrip("\r\n")
 
 
 # ── 查询接口 ─────────────────────────────────────────────────────────────────

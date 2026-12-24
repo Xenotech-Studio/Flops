@@ -4611,6 +4611,92 @@ html[data-theme="dark"] .assistant-doc-block {
   border-color: rgba(37, 99, 235, 0.25);
 }
 
+.slash-skill-menu__badge--local {
+  background: rgba(16, 185, 129, 0.1);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.28);
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-skill-menu__badge--cloud {
+  background: rgba(100, 116, 139, 0.1);
+  color: var(--color-text-muted, #64748b);
+  border-color: var(--color-border, #e2e4e9);
+}
+
+.slash-skill-menu__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px 6px;
+  border-bottom: 1px solid var(--color-border, #e2e4e9);
+  margin-bottom: 4px;
+}
+
+.slash-skill-menu__head-title {
+  font-size: 11.5px;
+  color: var(--color-text-muted, #71717a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slash-skill-menu__refresh {
+  background: none;
+  border: 1px solid var(--color-border, #e2e4e9);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--color-text-muted, #52525b);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.slash-skill-menu__refresh:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-text, #18181b) 6%, transparent);
+  color: var(--color-text, #18181b);
+}
+
+.slash-skill-menu__refresh:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.slash-skill-menu__notice {
+  padding: 5px 10px;
+  margin-bottom: 4px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+
+html[data-theme="dark"] .slash-skill-menu__badge--local {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+html[data-theme="dark"] .slash-skill-menu__notice {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
+.composer-skill-token__device {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.78;
+  margin-left: 3px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .slash-skill-menu__desc {
   font-size: 12.5px;
   color: var(--color-text-muted, #71717a);

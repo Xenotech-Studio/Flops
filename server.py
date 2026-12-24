@@ -16662,6 +16662,74 @@ def _direct_subagent_http_error(status_code: int, detail: str, code: str) -> HTT
     )
 
 
+def _slash_skill_http_error(status_code: int, detail: str, code: str) -> HTTPException:
+    """Build backwards-compatible HTTPException for structured slash_skill admission errors."""
+    return HTTPException(
+        status_code=status_code,
+        detail=detail,
+        headers={"X-Flops-Error-Code": code},
+    )
+
+
+def _resolve_slash_skill_at_admission(
+    request: Dict[str, Any],
+    user_id: str,
+    *,
+    check_live_online: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Validate and normalize optional structured ``slash_skill`` on chat/send_queue admission.
+
+    For ``source == "local"``:
+    - Verifies the user has access to ``device_id`` (owned or validly shared).
+    - When ``check_live_online`` is True (new sends/edits, not idempotent replays), verifies
+      the target device is currently online so offline selections fail fast with HTTP 409
+      instead of silently falling back or guessing another device.
+    - Populates authoritative ``device_name_snapshot`` and backfills ``skill_md_relative``
+      from the device's reported ``workspace_skills`` when omitted.
+    """
+    raw = request.get("slash_skill")
+    if raw is None:
+        return None
+    from agent.tools.slash_skill import normalize_slash_skill_payload, skill_dir_relative_from_md_path
+
+    spec, err = normalize_slash_skill_payload(raw)
+    if err or spec is None:
+        raise _slash_skill_http_error(400, err or "slash_skill 参数非法", "slash_skill_invalid")
+
+    if spec.get("source") == "local" and check_live_online:
+        did = str(spec.get("device_id") or "").strip()
+        dev = _load_accessible_device_record(user_id, did)
+        if dev is None:
+            raise _slash_skill_http_error(
+                403,
+                f"所选本地技能设备不可访问或已解绑（{did}），请刷新 / 菜单重新选择。",
+                "slash_skill_device_unauthorized",
+            )
+        live_name = str(dev.get("device_name") or spec.get("device_name_snapshot") or did).strip()[:128]
+        if live_name:
+            spec["device_name_snapshot"] = live_name
+        if dev.get("online") is not True:
+            raise _slash_skill_http_error(
+                409,
+                f"设备「{live_name or did}」当前离线，无法调用本地技能 /{spec['slug']}。请上线该设备或刷新 / 菜单选择其他在线设备。",
+                "slash_skill_device_offline",
+            )
+        if not spec.get("skill_md_relative"):
+            wsk = dev.get("workspace_skills")
+            if isinstance(wsk, list):
+                target_slug_l = str(spec["slug"]).lower()
+                for entry in cast(List[Any], wsk):
+                    if not isinstance(entry, dict):
+                        continue
+                    ed = cast(Dict[str, Any], entry)
+                    if str(ed.get("skill_slug") or "").strip().lower() == target_slug_l:
+                        rel_md = str(ed.get("skill_md_relative") or "").strip().replace("\\", "/").strip("/")
+                        if rel_md and skill_dir_relative_from_md_path(rel_md):
+                            spec["skill_md_relative"] = rel_md[:256]
+                        break
+    return spec
+
+
 def _load_previous_turn_messages_for_direct_resume(
     user_id: str,
     conversation_id: str,
@@ -21603,7 +21671,12 @@ async def _enqueue_send_message_internal(
     attachments = _extract_flops_attachments_from_raw_message(raw_request_message)
     message = _normalize_client_chat_message(raw_request_message)
     flops_refs = _extract_flops_refs_from_request_body(request)
-    if not _client_chat_message_nonempty(message) and not flops_refs and request.get("direct_subagent") is None:
+    if (
+        not _client_chat_message_nonempty(message)
+        and not flops_refs
+        and request.get("direct_subagent") is None
+        and request.get("slash_skill") is None
+    ):
         raise HTTPException(status_code=400, detail="message is required")
     kconv = _resolve_kconv_for_queue(request, user_id, conversation_id)
     if kconv is not None and not from_chat_stream:
@@ -21639,6 +21712,14 @@ async def _enqueue_send_message_internal(
         )
         if direct_subagent_spec is not None:
             direct_subagent_spec["_caller_input"] = _extract_caller_direct_subagent_identity(request)
+    slash_skill_spec: Optional[Dict[str, Any]] = None
+    if direct_subagent_spec is None and request.get("slash_skill") is not None:
+        slash_skill_spec = await asyncio.to_thread(
+            _resolve_slash_skill_at_admission,
+            request,
+            user_id,
+            check_live_online=(_existing_inbound is None),
+        )
     if direct_subagent_spec is not None and not _client_chat_message_nonempty(message):
         # Construct readable fallback display message only if caller sent structured-only body.
         _ds_dev = direct_subagent_spec.get("device_name_snapshot") or direct_subagent_spec["device_id"]
@@ -21649,6 +21730,8 @@ async def _enqueue_send_message_internal(
         )
         _ds_bg = " --background" if direct_subagent_spec.get("background") is True else ""
         message = f"{direct_subagent_spec['command']}{_ds_bg} @{_ds_dev} @{_ds_sess}\n{direct_subagent_spec['prompt']}"
+    elif slash_skill_spec is not None and not _client_chat_message_nonempty(message):
+        message = f"/{slash_skill_spec['slug']}"
     flops_refs, _ = await asyncio.to_thread(
         _conversation_refs.prepare_refs, redis_client_user, user_id, conversation_id,
         kconv, flops_refs, ref_credentials,
@@ -21671,6 +21754,9 @@ async def _enqueue_send_message_internal(
         from agent.tools.direct_subagent import DIRECT_SUBAGENT_KIND_KEY, DIRECT_SUBAGENT_METADATA_KEY, DIRECT_SUBAGENT_SOURCE
         meta[DIRECT_SUBAGENT_METADATA_KEY] = direct_subagent_spec
         meta[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
+    elif slash_skill_spec is not None:
+        from agent.tools.slash_skill import SLASH_SKILL_METADATA_KEY
+        meta[SLASH_SKILL_METADATA_KEY] = slash_skill_spec
     item_id = _req_cmid if _req_cmid is not None else uuid.uuid4().hex
     if _existing_inbound is not None:
         _ex_rec_raw: Any = _existing_inbound.get("receipt")
@@ -23168,7 +23254,12 @@ async def _chat_stream(
             # Validate direct slash subagent commands BEFORE rewinding history so incomplete/unauthorized
             # edits fail fast with 400/403 and NEVER fall back to the main LLM or mutate history.
             _regen_direct_spec: Optional[Dict[str, Any]] = None
-            _regen_edited_text = _req.raw_client_message is not None or _req.body.get("direct_subagent") is not None
+            _regen_slash_skill_spec: Optional[Dict[str, Any]] = None
+            _regen_edited_text = (
+                _req.raw_client_message is not None
+                or _req.body.get("direct_subagent") is not None
+                or _req.body.get("slash_skill") is not None
+            )
             if _regen_edited_text:
                 def _slice_prior_messages_before_regen_turn() -> List[Dict[str, Any]]:
                     msgs = list(session.messages)
@@ -23199,6 +23290,13 @@ async def _chat_stream(
                     conversation_id,
                     prior_messages=_slice_prior_messages_before_regen_turn(),
                 )
+                if _regen_direct_spec is None and _req.body.get("slash_skill") is not None:
+                    _regen_slash_skill_spec = await asyncio.to_thread(
+                        _resolve_slash_skill_at_admission,
+                        _req.body,
+                        user_id,
+                        check_live_online=True,
+                    )
             # 重答 = 会话实体操作直写：回复 ID 从完整历史解析回合；user 精确 ID 优先，兼容旧框架序号（rewind_to_user_turn，
             # 越界回退最后一轮），事件精确锚保留本条、删除其后全部（含相邻元消息）。
             # 老 task_id 只接受唯一匹配。「越过其他用户发言须确认」
@@ -23297,6 +23395,13 @@ async def _chat_stream(
                         _em.pop(DIRECT_SUBAGENT_METADATA_KEY, None)
                         _em.pop(DIRECT_SUBAGENT_KIND_KEY, None)
                         _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                    from agent.tools.slash_skill import SLASH_SKILL_CIPHERTEXT_KEY, SLASH_SKILL_METADATA_KEY
+                    if _regen_slash_skill_spec is not None and _regen_direct_spec is None:
+                        _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
+                        _em[SLASH_SKILL_METADATA_KEY] = _regen_slash_skill_spec
+                    else:
+                        _em.pop(SLASH_SKILL_METADATA_KEY, None)
+                        _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
                     _edited_anchor["metadata"] = _em
                     if _prefix_len is not None:
                         _prefix_len = min(_prefix_len, _anchor_idx)

@@ -60,6 +60,11 @@ DIRECT_SUBAGENT_CIPHERTEXT = "direct_subagent_ciphertext"
 DIRECT_SUBAGENT_DECRYPTION_ERROR = "direct_subagent_decryption_error"
 _DIRECT_SUBAGENT_FIELDS: list[FieldPair] = [(DIRECT_SUBAGENT, DIRECT_SUBAGENT_CIPHERTEXT)]
 
+SLASH_SKILL = "slash_skill"
+SLASH_SKILL_CIPHERTEXT = "slash_skill_ciphertext"
+SLASH_SKILL_DECRYPTION_ERROR = "slash_skill_decryption_error"
+_SLASH_SKILL_FIELDS: list[FieldPair] = [(SLASH_SKILL, SLASH_SKILL_CIPHERTEXT)]
+
 SUBAGENT_DONE_SENSITIVE_EVENT_FIELDS: tuple[str, ...] = (
     "summary",
     "title",
@@ -182,10 +187,22 @@ def encrypt_message_for_storage(
             raise ValueError("K_conv is required to encrypt metadata.direct_subagent")
         if not isinstance(meta[DIRECT_SUBAGENT], dict):
             raise ValueError("metadata.direct_subagent must be a JSON object")
+    has_slash_skill = any(
+        field in meta for field in (SLASH_SKILL, SLASH_SKILL_CIPHERTEXT, SLASH_SKILL_DECRYPTION_ERROR)
+    )
+    slash_skill_needs_encrypt = (
+        SLASH_SKILL in meta
+        and SLASH_SKILL_CIPHERTEXT not in meta
+    )
+    if slash_skill_needs_encrypt:
+        if k_conv is None:
+            raise ValueError("K_conv is required to encrypt metadata.slash_skill")
+        if not isinstance(meta[SLASH_SKILL], dict):
+            raise ValueError("metadata.slash_skill must be a JSON object")
     # Ref 缺钥/格式检查先完成，避免调用方误以为明文会被框架的宽松路径保护。
     out = encrypt_fields_for_storage(msg, k_conv, ENCRYPTED_FIELDS)
     has_ref = any(field in meta for field in (FLOPS_REFS, FLOPS_REFS_CIPHERTEXT, FLOPS_REFS_DECRYPTION_ERROR))
-    if has_ref or has_direct:
+    if has_ref or has_direct or has_slash_skill:
         stored_meta = dict(meta)
         if has_ref:
             stored_meta = (
@@ -199,6 +216,12 @@ def encrypt_message_for_storage(
                 if direct_needs_encrypt or DIRECT_SUBAGENT_CIPHERTEXT in stored_meta else stored_meta
             )
             stored_meta.pop(DIRECT_SUBAGENT_DECRYPTION_ERROR, None)
+        if has_slash_skill:
+            stored_meta = (
+                encrypt_fields_for_storage(stored_meta, k_conv, _SLASH_SKILL_FIELDS)
+                if slash_skill_needs_encrypt or SLASH_SKILL_CIPHERTEXT in stored_meta else stored_meta
+            )
+            stored_meta.pop(SLASH_SKILL_DECRYPTION_ERROR, None)
         out["metadata"] = stored_meta
     return out
 
@@ -208,7 +231,8 @@ def decrypt_message_for_use(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any
     meta = _metadata(msg)
     has_ref_ct = FLOPS_REFS_CIPHERTEXT in meta
     has_direct_ct = DIRECT_SUBAGENT_CIPHERTEXT in meta
-    if not has_ref_ct and not has_direct_ct:
+    has_slash_skill_ct = SLASH_SKILL_CIPHERTEXT in meta
+    if not has_ref_ct and not has_direct_ct and not has_slash_skill_ct:
         return out  # 旧明文格式 / 不含加密 metadata 字段的消息
     cur_meta = dict(meta)
     if has_ref_ct:
@@ -229,6 +253,14 @@ def decrypt_message_for_use(msg: Dict[str, Any], k_conv: bytes) -> Dict[str, Any
         else:
             cur_meta.pop(DIRECT_SUBAGENT, None)
             cur_meta[DIRECT_SUBAGENT_DECRYPTION_ERROR] = "decrypt_failed"
+    if has_slash_skill_ct:
+        plain_slash = decrypt_fields_for_use(cur_meta, k_conv, _SLASH_SKILL_FIELDS)
+        if isinstance(plain_slash.get(SLASH_SKILL), dict):
+            plain_slash.pop(SLASH_SKILL_DECRYPTION_ERROR, None)
+            cur_meta = plain_slash
+        else:
+            cur_meta.pop(SLASH_SKILL, None)
+            cur_meta[SLASH_SKILL_DECRYPTION_ERROR] = "decrypt_failed"
     out["metadata"] = cur_meta
     return out
 
@@ -255,7 +287,14 @@ def merge_preexisting_ciphertext(stored: Dict[str, Any], existing: Dict[str, Any
         and DIRECT_SUBAGENT_CIPHERTEXT not in meta
         and DIRECT_SUBAGENT not in meta
     ):
-        out["metadata"] = {**meta, DIRECT_SUBAGENT_CIPHERTEXT: old_meta[DIRECT_SUBAGENT_CIPHERTEXT]}
+        meta = {**meta, DIRECT_SUBAGENT_CIPHERTEXT: old_meta[DIRECT_SUBAGENT_CIPHERTEXT]}
+        out["metadata"] = meta
+    if (
+        SLASH_SKILL_CIPHERTEXT in old_meta
+        and SLASH_SKILL_CIPHERTEXT not in meta
+        and SLASH_SKILL not in meta
+    ):
+        out["metadata"] = {**meta, SLASH_SKILL_CIPHERTEXT: old_meta[SLASH_SKILL_CIPHERTEXT]}
     # 新 Ref 密文一律保留（包括加密 []）；不能用密文长度猜测用户是否主动清空。
     return out
 

@@ -107,6 +107,8 @@ import {
   buildUnifiedSlashOptions,
   detectDirectSubagentCommand,
   isDirectSubagentQueueItem,
+  buildSlashSkillCatalog,
+  buildSlashSkillPayload,
   useRealtimeCall,
   RealtimeCallPanel,
   RealtimeCallFloatingBar,
@@ -1335,8 +1337,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [slashQuery, setSlashQuery] = useState('');
   const [slashMenuActiveIdx, setSlashMenuActiveIdx] = useState(0);
-  const [slashMenuSkills, setSlashMenuSkills] = useState([]);
+  const [slashGlobalData, setSlashGlobalData] = useState(null);
+  const [slashDevices, setSlashDevices] = useState([]);
   const [slashMenuLoading, setSlashMenuLoading] = useState(false);
+  const [slashMenuNotice, setSlashMenuNotice] = useState('');
+  const slashCatalogFetchedAtRef = useRef(0);
+  const slashLoadInFlightRef = useRef(false);
 
   /** 加号：先展开「本地上传 / FlowDoc」菜单，不直接打开文件选择 */
   const [composerAttachMenuOpen, setComposerAttachMenuOpen] = useState(false);
@@ -6934,11 +6940,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       directSubagentCheck.intercept && directSubagentCheck.ok
         ? directSubagentCheck.direct_subagent
         : (opts?.directSubagent || null);
+    const slashSkillPayload = directSubagentPayload
+      ? null
+      : (opts?.slashSkill || (!isOverride ? buildSlashSkillPayload(composerRef.current?.getSkillTarget?.()) : null));
 
     if (isContinueAgent) {
       if (!conversationId || loading || streaming) return;
     } else {
-      if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload) || loading || streaming) return;
+      if ((!textPart && !hasReadyAttachments && !hasRefs && !directSubagentPayload && !slashSkillPayload) || loading || streaming) return;
       if (!isOverride && !directSubagentPayload && modelLandingState.needsSetup) {
         handleOpenModelSettings(modelLandingState.primaryAction || 'models');
         return;
@@ -6998,7 +7007,15 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
               },
             }
-          : snapshot,
+          : slashSkillPayload
+            ? {
+                ...snapshot,
+                metadata: {
+                  ...(snapshot.metadata || {}),
+                  slash_skill: slashSkillPayload,
+                },
+              }
+            : snapshot,
       ]),
     });
     let currentConversationId = conversationId;
@@ -7113,6 +7130,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         pendingInputRecord = retainInput(API_BASE, currentConversationId, {
           client_msg_id: clientMessageId, message: userMessage, ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
           ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+          ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
           ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
           ...sendSpeedField,
           _input_endpoint: 'chat_v2',
@@ -7704,6 +7722,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                 message: userMessage,
                 ...(hasRefs ? { flops_refs: refsSnapshot } : {}),
                 ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+                ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
                 ...(sendThinkingStrength ? { thinking_strength: sendThinkingStrength } : {}),
                 ...sendSpeedField,
               };
@@ -7818,6 +7837,18 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         });
         return;
       }
+      if (
+        slashSkillPayload &&
+        !inputAccepted &&
+        error?.name !== 'AbortError' &&
+        errStatus >= 400 &&
+        errStatus < 500
+      ) {
+        setDirectInputs((current) => current.filter((item) => item.id !== clientMessageId));
+        pendingInputRecord?.outbox?.discard?.(pendingInputRecord.scope, clientMessageId);
+        window.alert(error?.message || '本地技能调用失败，请刷新 / 菜单重试');
+        return;
+      }
       if (!isContinueAgent && !inputAccepted) setDirectInputs(current => current.map(item => item.id === clientMessageId
         ? { ...item, pending: false, local_pending: true } : item));
       if (error?.name === 'AbortError' || streamAc.signal.aborted || conversationIdRef.current !== streamConvId) {
@@ -7847,73 +7878,77 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const sendMessageRef = useRef(sendMessage);
   sendMessageRef.current = sendMessage;
 
-  // ask_user_question 点选：卡片派发 flopsAskUserAnswer(detail.answers) → POST /ask/answer
+  // ask_user_question 点选：卡片派发 flopsAskUserAnswer(detail.{answers, ack}) → POST /ask/answer
   // 写 redis 解阻塞当前正阻塞等待的本轮 run；答案作为该工具的返回值回到主 agent，同一轮续跑（不结束本轮）。
   useEffect(() => {
-    const onAnswer = async (e) => {
+    const onAnswer = (e) => {
       const answers = e?.detail?.answers;
+      const ack = typeof e?.detail?.ack === 'function' ? e.detail.ack : null;
       if (!Array.isArray(answers) || !answers.length) return;
       const cid = String(conversationIdRef.current || '').trim();
-      if (!cid) return;
-      // Bug2（resume 提问卡显示为未选择态）：卡片 remount 后本地选中态丢失，而 server 落库的 ask result
-      // 只是 {status:'answered'}、没有结构化 answers，AskUserQuestionCard 读不到 result.answers[qi].answer
-      // 还原不出选中态。把用户刚提交的 answers 按「问题内容签名」归档（answeredAskAnswersRef），既当场覆盖到
-      // 对应 ask block 的 result 上（立即生效），续起完成 hydrate 重建 messages 后也由 reapply effect 据签名补回。
-      // 只认本轮还在挂起（result 非终态）的那张 ask 卡，已答/超时/取消/过期的历史卡不动。
-      {
-        const curMsgs = Array.isArray(messagesRef.current) ? messagesRef.current : [];
-        let pendingSig = null;
-        for (const msg of curMsgs) {
-          if (pendingSig || !Array.isArray(msg?.blocks)) continue;
-          for (const b of msg.blocks) {
-            if (b?.type !== 'tool' || String(b.tool_name || '') !== 'ask_user_question') continue;
-            const rs = b.result && typeof b.result === 'object' ? String(b.result.status || '') : '';
-            const terminal =
-              rs === 'answered' || rs === 'timeout' || rs === 'cancelled' || rs === 'expired';
-            if (terminal) continue;
-            const sig = askCardSignature(b);
-            if (sig) { pendingSig = sig; break; }
+      const targetCid = String(e?.detail?.conversationId || '').trim();
+      if (!cid || (targetCid && targetCid !== cid)) return;
+      const submitPromise = (async () => {
+        try {
+          // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
+          const _askBody = { answers };
+          const _kcAsk = getCachedKConv(cid);
+          // 加密 bound agent：续起 run 在 server 端入口(15759-15787)要求 k_agent_wire，缺则 400 被 spawner 吞、续起永不执行。与发消息同款重发。
+          const _boundAgentIdAsk = String(conversation?.bound_agent_id || '').trim();
+          const _kaAsk = _boundAgentIdAsk ? _resolveKAgentForSend(conversation, _boundAgentIdAsk) : null;
+          if (_kcAsk || _kaAsk) {
+            try {
+              const _pubAsk = await getTransportPubkey();
+              if (_kcAsk) _askBody.k_conv_wire = wrapKConvForWire(_kcAsk, _pubAsk);
+              if (_kaAsk) _askBody.k_agent_wire = wrapKAgentForWire(_kaAsk, _pubAsk);
+            }
+            catch (e2) { console.warn('[ask/answer] wrap K_conv/K_agent failed:', e2?.message || e2); }
           }
-        }
-        if (pendingSig) {
-          answeredAskAnswersRef.current.set(pendingSig, answers);
-          setMessages((prev) => applyAnsweredAskAnswers(prev, answeredAskAnswersRef.current));
-        }
-      }
-      try {
-        // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
-        const _askBody = { answers };
-        const _kcAsk = getCachedKConv(cid);
-        // 加密 bound agent：续起 run 在 server 端入口(15759-15787)要求 k_agent_wire，缺则 400 被 spawner 吞、续起永不执行。与发消息同款重发。
-        const _boundAgentIdAsk = String(conversation?.bound_agent_id || '').trim();
-        const _kaAsk = _boundAgentIdAsk ? _resolveKAgentForSend(conversation, _boundAgentIdAsk) : null;
-        if (_kcAsk || _kaAsk) {
-          try {
-            const _pubAsk = await getTransportPubkey();
-            if (_kcAsk) _askBody.k_conv_wire = wrapKConvForWire(_kcAsk, _pubAsk);
-            if (_kaAsk) _askBody.k_agent_wire = wrapKAgentForWire(_kaAsk, _pubAsk);
+          const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/ask/answer`, {
+            method: 'POST',
+            headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify(_askBody),
+          });
+          if (!res.ok) {
+            let detail = res.statusText;
+            try {
+              const j = await res.json();
+              if (j?.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
+            } catch (_) { /* ignore */ }
+            const errMsg = detail || `HTTP ${res.status}`;
+            console.error('[ask/answer]', errMsg);
+            return { ok: false, error: errMsg };
           }
-          catch (e2) { console.warn('[ask/answer] wrap K_conv/K_agent failed:', e2?.message || e2); }
-        }
-        const res = await fetch(`${API_BASE}/conversations/${encodeURIComponent(cid)}/ask/answer`, {
-          method: 'POST',
-          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(_askBody),
-        });
-        if (!res.ok) {
-          let detail = res.statusText;
-          try {
-            const j = await res.json();
-            if (j?.detail) detail = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
-          } catch (_) { /* ignore */ }
-          console.error('[ask/answer]', detail || `HTTP ${res.status}`);
-        } else {
+          // Bug2（resume 提问卡显示为未选择态）：确认提交成功后归档 answers 以便 hydrate 还原选中态。
+          {
+            const curMsgs = Array.isArray(messagesRef.current) ? messagesRef.current : [];
+            let pendingSig = null;
+            for (const msg of curMsgs) {
+              if (pendingSig || !Array.isArray(msg?.blocks)) continue;
+              for (const b of msg.blocks) {
+                if (b?.type !== 'tool' || String(b.tool_name || '') !== 'ask_user_question') continue;
+                const rs = b.result && typeof b.result === 'object' ? String(b.result.status || '') : '';
+                const terminal =
+                  rs === 'answered' || rs === 'timeout' || rs === 'cancelled' || rs === 'expired';
+                if (terminal) continue;
+                const sig = askCardSignature(b);
+                if (sig) { pendingSig = sig; break; }
+              }
+            }
+            if (pendingSig) {
+              answeredAskAnswersRef.current.set(pendingSig, answers);
+              setMessages((prev) => applyAnsweredAskAnswers(prev, answeredAskAnswersRef.current));
+            }
+          }
           // B 挂起恢复：回答成功，续起是新 run，主动把续跑结果接回来
           pollResumeRunRef.current?.(cid);
+          return { ok: true };
+        } catch (err) {
+          console.error('[ask/answer]', err);
+          return { ok: false, error: err?.message || String(err || '提交失败，请重试') };
         }
-      } catch (err) {
-        console.error('[ask/answer]', err);
-      }
+      })();
+      if (ack) ack(submitPromise);
     };
     window.addEventListener('flopsAskUserAnswer', onAnswer);
     return () => window.removeEventListener('flopsAskUserAnswer', onAnswer);
@@ -7971,33 +8006,65 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     void sendMessageRef.current({ continueAgent: true });
   }, []);
 
-  /* slash 菜单：加载全局技能列表（懒加载，仅首次触发时请求） */
-  const loadSlashSkills = useCallback(async () => {
-    if (slashMenuLoading || slashMenuSkills.length > 0) return;
+  /* slash 菜单：并行加载云端技能与在线设备本地技能（带短 TTL 缓存，支持手动刷新） */
+  const loadSlashSkills = useCallback(async ({ force = false } = {}) => {
+    const SLASH_CATALOG_TTL_MS = 15000;
+    const now = Date.now();
+    if (slashLoadInFlightRef.current) return;
+    if (!force && slashCatalogFetchedAtRef.current > 0 && now - slashCatalogFetchedAtRef.current < SLASH_CATALOG_TTL_MS) {
+      return;
+    }
+    slashLoadInFlightRef.current = true;
     setSlashMenuLoading(true);
     try {
-      const r = await fetch('/api/global-skills', { headers: getAuthHeaders() });
-      if (!r.ok) return;
-      const d = await r.json();
-      const native = (Array.isArray(d.native_skills) ? d.native_skills : []).map((s) => ({
-        ...s,
-        _isNative: true,
-        _label: s.description || s.slug,
-      }));
-      const user = (Array.isArray(d.global_skills) ? d.global_skills : []).map((s) => ({
-        ...s,
-        _isNative: false,
-        _label: s.description || s.slug,
-      }));
-      setSlashMenuSkills([...native, ...user]);
+      const headers = getAuthHeaders();
+      const globalPromise = (async () => {
+        const r = await fetch('/api/global-skills', { headers });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })();
+      const devicesPromise = (async () => {
+        const r = await fetch(`${API_BASE}/local_executor/devices`, { headers });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const d = await r.json();
+        return Array.isArray(d?.devices) ? d.devices : [];
+      })();
+      const [globalRes, devicesRes] = await Promise.allSettled([globalPromise, devicesPromise]);
+      const notices = [];
+      if (globalRes.status === 'fulfilled' && globalRes.value && typeof globalRes.value === 'object') {
+        setSlashGlobalData(globalRes.value);
+      } else {
+        notices.push('云端技能加载失败');
+      }
+      if (devicesRes.status === 'fulfilled') {
+        setSlashDevices(Array.isArray(devicesRes.value) ? devicesRes.value : []);
+      } else {
+        notices.push('在线设备技能加载失败，点刷新重试');
+      }
+      setSlashMenuNotice(notices.join(' · '));
+      if (globalRes.status === 'fulfilled' || devicesRes.status === 'fulfilled') {
+        slashCatalogFetchedAtRef.current = Date.now();
+      }
     } catch {
-      /* ignore */
+      setSlashMenuNotice('技能列表加载失败，点刷新重试');
     } finally {
+      slashLoadInFlightRef.current = false;
       setSlashMenuLoading(false);
     }
-  }, [getAuthHeaders, slashMenuLoading, slashMenuSkills.length]);
+  }, [getAuthHeaders]);
 
-  /* slash 选择：Skill 转为 skill-pill，直调命令交给 directSubagent */
+  const slashCatalog = useMemo(
+    () =>
+      buildSlashSkillCatalog({
+        globalData: slashGlobalData,
+        devices: slashDevices,
+        defaultExecutorId: conversation?.session_default_device_id || '',
+      }),
+    [slashGlobalData, slashDevices, conversation?.session_default_device_id],
+  );
+  const slashMenuSkills = slashCatalog.skills;
+
+  /* slash 选择：Skill 转为带目标元数据的 skill-pill，直调命令交给 directSubagent */
   const handleSlashSelect = useCallback((item) => {
     if (!item) return;
     if (item.kind === 'direct_command') {
@@ -8009,7 +8076,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     const skill = item.skill || item;
     const slug = String(skill?.slug || '').trim();
     if (!slug) return;
-    composerRef.current?.insertSkillPillFromSlash(slug);
+    composerRef.current?.insertSkillPillFromSlash(skill);
     setSlashMenuOpen(false);
     setSlashQuery('');
     requestAnimationFrame(() => composerRef.current?.focus());
@@ -9105,7 +9172,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         })) || { intercept: false };
     if (dsQueueCheck.intercept && !dsQueueCheck.ok) return;
     const directSubagentPayload = dsQueueCheck.intercept && dsQueueCheck.ok ? dsQueueCheck.direct_subagent : null;
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload) return;
+    const slashSkillPayload = directSubagentPayload
+      ? null
+      : (!isOverride ? buildSlashSkillPayload(composerRef.current?.getSkillTarget?.()) : null);
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !directSubagentPayload && !slashSkillPayload) return;
     // 空正文 + 有图时 buildChatOutboundMessage 会补一句默认引导语 → 队列条目展示的正文取回它，
     // 保持「条目上看到的」与「真正发出去的」一致。
     const outbound = directSubagentPayload
@@ -9124,6 +9194,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           message: outbound,
           flops_refs: refsSnapshot,
           ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+          ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
           ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
           ...queueSpeedField,
         },
@@ -9141,7 +9212,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           direct_subagent: directSubagentPayload,
           direct_subagent_kind: DIRECT_SUBAGENT_SOURCE,
         }
-      : { flops_refs: refsSnapshot };
+      : slashSkillPayload
+        ? { flops_refs: refsSnapshot, slash_skill: slashSkillPayload }
+        : { flops_refs: refsSnapshot };
     startInputPresentation({ id: tempId, content: outbound, refs: refsSnapshot, conversationId: id, direct: false,
       thinkingStrength, speedPreference,
       clearComposer: () => { if (!isOverride) {
@@ -9157,6 +9230,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       message: outbound,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
       ...(directSubagentPayload ? { direct_subagent: directSubagentPayload } : {}),
+      ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       ...(thinkingStrength ? { thinking_strength: thinkingStrength } : {}),
       ...queueSpeedField,
     };
@@ -9209,6 +9283,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         });
         return;
       }
+      if (slashSkillPayload && errStatus >= 400 && errStatus < 500) {
+        durableRecord?.outbox?.discard?.(durableRecord.scope, tempId);
+        setSendQueue((q) => q.filter((it) => it.id !== tempId));
+        window.alert(e?.message || '本地技能入队失败，请刷新 / 菜单重试');
+        return;
+      }
       setSendQueue((q) => q.map((it) => it.id === tempId ? { ...it, pending: false, local_pending: true } : it));
       window.alert(e?.message || '入队失败，请重试');
       console.warn('[send_queue] enqueue failed:', e?.message || e);
@@ -9244,11 +9324,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       .filter((r) => r && typeof r === 'object');
     const queueableRaw = pendingAttachments.filter(a => a.status === 'ready' && a.cosUrl);
     const queueableImages = getReadyAttachmentsForSend(queueableRaw);
-    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0) return;
+    const slashSkillPayload = buildSlashSkillPayload(composerRef.current?.getSkillTarget?.());
+    if (!editorText && refsSnapshot.length === 0 && queueableImages.length === 0 && !slashSkillPayload) return;
     const outbound = buildChatOutboundMessage(editorText, queueableImages);
     const queuedText = extractQueueText(outbound);
     const optimisticMeta = {
       flops_refs: refsSnapshot,
+      ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
       flops_attachments: queueableImages
         .filter((a) => a && a.url)
         .map((a) => ({ url: a.url, filename: a.filename || a.name, mime_type: a.mime_type || a.mimeType })),
@@ -9256,7 +9338,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     queueSubmitPendingRef.current = true;
     let durableRecord;
     try {
-      durableRecord = retainInput(API_BASE, id, { message: outbound, flops_refs: refsSnapshot }, Boolean(conversationRef.current?.encrypted));
+      durableRecord = retainInput(
+        API_BASE,
+        id,
+        {
+          message: outbound,
+          flops_refs: refsSnapshot,
+          ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
+        },
+        Boolean(conversationRef.current?.encrypted),
+      );
     } catch (error) {
       queueSubmitPendingRef.current = false;
       window.alert(error.message);
@@ -9276,6 +9367,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       client_msg_id: tempId,
       message: outbound,
       ...(refsSnapshot.length > 0 ? { flops_refs: refsSnapshot } : {}),
+      ...(slashSkillPayload ? { slash_skill: slashSkillPayload } : {}),
     };
     try {
       const kc = getCachedKConv(id);
@@ -9557,6 +9649,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             overrideText: head.text || '',
             overrideRefs: head.refs,
             directSubagent: head.metadata?.direct_subagent || null,
+            slashSkill: head.metadata?.slash_skill || null,
           });
         }
       } finally {
@@ -11054,9 +11147,32 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                        * 资源引用 chip 不再单独占行：所有引用以 inline pill 形式直接出现在
                        * MiniSlateComposer 的输入文字里（Backspace 即可整体删除）。
                        */}
-                      {/* 统一 slash 选择菜单（Skill + /codex /cc /cursor /agy） */}
+                      {/* 统一 slash 选择菜单（云端/在线设备 Skill + /codex /cc /cursor /agy） */}
                       {slashMenuOpen && !directSubagent.menuOpen && !directSubagent.hasSelection && (
                         <div className="slash-skill-menu" role="listbox" aria-label="选择技能或直调命令" ref={slashMenuRef}>
+                          <div className="slash-skill-menu__head">
+                            <span className="slash-skill-menu__head-title">
+                              技能与命令
+                              {slashCatalog.localSkillCount > 0 ? ` · ${slashCatalog.localSkillCount} 项在线设备技能` : ''}
+                            </span>
+                            <button
+                              type="button"
+                              className="slash-skill-menu__refresh"
+                              disabled={slashMenuLoading}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                void loadSlashSkills({ force: true });
+                              }}
+                              title="刷新云端与在线设备技能列表"
+                            >
+                              {slashMenuLoading ? '刷新中…' : '刷新'}
+                            </button>
+                          </div>
+                          {slashMenuNotice ? (
+                            <div className="slash-skill-menu__notice" role="status">
+                              {slashMenuNotice}
+                            </div>
+                          ) : null}
                           {slashMenuLoading && slashMenuFiltered.length === 0 ? (
                             <div className="slash-skill-menu__loading">加载中…</div>
                           ) : slashMenuFiltered.length === 0 ? (
@@ -11087,6 +11203,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                 );
                               }
                               const skill = item.skill;
+                              const isLocal = skill._source === 'local';
+                              const isGlobal = skill._source === 'global';
                               return (
                                 <button
                                   key={item.key}
@@ -11094,6 +11212,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                   role="option"
                                   aria-selected={idx === slashMenuActiveIdx}
                                   data-slash-kind="skill"
+                                  data-slash-source={skill._source || 'cloud'}
+                                  data-slash-device-id={isLocal ? skill._deviceId : undefined}
                                   className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? ' is-active' : ''}`}
                                   onMouseDown={(e) => {
                                     /* 用 mousedown 而非 click，防止 textarea blur 先触发 */
@@ -11106,6 +11226,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                   {skill._isNative && (
                                     <span className="slash-skill-menu__badge">内置</span>
                                   )}
+                                  {isGlobal && (
+                                    <span className="slash-skill-menu__badge slash-skill-menu__badge--cloud">云端</span>
+                                  )}
+                                  {isLocal && (
+                                    <span
+                                      className="slash-skill-menu__badge slash-skill-menu__badge--local"
+                                      title={`设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ''}`}
+                                    >
+                                      {skill._badge}
+                                    </span>
+                                  )}
                                   {skill._label && skill._label !== skill.slug && (
                                     <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
                                   )}
@@ -11117,7 +11248,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                       )}
 
                 {inputPresentation.retries.map(item => <button key={item.id} type="button"
-                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length })}>
+                  disabled={!composerCanAct || loading || streaming} onClick={() => sendMessage({ overrideContent: item.content, overrideText: extractQueueText(item.content), overrideRefs: item.refs || item.metadata?.flops_refs || [], directSubagent: item.metadata?.direct_subagent || item.direct_subagent || null, slashSkill: item.metadata?.slash_skill || null, clientMsgId: item.id, thinkingStrength: item.thinking_strength, speedPreference: item.speed_preference, historyLength: item.history_length })}>
                   发送未确认，重试</button>)}
                       {inputPresentation.queue.length > 0 ? (
                         <div className="send-queue" aria-label="待发消息队列">

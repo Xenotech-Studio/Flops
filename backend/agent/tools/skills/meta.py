@@ -31,15 +31,15 @@ PACKAGES = [
 理想技能应为**纯提示词**（知识/规程说明，不依赖用户设备），可占用最直观的工具名 `invoke_skill`，安装到云端全局随处可用。依赖本地环境的「重型技能」需要 executor，用 `invoke_skill_on_executor`。
 
 ### 斜杠快捷指令（/slug 语法）—— 强制规则
-用户在输入框键入 `/slug` 并发送，**等同于明确指示「立刻调用 `invoke_skill` 激活该技能」**。
+用户在输入框键入 `/slug` 并发送，**等同于明确指示「立刻激活该技能」**。
 
 **必须严格按以下顺序执行，不得跳过任何步骤：**
-1. 提取 `/` 后的部分作为 `skill_slug`（消息中 `/slug` 之后的文字可作为 `args` 传入）。
-2. **立即调用 `invoke_skill(skill_slug=...)`**，等待返回的 SKILL.md 内容注入上下文。
-3. 按注入的 SKILL.md 指令执行后续工作。
-4. 若 `invoke_skill` 返回「not found」，再尝试 `invoke_skill_on_executor`（本地已安装）。
+1. 若本轮系统已通过程序化工具调用完成了 `invoke_skill` 或 `invoke_skill_on_executor`，直接按其注入的 SKILL.md 正文执行（若返回设备离线或技能不存在错误，直接如实告知用户，**不得**擅自切换其他设备猜测）。
+2. 若本轮尚未激活该技能：提取 `/` 后的部分作为 `skill_slug`（消息中 `/slug` 之后的文字可作为 `args` 传入）。
+3. 若该技能在在线执行端简报的「工作区技能」中（本地设备技能），直接调用 `invoke_skill_on_executor(skill_slug=..., device_id=...)`；否则先调用 `invoke_skill(skill_slug=...)`。
+4. 若 `invoke_skill` 返回「not found」，再尝试 `invoke_skill_on_executor`（本地已安装；多机在线且未选默认设备时按简报指定 `device_id` 或先向用户确认设备）。
 5. 两者均找不到时，简短告知用户该技能未安装。
 
-**绝对禁止**：不得跳过 `invoke_skill` 调用、仅凭技能名称猜测内容后直接执行任务。技能的具体指令只存在于 SKILL.md 中，必须先调用工具加载才能得到。""",
+**绝对禁止**：不得跳过技能载入调用、仅凭技能名称猜测内容后直接执行任务。技能的具体指令只存在于 SKILL.md 中，必须先调用工具加载才能得到。""",
     },
 ]

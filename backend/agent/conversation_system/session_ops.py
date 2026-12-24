@@ -540,6 +540,14 @@ def append_user_message(
             )
     if flops_refs_meta:
         _umeta["flops_refs"] = flops_refs_meta
+    _req_body_raw: Any = getattr(req, "body", None)
+    _req_body_map: Dict[str, Any] = cast(Dict[str, Any], _req_body_raw) if isinstance(_req_body_raw, dict) else {}
+    _raw_slash_skill: Any = _req_body_map.get("slash_skill")
+    if isinstance(_raw_slash_skill, dict) and _raw_slash_skill:
+        from agent.tools.slash_skill import SLASH_SKILL_METADATA_KEY, normalize_slash_skill_payload
+        _norm_skill, _skill_err = normalize_slash_skill_payload(_raw_slash_skill)
+        if _norm_skill is not None and not _skill_err:
+            _umeta[SLASH_SKILL_METADATA_KEY] = _norm_skill
     user_message = {
         "role": "user",
         "content": message,

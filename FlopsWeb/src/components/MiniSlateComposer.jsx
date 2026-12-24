@@ -14,6 +14,7 @@ import { createEditor, Editor, Element, Node, Range, Text, Transforms } from 'sl
 import { Editable, ReactEditor, Slate, useSlate, withReact } from 'slate-react';
 import { withHistory } from 'slate-history';
 import { buildSlateDocumentFromUserMessageContent } from '../flops-chat-ui/composerHydrateFromUserMessage.js';
+import { normalizeSkillPillTarget } from '../flops-chat-ui/slashSkills.js';
 import { TAB_DRAG_MIMES, tabDragSession } from '../flops-chat-ui/tabDragSession.js';
 import {
   resolveComposerDropPoint,
@@ -259,22 +260,26 @@ function isEditorEmpty(editor) {
   return true;
 }
 
-/** 取编辑器首段第一个 skill-pill 节点的 slug；不存在返回 null */
-function extractSkillSlug(editor) {
+/** 取编辑器首段第一个 skill-pill 节点的完整目标；不存在返回 null */
+function extractSkillTarget(editor) {
   const value = editor.children;
   if (!Array.isArray(value) || value.length === 0) return null;
   const first = value[0];
   if (!Element.isElement(first)) return null;
   for (const child of first.children || []) {
     if (Element.isElement(child) && child.type === 'skill-pill') {
-      const slug = String(child.slug || '').trim();
-      return slug || null;
+      return normalizeSkillPillTarget(child);
     }
     if (Text.isText(child)) {
       if ((child.text || '').length > 0) return null;
     }
   }
   return null;
+}
+
+/** 取编辑器首段第一个 skill-pill 节点的 slug；不存在返回 null */
+function extractSkillSlug(editor) {
+  return extractSkillTarget(editor)?.slug || null;
 }
 
 /** 列出当前编辑器中所有 ref-pill 的 refKey（按文档顺序，首次出现） */
@@ -460,13 +465,22 @@ function insertRefPillAtSelection(editor, refData) {
   });
 }
 
-/** 在编辑器首段开头插入 skill-pill（已存在则替换 slug）；如果首段开头有 "/xxx" 文本前缀则连带删掉 */
-function insertSkillPillFromSlash(editor, slug) {
-  const cleanSlug = String(slug || '').trim();
+/** 在编辑器首段开头插入 skill-pill（已存在则替换）；如果首段开头有 "/xxx" 文本前缀则连带删掉 */
+function insertSkillPillFromSlash(editor, slugOrTarget) {
+  const target = normalizeSkillPillTarget(slugOrTarget);
+  const cleanSlug = target?.slug || '';
   if (!cleanSlug) return;
 
+  const pillAttrs = {
+    slug: cleanSlug,
+    source: target?.source || undefined,
+    device_id: target?.device_id || undefined,
+    device_name: target?.device_name || undefined,
+    skill_md_relative: target?.skill_md_relative || undefined,
+  };
+
   Editor.withoutNormalizing(editor, () => {
-    // 1) 已有 skill-pill：替换 slug
+    // 1) 已有 skill-pill：替换目标
     let existingPath = null;
     for (const [node, path] of Node.children(editor, [0])) {
       if (Element.isElement(node) && node.type === 'skill-pill') {
@@ -475,7 +489,7 @@ function insertSkillPillFromSlash(editor, slug) {
       }
     }
     if (existingPath) {
-      Transforms.setNodes(editor, { slug: cleanSlug }, { at: existingPath });
+      Transforms.setNodes(editor, pillAttrs, { at: existingPath });
       return;
     }
 
@@ -496,7 +510,7 @@ function insertSkillPillFromSlash(editor, slug) {
     // 3) 在首段第 0 位插入 skill-pill
     const pillNode = {
       type: 'skill-pill',
-      slug: cleanSlug,
+      ...pillAttrs,
       children: [{ text: '' }],
     };
     Transforms.insertNodes(editor, pillNode, { at: [0, 0] });
@@ -948,12 +962,21 @@ const DefaultElement = (props) => {
 
 const SkillPillElement = (props) => {
   const { attributes, children, element } = props;
+  const isLocal = element.source === 'local' && Boolean(String(element.device_id || '').trim());
+  const deviceLabel = isLocal
+    ? String(element.device_name || element.device_id || '').trim()
+    : '';
+  const titleText = isLocal
+    ? `/${element.slug} @ ${deviceLabel} (${element.device_id})`
+    : `/${element.slug}`;
   return (
     <span {...attributes}>
       <span
         contentEditable={false}
         className="composer-skill-token composer-skill-token--inline"
-        title={`/${element.slug}`}
+        data-slash-skill-source={element.source || undefined}
+        data-slash-skill-device-id={isLocal ? element.device_id : undefined}
+        title={titleText}
         style={{ userSelect: 'none' }}
       >
         <svg
@@ -969,6 +992,9 @@ const SkillPillElement = (props) => {
           <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
         </svg>
         <span className="composer-skill-token__slug">/{element.slug}</span>
+        {deviceLabel ? (
+          <span className="composer-skill-token__device">· {deviceLabel}</span>
+        ) : null}
       </span>
       {children}
     </span>
@@ -1343,7 +1369,8 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     if (empty) isMultilineRef.current = false;
     if (typeof onChange !== 'function') return;
     const text = extractTextFromValue(editor.children);
-    const skillSlug = extractSkillSlug(editor);
+    const skillTarget = extractSkillTarget(editor);
+    const skillSlug = skillTarget?.slug || null;
     const directSubagentPill = extractDirectSubagentPill(editor);
     const directSubagentPrompt = directSubagentPill ? extractDirectSubagentPrompt(editor) : '';
     const firstParagraphCaretOffset = getFirstParagraphCaretOffset(editor);
@@ -1368,6 +1395,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
     onChange({
       text,
       skillSlug,
+      skillTarget,
       directSubagentPill,
       directSubagentPrompt,
       firstParagraphCaretOffset,
@@ -1398,6 +1426,7 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
       isEmpty: () => isEditorEmpty(editor),
       getText: () => extractTextFromValue(editor.children),
       getSkillSlug: () => extractSkillSlug(editor),
+      getSkillTarget: () => extractSkillTarget(editor),
       getDirectSubagentPill: () => extractDirectSubagentPill(editor),
       getDirectSubagentPrompt: () => extractDirectSubagentPrompt(editor),
       getRefKeys: () => extractRefKeys(editor),
@@ -1508,13 +1537,13 @@ const MiniSlateComposer = forwardRef(function MiniSlateComposer(
         releaseDictationAnchor(dictationAnchorRef);
         reportChange();
       },
-      hydrateWithUserMessageContent: (content, flopsRefs) => {
+      hydrateWithUserMessageContent: (content, flopsRefs, options) => {
         try {
           ReactEditor.focus(editor);
         } catch {
           /* ignore */
         }
-        const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs);
+        const doc = buildSlateDocumentFromUserMessageContent(content, flopsRefs, options);
         isMultilineRef.current = null;
         pendingLayoutMeasureRef.current = true;
         replaceEditorChildren(editor, doc);

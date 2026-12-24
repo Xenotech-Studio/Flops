@@ -250,6 +250,11 @@ from agent.tools.direct_subagent import (
     build_direct_subagent_tool_call,
     extract_trailing_unanswered_direct_subagent,
 )
+from agent.tools.slash_skill import (
+    build_slash_skill_programmatic_meta,
+    build_slash_skill_programmatic_tool_calls,
+    extract_trailing_unanswered_slash_skill,
+)
 from agent.tools.executor_memory import _load_executor_memory
 from agent.tools.executor_routing import _list_online_local_executors
 from subsystems.resource_node_system.manager import list_online_resource_nodes as _list_online_resource_nodes
@@ -1021,6 +1026,9 @@ class FlopsRunner(Runner):
         self._direct_subagent_started_at: Optional[float] = None
         self._direct_subagent_terminal_step = False
         self._direct_subagent_attempted_anchors: Set[str] = set()
+        self._slash_skill_step_active = False
+        self._slash_skill_started_at: Optional[float] = None
+        self._slash_skill_attempted_anchors: Set[str] = set()
         # ── 收尾 ─────────────────────────────────────────────────────────
         self.final_conversation: Any = None
         self.final_messages: Any = None
@@ -1951,13 +1959,20 @@ class FlopsRunner(Runner):
         self.had_tools = bool(self.tool_calls)
         if not self.had_tools:
             return
-        if self._ref_auto_open_step_active or self._direct_subagent_step_active:
+        if self._ref_auto_open_step_active or self._direct_subagent_step_active or self._slash_skill_step_active:
             _was_direct = self._direct_subagent_step_active
+            _was_slash_skill = self._slash_skill_step_active
             self._ref_auto_open_step_active = False
             self._direct_subagent_step_active = False
-            _started_at = self._direct_subagent_started_at if _was_direct else self._ref_auto_open_started_at
+            self._slash_skill_step_active = False
+            _started_at = (
+                self._direct_subagent_started_at
+                if _was_direct
+                else (self._slash_skill_started_at if _was_slash_skill else self._ref_auto_open_started_at)
+            )
             self._ref_auto_open_started_at = None
             self._direct_subagent_started_at = None
+            self._slash_skill_started_at = None
             _raw_prog_meta: Any = self.last_call_meta
             _prog_meta: Optional[Dict[str, Any]] = (
                 cast(Dict[str, Any], _raw_prog_meta) if isinstance(_raw_prog_meta, dict) else None
@@ -3379,6 +3394,8 @@ class FlopsRunner(Runner):
         self._ref_auto_open_started_at = None
         self._direct_subagent_step_active = False
         self._direct_subagent_started_at = None
+        self._slash_skill_step_active = False
+        self._slash_skill_started_at = None
 
         # 1) 重启续派（框架判定：尾条 assistant.tool_calls + RunStore 派发登记）。
         #    产品这边只需把尾条认领为本步的 assistant 轮、标记本步不调 LLM。
@@ -3471,6 +3488,11 @@ class FlopsRunner(Runner):
         direct_subagent_plan = self._plan_direct_subagent_step()
         if direct_subagent_plan is not None:
             return direct_subagent_plan
+
+        # 3.8) structured slash_skill deterministic pre-LLM invocation (local device / cloud skill)
+        slash_skill_plan = self._plan_slash_skill_step()
+        if slash_skill_plan is not None:
+            return slash_skill_plan
 
         # 4) structured flops_refs pre-LLM auto-open bridge
         auto_open_plan = self._plan_ref_auto_open_step()
@@ -3575,6 +3597,103 @@ class FlopsRunner(Runner):
             f"直调 Coding Agent（0 模型推理终结步）→ {fn_name}(agent_type={agent_type}, mode={mode})"
         )
         return StepPlan.dispatch([tc])
+
+    def _plan_slash_skill_step(self) -> Optional[StepPlan]:
+        """Deterministically invoke a user-selected slash skill (local device skill with exact
+        ``device_id`` via ``invoke_skill_on_executor``, or cloud native/global skill via
+        ``invoke_skill``) before the first LLM request, then continue into the LLM step.
+
+        Also folds any pending ref auto-open packages into the same prefix ``open_tool_packages``
+        call so messages carrying both a slash skill and ``@refs`` open everything cleanly.
+        """
+        if self.resume_user_interaction:
+            return None
+        from .message_list import MessageList, _is_on_running_event_loop  # pyright: ignore[reportPrivateUsage]
+
+        messages = self.chat_messages
+        window_lo = (
+            messages.window_start
+            if isinstance(messages, MessageList) and _is_on_running_event_loop()
+            else 0
+        )
+        spec, anchor, args_text = extract_trailing_unanswered_slash_skill(
+            messages, min_index=window_lo,
+        )
+        if spec is None or anchor is None or anchor in self._slash_skill_attempted_anchors:
+            return None
+
+        refs, ref_anchors = extract_trailing_unanswered_user_flops_refs(messages, min_index=window_lo)
+        ref_packages: List[str] = []
+        if refs and ref_anchors not in self._ref_auto_open_attempted_anchors:
+            ref_packages = resolve_ref_auto_open_packages(
+                refs,
+                opened_packages=self.session.opened_packages,
+                overlay_packages=self.session.overlay_packages,
+            )
+
+        tool_calls = build_slash_skill_programmatic_tool_calls(
+            spec,
+            args_text=args_text,
+            opened_packages=self.session.opened_packages,
+            overlay_packages=self.session.overlay_packages,
+            extra_open_packages=ref_packages,
+        )
+        if not tool_calls:
+            return None
+
+        self._slash_skill_attempted_anchors.add(anchor)
+        if ref_packages:
+            self._ref_auto_open_attempted_anchors.add(ref_anchors)
+
+        opened_in_step: List[str] = []
+        for tc in tool_calls:
+            fn_raw: Any = tc.get("function")
+            if not isinstance(fn_raw, dict):
+                continue
+            fn: Dict[str, Any] = cast(Dict[str, Any], fn_raw)
+            if fn.get("name") == "open_tool_packages":
+                try:
+                    raw_args = fn.get("arguments")
+                    parsed: Any = json.loads(raw_args if isinstance(raw_args, str) and raw_args else "{}")
+                    if isinstance(parsed, dict):
+                        pkg_paths: Any = cast(Dict[str, Any], parsed).get("package_paths")
+                        if isinstance(pkg_paths, list):
+                            for p in cast(List[Any], pkg_paths):
+                                if isinstance(p, str) and p.strip():
+                                    opened_in_step.append(p.strip())
+                except Exception:
+                    pass
+
+        run_id = self.chat_run_id or self.request_id
+        call_identity = new_call_identity(
+            run_id, self.step + 1, getattr(self, "llm_call_identity", None),
+        )
+        call_meta = build_slash_skill_programmatic_meta(
+            identity=call_identity,
+            source=str(spec.get("source") or "local"),
+            packages=opened_in_step or None,
+        )
+        asst_msg: Dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": tool_calls,
+            "run_id": self.chat_run_id or "",
+            "metadata": {"llm": call_meta},
+        }
+        messages.append(asst_msg)
+        self.assistant_msg = asst_msg
+        self.tool_message_content = ""
+        self.resume_dispatch_only_this_step = True
+        self.llm_call_identity = call_identity
+        self.last_call_meta = call_meta
+        self._slash_skill_started_at = time.time()
+        self._slash_skill_step_active = True
+        logger.info(
+            f"[{self.request_id}] {_time_offset(self.request_start_time or 0.0)} "
+            f"斜杠技能程序化激活（跳过首轮 LLM 猜测）→ source={spec.get('source')} "
+            f"slug={spec.get('slug')} device_id={spec.get('device_id') or '-'}"
+        )
+        return StepPlan.dispatch(tool_calls)
 
     def _plan_ref_auto_open_step(self) -> Optional[StepPlan]:
         """Before the first LLM request for a user message carrying structured refs,

@@ -353,6 +353,7 @@ def parse_chat_request(
         or bool(attachments)
         or bool(refs)
         or (b.get("direct_subagent") is not None)
+        or (b.get("slash_skill") is not None)
     )
     _raw_aui = b.get("after_user_index")
     try:
