@@ -2362,3 +2362,290 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
     )
     assert plain_empty_tmp["id"] in {n["id"] for n in filtered_plain_tmp}
     assert "_draftSection" not in (next(n for n in filtered_plain_tmp if n["id"] == plain_empty_tmp["id"]).get("meta") or {})
+
+
+# ── 13. 真实 HTTP 路径端到端：fetch_url_rendered 超长网页自动落当前对话草稿区 ─────
+
+def test_fetch_url_rendered_real_http_oversize_draft_e2e(draft_env):
+    """不 mock fetch_pages_plain_text_parallel，使用本地临时 HTTP 服务走真实链路：
+    _u_fetch_url_rendered / execute_tool / test_tool -> fetch_url_rendered_handler ->
+    _fetch_url_rendered_plain -> fetch_pages_plain_text_parallel(use_browser=False) ->
+    _fetch_page -> slim_html_to_plain_text_page -> apply_plain_text_delivery_policy ->
+    resolve_parent_id_for_write -> _fetch_pages_write_flowdoc_for_page -> doc_create_from_md_handler ->
+    _u_doc_read。
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+    from agent.tools.search_engine import tools as search_tools
+
+    env = draft_env
+    head_marker = "HEAD_ANCHOR_ALPHA_001"
+    middle_marker = "MIDDLE_ANCHOR_UNIQUE_9472"
+    tail_marker = "TAIL_ANCHOR_OMEGA_999"
+    para_a = "这是一段用于测试超长网页自动转存对话草稿区的技术正文内容。" * 45
+    para_b = f"核心中段锚点 {middle_marker} 应当在首尾折叠预览中被省略但完整保存在草稿 FlowDoc 中。"
+    para_c = "后续扩展分析与附录数据段落用于拉长整篇文档以稳定触发超长阈值。" * 45
+    long_html = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<title>超长实测技术文档</title></head><body><main><article>"
+        f"<h1>{head_marker} 超长实测技术文档</h1>"
+        f"<p>{para_a}</p>"
+        f"<p>{para_b}</p>"
+        f"<p>{para_c}</p>"
+        f"<p>全文结尾标记：{tail_marker}</p>"
+        "</article></main></body></html>"
+    ).encode("utf-8")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(long_html)))
+            self.end_headers()
+            self.wfile.write(long_html)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base_http = f"http://127.0.0.1:{port}"
+
+    try:
+        plain_cid = env.create_conv("sess_real_plain")
+        enc_cid = env.create_conv("sess_real_enc", key=KEY_A)
+        enc_other_cid = env.create_conv("sess_real_enc_other", key=KEY_B)
+        fail_plain_cid = env.create_conv("sess_real_fail_plain")
+        fail_enc_cid = env.create_conv("sess_real_fail_enc", key=KEY_A)
+
+        before_formal = list(env.store.items["formal_folder"]["children"])
+
+        # 1) 明文对话：省略 oversize_policy 与 flowdoc_parent_id，且使用 url 简写
+        url_plain = f"{base_http}/plain-article"
+        res_plain = asyncio.run(
+            env.server._u_fetch_url_rendered(
+                {
+                    "url": url_plain,
+                    "use_browser": False,
+                    "max_text_chars": 1500,
+                    "head_keep_chars": 1000,
+                    "tail_keep_chars": 1000,
+                },
+                env.ctx_for(plain_cid, "fetch_url_rendered"),
+            )
+        )
+        assert res_plain["success"] is True
+        assert res_plain["oversize_policy"] == "flowdoc"
+        page_plain = res_plain["pages"][url_plain]
+        assert page_plain["policy_applied"] == "flowdoc"
+        assert page_plain["truncated"] is True
+        assert head_marker in page_plain["text_plain"]
+        assert tail_marker in page_plain["text_plain"]
+        assert middle_marker not in page_plain["text_plain"]
+        assert page_plain["flowdoc_in_draft_area"] is True
+        plain_doc_id = page_plain["flowdoc_doc_id"]
+        plain_doc = env.store.items[plain_doc_id]
+        plain_draft_folder = env.store.items[plain_doc["parentId"]]
+        assert plain_draft_folder["name"] == f"session-drafts-{plain_cid}"
+        assert page_plain["flowdoc_parent_id"] == plain_draft_folder["id"]
+        assert env.store.items[plain_draft_folder["parentId"]]["name"] == "tmp"
+        assert plain_doc_id not in env.store.items["root_u1"]["children"]
+        assert env.store.items["formal_folder"]["children"] == before_formal
+        # 本对话用 doc_read 可继续读到被折叠的完整原始正文
+        rd_plain = asyncio.run(
+            env.server._u_doc_read({"doc_id": plain_doc_id}, env.ctx_for(plain_cid, "doc_read"))
+        )
+        assert rd_plain["success"] is True
+        assert head_marker in rd_plain["markdown"]
+        assert middle_marker in rd_plain["markdown"]
+        assert tail_marker in rd_plain["markdown"]
+
+        # 2) 加密对话：省略 flowdoc_parent_id -> 自动落入该加密对话临时草稿区，本会话可读，未授权其他加密会话被拒
+        url_enc = f"{base_http}/enc-article"
+        res_enc = asyncio.run(
+            env.server._u_fetch_url_rendered(
+                {
+                    "items": [{"url": url_enc}],
+                    "use_browser": False,
+                    "max_text_chars": 1500,
+                    "head_keep_chars": 1000,
+                    "tail_keep_chars": 1000,
+                },
+                env.ctx_for(enc_cid, "fetch_url_rendered"),
+            )
+        )
+        assert res_enc["success"] is True
+        page_enc = res_enc["pages"][url_enc]
+        assert page_enc["flowdoc_in_draft_area"] is True
+        enc_doc_id = page_enc["flowdoc_doc_id"]
+        enc_draft_folder = env.store.items[env.store.items[enc_doc_id]["parentId"]]
+        assert enc_draft_folder["name"] == f"session-drafts-{enc_cid}"
+        assert enc_doc_id not in env.store.items["root_u1"]["children"]
+        rd_enc_self = asyncio.run(
+            env.server._u_doc_read({"doc_id": enc_doc_id}, env.ctx_for(enc_cid, "doc_read"))
+        )
+        assert rd_enc_self["success"] is True and middle_marker in rd_enc_self["markdown"]
+        rd_enc_other = asyncio.run(
+            env.server._u_doc_read({"doc_id": enc_doc_id}, env.ctx_for(enc_other_cid, "doc_read"))
+        )
+        assert rd_enc_other["success"] is False and rd_enc_other.get("error_code") == "draft_access_denied"
+
+        # 3) 明确指定正式目录 -> 尊重目的地，不落草稿区，仍可读全文
+        url_formal = f"{base_http}/formal-article"
+        res_formal = asyncio.run(
+            env.server._u_fetch_url_rendered(
+                {
+                    "items": [{"url": url_formal}],
+                    "use_browser": False,
+                    "max_text_chars": 1500,
+                    "head_keep_chars": 1000,
+                    "tail_keep_chars": 1000,
+                    "flowdoc_parent_id": "formal_folder",
+                },
+                env.ctx_for(plain_cid, "fetch_url_rendered"),
+            )
+        )
+        page_formal = res_formal["pages"][url_formal]
+        assert page_formal["flowdoc_in_draft_area"] is False
+        assert page_formal["flowdoc_parent_id"] == "formal_folder"
+        formal_doc_id = page_formal["flowdoc_doc_id"]
+        assert env.store.items[formal_doc_id]["parentId"] == "formal_folder"
+        rd_formal = asyncio.run(
+            env.server._u_doc_read({"doc_id": formal_doc_id}, env.ctx_for(plain_cid, "doc_read"))
+        )
+        assert rd_formal["success"] is True and middle_marker in rd_formal["markdown"]
+
+        # 4) 指向 /tmp 根或他人草稿箱 -> 拒绝且不回退 root_u1
+        root_children_snap = list(env.store.items["root_u1"]["children"])
+        tmp_id = plain_draft_folder["parentId"]
+        for bad_target in ("/tmp", tmp_id, enc_draft_folder["id"]):
+            url_bad = f"{base_http}/bad-target-{bad_target.strip('/')}"
+            res_bad = asyncio.run(
+                env.server._u_fetch_url_rendered(
+                    {
+                        "items": [{"url": url_bad}],
+                        "use_browser": False,
+                        "max_text_chars": 1500,
+                        "head_keep_chars": 1000,
+                        "tail_keep_chars": 1000,
+                        "flowdoc_parent_id": bad_target,
+                    },
+                    env.ctx_for(plain_cid, "fetch_url_rendered"),
+                )
+            )
+            page_bad = res_bad["pages"][url_bad]
+            assert "flowdoc_doc_id" not in page_bad
+            assert page_bad.get("flowdoc_error")
+            assert head_marker in page_bad["text_plain"]
+        assert env.store.items["root_u1"]["children"] == root_children_snap
+
+        # 5) 草稿箱创建失败（明文与加密均验证）-> fail-closed，保留首尾预览，绝不回退 root_u1
+        env.store.fail_create_folder = True
+        try:
+            for fail_cid in (fail_plain_cid, fail_enc_cid):
+                url_fail = f"{base_http}/fail-{fail_cid}"
+                res_fail = asyncio.run(
+                    env.server._u_fetch_url_rendered(
+                        {
+                            "items": [{"url": url_fail}],
+                            "use_browser": False,
+                            "max_text_chars": 1500,
+                            "head_keep_chars": 1000,
+                            "tail_keep_chars": 1000,
+                        },
+                        env.ctx_for(fail_cid, "fetch_url_rendered"),
+                    )
+                )
+                page_fail = res_fail["pages"][url_fail]
+                assert "flowdoc_doc_id" not in page_fail
+                assert page_fail.get("flowdoc_error")
+                assert head_marker in page_fail["text_plain"]
+        finally:
+            env.store.fail_create_folder = False
+        assert env.store.items["root_u1"]["children"] == root_children_snap
+
+        # 6) 纵深防御：直接以空 parent_id 调 _fetch_pages_write_flowdoc_for_page -> 拒绝且绝不建文档到用户根
+        items_count_before = len(env.store.items)
+        direct_page: Dict[str, Any] = {
+            "url": f"{base_http}/direct-empty",
+            "title": "empty-parent-guard",
+            "pending_flowdoc": True,
+            "text_full": "body" * 500,
+        }
+        asyncio.run(
+            search_tools._fetch_pages_write_flowdoc_for_page(
+                direct_page,
+                result_key=direct_page["url"],
+                parent_id="",
+                base_url="http://flowdoc.test",
+                auth_header="Bearer tok",
+            )
+        )
+        assert "flowdoc_doc_id" not in direct_page
+        assert direct_page.get("flowdoc_error")
+        assert len(env.store.items) == items_count_before
+
+        # 7) /api/tools/test 空 conversation_id 未指定目录 -> 真实 HTTP 路径同样 fail-closed，绝不回退 root_u1
+        url_tt = f"{base_http}/tool-test-oversize"
+        res_tt = asyncio.run(
+            env.server.test_tool(
+                {
+                    "domain_path": "/tools/web_search",
+                    "tool_name": "fetch_url_rendered",
+                    "arguments": {
+                        "items": [{"url": url_tt}],
+                        "use_browser": False,
+                        "max_text_chars": 1500,
+                        "head_keep_chars": 1000,
+                        "tail_keep_chars": 1000,
+                    },
+                },
+                _make_http_request(method="POST", path="/api/tools/test"),
+                user_id=env.uid,
+            )
+        )
+        page_tt = res_tt["pages"][url_tt]
+        assert "flowdoc_doc_id" not in page_tt
+        assert page_tt.get("flowdoc_error")
+        assert env.store.items["root_u1"]["children"] == root_children_snap
+
+        # 8) 旧工具名别名 fetch_pages_plain_text 经真实 execute_tool -> 同样落入当前对话草稿区且可读全文
+        url_alias = f"{base_http}/legacy-alias"
+        alias_call = SimpleNamespace(
+            id="tc_alias_1",
+            function=SimpleNamespace(
+                name="fetch_pages_plain_text",
+                arguments=json.dumps(
+                    {
+                        "items": [{"url": url_alias}],
+                        "use_browser": False,
+                        "max_text_chars": 1500,
+                        "head_keep_chars": 1000,
+                        "tail_keep_chars": 1000,
+                    }
+                ),
+            ),
+        )
+        res_alias = asyncio.run(
+            env.server.execute_tool(
+                alias_call,
+                tool_domains=["/tools/web_search"],
+                user_id=env.uid,
+                conversation_id=plain_cid,
+                flops_authorization="Bearer tok",
+            )
+        )
+        page_alias = res_alias["pages"][url_alias]
+        assert page_alias["flowdoc_in_draft_area"] is True
+        alias_doc_id = page_alias["flowdoc_doc_id"]
+        assert env.store.items[alias_doc_id]["parentId"] == plain_draft_folder["id"]
+        rd_alias = asyncio.run(
+            env.server._u_doc_read({"doc_id": alias_doc_id}, env.ctx_for(plain_cid, "doc_read"))
+        )
+        assert rd_alias["success"] is True and middle_marker in rd_alias["markdown"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

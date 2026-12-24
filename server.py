@@ -8047,6 +8047,7 @@ async def test_tool(
                 )
                 if _att_err_t:
                     return _att_err_t
+            args.pop("stream_sink", None)
             args["_flowdoc_base_url"] = _fb
             args["_flowdoc_auth_header"] = _auth
             args["_user_id"] = user_id
@@ -11702,6 +11703,7 @@ async def _u_fetch_url_rendered(arguments: Dict[str, Any], ctx: ToolContext):
             )
             if _att_err_r:
                 return _att_err_r
+        args.pop("stream_sink", None)
         args["_flowdoc_base_url"] = _fb
         args["_flowdoc_auth_header"] = _auth
         args["_user_id"] = ctx.user_id

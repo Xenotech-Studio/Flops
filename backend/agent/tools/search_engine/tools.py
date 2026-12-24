@@ -21,6 +21,7 @@ from .serpapi_search import serpapi_web_search
 from agent.tools.flowdoc.tools import doc_create_from_md_handler  # pyright: ignore[reportUnknownVariableType] —— flowdoc/tools.py 返回裸 dict，跨目录不在本次改动范围
 from agent.tools.flowdoc.draft_area import (
     guard_attachment_urls,
+    is_draft_alias,
     resolve_parent_id_for_write,
 )
 from agent.tools.web_reading.goal_reading import (
@@ -345,6 +346,7 @@ async def _fetch_pages_write_flowdoc_for_page(
     parent_id: str,
     base_url: str,
     auth_header: str,
+    in_draft_area: bool = False,
     stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> None:
     """将 page 中待写入的 text_full 导入 FlowDoc，并写入 doc_id / 错误信息。"""
@@ -355,12 +357,19 @@ async def _fetch_pages_write_flowdoc_for_page(
         page["phase"] = "done"
         _emit_plain_page(stream_sink, result_key, page)
         return
+    pid = str(parent_id or "").strip()
+    if not pid:
+        page["flowdoc_error"] = "缺少有效的 FlowDoc 目标目录 ID，已拒绝回退写入用户根目录。"
+        page["loading"] = False
+        page["phase"] = "done"
+        _emit_plain_page(stream_sink, result_key, page)
+        return
     url = page.get("url") or result_key
     title_doc = f"[网页原文] {(page.get('title') or url)[:100]}"
     md = f"<!-- source: {url} -->\n\n{text_full}"
     try:
         doc_res = await doc_create_from_md_handler(
-            parent_id=parent_id,
+            parent_id=pid,
             title=title_doc,
             initial_content_from_md=md,
             base_url=base_url,
@@ -368,9 +377,13 @@ async def _fetch_pages_write_flowdoc_for_page(
         )
         if doc_res.get("success"):
             page["flowdoc_doc_id"] = doc_res.get("doc_id")
+            page["flowdoc_parent_id"] = pid
+            page["flowdoc_in_draft_area"] = bool(in_draft_area)
             page["flowdoc_message"] = doc_res.get("message", "")
             page["flowdoc_hint"] = (
-                "全文已写入 FlowDoc，可用 doc_read(doc_id) 按块阅读。用完后请 doc_delete 删除或 doc_move 整理到文件夹，避免长期堆积。"
+                "全文已自动存入当前对话临时草稿区（@drafts），可用 doc_read(doc_id) 按块阅读原始全文；如需长期保留可用 doc_move 移入正式目录。"
+                if in_draft_area
+                else "全文已写入指定 FlowDoc 目录，可用 doc_read(doc_id) 按块阅读。用完后可 doc_delete 删除或 doc_move 整理。"
             )
         else:
             page["flowdoc_error"] = doc_res.get("error") or "创建 FlowDoc 失败"
@@ -519,13 +532,14 @@ async def _fetch_url_rendered_plain(
                     p["phase"] = "done"
                     _emit_plain_page(stream_sink, k, p)
             else:
-                # 超长网页未指定目的地（或显式传 @drafts）时自动归入当前对话草稿箱；
+                # 超长网页未指定目的地（或显式传 @drafts）时自动归入当前对话临时草稿区（明文与加密对话均支持）；
                 # 明确指定目的地时尊重用户选择并始终校验草稿权限（含空 conversation_id / test_tool）；
-                # 加密对话或任一步失败一律 fail-closed，绝不回退用户根目录。
+                # 任一步解析/创建/权限校验失败一律 fail-closed，绝不回退用户根目录。
                 target_parent = parent
                 resolve_err: str | None = None
                 uid_s = (_user_id or "").strip()
                 cid_s = (_conversation_id or "").strip()
+                used_draft_area = (not parent) or is_draft_alias(parent, cid_s)
                 resolved_pid, err_dict = await resolve_parent_id_for_write(
                     parent,
                     user_id=uid_s,
@@ -559,6 +573,7 @@ async def _fetch_url_rendered_plain(
                                 parent_id=target_parent,
                                 base_url=base_url,
                                 auth_header=auth_header,
+                                in_draft_area=used_draft_area,
                                 stream_sink=stream_sink,
                             )
                             for k, p in pending
@@ -1078,7 +1093,7 @@ TOOL_FETCH_URL_RENDERED = {
     "type": "function",
     "function": {
         "name": "fetch_url_rendered",
-        "description": "**读网页信息的首选工具**：经无头浏览器完整渲染后取正文（静态页也照渲染，不做「先 HTTP 试试」的取巧），因此能拿到 JS 渲染出来的内容。两种产出由 summarize 决定：summarize=false（默认）返回瘦身后的**原文纯文本** pages（每页含 original_char_count、text_plain、truncated、policy_applied 等），适合引用原话、核对措辞、通读；summarize=true 交**概括模型**消化后返回 readings（结构化摘要、与 goal 相关的要点、可延伸阅读的 .links），是二手信息、**不含全文**。超长策略 oversize_policy 默认 flowdoc（上下文内仅首尾摘要，完整原文写入 FlowDoc，返回 flowdoc_doc_id 可用 doc_read 慢慢读；用后请 doc_delete 或整理）；head_tail=仅首尾不写 FlowDoc；full=不截断直至硬上限。若只要原始字节 / JSON / HTTP 状态码，或要**看网上的一张图**，改用 fetch_url（裸 HTTP，不过浏览器）。若某条含 error 或读不到有效正文，常见原因是反爬、人机验证、登录墙、超时等**工具侧限制**，**不代表该 URL 虚假**；搜索引擎能返回的链接通常表示页面真实存在，勿把抓取失败当作「假新闻」依据。",
+        "description": "**读网页信息的首选工具**：经无头浏览器完整渲染后取正文（静态页也照渲染，不做「先 HTTP 试试」的取巧），因此能拿到 JS 渲染出来的内容。两种产出由 summarize 决定：summarize=false（默认）返回瘦身后的**原文纯文本** pages（每页含 original_char_count、text_plain、truncated、policy_applied 等），适合引用原话、核对措辞、通读；summarize=true 交**概括模型**消化后返回 readings（结构化摘要、与 goal 相关的要点、可延伸阅读的 .links），是二手信息、**不含全文**。超长策略 oversize_policy 默认 flowdoc（上下文内仅首尾摘要，完整原文默认写入当前对话临时草稿区 `@drafts`，明确传 `flowdoc_parent_id` 时写入指定目录；返回 flowdoc_doc_id 可用 doc_read 慢慢读，如需正式保存可 doc_move 移入正式目录或用后 doc_delete）；head_tail=仅首尾不写 FlowDoc；full=不截断直至硬上限。若只要原始字节 / JSON / HTTP 状态码，或要**看网上的一张图**，改用 fetch_url（裸 HTTP，不过浏览器）。若某条含 error 或读不到有效正文，常见原因是反爬、人机验证、登录墙、超时等**工具侧限制**，**不代表该 URL 虚假**；搜索引擎能返回的链接通常表示页面真实存在，勿把抓取失败当作「假新闻」依据。",
         "parameters": {
             "type": "object",
             "properties": {

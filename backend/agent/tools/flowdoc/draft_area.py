@@ -1331,7 +1331,7 @@ async def resolve_parent_id_for_write(
     default_to_drafts: bool = False,
     redis_client: Any = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-    """解析写入目标 `parent_id`（空 conversation_id 与加密对话均严格 fail-closed）。"""
+    """解析写入目标 `parent_id`（明文与加密对话均支持本会话草稿箱；空 conversation_id、越权目标及创建失败均严格 fail-closed）。"""
     val = str(raw_parent_id or "").strip()
     if is_draft_alias(val, conversation_id) or (default_to_drafts and not val):
         try:
