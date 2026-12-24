@@ -319,8 +319,8 @@ def _is_drafts_root_candidate(
 ) -> bool:
     """判定根下目录是否为草稿根目录 `/tmp`：
     - 显式 `meta.systemRole == "session_drafts_root"`；或
-    - `name == "tmp"` 且位于用户根下，同时为空目录或包含至少一个 `session-drafts-*` / `session_draft_area` 子目录。
-    用户原有的普通 `tmp` 正式目录（含普通文档且无草稿标记）不会被强行锁死。
+    - `name == "tmp"` 且位于用户根下，同时包含至少一个 `session-drafts-*` / `session_draft_area` 子目录。
+    用户原有的普通 `tmp` 正式目录（含空目录或普通文档且无草稿标记）不会被误判隐藏或锁死。
     """
     if str(node.get("type") or "") != "folder":
         return False
@@ -336,7 +336,7 @@ def _is_drafts_root_candidate(
     nid = str(node.get("id") or "").strip()
     kids = children_of.get(nid, set())
     if not kids:
-        return True
+        return False
     for cid in kids:
         ch = by_id.get(cid)
         if ch is None:

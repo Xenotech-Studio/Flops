@@ -4175,6 +4175,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       getAuthHeaders,
       getConversationId: () => String(conversationId || '').trim(),
       getKConvWire: getCurrentConversationKConvWire,
+      treeScope: 'session',
       baseUrl: '/api/flowdoc/tx',
     });
   }, [cowriterVisible, getAuthHeaders, conversationId, getCurrentConversationKConvWire]);
@@ -4210,6 +4211,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         getAuthHeaders,
         getConversationId: () => String(conversationId || '').trim(),
         getKConvWire: getCurrentConversationKConvWire,
+        treeScope: 'session',
         baseUrl: '/api/flowdoc/tx',
       }),
     [getAuthHeaders, conversationId, getCurrentConversationKConvWire],

@@ -28,8 +28,13 @@ function buildConvQs(getConversationId) {
   return c ? `?conversation_id=${encodeURIComponent(c)}` : ''
 }
 
-export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', getConversationId, getKConvWire } = {}) {
+export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', getConversationId, getKConvWire, treeScope } = {}) {
   const qs = () => buildConvQs(getConversationId)
+  const treeQs = () => {
+    const baseQs = qs()
+    if (treeScope !== 'session') return baseQs
+    return baseQs ? `${baseQs}&scope=session` : '?scope=session'
+  }
 
   function getFetchOptions(overrides = {}) {
     return {
@@ -77,7 +82,7 @@ export function createDocTreeClient({ getAuthHeaders, baseUrl = '/api/tree', get
 
   async function getTree() {
     const wireHdr = await resolveKConvWireHeader()
-    const res = await fetch(`${baseUrl}/tree${qs()}`, getFetchOptions({ headers: wireHdr }))
+    const res = await fetch(`${baseUrl}/tree${treeQs()}`, getFetchOptions({ headers: wireHdr }))
     const data = await res.json()
     if (data.ok) return data.tree
     throw new Error(data.error || 'Failed to get tree')

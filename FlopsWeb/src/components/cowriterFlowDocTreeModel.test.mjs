@@ -278,6 +278,46 @@ test("partitions drafts out of normal directory into dedicated Flops草稿区 ac
   assert.equal(chatPart.groups[1].isCurrent, false);
   assert.equal(chatPart.groups[1].readOnly, true);
   assert.equal(chatPart.groups[1].label, "授权对话B");
+  assert.equal(chatPart.readOnlyNodeIds.has("d_other"), true);
+  assert.equal(chatPart.readOnlyNodeIds.has("d_cur"), false);
+
+  // Perspective B (Docs mode) allows managing user's own draft docs (readOnlyNodeIds is empty)
+  const docsAllPart = partitionFlowDocDrafts(index, "root", { mode: "all" });
+  assert.equal(docsAllPart.readOnlyNodeIds.size, 0);
+
+  // Empty ordinary user /tmp (NO systemRole and NO session-drafts-* children) must remain visible in normal tree!
+  const plainTmpFlat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "ordinary_tmp", type: "folder", parentId: "root", name: "tmp" },
+    { id: "formal_doc", type: "document", parentId: "root", name: "产品规划" },
+  ];
+  const plainTmpIdx = buildFlowDocTreeIndex(plainTmpFlat);
+  const plainTmpPart = partitionFlowDocDrafts(plainTmpIdx, "root", {
+    mode: "session",
+    currentConversationId: "conv_cur_1234",
+  });
+  assert.equal(plainTmpPart.hiddenInMainTreeIds.has("ordinary_tmp"), false);
+  assert.equal(plainTmpPart.protectedContainerIds.has("ordinary_tmp"), false);
+  assert.equal(plainTmpPart.showSection, false);
+  assert.deepEqual(
+    getVisibleChildren(plainTmpIdx, "root", null, plainTmpPart.hiddenInMainTreeIds).map((n) => n.id),
+    ["ordinary_tmp", "formal_doc"],
+  );
+
+  // Perspective A (Chat mode) with missing conversationId -> fail-closed, hide ALL drafts & block draft search!
+  const noCtxChat = partitionFlowDocDrafts(index, "root", {
+    mode: "session",
+    currentConversationId: "",
+  });
+  assert.equal(noCtxChat.showSection, false);
+  assert.equal(noCtxChat.totalItems, 0);
+  assert.equal(noCtxChat.groups.length, 0);
+  assert.deepEqual(
+    getVisibleChildren(index, "root", null, noCtxChat.hiddenInMainTreeIds).map((n) => n.id),
+    ["formal_dir", "formal_doc"],
+  );
+  const noCtxSearch = computeFilterSets(index, flat, "root", "草稿", noCtxChat);
+  assert.equal(noCtxSearch.matched.size, 0);
 
   // Perspective A (Chat mode) with NO accessible drafts -> entire section hidden!
   const emptyFlat = [

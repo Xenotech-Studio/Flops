@@ -7,7 +7,7 @@ import { purgeFlowdocTxItem } from '../flowdoc/txItemSharedFetch.js'
 
 export class DocTreeManager {
   /**
-   * @param {{ getAuthHeaders?: () => Record<string, string>, getConversationId?: () => string, getKConvWire?: () => Promise<string|null>|string|null, baseUrl?: string }} [options]
+   * @param {{ getAuthHeaders?: () => Record<string, string>, getConversationId?: () => string, getKConvWire?: () => Promise<string|null>|string|null, treeScope?: 'session'|'all', baseUrl?: string }} [options]
    */
   constructor(options = {}) {
     const gh = options.getAuthHeaders ?? getAuthHeaders
@@ -16,6 +16,7 @@ export class DocTreeManager {
       baseUrl: options.baseUrl ?? '/api/flowdoc/tx',
       getConversationId: options.getConversationId,
       getKConvWire: options.getKConvWire,
+      treeScope: options.treeScope,
     })
   }
 

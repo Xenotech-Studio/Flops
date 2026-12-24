@@ -463,12 +463,14 @@ async def flowdoc_tree_api_proxy(
                 tp = cast(Dict[str, Any], tree_payload)
                 if tp.get("ok") and isinstance(tp.get("tree"), list):
                     raw_tree = cast(List[Any], tp["tree"])
-                    if cid:
-                        # 聊天内文档侧栏（Perspective A）：按当前对话授权服务端过滤草稿区；
+                    tree_scope = (request.query_params.get("scope") or "").strip().lower()
+                    if cid or tree_scope == "session":
+                        # 聊天内文档侧栏/选择器（Perspective A）：按当前对话授权服务端过滤草稿区；
+                        # 若显式带 scope=session 但 conversation_id 为空（如新建未落库对话），严格隐藏全部草稿不回退全量；
                         # 若客户端在请求头携带当前对话 K_conv wire，则瞬时解包供跨加密对话授权校验。
                         kconv_tok: Any = None
                         wire_hdr = (request.headers.get("X-Flops-K-Conv-Wire") or "").strip()
-                        if wire_hdr:
+                        if cid and wire_hdr:
                             try:
                                 kc_bytes = unwrap_key(
                                     wire_hdr,
@@ -490,7 +492,7 @@ async def flowdoc_tree_api_proxy(
                         finally:
                             clear_active_kconv(kconv_tok)
                     else:
-                        # FlopsDesktop Docs 模式（Perspective B）：不按聊天授权筛选，返回用户全部草稿并附加分组元信息。
+                        # Docs 全量模式（Perspective B）：不按聊天授权筛选，返回用户全部草稿并附加分组元信息。
                         tp["tree"] = filter_proxy_tree_nodes(
                             raw_tree,
                             user_id=user_id,

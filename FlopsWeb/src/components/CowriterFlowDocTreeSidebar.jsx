@@ -22,6 +22,7 @@ import {
   itemLabel,
   partitionFlowDocDrafts,
   shouldShowOpenDotMarker,
+  stripDraftNodesFromCachedFlat,
   treeNodeHasChildren,
 } from "./cowriterFlowDocTreeModel.js";
 
@@ -64,6 +65,7 @@ function FlowDocTreeRows({
   onRowContextMenu,
   visibleIds,
   excludeIds = null,
+  readOnlyNodeIds = null,
 }) {
   const children = useMemo(
     () => getVisibleChildren(treeIndex, parentId, visibleIds, excludeIds),
@@ -82,12 +84,14 @@ function FlowDocTreeRows({
         const dotEligible = shouldShowOpenDotMarker(treeIndex, node, expanded, subtreeContainsOpenDoc);
         const showOpenCheck = isOpenTab || active;
         const showOpenDotMarker = dotEligible && !showOpenCheck;
+        const isReadOnlyDraft = Boolean(readOnlyNodeIds && readOnlyNodeIds.has(String(node.id)));
 
         return (
           <React.Fragment key={node.id}>
             <div
               onContextMenu={(event) => onRowContextMenu(event, node.id)}
               data-fdt-id={String(node.id)}
+              data-draft-readonly={isReadOnlyDraft ? "true" : undefined}
               data-selected={selection.selected.has(String(node.id)) ? "true" : "false"}
               onMouseDown={(e) => { if (e.shiftKey || e.metaKey || e.ctrlKey) e.preventDefault(); }}
               onClick={(e) => {
@@ -156,6 +160,7 @@ function FlowDocTreeRows({
                 onPickDocument={onPickDocument}
                 visibleIds={visibleIds}
                 excludeIds={excludeIds}
+                readOnlyNodeIds={readOnlyNodeIds}
               />
             ) : null}
           </React.Fragment>
@@ -199,6 +204,29 @@ export default function CowriterFlowDocTreeSidebar({
   const treeListRef = useRef(null);
   const flatRef = useRef(flat);
   useEffect(() => { flatRef.current = flat; }, [flat]);
+  const rootIdRef = useRef(rootId);
+  useEffect(() => { rootIdRef.current = rootId; }, [rootId]);
+  const reqSeqRef = useRef(0);
+  const sessionScopeKey = `${draftsSectionMode}::${
+    draftsSectionMode === "session" ? String(currentConversationId || "").trim() : "all"
+  }`;
+  const lastScopeKeyRef = useRef(sessionScopeKey);
+
+  // 切换对话或视角时立刻清理旧会话的草稿节点并递增请求序号，防止上一会话草稿闪现或乱序覆盖。
+  useEffect(() => {
+    if (lastScopeKeyRef.current === sessionScopeKey) return;
+    lastScopeKeyRef.current = sessionScopeKey;
+    reqSeqRef.current += 1;
+    setError(null);
+    setSelectionMenu(null);
+    if (draftsSectionMode === "session") {
+      setFlat((prev) => {
+        const cleaned = stripDraftNodesFromCachedFlat(prev, rootIdRef.current);
+        flatRef.current = cleaned;
+        return cleaned;
+      });
+    }
+  }, [sessionScopeKey, draftsSectionMode]);
   const [query, setQuery] = useState("");
   const searchInputRef = useRef(null);
   useEffect(() => {
@@ -265,11 +293,13 @@ export default function CowriterFlowDocTreeSidebar({
 
   const load = useCallback(async () => {
     if (!treeManager) return;
+    const mySeq = ++reqSeqRef.current;
     if (!flatRef.current.length) setLoading(true);
     setError(null);
     try {
       const root = await treeManager.getRootFolder();
       const tree = await treeManager.getTree();
+      if (mySeq !== reqSeqRef.current) return;
       setRootId(root?.id ?? null);
       setFlat(Array.isArray(tree) ? tree : []);
       setExpanded((prev) => {
@@ -277,15 +307,25 @@ export default function CowriterFlowDocTreeSidebar({
         return new Set(prev).add(String(root.id));
       });
     } catch (e) {
-      if (!flatRef.current.length) {
+      if (mySeq !== reqSeqRef.current) return;
+      // 聊天模式下加载失败绝不保留旧草稿节点（防止撤权/切会话后旧草稿残留），仅保留非草稿主目录或显示错误
+      if (draftsSectionMode === "session") {
+        const cleaned = stripDraftNodesFromCachedFlat(flatRef.current, rootIdRef.current);
+        flatRef.current = cleaned;
+        setFlat(cleaned);
+        if (!cleaned.length) {
+          setRootId(null);
+          setError(e?.message || "加载文档树失败");
+        }
+      } else if (!flatRef.current.length) {
         setFlat([]);
         setRootId(null);
         setError(e?.message || "加载文档树失败");
       }
     } finally {
-      setLoading(false);
+      if (mySeq === reqSeqRef.current) setLoading(false);
     }
-  }, [treeManager]);
+  }, [treeManager, draftsSectionMode]);
 
   const normalizedOpenDocIds = useMemo(() => {
     if (!Array.isArray(openDocIds)) return [];
@@ -358,11 +398,11 @@ export default function CowriterFlowDocTreeSidebar({
     }
   }, [activeDocId, draftPartition.draftNodeIds]);
 
-  /** 侧边栏打开时：初次加载；已打开标签集合变化时重新拉树，否则 flat 可能不含新文档节点，路径 · 会不准 */
+  /** 侧边栏打开时：初次加载；已打开标签集合或当前会话变化时重新拉树 */
   useEffect(() => {
     if (!open) return;
     void load();
-  }, [open, load, openDocIdsFingerprint]);
+  }, [open, load, openDocIdsFingerprint, sessionScopeKey]);
 
   /** 关闭时复位搜索/弹窗状态 */
   useEffect(() => {
@@ -411,11 +451,16 @@ export default function CowriterFlowDocTreeSidebar({
   }, [selectionMenu]);
   const onRowContextMenu = (event, id) => {
     if (onPickDocument) return;
-    if (draftPartition.protectedContainerIds.has(String(id))) return;
+    const sid = String(id);
+    if (draftPartition.protectedContainerIds.has(sid) || draftPartition.readOnlyNodeIds.has(sid)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const safeIds = selection.contextIds(id).filter(
-      (x) => !draftPartition.protectedContainerIds.has(String(x)),
+      (x) => !draftPartition.protectedContainerIds.has(String(x)) && !draftPartition.readOnlyNodeIds.has(String(x)),
     );
     if (!safeIds.length) return;
     setSelectionMenu({ ids: safeIds,
@@ -629,6 +674,7 @@ export default function CowriterFlowDocTreeSidebar({
                                         onRowContextMenu={onRowContextMenu}
                                         onPickDocument={onPickDocument}
                                         visibleIds={groupVisibleIds}
+                                        readOnlyNodeIds={draftPartition.readOnlyNodeIds}
                                       />
                                     ))
                                   : null}

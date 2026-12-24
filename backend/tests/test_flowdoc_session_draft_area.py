@@ -2252,14 +2252,16 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeTreeHttp)
 
-    def _fetch_tree(cid: Optional[str], wire_b64: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _fetch_tree(
+        cid: Optional[str], wire_b64: Optional[str] = None, *, qs: str = ""
+    ) -> List[Dict[str, Any]]:
         hdrs: List[tuple[bytes, bytes]] = [(b"authorization", b"Bearer test-token")]
         if wire_b64:
             hdrs.append((b"x-flops-k-conv-wire", wire_b64.encode("ascii")))
         resp = asyncio.run(
             flowdoc_api.flowdoc_tree_api_proxy(
                 "tree",
-                _make_http_request(method="GET", path="/api/flowdoc/tx/tree", headers=hdrs),
+                _make_http_request(method="GET", path="/api/flowdoc/tx/tree", qs=qs, headers=hdrs),
                 user_id=env.uid,
                 conversation_id=cid,
             )
@@ -2330,7 +2332,15 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
     enc_a_revoked_ids = {n["id"] for n in _fetch_tree(sess_enc_a, wire_b64=wire_a)}
     assert doc_eb["id"] not in enc_a_revoked_ids and sf_eb["id"] not in enc_a_revoked_ids
 
-    # 6) 若某会话名下既无自有草稿也无可访问其他草稿，整个纯 /tmp 对该会话隐藏
+    # 6) 无会话上下文但带 scope=session（如新建未落库聊天选择器）：严格隐藏全部草稿，绝不回退全量
+    no_ctx_nodes = _fetch_tree(None, qs="scope=session")
+    no_ctx_ids = {n["id"] for n in no_ctx_nodes}
+    assert "formal_doc" in no_ctx_ids
+    assert tmp_node["id"] not in no_ctx_ids
+    assert doc_pa["id"] not in no_ctx_ids and doc_pb["id"] not in no_ctx_ids
+    assert doc_ea["id"] not in no_ctx_ids and doc_eb["id"] not in no_ctx_ids
+
+    # 7) 若某会话名下既无自有草稿也无可访问其他草稿，整个纯 /tmp 对该会话隐藏
     env.store.items.pop(doc_pa["id"], None)
     env.store.items.pop(sf_pa["id"], None)
     env.store.items.pop(doc_pb["id"], None)
@@ -2340,3 +2350,15 @@ def test_proxy_tree_dual_perspective_session_vs_all(draft_env, monkeypatch):
     assert "formal_doc" in empty_ids
     assert tmp_node["id"] not in empty_ids
     assert sf_ea["id"] not in empty_ids and sf_eb["id"] not in empty_ids
+
+    # 8) 用户自建的空普通 /tmp 目录（无 systemRole 且无 session-drafts-* 子目录）不得被误判为草稿根而隐藏或锁死
+    plain_empty_tmp = env.store.add_node(name="tmp", item_type="folder", parent_id="root_u1")
+    idx_plain_tmp = draft_area.classify_draft_tree([env.store.items["root_u1"], plain_empty_tmp])
+    assert plain_empty_tmp["id"] not in idx_plain_tmp.tmp_root_ids
+    filtered_plain_tmp = draft_area.filter_proxy_tree_for_session(
+        [env.store.items["root_u1"], plain_empty_tmp],
+        user_id=env.uid,
+        current_conversation_id=sess_empty,
+    )
+    assert plain_empty_tmp["id"] in {n["id"] for n in filtered_plain_tmp}
+    assert "_draftSection" not in (next(n for n in filtered_plain_tmp if n["id"] == plain_empty_tmp["id"]).get("meta") or {})

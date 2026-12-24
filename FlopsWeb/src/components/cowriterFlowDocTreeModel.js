@@ -50,7 +50,7 @@ function isDraftRootNode(node, rootId, index) {
   if (meta?.systemRole === "session_drafts_root") return true;
   if (String(node.name ?? "").trim() !== DRAFT_ROOT_FOLDER_NAME) return false;
   const kids = getSortedChildren(index, node.id);
-  if (!kids.length) return true;
+  // 空的普通用户 /tmp 目录（无 systemRole 且无 session-drafts-* 子目录）必须保留在正常目录中，不得误判隐藏
   return kids.some((ch) => Boolean(extractSessionDraftId(ch)));
 }
 
@@ -106,6 +106,7 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
   const hiddenInMainTreeIds = new Set();
   const protectedContainerIds = new Set();
   const draftNodeIds = new Set();
+  const readOnlyNodeIds = new Set();
   const sessionFolderMap = new Map();
 
   if (!index?.byId || !index.byId.size) {
@@ -117,6 +118,7 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
       hiddenInMainTreeIds,
       protectedContainerIds,
       draftNodeIds,
+      readOnlyNodeIds,
     };
   }
 
@@ -167,6 +169,7 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
     }
 
     // Collect every descendant ID inside this session's drafts for active-doc reveal & lookup
+    const groupDescendantIds = [];
     const stack = [...directChildren];
     while (stack.length) {
       const cur = stack.pop();
@@ -174,9 +177,13 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
       const cid = String(cur.id);
       if (draftNodeIds.has(cid)) continue;
       draftNodeIds.add(cid);
+      groupDescendantIds.push(cid);
       const kids = getSortedChildren(index, cur.id);
       for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
     }
+
+    // Missing conversation context in chat mode: strictly fail-closed and hide ALL drafts!
+    if (mode === "session" && !currentCid) continue;
 
     const itemCount = countDescendantItems(index, folderIds);
     if (itemCount === 0) continue;
@@ -186,6 +193,9 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
     const ds = getNodeMeta(primary)?._draftSection || null;
     const isCurrent = mode === "session" && (Boolean(ds?.isCurrent) || (Boolean(currentCid) && sessionId === currentCid));
     const readOnly = mode === "session" ? (typeof ds?.readOnly === "boolean" ? ds.readOnly : !isCurrent) : false;
+    if (readOnly) {
+      for (const did of groupDescendantIds) readOnlyNodeIds.add(did);
+    }
 
     const clientTitle = lookupConversationTitle(titleLookup, sessionId);
     const serverTitle = typeof ds?.conversationTitle === "string" ? ds.conversationTitle.trim() : "";
@@ -225,7 +235,24 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
     hiddenInMainTreeIds,
     protectedContainerIds,
     draftNodeIds,
+    readOnlyNodeIds,
   };
+}
+
+/**
+ * Strip all draft root/container and draft descendant nodes from a flat tree snapshot.
+ * Used on conversation switches and chat-mode load errors so stale drafts can never flash or linger.
+ */
+export function stripDraftNodesFromCachedFlat(flat, rootId) {
+  if (!Array.isArray(flat) || !flat.length) return [];
+  const index = buildFlowDocTreeIndex(flat);
+  const part = partitionFlowDocDrafts(index, rootId, { mode: "all" });
+  if (!part.hiddenInMainTreeIds.size && !part.draftNodeIds.size) return flat;
+  return flat.filter((n) => {
+    if (!n || n.id == null) return false;
+    const nid = String(n.id);
+    return !part.hiddenInMainTreeIds.has(nid) && !part.draftNodeIds.has(nid);
+  });
 }
 
 export function idEq(a, b) {
@@ -391,11 +418,13 @@ export function computeFilterSets(index, flat, rootId, query, draftPartition = n
   if (!q || !Array.isArray(flat) || !flat.length) return null;
   const byId = index?.byId || buildFlowDocTreeIndex(flat).byId;
   const matched = new Set();
+  const hideAllDrafts = Boolean(draftPartition && draftPartition.mode === "session" && !draftPartition.showSection);
   for (let i = 0; i < flat.length; i++) {
     const n = flat[i];
     if (!n) continue;
     const nid = String(n.id);
     if (draftPartition?.protectedContainerIds?.has(nid)) continue;
+    if (hideAllDrafts && draftPartition?.draftNodeIds?.has(nid)) continue;
     const name = itemLabel(n).toLowerCase();
     if (name && name.includes(q)) matched.add(nid);
   }
