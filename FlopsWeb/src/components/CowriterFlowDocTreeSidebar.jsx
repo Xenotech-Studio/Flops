@@ -26,6 +26,7 @@ import {
   stripDraftNodesFromCachedFlat,
   treeNodeHasChildren,
 } from "./cowriterFlowDocTreeModel.js";
+import CurrentSessionDraftsHelpHint from "./CurrentSessionDraftsHelpHint.jsx";
 
 /** Cowriter 树节点可在侧边栏点击打开的文档类型（与 FlowDoc tree item 一致）。 */
 function isOpenableDocType(type) {
@@ -706,8 +707,12 @@ export default function CowriterFlowDocTreeSidebar({
                               role="button"
                               tabIndex={0}
                               aria-expanded={currentFolderOpen}
-                              onClick={() => setCurrentDraftsOpen((v) => !v)}
+                              onClick={(e) => {
+                                if (e.target.closest(".cowriter-flowdoc-tree-chevron, .cowriter-flowdoc-drafts-help-btn")) return;
+                                setCurrentDraftsOpen((v) => !v);
+                              }}
                               onKeyDown={(e) => {
+                                if (e.target.closest?.(".cowriter-flowdoc-drafts-help-btn")) return;
                                 if (e.key === "Enter" || e.key === " ") {
                                   e.preventDefault();
                                   setCurrentDraftsOpen((v) => !v);
@@ -735,13 +740,14 @@ export default function CowriterFlowDocTreeSidebar({
                               <span className="cowriter-flowdoc-tree-icon" aria-hidden>
                                 <Folder size={14} strokeWidth={2} />
                               </span>
-                              <div className="cowriter-flowdoc-tree-label-with-marker">
+                              <div className="cowriter-flowdoc-tree-label-with-marker cowriter-flowdoc-drafts-current-label-wrap">
                                 <span
                                   className="cowriter-flowdoc-tree-label"
                                   title={CURRENT_SESSION_DRAFTS_FOLDER_TITLE}
                                 >
                                   {CURRENT_SESSION_DRAFTS_FOLDER_TITLE}
                                 </span>
+                                <CurrentSessionDraftsHelpHint />
                                 {showCurrentOpenDot ? (
                                   <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
                                     ·

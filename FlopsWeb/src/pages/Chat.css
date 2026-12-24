@@ -1660,6 +1660,47 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   background: var(--color-bg-muted);
 }
 
+.cowriter-flowdoc-drafts-current-label-wrap > .cowriter-flowdoc-tree-label {
+  flex: 0 1 auto;
+}
+
+.cowriter-flowdoc-drafts-help-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--color-text-muted);
+  opacity: 0.72;
+  cursor: help;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.cowriter-flowdoc-drafts-help-btn:hover,
+.cowriter-flowdoc-drafts-help-btn:focus-visible {
+  opacity: 1;
+  color: var(--color-text);
+  background: var(--color-bg-muted, rgba(128, 128, 128, 0.14));
+  outline: none;
+}
+
+.cowriter-flowdoc-drafts-help-btn:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--color-border, rgba(128, 128, 128, 0.45));
+}
+
+.cap-icon-tooltip.cowriter-flowdoc-drafts-help-tooltip {
+  white-space: normal;
+  line-height: 1.45;
+  padding: 6px 9px;
+  max-width: min(260px, calc(100vw - 16px));
+  z-index: 100000;
+}
+
 .cowriter-flowdoc-drafts-shared-section {
   margin-top: 2px;
 }
