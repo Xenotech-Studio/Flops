@@ -762,7 +762,7 @@ async def flowdoc_feishu_api_proxy(
 
     # /sync/targets/{target_id}[/push|/pull]：反查是否属于加密/异常草稿文档，无法核实时 503 fail-closed
     if len(feishu_parts) >= 3 and feishu_parts[0] == "sync" and feishu_parts[1] == "targets":
-        target_id_check = feishu_parts[2]
+        target_id_check = feishu_parts[2].strip()
         try:
             flat_fs = await flowdoc_client_get_tree(base_url, auth_header)
         except Exception as exc_fs:
@@ -787,11 +787,15 @@ async def flowdoc_feishu_api_proxy(
                                 else (cast(List[Any], t_data) if isinstance(t_data, list) else [])
                             )
                             for t_item in t_list:
-                                if isinstance(t_item, dict) and str(cast(Dict[str, Any], t_item).get("id") or "") == target_id_check:
-                                    return JSONResponse(
-                                        {"ok": False, "error_code": "encrypted_conversation_draft_disabled", "error": "禁止经代理操作加密对话草稿的飞书同步目标。"},
-                                        status_code=403,
-                                    )
+                                if isinstance(t_item, dict):
+                                    t_dict = cast(Dict[str, Any], t_item)
+                                    # flowdoc-server _public_target 真实主键字段为 target_id（兼容历史 id）
+                                    tid_val = str(t_dict.get("target_id") or t_dict.get("id") or "").strip()
+                                    if tid_val == target_id_check:
+                                        return JSONResponse(
+                                            {"ok": False, "error_code": "encrypted_conversation_draft_disabled", "error": "禁止经代理操作加密对话草稿的飞书同步目标。"},
+                                            status_code=403,
+                                        )
                         elif tr.status_code != 404:
                             raise RuntimeError(f"upstream targets check HTTP {tr.status_code}")
             except Exception as exc_chk:

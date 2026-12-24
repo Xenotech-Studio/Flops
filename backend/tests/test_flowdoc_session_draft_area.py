@@ -2104,14 +2104,52 @@ def test_proxy_feishu_base_ws_empty_parent_fail_closed_and_mixed_tmp(draft_env, 
 
         async def get(self, url: str, **_kw):
             if url.endswith(f"/api/feishu/sync/{doc_enc['id']}/targets"):
-                return FakeResp(200, {"targets": [{"id": "tgt_enc_1"}]})
+                # 使用 flowdoc-server feishu_routes._public_target 真实响应形态（主键为 target_id，无 id 字段）
+                return FakeResp(
+                    200,
+                    {
+                        "targets": [
+                            {
+                                "target_id": "tgt_enc_1",
+                                "flowdoc_doc_id": doc_enc["id"],
+                                "target_type": "feishu_docx",
+                                "credential_id": "cred_1",
+                                "created_by_user_id": env.uid,
+                                "external_ref": "docx_enc_1",
+                                "auto_sync": False,
+                                "last_status": "ok",
+                            }
+                        ]
+                    },
+                )
             if url.endswith("/api/base/bases/base_px_enc/tables"):
-                return FakeResp(200, {"tables": [{"id": "tbl_enc_999"}]})
+                return FakeResp(200, {"success": True, "tables": [{"id": "tbl_enc_999", "base_id": "base_px_enc"}]})
             return FakeResp(404, {})
 
         async def request(self, method: str, url: str, **_kw):
             if url.endswith("/api/feishu/sync/overview"):
-                return FakeResp(200, {"docs": [{"doc_id": "formal_doc"}, {"doc_id": doc_enc["id"]}]})
+                # 使用 flowdoc-server feishu_routes.sync_overview 真实响应形态（字段为 flowdoc_doc_id）
+                return FakeResp(
+                    200,
+                    {
+                        "docs": [
+                            {
+                                "flowdoc_doc_id": "formal_doc",
+                                "title": "正式文档",
+                                "target_count": 1,
+                                "status": "ok",
+                                "last_synced_at": 1700000000,
+                            },
+                            {
+                                "flowdoc_doc_id": doc_enc["id"],
+                                "title": "加密代理稿",
+                                "target_count": 1,
+                                "status": "ok",
+                                "last_synced_at": 1700000000,
+                            },
+                        ]
+                    },
+                )
             if url.endswith("/api/feishu/sync/targets-summary"):
                 return FakeResp(200, {"summaries": {"formal_doc": "ok", doc_enc["id"]: "ok"}})
             if url.endswith("/api/base/bases"):
@@ -2141,7 +2179,7 @@ def test_proxy_feishu_base_ws_empty_parent_fail_closed_and_mixed_tmp(draft_env, 
         )
     )
     assert r_ov.status_code == 200
-    assert json.loads(bytes(r_ov.body).decode())["docs"] == [{"doc_id": "formal_doc"}]
+    assert [d["flowdoc_doc_id"] for d in json.loads(bytes(r_ov.body).decode())["docs"]] == ["formal_doc"]
 
     r_sum = asyncio.run(
         flowdoc_api.flowdoc_feishu_api_proxy(
@@ -2154,15 +2192,31 @@ def test_proxy_feishu_base_ws_empty_parent_fail_closed_and_mixed_tmp(draft_env, 
     assert r_sum.status_code == 200
     assert list(json.loads(bytes(r_sum.body).decode())["summaries"].keys()) == ["formal_doc"]
 
-    r_tgt_push = asyncio.run(
+    # 真实 target_id 契约下：push / pull / delete 加密草稿目标全部 403，正式文档目标放行 200
+    for mth, sp in (
+        ("POST", "sync/targets/tgt_enc_1/push"),
+        ("POST", "sync/targets/tgt_enc_1/pull"),
+        ("DELETE", "sync/targets/tgt_enc_1"),
+    ):
+        r_tgt_blk = asyncio.run(
+            flowdoc_api.flowdoc_feishu_api_proxy(
+                sp,
+                _make_http_request(method=mth, path=f"/api/feishu/{sp}", body=b"{}" if mth == "POST" else b""),
+                user_id=env.uid,
+                conversation_id=None,
+            )
+        )
+        assert r_tgt_blk.status_code == 403, f"{mth} {sp} expected 403, got {r_tgt_blk.status_code}"
+
+    r_tgt_ok = asyncio.run(
         flowdoc_api.flowdoc_feishu_api_proxy(
-            "sync/targets/tgt_enc_1/push",
-            _make_http_request(method="POST", path="/api/feishu/sync/targets/tgt_enc_1/push", body=b"{}"),
+            "sync/targets/tgt_formal_1/push",
+            _make_http_request(method="POST", path="/api/feishu/sync/targets/tgt_formal_1/push", body=b"{}"),
             user_id=env.uid,
             conversation_id=None,
         )
     )
-    assert r_tgt_push.status_code == 403
+    assert r_tgt_ok.status_code == 200
 
     r_bases = asyncio.run(
         flowdoc_api.flowdoc_base_api_proxy(
