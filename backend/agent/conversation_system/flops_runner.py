@@ -31,7 +31,6 @@ from agent.conversation_system.store import send_queue_count
 from typing_extensions import override
 import asyncio
 import copy
-from contextvars import copy_context
 import functools
 import json
 import logging
@@ -405,7 +404,7 @@ async def stage_authorization_suspend(
     selection = runner._bound_thinking_selection()  # pyright: ignore[reportPrivateUsage] -- same product module
     if selection:
         marker = {**marker, "run_id": selection["run_id"], run_thinking.FIELD: selection}
-    runner.runtime.mark_session_suspended(runner.session, marker)
+    await runner.runtime.mark_session_suspended_async(runner.session, marker)
     run_memory_snapshot.park(
         runner.user_id,
         runner.conversation_id,
@@ -616,7 +615,7 @@ async def stage_safety_review(
 
         if SUSPEND_RESUME_USER_INPUT:
             suspend_tcid = tool_calls_dict[tool_index]['id']
-            runner.runtime.mark_session_suspended(runner.session, {
+            await runner.runtime.mark_session_suspended_async(runner.session, {
                 "kind": "sensitive_review",
                 "review_id": review_id,
                 "tool_call_id": suspend_tcid,
@@ -1280,9 +1279,9 @@ class FlopsRunner(Runner):
                 renamed = self.session.take_renamed()
                 if renamed is not None:
                     self.stream_initial_title = renamed
-                    await asyncio.to_thread(functools.partial(
-                        self.runtime.database.patch_meta, self.conversation_id, {"title": renamed},  # pyright: ignore[reportOptionalMemberAccess] -- production database is configured
-                        owner_id=self.user_id, keys=self.keys))
+                    await self.runtime.patch_session_meta(
+                        self.session, {"title": renamed}, keys=self.keys,
+                    )
                 try:
                     await self._sync_messages_and_touch()
                 except Exception as _sq_e:
@@ -2026,20 +2025,13 @@ class FlopsRunner(Runner):
         _save_ok = False
 
         async def _do_save() -> None:
-            # 下线程：追加快路径本身 O(新增)，但加密写往返仍是几十 ms 的同步块，
-            # 工具步高频发生，别钉事件循环拖全站 SSE。
-            await asyncio.to_thread(
-                functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-            )
+            # 统一走框架同会话 I/O 通道（下线程 + 串行 + 取消保护），避免与
+            # 取消结算 / 挂起标记 / 并发 meta patch 交错写库。
+            await self.runtime.persist_session_delta(self.session, keys=self.keys)
             _meta_fields: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
             if "history_revision_seq" in self.session.meta:
                 _meta_fields["history_revision_seq"] = self.session.meta["history_revision_seq"]
-            await asyncio.to_thread(
-                functools.partial(
-                    self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-                    self.conversation_id, _meta_fields, owner_id=self.user_id,
-                )
-            )
+            await self.runtime.patch_session_meta(self.session, _meta_fields)
 
         try:
             _hr = _prepare_history_revision_sse_after_tool_step_save(self.conversation_id, self.session.meta)
@@ -2090,38 +2082,16 @@ class FlopsRunner(Runner):
 
     async def _sync_messages_and_touch(self) -> None:
         """本步改动限定在 ``self.chat_messages`` **数组尾部**（纯追加，或框架
-        ``sync_session`` 能处理的等长换尾/截断）时的落库路径：框架细粒度 `persist`
-        （`sync_session`：追加/截断/等长换尾三态自动 diff，只写差异）+ 与
-        `_publish_context_usage` 合并为单次 `patch_meta` 写入 `updated_at` 与快照。
+        ``sync_session`` 能处理的等长换尾/截断）时的落库路径：框架细粒度
+        ``persist_session_delta``（同会话串行 + 取消期间等待线程写完，防止取消结算
+        与在途线程同时改写 ``MessageList`` / 存储）+ 与 ``_publish_context_usage``
+        合并为单次 ``patch_session_meta`` 写入 ``updated_at`` 与快照。
         """
-        sync_messages = functools.partial(
-            _kernel_sync_session, self.runtime.database, self.session, keys=self.keys,  # pyright: ignore[reportArgumentType] —— 生产 runtime 配置了 database
-        )
-        sync = asyncio.get_running_loop().run_in_executor(None, copy_context().run, sync_messages)
-        try:
-            await asyncio.shield(sync)
-        except asyncio.CancelledError:
-            # The thread can still commit and update MessageList after its waiter
-            # is cancelled. Wait before cancellation appends to the same list.
-            while not sync.done():
-                try:
-                    await asyncio.shield(sync)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-            if not sync.cancelled() and (error := sync.exception()) is not None:
-                logger.error("Message synchronization failed during cancellation", exc_info=error)
-            raise
+        await self.runtime.persist_session_delta(self.session, keys=self.keys)
         now_iso = datetime.now(timezone.utc).isoformat()
         persisted = await self._publish_context_usage(persist=True, extra_meta={"updated_at": now_iso})
         if not persisted:
-            await asyncio.to_thread(
-                functools.partial(
-                    self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-                    self.conversation_id, {"updated_at": now_iso}, owner_id=self.user_id,
-                )
-            )
+            await self.runtime.patch_session_meta(self.session, {"updated_at": now_iso})
 
     def _refresh_meta_from_database(self) -> None:
         """只读刷新 ``self.session.meta``：把 database 上已有的非 messages
@@ -2161,12 +2131,7 @@ class FlopsRunner(Runner):
             # tool_calls 丢掉、保留旧密文，导致挂起的 tool_call 落库丢失；续起时该 tool_call 不在
             # messages 里 → apply_resume 认定无可续 → agent 卡死不继续（点允许后一直「提交中」根因）。
             msg.pop("tool_calls_ciphertext", None)
-            await asyncio.to_thread(
-                functools.partial(
-                    self.runtime.database.replace_message,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-                    self.conversation_id, changed_idx, msg, owner_id=self.user_id, keys=self.keys,
-                )
-            )
+            await self.runtime.replace_session_message(self.session, changed_idx, keys=self.keys)
         await self._sync_messages_and_touch()
 
     async def _finish_run(self) -> None:
@@ -2259,9 +2224,7 @@ class FlopsRunner(Runner):
         #   contextvar 随 to_thread 复制传播）。
         # 排除存储自维护字段：message_count / leaf_msg_id 由粒度原语随写维护，
         # 用内存陈旧值 patch 会回退它们。
-        await asyncio.to_thread(
-            functools.partial(_kernel_sync_session, self.runtime.database, self.session, keys=self.keys)  # pyright: ignore[reportArgumentType] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-        )
+        await self.runtime.persist_session_delta(self.session, keys=self.keys)
         _meta_fields = {
             k: v for k, v in final_conversation.items()
             if k not in ("messages", "context_summaries", "message_count", "leaf_msg_id")
@@ -2281,12 +2244,7 @@ class FlopsRunner(Runner):
         if _latest_meta.get("title_user_set"):
             final_conversation["title_user_set"] = True
 
-        await asyncio.to_thread(
-            functools.partial(
-                self.runtime.database.patch_meta,  # pyright: ignore[reportOptionalMemberAccess] —— runtime.database 生产环境恒配置，Optional 仅为框架测试用最简参考态
-                self.conversation_id, _meta_fields, owner_id=self.user_id,
-            )
-        )
+        await self.runtime.patch_session_meta(self.session, _meta_fields)
         logger.info(
             f"[{self.request_id}] {_time_offset(self.request_start_time)} "
             f"收尾落库完成（{(time.time() - _t_finish_save) * 1000:.0f}ms，{len(final_messages)} 条）"
@@ -3976,9 +3934,7 @@ class FlopsRunner(Runner):
                         patch_payload: Dict[str, Any] = {context_usage.SNAPSHOT_KEY: snapshot}
                         if extra_meta:
                             patch_payload.update(extra_meta)
-                        await asyncio.to_thread(functools.partial(
-                            db.patch_meta, self.conversation_id, patch_payload, owner_id=self.user_id,
-                        ))
+                        await self.runtime.patch_session_meta(self.session, patch_payload)
                         did_persist = True
                         if stored_count == len(self.chat_messages) and persist_sig is not None:
                             self._context_usage_persisted_sig = persist_sig

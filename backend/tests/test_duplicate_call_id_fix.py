@@ -1176,9 +1176,11 @@ def test_interrupted_sqlite_sync_finishes_before_cancel_snapshot(request, monkey
     monkeypatch.setattr(MessageList, "commit_sync", pause_after_commit)
 
     async def go():
+        from flops_agent import Runtime
+
         r = _make_minimal_flops_runner(rows, in_dispatch=True,
                                       tool_calls_dict=_asst_call("pending")["tool_calls"])
-        r.runtime = SimpleNamespace(database=db)
+        r.runtime = Runtime(database=db)
         r.session, r.keys, r.user_id, r.conversation_id = session, {}, uid, cid
         r._persist_after_interrupt = FlopsRunner._persist_after_interrupt.__get__(r)
         r._publish_context_usage = lambda **kwargs: asyncio.sleep(0, result=True)

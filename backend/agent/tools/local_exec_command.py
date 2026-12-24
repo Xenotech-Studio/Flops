@@ -221,6 +221,66 @@ def _wrap_local_exec_command_with_env_profile(
     out["command"] = f". {_shell_quote_posix(activate)} && {raw_cmd}"
     return out, None
 
+def build_flops_local_exec_command_description(
+    *,
+    has_conda: bool = True,
+    has_wsl: bool = True,
+) -> str:
+    """Flops 产品层 ``local_exec_command`` 描述的唯一真源（注册与按能力投影共用）。"""
+    parts = [
+        "Execute a shell command on the local executor. Suitable for git clone, installing dependencies, running "
+        "build/test commands. Returns exit_code/stdout/stderr. When calling, output the description field (purpose "
+        "description) first, then command and the other fields, so the UI can stream it. Optionally pass device_id to "
+        "pick which device runs it. ",
+    ]
+    if has_conda:
+        parts.append(
+            "**To run a command inside a conda/venv environment, pass one of "
+            "`conda_env`/`conda_prefix`/`venv` -- do not write `conda run` / `conda activate` into `command`** -- the "
+            "server wraps it for you (see the basic tools package docs for how the three are chosen between, "
+            "`LD_LIBRARY_PATH` injection, etc.). "
+        )
+    else:
+        parts.append(
+            "Optionally pass `venv` (path to a Python venv directory) so the server runs the command inside that "
+            "virtual environment instead of writing `source activate` in `command` (no online executor currently "
+            "reports conda support, so `conda_env`/`conda_prefix` are omitted). "
+        )
+    parts.append(
+        "**`tmp/` is exempt from review**: if `cwd` is set to the workspace-relative "
+        "path `tmp/` or a subpath under `tmp/`, sensitive operations like `rm`, `mv`, etc. are auto-approved without "
+        "waiting for a user confirmation prompt -- suitable for build-artifact cleanup, temp-file operations, etc. "
+    )
+    if has_wsl:
+        parts.append(
+            "**Transparent WSL2 execution**: when the executor has the `executor.command.wsl` capability (Windows only, "
+            "with a WSL distro installed), you can pass `use_wsl=true` to send the command into the default WSL2 "
+            "distribution's bash instead of native PowerShell; suitable for cases where Linux tools like grep/sed/awk/curl "
+            "are more convenient; Unix executors ignore this field. "
+        )
+    else:
+        parts.append(
+            "(No online executor currently reports `executor.command.wsl`, so `use_wsl` is omitted.) "
+        )
+    env_param_hint = "conda_env/venv" if has_conda else "venv"
+    parts.append(
+        "**Background mode**: passing `background=true` returns "
+        "immediately with `{task_id, pid, log_path}`, and the process runs independently detached from the parent "
+        "conversation (stdout/stderr merged into the log file); suitable for long-running tasks that don't naturally "
+        "terminate such as visualization processes, dev servers, watchers -- **do not** use background mode for "
+        "short one-off commands. When a background task process ends, its status is automatically reported to you via "
+        "a system-marked message; use `local_read_file` to read log_path if you want to check output midway; use "
+        "`local_task_stop(task_id)` to stop it; use `local_task_list` to see all currently running background tasks on "
+        "this machine. timeout_seconds has no effect in background mode. **This tool's stdin is closed**: it cannot run "
+        "any program that requires input (interactive prompts, passwords, REPLs, ssh sessions all fail outright or hang "
+        "until timeout), **and it also retains no state across commands** (every call is a fresh process -- the "
+        "previous command's `cd` / `export` / `conda activate` is gone by the next one, so the environment must be set "
+        f"via the {env_param_hint} parameters rather than typing activate yourself). For these two needs, use "
+        "`local_terminal_open` to open a real interactive terminal instead."
+    )
+    return "".join(parts)
+
+
 def _project_local_exec_command_tool_for_caps(
     tool: Dict[str, Any],
     union_caps: List[str],
@@ -258,34 +318,11 @@ def _project_local_exec_command_tool_for_caps(
         props.pop("use_wsl", None)
     params["properties"] = props
 
-    # 重新拼描述：按缺失能力拼对应说明
-    fn2: Dict[str, Any] = cloned.get("function") or {}
-    desc_parts = [
-        "在本地执行端上执行命令行命令。适合 git clone、安装依赖、运行构建/测试命令。",
-        "返回 exit_code/stdout/stderr。调用时请先输出 description（目的描述），再输出 command 等其余字段。",
-        "可选传 device_id 指定在哪台设备执行。",
-    ]
-    if has_conda:
-        desc_parts.append(
-            "**要在 conda/venv 环境里跑命令，就传 `conda_env`/`conda_prefix`/`venv` 三选一，"
-            "别把 `conda run` / `conda activate` 写进 command**——服务端会包装。"
-        )
-    else:
-        desc_parts.append(
-            "可选 venv：传入 Python venv 目录路径，系统会自动在该虚拟环境内执行命令，无需在 command 里写 `source activate`。"
-            "（注：当前执行端未检测到 conda，因此不暴露 conda_env / conda_prefix 参数；如需 conda 隔离请先在该设备上安装 conda 并重启执行端。）"
-        )
-    if has_wsl:
-        desc_parts.append(
-            "**WSL2 透明执行**：当前在线执行端中至少一台具备 `executor.command.wsl` 能力（Windows + 已装 WSL2 发行版），"
-            "可传 `use_wsl=true` 把命令送入 WSL2 默认发行版的 bash 执行，而非原生 PowerShell；适合 grep/sed/awk 等 Linux 命令更顺手的场景；"
-            "Unix 执行端忽略此字段。"
-        )
-    else:
-        desc_parts.append(
-            "（注：当前在线执行端均未声明 WSL 能力，不暴露 use_wsl 字段；Windows 执行端如需透明 WSL2 执行请先安装 WSL 发行版并重启执行端。）"
-        )
-    fn2["description"] = "".join(desc_parts)
+    # 与注册期共用同一描述真源，避免投影后遗漏 tmp/ 豁免、后台模式或交互终端提示。
+    fn_clone["description"] = build_flops_local_exec_command_description(
+        has_conda=has_conda,
+        has_wsl=has_wsl,
+    )
     return cloned
 
 
@@ -320,4 +357,5 @@ __all__ = [
     "_server_local_exec_self_daemonizes",
     "_validate_local_exec_env_profile_args",
     "_wrap_local_exec_command_with_env_profile",
+    "build_flops_local_exec_command_description",
 ]

@@ -162,6 +162,7 @@ def _projection_config() -> _compaction.ProjectionConfig:
         user_msg_soft_trim_enabled=user_msg_soft_trim_enabled(),
         user_msg_soft_trim_max_chars=user_msg_soft_trim_max_chars(),
         user_latest_msg_min_chars=user_latest_msg_min_chars(),
+        user_soft_trim_exempt_field="isMeta",
         toolcall_args_soft_trim_enabled=toolcall_args_soft_trim_enabled(),
         toolcall_args_soft_trim_max_chars=toolcall_args_soft_trim_max_chars(),
         sanitize_tool_content=strip_show_visual_widget_code,

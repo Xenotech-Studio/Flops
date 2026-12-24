@@ -615,11 +615,15 @@ def init_tool_registry():
     DOMAIN_INFO.update(_domain_info)
     PACKAGE_SYSTEM_PROMPTS.update(_system_prompts)
 
-    # 执行端基础工具包（/tools/on_executor + basic 的九个基础工具）是框架自带的：定义、
-    # 执行端路由标注、能力标签都在 flops_agent.tools.on_executor。包文案上面已按产品的
-    # meta 登记，框架不覆盖；产品自己的执行端工具在下面按同一路径追加。
+    # 执行端基础工具包（/tools/on_executor + basic 的九个基础工具）由框架登记路由与能力标签；
+    # 包文案已在上面按产品 meta 登记，Flops 专属的工具 schema 文案经 tool_definitions 注入，
+    # 产品自己的执行端工具在下面按同一路径追加。
+    from agent.tools.on_executor.basic_tools import FLOPS_ON_EXECUTOR_BASIC_TOOL_DEFINITIONS
     from flops_agent.tools import register_on_executor_package
-    register_on_executor_package(DEFAULT_REGISTRY)
+    register_on_executor_package(
+        DEFAULT_REGISTRY,
+        tool_definitions=FLOPS_ON_EXECUTOR_BASIC_TOOL_DEFINITIONS,
+    )
 
     # 设置 Redis 客户端（用于导航工具）
     # 注意：这里先设置 None，在 redis_client_user 初始化后再设置
