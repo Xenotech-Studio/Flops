@@ -78,6 +78,40 @@ async def get_layout_preferences(user_id: str = Depends(get_current_user_id)) ->
     return await asyncio.to_thread(_read_json_pref, r, key, dict)
 
 
+_SLASH_RECENT_USAGE_KEY = "slash_menu_recent_usage"
+_SLASH_RECENT_USAGE_MAX_ENTRIES = 120
+_SLASH_RECENT_USAGE_MAX_KEY_LEN = 256
+
+
+def _normalize_slash_recent_usage(raw: Any) -> Dict[str, int]:
+    """Validate and bound account-level slash menu MRU map ({canonical_key: epoch_ms})."""
+    if not isinstance(raw, dict):
+        raise HTTPException(
+            status_code=422,
+            detail="slash_menu_recent_usage 必须是对象（key → 毫秒时间戳）",
+        )
+    raw_map = cast(Dict[Any, Any], raw)
+    cleaned: Dict[str, int] = {}
+    for k, v in raw_map.items():
+        if not isinstance(k, str):
+            continue
+        key_str = k.strip()
+        if not key_str or len(key_str) > _SLASH_RECENT_USAGE_MAX_KEY_LEN:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        ts = int(v)
+        if ts <= 0:
+            continue
+        prev = cleaned.get(key_str, 0)
+        if ts > prev:
+            cleaned[key_str] = ts
+    if len(cleaned) > _SLASH_RECENT_USAGE_MAX_ENTRIES:
+        top_items = sorted(cleaned.items(), key=lambda kv: (-kv[1], kv[0]))[:_SLASH_RECENT_USAGE_MAX_ENTRIES]
+        cleaned = dict(top_items)
+    return cleaned
+
+
 @router.post("/api/user/layout-preferences")
 async def save_layout_preferences(
     prefs: Dict[str, Any], user_id: str = Depends(get_current_user_id)
@@ -98,7 +132,12 @@ async def save_layout_preferences(
                 status_code=422,
                 detail="mid_generation_send_mode 必须是 'enter_queue'、'enter_interject' 或 'both_interject'",
             )
-    current = await asyncio.to_thread(_merge_layout_preferences, r, key, prefs)
+    normalized_prefs = dict(prefs)
+    if _SLASH_RECENT_USAGE_KEY in normalized_prefs:
+        normalized_prefs[_SLASH_RECENT_USAGE_KEY] = _normalize_slash_recent_usage(
+            normalized_prefs[_SLASH_RECENT_USAGE_KEY]
+        )
+    current = await asyncio.to_thread(_merge_layout_preferences, r, key, normalized_prefs)
     return {"message": "ok", "preferences": current}
 
 
@@ -108,7 +147,25 @@ def _merge_layout_preferences(r: Any, key: str, prefs: Dict[str, Any]) -> Dict[s
             with r.pipeline() as pipe:
                 pipe.watch(key)
                 current = _read_json_pref(pipe, key, dict)
-                current.update(prefs)
+                incoming = dict(prefs)
+                if _SLASH_RECENT_USAGE_KEY in incoming:
+                    existing_usage_raw = current.get(_SLASH_RECENT_USAGE_KEY)
+                    merged_usage: Dict[str, int] = (
+                        _normalize_slash_recent_usage(existing_usage_raw)
+                        if isinstance(existing_usage_raw, dict)
+                        else {}
+                    )
+                    for uk, uts in cast(Dict[str, int], incoming[_SLASH_RECENT_USAGE_KEY]).items():
+                        if uts > merged_usage.get(uk, 0):
+                            merged_usage[uk] = uts
+                    if len(merged_usage) > _SLASH_RECENT_USAGE_MAX_ENTRIES:
+                        merged_usage = dict(
+                            sorted(merged_usage.items(), key=lambda kv: (-kv[1], kv[0]))[
+                                :_SLASH_RECENT_USAGE_MAX_ENTRIES
+                            ]
+                        )
+                    incoming[_SLASH_RECENT_USAGE_KEY] = merged_usage
+                current.update(incoming)
                 pipe.multi()
                 pipe.set(key, json.dumps(current))
                 pipe.execute()
