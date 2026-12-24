@@ -9,6 +9,7 @@ const EMPTY_NODES = Object.freeze([]);
 const EMPTY_SET = Object.freeze(new Set());
 
 export const FLOPS_DRAFTS_SECTION_TITLE = "Flops草稿区";
+export const CURRENT_SESSION_DRAFTS_FOLDER_TITLE = "本对话草稿区";
 export const DRAFT_ROOT_FOLDER_NAME = "tmp";
 export const SESSION_DRAFT_PREFIX = "session-drafts-";
 export const FALLBACK_DRAFT_CONVERSATION_TITLE = "未命名对话";
@@ -153,6 +154,8 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
       mode,
       showSection: mode === "all",
       groups: [],
+      currentGroup: null,
+      otherGroups: [],
       totalItems: 0,
       hiddenInMainTreeIds,
       protectedContainerIds,
@@ -270,10 +273,15 @@ export function partitionFlowDocDrafts(flatOrIndex, rootId, options = {}) {
   });
   disambiguateDraftGroupLabels(groups);
 
+  const currentGroup = mode === "session" ? groups.find((g) => g.isCurrent) || null : null;
+  const otherGroups = mode === "session" ? groups.filter((g) => !g.isCurrent) : groups;
+
   return {
     mode,
     showSection: mode === "all" ? true : totalItems > 0,
     groups,
+    currentGroup,
+    otherGroups,
     totalItems,
     hiddenInMainTreeIds,
     protectedContainerIds,
@@ -471,11 +479,19 @@ export function computeFilterSets(index, flat, rootId, query, draftPartition = n
     const name = itemLabel(n).toLowerCase();
     if (name && name.includes(q)) matched.add(nid);
   }
-  // If a draft conversation group title matches the query, include its children in matches
+  // If a draft conversation group title (or 「本对话草稿区」 in chat session mode) matches the query, include its children
   const matchedDraftGroups = new Set();
   if (draftPartition?.groups?.length) {
     for (const g of draftPartition.groups) {
-      if (String(g.label || "").toLowerCase().includes(q) || String(g.sessionId || "").toLowerCase().includes(q)) {
+      const folderAliasMatch =
+        draftPartition.mode === "session" &&
+        g.isCurrent &&
+        CURRENT_SESSION_DRAFTS_FOLDER_TITLE.toLowerCase().includes(q);
+      if (
+        folderAliasMatch ||
+        String(g.label || "").toLowerCase().includes(q) ||
+        String(g.sessionId || "").toLowerCase().includes(q)
+      ) {
         matchedDraftGroups.add(g.sessionId);
         for (const ch of g.directChildren) matched.add(String(ch.id));
       }

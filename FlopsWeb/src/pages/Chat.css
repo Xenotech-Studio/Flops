@@ -1629,11 +1629,53 @@ html[data-theme='dark'] .cowriter-flowdoc-tree-panel-close:hover {
   transform: rotate(90deg);
 }
 
-/* 侧栏底部独立区域：「Flops草稿区」（位于正常用户目录下方，简洁横线分界，不混入普通目录树） */
+/* 侧栏底部独立区域：
+ * - Docs 全量视角（mode="all"）：「Flops草稿区」（默认折叠，上方简洁横线分界，不混入普通目录树）
+ * - 聊天侧栏视角（mode="session"）：上方横线分界 + 单层普通文件夹样式「本对话草稿区」+ 跨对话授权草稿独立只读展示 */
 .cowriter-flowdoc-drafts-section {
   margin: 12px 8px 0;
   padding-top: 10px;
   border-top: 1px solid var(--color-border, rgba(128, 128, 128, 0.24));
+}
+
+.cowriter-flowdoc-drafts-section--session {
+  margin: 10px 0 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.cowriter-flowdoc-drafts-section--session::before {
+  content: "";
+  display: block;
+  margin: 0 10px 8px;
+  border-top: 1px solid var(--color-border, rgba(128, 128, 128, 0.24));
+}
+
+.cowriter-flowdoc-drafts-folder-row {
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.cowriter-flowdoc-drafts-folder-row:hover {
+  background: var(--color-bg-muted);
+}
+
+.cowriter-flowdoc-drafts-shared-section {
+  margin-top: 2px;
+}
+
+.cowriter-flowdoc-drafts-shared-section--after-current {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-border, rgba(128, 128, 128, 0.18));
+}
+
+.cowriter-flowdoc-drafts-shared-label {
+  padding: 2px 12px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  opacity: 0.85;
 }
 
 .cowriter-flowdoc-drafts-header {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  CURRENT_SESSION_DRAFTS_FOLDER_TITLE,
   FLOPS_DRAFTS_SECTION_TITLE,
   ancestorFolderIdsToReveal,
   buildFlowDocTreeIndex,
@@ -518,4 +519,89 @@ test("Web Chat.jsx decrypts ciphertext sidebar snapshot via decryptConvListTitle
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
   }
+});
+
+test("Chat sidebar session mode separates single-level current folder (本对话草稿区) from independent read-only cross-session drafts while Docs mode stays unchanged", async () => {
+  assert.equal(CURRENT_SESSION_DRAFTS_FOLDER_TITLE, "本对话草稿区");
+  assert.equal(FLOPS_DRAFTS_SECTION_TITLE, "Flops草稿区");
+
+  const flat = [
+    { id: "root", type: "folder", parentId: null, name: "Root" },
+    { id: "formal_doc", type: "document", parentId: "root", name: "正式文档", createdAt: 1 },
+    { id: "tmp", type: "folder", parentId: "root", name: "tmp", meta: { systemRole: "session_drafts_root" } },
+    {
+      id: "sf_cur",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-conv_cur",
+      meta: {
+        systemRole: "session_draft_area",
+        sessionId: "conv_cur",
+        _draftSection: { role: "session", sessionId: "conv_cur", isCurrent: true, readOnly: false, conversationTitle: "当前需求讨论" },
+      },
+    },
+    { id: "d_cur_1", type: "document", parentId: "sf_cur", name: "网页原文草稿", updatedAt: 300 },
+    {
+      id: "sf_other",
+      type: "folder",
+      parentId: "tmp",
+      name: "session-drafts-conv_other",
+      meta: {
+        systemRole: "session_draft_area",
+        sessionId: "conv_other",
+        _draftSection: { role: "session", sessionId: "conv_other", isCurrent: false, readOnly: true, conversationTitle: "竞品分析对话" },
+      },
+    },
+    { id: "d_other_1", type: "document", parentId: "sf_other", name: "授权只读草稿", updatedAt: 200 },
+  ];
+
+  const idx = buildFlowDocTreeIndex(flat);
+  const sessionPart = partitionFlowDocDrafts(idx, "root", {
+    mode: "session",
+    currentConversationId: "conv_cur",
+  });
+  assert.equal(sessionPart.showSection, true);
+  assert.equal(sessionPart.currentGroup?.sessionId, "conv_cur");
+  assert.equal(sessionPart.currentGroup?.isCurrent, true);
+  assert.equal(sessionPart.currentGroup?.readOnly, false);
+  assert.deepEqual(sessionPart.otherGroups.map((g) => g.sessionId), ["conv_other"]);
+  assert.equal(sessionPart.otherGroups[0].readOnly, true);
+  assert.equal(sessionPart.readOnlyNodeIds.has("d_other_1"), true);
+  assert.equal(sessionPart.readOnlyNodeIds.has("d_cur_1"), false);
+
+  // Searching 「本对话草稿区」 in chat session mode matches current session drafts only
+  const searchCurrent = computeFilterSets(idx, flat, "root", "本对话草稿区", sessionPart);
+  assert.equal(searchCurrent.matchedDraftGroups.has("conv_cur"), true);
+  assert.equal(searchCurrent.matchedDraftGroups.has("conv_other"), false);
+  assert.equal(searchCurrent.matched.has("d_cur_1"), true);
+  assert.equal(searchCurrent.matched.has("d_other_1"), false);
+
+  // When current conversation has no drafts of its own, only authorized cross-session drafts show independently
+  const onlyOtherPart = partitionFlowDocDrafts(
+    buildFlowDocTreeIndex(flat.filter((n) => n.id !== "sf_cur" && n.id !== "d_cur_1")),
+    "root",
+    { mode: "session", currentConversationId: "conv_cur" },
+  );
+  assert.equal(onlyOtherPart.showSection, true);
+  assert.equal(onlyOtherPart.currentGroup, null);
+  assert.deepEqual(onlyOtherPart.otherGroups.map((g) => g.sessionId), ["conv_other"]);
+
+  // Docs perspective (mode: "all") remains completely unchanged
+  const docsPart = partitionFlowDocDrafts(idx, "root", { mode: "all" });
+  assert.equal(docsPart.showSection, true);
+  assert.equal(docsPart.currentGroup, null);
+  assert.equal(docsPart.otherGroups.length, 2);
+
+  // Component wiring assertions in CowriterFlowDocTreeSidebar.jsx
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const sidebarSrc = fs.readFileSync(path.join(dir, "CowriterFlowDocTreeSidebar.jsx"), "utf8");
+  assert.match(sidebarSrc, /draftPartition\.mode === "session"/);
+  assert.match(sidebarSrc, /data-draft-current-folder="true"/);
+  assert.match(sidebarSrc, /CURRENT_SESSION_DRAFTS_FOLDER_TITLE/);
+  assert.match(sidebarSrc, /data-draft-shared-readonly="true"/);
+  assert.match(sidebarSrc, /data-draft-readonly-group="true"/);
+  assert.match(sidebarSrc, /FLOPS_DRAFTS_SECTION_TITLE/);
 });
