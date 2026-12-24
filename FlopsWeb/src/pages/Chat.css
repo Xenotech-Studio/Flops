@@ -4739,7 +4739,19 @@ html[data-theme="dark"] .assistant-doc-block {
   cursor: default;
 }
 
+.slash-skill-menu__notices {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-right: 6px;
+  margin-bottom: 4px;
+}
+
 .slash-skill-menu__notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 5px 10px;
   margin-right: 6px;
   margin-bottom: 4px;
@@ -4747,6 +4759,85 @@ html[data-theme="dark"] .assistant-doc-block {
   font-size: 11.5px;
   background: rgba(245, 158, 11, 0.12);
   color: #b45309;
+}
+
+.slash-skill-menu__notices .slash-skill-menu__notice {
+  margin-right: 0;
+  margin-bottom: 0;
+}
+
+.slash-skill-menu__notice-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-skill-menu__notice-retry {
+  flex-shrink: 0;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 32%, transparent);
+  border-radius: 5px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background 0.12s ease, opacity 0.12s ease;
+}
+
+.slash-skill-menu__notice-retry:hover:not(:disabled),
+.slash-skill-menu__notice-retry:focus-visible:not(:disabled) {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  outline: 1.5px solid color-mix(in srgb, currentColor 55%, transparent);
+  outline-offset: 1px;
+}
+
+.slash-skill-menu__notice-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.slash-skill-menu__manage-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 0;
+  height: 22px;
+  padding: 0;
+  margin-left: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-muted, #71717a);
+  cursor: pointer;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.slash-skill-menu__item:hover .slash-skill-menu__manage-btn,
+.slash-skill-menu__item:focus-within .slash-skill-menu__manage-btn,
+.slash-skill-menu__manage-btn:focus-visible {
+  width: 24px;
+  margin-left: 4px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.slash-skill-menu__manage-btn:hover {
+  background: color-mix(in srgb, var(--color-text, #18181b) 10%, transparent);
+  color: var(--color-text, #18181b);
+}
+
+.slash-skill-menu__manage-btn:focus-visible {
+  background: color-mix(in srgb, var(--color-text, #18181b) 10%, transparent);
+  color: var(--color-text, #18181b);
+  outline: 1.5px solid color-mix(in srgb, var(--color-text, #18181b) 40%, transparent);
+  outline-offset: 1px;
 }
 
 html[data-theme="dark"] .slash-skill-menu__notice {

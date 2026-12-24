@@ -109,6 +109,10 @@ import {
   isDirectSubagentQueueItem,
   buildSlashSkillCatalog,
   buildSlashSkillPayload,
+  buildSlashSkillManageTarget,
+  buildWebSkillManageUrl,
+  createSlashCatalogLoader,
+  formatSlashSkillManageLabel,
   SLASH_MENU_INITIAL_LIMIT,
   SLASH_MENU_PAGE_SIZE,
   computeSlashMenuVisibleSlice,
@@ -205,7 +209,7 @@ import {
   modelConfigSnapshotFromApiData,
   resolveLandingLanguage,
 } from '../utils/modelLandingState.js';
-import { Paperclip, ListTree, Monitor } from 'lucide-react';
+import { Paperclip, ListTree, Monitor, ExternalLink } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
@@ -1353,11 +1357,60 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [slashRecentUsage, setSlashRecentUsage] = useState(() =>
     getCachedSlashRecentUsage(API_BASE),
   );
-  const [slashMenuLoading, setSlashMenuLoading] = useState(false);
-  const [slashMenuNotice, setSlashMenuNotice] = useState('');
-  const slashCatalogFetchedAtRef = useRef(0);
-  const slashLoadInFlightRef = useRef(false);
+  const [slashCloudLoading, setSlashCloudLoading] = useState(false);
+  const [slashDevicesLoading, setSlashDevicesLoading] = useState(false);
+  const [slashCloudError, setSlashCloudError] = useState('');
+  const [slashDevicesError, setSlashDevicesError] = useState('');
+  const slashMenuLoading = slashCloudLoading || slashDevicesLoading;
   const slashMenuListRef = useRef(null);
+  const slashLoaderAuthRef = useRef(getAuthHeaders);
+  slashLoaderAuthRef.current = getAuthHeaders;
+  const slashLoaderRef = useRef(null);
+
+  if (!slashLoaderRef.current) {
+    slashLoaderRef.current = createSlashCatalogLoader({
+      fetchCloud: async ({ signal }) => {
+        const headers = slashLoaderAuthRef.current();
+        const r = await fetch('/api/global-skills', { headers, signal });
+        if (!r.ok) {
+          const err = new Error(`HTTP ${r.status}`);
+          err.status = r.status;
+          throw err;
+        }
+        return r.json();
+      },
+      fetchDevices: async ({ signal }) => {
+        const headers = slashLoaderAuthRef.current();
+        const r = await fetch(`${API_BASE}/local_executor/devices`, { headers, signal });
+        if (!r.ok) {
+          const err = new Error(`HTTP ${r.status}`);
+          err.status = r.status;
+          throw err;
+        }
+        const d = await r.json();
+        return Array.isArray(d?.devices) ? d.devices : [];
+      },
+      fetchRecentUsage: async () =>
+        readSlashRecentUsage({
+          apiBase: '',
+          getAuthHeaders: slashLoaderAuthRef.current,
+          scope: API_BASE,
+        }),
+      onStateChange: (next) => {
+        setSlashGlobalData(next.cloudData);
+        setSlashDevices(next.devices);
+        if (next.recentUsage) setSlashRecentUsage(next.recentUsage);
+        setSlashCloudLoading(next.cloudLoading);
+        setSlashDevicesLoading(next.devicesLoading);
+        setSlashCloudError(next.cloudError);
+        setSlashDevicesError(next.devicesError);
+      },
+    });
+  }
+
+  useEffect(() => () => {
+    slashLoaderRef.current?.dispose?.();
+  }, []);
 
   useEffect(() => {
     setSlashRecentUsage(getCachedSlashRecentUsage(API_BASE));
@@ -8035,64 +8088,22 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     void sendMessageRef.current({ continueAgent: true });
   }, []);
 
-  /* slash 菜单：并行加载云端技能与在线设备本地技能（带短 TTL 缓存，支持手动刷新） */
-  const loadSlashSkills = useCallback(async ({ force = false } = {}) => {
-    const SLASH_CATALOG_TTL_MS = 15000;
-    const now = Date.now();
-    if (slashLoadInFlightRef.current) return;
-    if (!force && slashCatalogFetchedAtRef.current > 0 && now - slashCatalogFetchedAtRef.current < SLASH_CATALOG_TTL_MS) {
-      return;
-    }
-    slashLoadInFlightRef.current = true;
-    setSlashMenuLoading(true);
-    try {
-      const headers = getAuthHeaders();
-      const globalPromise = (async () => {
-        const r = await fetch('/api/global-skills', { headers });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })();
-      const devicesPromise = (async () => {
-        const r = await fetch(`${API_BASE}/local_executor/devices`, { headers });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const d = await r.json();
-        return Array.isArray(d?.devices) ? d.devices : [];
-      })();
-      const recentPromise = readSlashRecentUsage({
-        apiBase: '',
-        getAuthHeaders,
-        scope: API_BASE,
-      });
-      const [globalRes, devicesRes, recentRes] = await Promise.allSettled([
-        globalPromise,
-        devicesPromise,
-        recentPromise,
-      ]);
-      const notices = [];
-      if (globalRes.status === 'fulfilled' && globalRes.value && typeof globalRes.value === 'object') {
-        setSlashGlobalData(globalRes.value);
-      } else {
-        notices.push('云端技能加载失败');
-      }
-      if (devicesRes.status === 'fulfilled') {
-        setSlashDevices(Array.isArray(devicesRes.value) ? devicesRes.value : []);
-      } else {
-        notices.push('在线设备技能加载失败，点刷新重试');
-      }
-      if (recentRes.status === 'fulfilled' && recentRes.value?.map) {
-        setSlashRecentUsage(recentRes.value.map);
-      }
-      setSlashMenuNotice(notices.join(' · '));
-      if (globalRes.status === 'fulfilled' || devicesRes.status === 'fulfilled') {
-        slashCatalogFetchedAtRef.current = Date.now();
-      }
-    } catch {
-      setSlashMenuNotice('技能列表加载失败，点刷新重试');
-    } finally {
-      slashLoadInFlightRef.current = false;
-      setSlashMenuLoading(false);
-    }
-  }, [getAuthHeaders]);
+  /* slash 菜单：并行独立加载云端技能与在线设备本地技能（带短暂失败有界自动重试、TTL 缓存与单源手动重试） */
+  const loadSlashSkills = useCallback(({ force = false } = {}) => {
+    return slashLoaderRef.current?.load({ force });
+  }, []);
+
+  const retrySlashSource = useCallback((source) => {
+    return slashLoaderRef.current?.retrySource(source);
+  }, []);
+
+  const handleManageSlashSkill = useCallback((skill) => {
+    const target = buildSlashSkillManageTarget(skill);
+    if (!target) return;
+    setSlashMenuOpen(false);
+    slashLoaderRef.current?.cancel?.();
+    navigate(buildWebSkillManageUrl(target));
+  }, [navigate]);
 
   const slashCatalog = useMemo(
     () =>
@@ -8252,6 +8263,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         if (e.key === 'Escape') {
           e.preventDefault();
           setSlashMenuOpen(false);
+          slashLoaderRef.current?.cancel?.();
           return;
         }
         if (
@@ -8389,6 +8401,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
       } else if (slashMenuOpen) {
         setSlashMenuOpen(false);
+        slashLoaderRef.current?.cancel?.();
       }
     },
     [slashMenuOpen, loadSlashSkills],
@@ -11289,9 +11302,44 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                               {slashMenuLoading ? '刷新中…' : '刷新'}
                             </button>
                           </div>
-                          {slashMenuNotice ? (
-                            <div className="slash-skill-menu__notice" role="status">
-                              {slashMenuNotice}
+                          {slashCloudError || slashDevicesError ? (
+                            <div className="slash-skill-menu__notices">
+                              {slashCloudError ? (
+                                <div className="slash-skill-menu__notice" role="status" aria-live="polite">
+                                  <span className="slash-skill-menu__notice-text">{slashCloudError}</span>
+                                  <button
+                                    type="button"
+                                    className="slash-skill-menu__notice-retry"
+                                    disabled={slashCloudLoading}
+                                    aria-label="重试加载云端技能"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void retrySlashSource('cloud');
+                                    }}
+                                  >
+                                    {slashCloudLoading ? '重试中…' : '重试'}
+                                  </button>
+                                </div>
+                              ) : null}
+                              {slashDevicesError ? (
+                                <div className="slash-skill-menu__notice" role="status" aria-live="polite">
+                                  <span className="slash-skill-menu__notice-text">{slashDevicesError}</span>
+                                  <button
+                                    type="button"
+                                    className="slash-skill-menu__notice-retry"
+                                    disabled={slashDevicesLoading}
+                                    aria-label="重试加载在线设备技能"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void retrySlashSource('devices');
+                                    }}
+                                  >
+                                    {slashDevicesLoading ? '重试中…' : '重试'}
+                                  </button>
+                                </div>
+                              ) : null}
                             </div>
                           ) : null}
                           <div
@@ -11338,10 +11386,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                   const skill = item.skill;
                                   const isLocal = skill._source === 'local';
                                   const isGlobal = skill._source === 'global';
+                                  const manageLabel = formatSlashSkillManageLabel(skill);
                                   return (
-                                    <button
+                                    <div
                                       key={item.key}
-                                      type="button"
                                       role="option"
                                       aria-selected={idx === slashMenuActiveIdx}
                                       data-slash-kind="skill"
@@ -11349,6 +11397,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                       data-slash-device-id={isLocal ? skill._deviceId : undefined}
                                       className={`slash-skill-menu__item${idx === slashMenuActiveIdx ? ' is-active' : ''}`}
                                       onMouseDown={(e) => {
+                                        if (e.target instanceof Element && e.target.closest('.slash-skill-menu__manage-btn')) {
+                                          return;
+                                        }
                                         /* 用 mousedown 而非 click，防止 textarea blur 先触发 */
                                         e.preventDefault();
                                         handleSlashSelect(item);
@@ -11381,7 +11432,24 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                       {skill._label && skill._label !== skill.slug && (
                                         <span className="slash-skill-menu__desc">{skill._label.slice(0, 60)}</span>
                                       )}
-                                    </button>
+                                      <button
+                                        type="button"
+                                        className="slash-skill-menu__manage-btn"
+                                        aria-label={manageLabel}
+                                        title={manageLabel}
+                                        onMouseDown={(e) => {
+                                          e.stopPropagation();
+                                        }}
+                                        onClick={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          handleManageSlashSkill(skill);
+                                        }}
+                                        onFocus={() => setSlashMenuActiveIdx(idx)}
+                                      >
+                                        <ExternalLink size={13} strokeWidth={1.9} aria-hidden="true" />
+                                      </button>
+                                    </div>
                                   );
                                 })}
                                 {slashMenuSlice.hasMore ? (

@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import {
+  matchInstalledSkillTarget,
+  parseWebSkillManageSearch,
+} from '../flops-chat-ui/slashSkills.js';
 import {
   Search,
   Loader2,
@@ -129,6 +134,16 @@ function PurityBadge({ isPure, confidence }) {
 /* ─────────────────────────────── Main Component ────────────────────────────── */
 
 export default function SettingsSkillsSection({ getAuthHeaders }) {
+  const location = useLocation();
+  const routeManageTarget = useMemo(
+    () => parseWebSkillManageSearch(location.search),
+    [location.search],
+  );
+  const [highlightedInstalledKey, setHighlightedInstalledKey] = useState('');
+  const [highlightedGlobalKey, setHighlightedGlobalKey] = useState('');
+  const handledSearchRef = useRef('');
+  const installedCardRefs = useRef(new Map());
+  const globalCardRefs = useRef(new Map());
   /* registry */
   const [registry, setRegistry] = useState('clawhub');
   const [registryMenuOpen, setRegistryMenuOpen] = useState(false);
@@ -253,6 +268,16 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
   useEffect(() => {
     if (mainTab === 'global') void loadGlobalSkills();
   }, [mainTab, loadGlobalSkills]);
+
+  useEffect(() => {
+    if (!routeManageTarget) return;
+    setSearchActive(false);
+    if (routeManageTarget.tab === 'global') {
+      setMainTab('global');
+    } else if (routeManageTarget.tab === 'installed') {
+      setMainTab('installed');
+    }
+  }, [routeManageTarget]);
 
   useEffect(() => {
     if (!searchActive && mainTab === 'discover') void loadHot();
@@ -510,6 +535,52 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
     [devices],
   );
 
+  useEffect(() => {
+    if (!routeManageTarget || !routeManageTarget.slug) return;
+    const searchSig = location.search || '';
+    if (!searchSig || handledSearchRef.current === searchSig) return;
+    if (routeManageTarget.tab === 'installed') {
+      if (installedEntries.length === 0) return;
+      const hit = installedEntries.find((en) => matchInstalledSkillTarget(en, routeManageTarget));
+      handledSearchRef.current = searchSig;
+      if (!hit) return;
+      const ukey = installedEntryKey(hit);
+      setHighlightedInstalledKey(ukey);
+      requestAnimationFrame(() => {
+        const node = installedCardRefs.current.get(ukey);
+        node?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      });
+      openDetail(hit.skill_slug, {
+        skill_source: hit.skill_source,
+        skill_md_relative: hit.skill_md_relative,
+        _device_name: hit._device_name,
+        _device_id: hit._device_id,
+        _online: hit._online,
+      });
+      return;
+    }
+    if (routeManageTarget.tab === 'global') {
+      if (globalLoading) return;
+      const list =
+        routeManageTarget.source === 'native'
+          ? globalSkills.native_skills || []
+          : globalSkills.global_skills || [];
+      const slugLow = routeManageTarget.slug.toLowerCase();
+      const hit = list.find((sk) => String(sk?.slug || '').trim().toLowerCase() === slugLow);
+      if (!hit && (globalSkills.native_skills?.length || 0) + (globalSkills.global_skills?.length || 0) === 0) {
+        return;
+      }
+      handledSearchRef.current = searchSig;
+      if (!hit) return;
+      const gkey = `${routeManageTarget.source}:${String(hit.slug || '').trim().toLowerCase()}`;
+      setHighlightedGlobalKey(gkey);
+      requestAnimationFrame(() => {
+        const node = globalCardRefs.current.get(gkey);
+        node?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      });
+    }
+  }, [routeManageTarget, location.search, installedEntries, globalSkills, globalLoading]);
+
   const detailParsed = useMemo(() => parseDetailPayload(detailRaw, detailRegistry), [detailRaw, detailRegistry]);
   const detailLocalSourceLabel = useMemo(() => formatSkillSourceLabel(detailLocalContext?.skill_source), [detailLocalContext]);
   const detailLocalSourceKind = useMemo(() => {
@@ -669,6 +740,8 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
               globalErr={globalErr}
               globalActionMsg={globalActionMsg}
               deletingGlobalSlug={deletingGlobalSlug}
+              highlightedGlobalKey={highlightedGlobalKey}
+              globalCardRefs={globalCardRefs}
               onDelete={doDeleteGlobal}
               onRefresh={() => { setGlobalActionMsg(null); void loadGlobalSkills(); }}
             />
@@ -682,6 +755,8 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
               uninstallingKey={uninstallingKey}
               transferringKey={transferringKey}
               transferMsgs={transferMsgs}
+              highlightedInstalledKey={highlightedInstalledKey}
+              installedCardRefs={installedCardRefs}
               onUninstall={doUninstall}
               onTransfer={doTransferToGlobal}
               onOpenDetail={(en) => openDetail(en.skill_slug, {
@@ -999,7 +1074,7 @@ export default function SettingsSkillsSection({ getAuthHeaders }) {
 
 /* ─────────────────── Sub-panels ─────────────────── */
 
-function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActionMsg, deletingGlobalSlug, onDelete, onRefresh }) {
+function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActionMsg, deletingGlobalSlug, highlightedGlobalKey, globalCardRefs, onDelete, onRefresh }) {
   const { native_skills = [], global_skills = [] } = globalSkills;
 
   return (
@@ -1035,8 +1110,18 @@ function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActio
               <div className="skills-hub-empty skills-hub-empty--soft skills-hub-empty--sm">暂无内置技能。</div>
             ) : (
               <div className="skills-hub-card-grid skills-hub-card-grid--global">
-                {native_skills.map((sk) => (
-                  <div key={sk.slug} className="skills-hub-card skills-hub-card--global skills-hub-card--native">
+                {native_skills.map((sk) => {
+                  const gkey = `native:${String(sk.slug || '').trim().toLowerCase()}`;
+                  return (
+                  <div
+                    key={sk.slug}
+                    ref={(el) => {
+                      if (!globalCardRefs?.current) return;
+                      if (el) globalCardRefs.current.set(gkey, el);
+                      else globalCardRefs.current.delete(gkey);
+                    }}
+                    className={`skills-hub-card skills-hub-card--global skills-hub-card--native${highlightedGlobalKey === gkey ? ' is-highlighted' : ''}`}
+                  >
                     <span className="skills-hub-card-slug">{sk.slug}</span>
                     <span className="skills-hub-card-badge skills-hub-card-badge--native">内置</span>
                     {sk.description && <span className="skills-hub-card-desc">{sk.description.slice(0, 120)}</span>}
@@ -1044,7 +1129,8 @@ function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActio
                       <Cloud size={12} aria-hidden />对话中用 <code>invoke_skill</code> 激活
                     </span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1065,8 +1151,17 @@ function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActio
                 {global_skills.map((sk) => {
                   const srcLabel = formatSkillSourceLabel(sk.source);
                   const isDeleting = deletingGlobalSlug === sk.slug;
+                  const gkey = `global:${String(sk.slug || '').trim().toLowerCase()}`;
                   return (
-                    <div key={sk.slug} className="skills-hub-card skills-hub-card--global">
+                    <div
+                      key={sk.slug}
+                      ref={(el) => {
+                        if (!globalCardRefs?.current) return;
+                        if (el) globalCardRefs.current.set(gkey, el);
+                        else globalCardRefs.current.delete(gkey);
+                      }}
+                      className={`skills-hub-card skills-hub-card--global${highlightedGlobalKey === gkey ? ' is-highlighted' : ''}`}
+                    >
                       <div className="skills-hub-global-card-main">
                         <span className="skills-hub-card-slug">{sk.slug}</span>
                         <span className="skills-hub-card-source">
@@ -1098,7 +1193,7 @@ function GlobalSkillsPanel({ globalSkills, globalLoading, globalErr, globalActio
   );
 }
 
-function InstalledPanel({ installedEntries, installedActionMsg, uninstallingKey, transferringKey, transferMsgs, onUninstall, onTransfer, onOpenDetail, installedEntryKey }) {
+function InstalledPanel({ installedEntries, installedActionMsg, uninstallingKey, transferringKey, transferMsgs, highlightedInstalledKey, installedCardRefs, onUninstall, onTransfer, onOpenDetail, installedEntryKey }) {
   return (
     <>
       <p className="skills-hub-section-desc">
@@ -1123,7 +1218,15 @@ function InstalledPanel({ installedEntries, installedActionMsg, uninstallingKey,
             const transferMsg = transferMsgs[ukey];
             const srcLbl = formatSkillSourceLabel(en.skill_source);
             return (
-              <div key={ukey} className="skills-hub-card skills-hub-card--installed skills-hub-installed-card">
+              <div
+                key={ukey}
+                ref={(el) => {
+                  if (!installedCardRefs?.current) return;
+                  if (el) installedCardRefs.current.set(ukey, el);
+                  else installedCardRefs.current.delete(ukey);
+                }}
+                className={`skills-hub-card skills-hub-card--installed skills-hub-installed-card${highlightedInstalledKey === ukey ? ' is-highlighted' : ''}`}
+              >
                 <button type="button" className="skills-hub-installed-card-main" onClick={() => onOpenDetail(en)}>
                   <span className="skills-hub-card-slug">{en.skill_slug}</span>
                   <span className="skills-hub-card-source">

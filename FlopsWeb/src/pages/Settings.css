@@ -3500,3 +3500,9 @@ body:has(.settings-page) {
 .settings-default-model-row select:disabled {
   opacity: 0.5;
 }
+
+.skills-hub-card.is-highlighted {
+  outline: 1.5px solid color-mix(in srgb, var(--color-text, #18181b) 38%, transparent);
+  outline-offset: 1px;
+  background: color-mix(in srgb, var(--color-text, #18181b) 5%, transparent);
+}
