@@ -197,7 +197,7 @@ import {
   modelConfigSnapshotFromApiData,
   resolveLandingLanguage,
 } from '../utils/modelLandingState.js';
-import { Paperclip, ListTree } from 'lucide-react';
+import { Paperclip, ListTree, Monitor } from 'lucide-react';
 import MiniSlateComposer from '../components/MiniSlateComposer.jsx';
 import CowriterDocPane from '../components/CowriterDocPane.jsx';
 import CowriterFlowDocTreeSidebar from '../components/CowriterFlowDocTreeSidebar.jsx';
@@ -11232,9 +11232,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                   {isLocal && (
                                     <span
                                       className="slash-skill-menu__badge slash-skill-menu__badge--local"
-                                      title={`设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ''}`}
+                                      title={`${skill._deviceDisplayLabel || skill._badge}${skill._isCurrentDevice ? '（本机）' : ''} · 设备 ID: ${skill._deviceId}${skill.skill_md_relative ? ` · ${skill.skill_md_relative}` : ''}`}
                                     >
-                                      {skill._badge}
+                                      <Monitor
+                                        size={11}
+                                        strokeWidth={2}
+                                        className="slash-skill-menu__badge-icon"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="slash-skill-menu__badge-text">
+                                        {skill._deviceDisplayLabel || skill._badge}
+                                      </span>
                                     </span>
                                   )}
                                   {skill._label && skill._label !== skill.slug && (

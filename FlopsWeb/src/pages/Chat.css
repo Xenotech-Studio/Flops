@@ -4612,10 +4612,20 @@ html[data-theme="dark"] .assistant-doc-block {
 }
 
 .slash-skill-menu__badge--local {
-  background: rgba(16, 185, 129, 0.1);
-  color: #047857;
-  border-color: rgba(16, 185, 129, 0.28);
-  max-width: 180px;
+  gap: 4px;
+  max-width: 150px;
+  min-width: 0;
+  overflow: hidden;
+  letter-spacing: 0.01em;
+}
+
+.slash-skill-menu__badge-icon {
+  flex-shrink: 0;
+  opacity: 0.82;
+}
+
+.slash-skill-menu__badge-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4675,12 +4685,6 @@ html[data-theme="dark"] .assistant-doc-block {
   color: #b45309;
 }
 
-html[data-theme="dark"] .slash-skill-menu__badge--local {
-  background: rgba(16, 185, 129, 0.16);
-  color: #34d399;
-  border-color: rgba(52, 211, 153, 0.32);
-}
-
 html[data-theme="dark"] .slash-skill-menu__notice {
   background: rgba(245, 158, 11, 0.16);
   color: #fbbf24;
@@ -4704,6 +4708,7 @@ html[data-theme="dark"] .slash-skill-menu__notice {
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  min-width: 0;
 }
 
 .slash-skill-menu__item.is-active .slash-skill-menu__slug {
