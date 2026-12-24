@@ -17,7 +17,7 @@ import threading
 from typing import Any, Callable, Dict, Iterable, cast
 
 from infra.sqlite import _ensure_columns, _now_ts, get_conn, transaction  # pyright: ignore[reportPrivateUsage] —— 同包内部共用
-from agent.conversation_system.data import archives
+from agent.conversation_system.data import archives, deletions
 
 # 这些字段由授权事务独占更新；普通会话的旧内存快照不得撤销或扩大授权。
 CONVERSATION_GRANT_FIELDS = (
@@ -127,8 +127,9 @@ def init_schema() -> None:
         if _schema_ready:
             return
         conn = get_conn()
-        for stmt in (*_SCHEMA, *archives.SCHEMA):
+        for stmt in (*_SCHEMA, *archives.SCHEMA, *deletions.SCHEMA):
             conn.execute(stmt)
+        deletions.ensure_columns(conn)
         # Existing databases gain revision/head columns without changing activity timestamps.
         # Note: existing rows receive NULL history_rev so load_head_state lazily
         # computes exact canonical count/leaf once on first read or write.

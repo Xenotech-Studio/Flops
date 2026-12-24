@@ -7,6 +7,7 @@ from typing import Any, Iterable, cast
 
 from flops_agent.crypto.aes import aes_gcm_decrypt, aes_gcm_encrypt
 from .data import conversation as conversation_data
+from .data import deletions as deletion_data
 
 GRANT_FIELDS = conversation_data.CONVERSATION_GRANT_FIELDS
 
@@ -384,6 +385,8 @@ def is_draft_visibility_granted(
         return False, "target_lookup_failed"
     if trow is None or str(trow.get("user_id") or "") != uid:
         return False, "target_conversation_unavailable"
+    if deletion_data.is_conversation_deleting(tgt, user_id=uid):
+        return False, "target_conversation_deleting"
 
     if tgt == cur:
         return True, "self_session"
@@ -424,7 +427,8 @@ def list_draft_visibility_targets(
     explicit = set(_normalize_id_list(meta.get("draft_visibility_grants")))
     migrated = _historical_full_grant_targets(uid, cur, meta, current_key=current_key)
 
-    candidate_ids = sorted((explicit | migrated) - revoked - {cur})
+    deleting_ids = deletion_data.list_deleting_conversation_ids(uid)
+    candidate_ids = sorted((explicit | migrated) - revoked - deleting_ids - {cur})
     out: list[dict[str, Any]] = []
     for tid in candidate_ids:
         trow = conversation_data.get_conversation(tid)

@@ -30,6 +30,11 @@ import {
   withClientInstanceHeader,
 } from '../utils/clientInstance.js';
 import {
+  isConversationDeleting,
+  markConversationDeletingInList,
+  parseDeleteConversationError,
+} from './conversationDeletionState.js';
+import {
   getExpandedFlowtaskProjectIds,
   setExpandedFlowtaskProjectIds,
   getProjectArchivedExpandedIds,
@@ -1223,14 +1228,32 @@ export default function ConversationList({
           navigate('/');
         }
       } else {
-        let msg = `删除对话失败（HTTP ${response.status}）`;
+        let errJson = null;
         try {
-          const errJson = await response.json();
-          const detail = errJson?.detail;
-          if (typeof detail === 'string' && detail.trim()) msg = detail.trim();
-          else if (detail && typeof detail.message === 'string' && detail.message.trim()) msg = detail.message.trim();
+          errJson = await response.json();
         } catch { /* ignore */ }
-        alert(msg);
+        const parsed = parseDeleteConversationError(response.status, errJson);
+        if (parsed.pendingRecovery) {
+          setConversations(
+            (prev) => markConversationDeletingInList(prev, sid, parsed.message),
+            capturedKey,
+          );
+          if (conversationsRawRef.current.accountKey === capturedKey) {
+            const nextRaw = markConversationDeletingInList(
+              conversationsRawRef.current.raw || [],
+              sid,
+              parsed.message,
+            );
+            conversationsRawRef.current = { accountKey: capturedKey, raw: nextRaw };
+          }
+          if (
+            activeAccountKeyRef.current === capturedKey &&
+            String(activeConversationIdRef.current || '') === sid
+          ) {
+            navigate('/');
+          }
+        }
+        alert(parsed.message);
       }
     } catch (error) {
       if (activeAccountKeyRef.current === capturedKey) {
@@ -1997,25 +2020,28 @@ export default function ConversationList({
     [isDragInProgress, readDraggedConversationId, reassignConversationToProject],
   );
 
-  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn, indented, depth } = {}) => (
+  const renderConversationRow = (conv, { archived, archivingOut, unarchiveIn, indented, depth } = {}) => {
+    const isDeleting = isConversationDeleting(conv);
+    return (
     <div
       className={`conversation-item ${conversationId === conv.id ? 'active' : ''}${
         archived ? ' conversation-item--archived' : ''
       }${archivingOut ? ' conversation-item--archiving-out' : ''}${
         unarchiveIn ? ' conversation-item--unarchive-in' : ''
-      }${indented ? ' conversation-item--indented' : ''}${
-        depth === 2 ? ' conversation-item--indented-2' : ''
-      }`}
+      }${isDeleting ? ' conversation-item--deleting' : ''}${
+        indented ? ' conversation-item--indented' : ''
+      }${depth === 2 ? ' conversation-item--indented-2' : ''}`}
       data-archive-unconfirmed={unconfirmedArchiveIds.has(String(conv.id)) ? 'true' : undefined}
-      aria-busy={archivingOut ? true : undefined}
-      draggable={!archivingOut && !unarchiveIn}
-      onDragStart={(ev) => handleConversationDragStart(ev, conv.id)}
+      data-conv-deleting={isDeleting ? 'true' : undefined}
+      aria-busy={archivingOut || isDeleting ? true : undefined}
+      draggable={!archivingOut && !unarchiveIn && !isDeleting}
+      onDragStart={(ev) => !isDeleting && handleConversationDragStart(ev, conv.id)}
       onDragEnd={handleConversationDragEnd}
       onClick={(ev) =>
-        !archivingOut && !unarchiveIn && handleConversationClick(ev, conv.id)
+        !archivingOut && !unarchiveIn && !isDeleting && handleConversationClick(ev, conv.id)
       }
       onContextMenu={(ev) => {
-        if (archivingOut || unarchiveIn) return;
+        if (archivingOut || unarchiveIn || isDeleting) return;
         ev.preventDefault();
         ev.stopPropagation();
         const menuW = 176;
@@ -2170,6 +2196,26 @@ export default function ConversationList({
           hour: '2-digit',
           minute: '2-digit',
         })}
+        {isDeleting ? (
+          <span
+            className="conversation-deleting-badge"
+            data-conv-deleting-badge="true"
+            title={conv.deletion_error || '后台正在清理草稿并完成删除'}
+          >
+            <span>删除中</span>
+            <button
+              type="button"
+              className="conversation-deleting-retry-btn"
+              aria-label="重试删除对话"
+              onClick={(ev) => {
+                ev.stopPropagation();
+                void handleDeleteConversation(ev, conv.id);
+              }}
+            >
+              重试
+            </button>
+          </span>
+        ) : null}
         {unconfirmedArchiveIds.has(String(conv.id)) ? (
           <span className="conversation-archive-unconfirmed" data-archive-unconfirmed-badge="true">
             <span>结果未知</span>
@@ -2280,7 +2326,7 @@ export default function ConversationList({
           ) : null}
           <span className="conversation-item-action-slot conversation-item-action-slot--delete">
             <UsageHoverTooltip
-              content="删除"
+              content={isDeleting ? '重试删除' : '删除'}
               placement="below"
               align="end"
               showDelayMs={CONVERSATION_ACTION_TOOLTIP_DELAY_MS}
@@ -2290,7 +2336,7 @@ export default function ConversationList({
               <button
                 type="button"
                 className="delete-button"
-                aria-label="删除对话"
+                aria-label={isDeleting ? '重试删除对话' : '删除对话'}
                 onClick={(e) => handleDeleteConversation(e, conv.id)}
               >
                 <X size={15} strokeWidth={2} aria-hidden />
@@ -2300,7 +2346,8 @@ export default function ConversationList({
         </>
       )}
     </div>
-  );
+    );
+  };
 
   const effectiveSyncedArchivedIds = syncedArchivedIds || archivedIds;
 

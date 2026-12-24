@@ -1370,3 +1370,31 @@ html[data-theme='dark'] .inbox-bg-task {
   cursor: pointer;
   text-decoration: underline;
 }
+
+.conversation-item--deleting {
+  opacity: 0.62;
+  cursor: default;
+}
+
+.conversation-deleting-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--color-danger, #dc2626);
+  background: color-mix(in srgb, var(--color-danger, #dc2626) 10%, transparent);
+}
+
+.conversation-deleting-retry-btn {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 10px;
+  color: var(--color-accent, #2563eb);
+  cursor: pointer;
+  text-decoration: underline;
+}

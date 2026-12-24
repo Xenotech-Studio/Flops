@@ -236,24 +236,54 @@ async def batch_delete_items(
     base_url: str,
     auth_header: str,
     item_ids: List[str],
+    *,
+    required_ancestor_id: Optional[str] = None,
+    required_ancestor_parent_id: Optional[str] = None,
+    expected_parents: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """调用 FlowDoc 原子 WATCH+MULTI/EXEC 批量删除接口（POST /api/tree/items/batch-delete）。
 
-    并发移动（如文档转正）修改树结构时，flowdoc-server 会因 Redis WATCH 返回 409
-    `batch_delete_conflict`，绝不误删并发移出的节点。
+    - 传入 `required_ancestor_id`、`required_ancestor_parent_id` 与 `expected_parents` 时，
+      flowdoc-server 在同一 Redis WATCH 事务内校验所有目标节点（及其祖先链）仍归属该草稿目录、
+      草稿目录仍直属 `/tmp` 草稿根、且父节点未变；
+    - 无论转正发生在 `get_tree()` 与 `batch-delete` 之间，还是发生在 WATCH 之后 EXEC 之前，
+      flowdoc-server 均返回 HTTP 409（`batch_delete_precondition_failed` / `batch_delete_conflict`），
+      绝不误删已转正到正式目录的文档；
+    - 网络超时统一抛出 `FlowDocBatchDeleteError(503, "batch_delete_outcome_unknown", ...)`，
+      不假定提交成功或失败，交由调用方保留墓碑并在下一轮重拉树幂等对账。
     """
     if not base_url:
         raise ValueError("FLOWDOC_API_BASE_URL is not set")
     clean_ids = [str(x).strip() for x in item_ids if str(x or "").strip()]
     if not clean_ids:
         return {"success": True, "deleted_ids": [], "deleted_root_ids": []}
+    body: Dict[str, Any] = {"item_ids": clean_ids}
+    if required_ancestor_id is not None and str(required_ancestor_id).strip():
+        body["required_ancestor_id"] = str(required_ancestor_id).strip()
+    if required_ancestor_parent_id is not None and str(required_ancestor_parent_id).strip():
+        body["required_ancestor_parent_id"] = str(required_ancestor_parent_id).strip()
+    if expected_parents:
+        clean_ep = {
+            str(k).strip(): str(v).strip()
+            for k, v in expected_parents.items()
+            if str(k or "").strip() and str(v or "").strip()
+        }
+        if clean_ep:
+            body["expected_parents"] = clean_ep
     async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
-        r = await client.post(
-            f"{base_url.rstrip('/')}/api/tree/items/batch-delete",
-            headers=_headers(auth_header),
-            json={"item_ids": clean_ids},
-            timeout=20.0,
-        )
+        try:
+            r = await client.post(
+                f"{base_url.rstrip('/')}/api/tree/items/batch-delete",
+                headers=_headers(auth_header),
+                json=body,
+                timeout=20.0,
+            )
+        except httpx.TimeoutException as exc:
+            raise FlowDocBatchDeleteError(
+                503,
+                "batch_delete_outcome_unknown",
+                f"FlowDoc batch-delete timed out; outcome unknown, refresh and reconcile before retrying: {exc}",
+            ) from exc
         try:
             raw_data: Any = r.json()
         except Exception:

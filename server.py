@@ -372,7 +372,9 @@ from agent.tools.flowdoc.transcription_tools import (
     doc_transcription_read_handler,
     doc_transcription_write_handler,
 )
+from agent.conversation_system.data import deletions as _deletion_data
 from agent.tools.flowdoc.draft_area import (
+    cleanup_session_draft_folder,
     doc_get_draft_area_handler,
     guard_attach_file,
     guard_attachment_urls,
@@ -381,6 +383,7 @@ from agent.tools.flowdoc.draft_area import (
     guard_move,
     guard_reserved_name_change,
     inspect_session_draft_folders,
+    is_draft_cascade_delete_killswitch_active,
     resolve_parent_id_for_write,
     url_mentions_doc_attachments,
 )
@@ -19983,9 +19986,19 @@ async def _load_conversation_list(
             )
         except Exception:
             _awaiting_map = {}
+        try:
+            _deleting_map = _deletion_data.list_deleting_map(user_id)
+        except Exception:
+            _deleting_map = {}
         for _c in conversations:
             _c["has_running_tasks"] = _c["id"] in _run_task_map or _c["id"] in _cloud_task_map
             _c["chat_v2_awaiting_user"] = bool(_awaiting_map.get(_c["id"]))
+            _del_info = _deleting_map.get(_c["id"])
+            if _del_info is not None:
+                _c["deleting"] = True
+                _c["deletion_state"] = "deleting"
+                _c["deletion_error"] = _del_info.get("last_error")
+                _c["deletion_retryable"] = True
 
         if limit is None:
             payload: Any = conversations  # 旧契约：裸数组、全量
@@ -20638,6 +20651,15 @@ async def get_conversation(
         _flops_messages_window_meta(out, messages_limit, conversation_id)
         # Restore pending confirmation cards from state that is independent of message history.
         _project_pending_interaction(out, user_id, conversation_id)
+        try:
+            _del_info_d = _deletion_data.get_deleting_info(user_id, conversation_id)
+        except Exception:
+            _del_info_d = None
+        if _del_info_d is not None:
+            out["deleting"] = True
+            out["deletion_state"] = "deleting"
+            out["deletion_error"] = _del_info_d.get("last_error")
+            out["deletion_retryable"] = True
 
     await asyncio.to_thread(_project_detail_tail)
     _g_end = time.monotonic()
@@ -22151,6 +22173,14 @@ async def enqueue_send_message(
     # the HTTP body sets _direct_input) and never trusts client _expected_agent_binding.
     if request.get("protected_recommendation_adoption") is not None:
         raise HTTPException(409, "Protected recommendation cannot be queued")
+    if await asyncio.to_thread(_deletion_data.is_conversation_deleting, conversation_id, user_id=user_id):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "conversation_deleting",
+                "message": "该对话正在删除，已禁止继续发送消息。",
+            },
+        )
     sanitized = {k: v for k, v in request.items() if k != "_expected_agent_binding"}
     # `drain_only=True` directly awaits `_spawn_send_queue_drain_run -> chat_stream -> _chat_start_gate`,
     # so it MUST NOT acquire `_chat_start_gate` here (would self-deadlock).
@@ -22160,27 +22190,32 @@ async def enqueue_send_message(
             from_chat_stream=False, expected_agent_binding=None,
         )
     # Serialize admission + _durable_input.receive per conversation with POST /chat_v2 via the
-    # shared per-conversation `_chat_start_gate` so concurrent send_queue / chat_v2 requests can
-    # NEVER interleave admission checks with queue writes (preventing auto_resume cross-turn races).
-    # Non-direct send_queue during an active run is unblocked because `_chat_start_gate` is only
-    # held across millisecond admission, NEVER across LLM/tool streaming.
-    if _chat_has_shared_run_store():
-        async with _chat_start_gate(user_id, conversation_id):
-            result = await _enqueue_send_message_internal(
-                conversation_id, sanitized, user_id, x_flops_device_id,
-                from_chat_stream=False, expected_agent_binding=None,
-                schedule_drain=False,
+    # shared per-conversation `_chat_start_gate` AND cross-process Redis deletion gate so
+    # concurrent send_queue / chat_v2 / delete_conversation across workers never interleave.
+    async with AsyncExitStack() as _enq_stack:
+        if _chat_has_shared_run_store():
+            await _enq_stack.enter_async_context(_chat_start_gate(user_id, conversation_id))
+        else:
+            _fallback_lock = _enqueue_admission_fallback_locks.setdefault(
+                (user_id, conversation_id), asyncio.Lock()
             )
-    else:
-        _fallback_lock = _enqueue_admission_fallback_locks.setdefault(
-            (user_id, conversation_id), asyncio.Lock()
+            await _enq_stack.enter_async_context(_fallback_lock)
+        await _enq_stack.enter_async_context(
+            _conversation_delete_admission_gate(user_id, conversation_id, fail_closed_on_redis_error=False)
         )
-        async with _fallback_lock:
-            result = await _enqueue_send_message_internal(
-                conversation_id, sanitized, user_id, x_flops_device_id,
-                from_chat_stream=False, expected_agent_binding=None,
-                schedule_drain=False,
+        if await asyncio.to_thread(_deletion_data.is_conversation_deleting, conversation_id, user_id=user_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "conversation_deleting",
+                    "message": "该对话正在删除，已禁止继续发送消息。",
+                },
             )
+        result = await _enqueue_send_message_internal(
+            conversation_id, sanitized, user_id, x_flops_device_id,
+            from_chat_stream=False, expected_agent_binding=None,
+            schedule_drain=False,
+        )
     _receipt_raw: Any = result.get("receipt")
     _receipt_state = str(cast(Dict[str, Any], _receipt_raw).get("state") or "") if isinstance(_receipt_raw, dict) else ""
     if not sanitized.get("_direct_input") and _receipt_state in ("pending", "waiting_key", ""):
@@ -23295,14 +23330,45 @@ async def chat_stream(
 ) -> StreamingResponse:
     if _protected_wait.is_protected_run(str(request.get("internal_resume_run_id") or "").strip()):
         raise HTTPException(409, "Protected receipt requires a fresh key")
-    if not _chat_has_shared_run_store() or (request.get("subscribe_only") and not any(request.get(field) for field in (
+    if await asyncio.to_thread(_deletion_data.is_conversation_deleting, conversation_id, user_id=user_id):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "conversation_deleting",
+                "message": "该对话正在删除，已禁止启动或继续运行任务。",
+            },
+        )
+    _is_pure_subscribe = bool(request.get("subscribe_only")) and not any(request.get(field) for field in (
         "internal_resume_run_id", "background_trigger", "resume_user_interaction", "send_queue_trigger",
-    ))):
+    ))
+    if _is_pure_subscribe:
         return await _chat_stream(conversation_id, request, http_request, user_id, x_flops_device_id)
     # Recovery resumes wait out a live holder instead of failing the interrupted run.
     internal_resume = http_request is None and bool(request.get("internal_resume_run_id"))  # pyright: ignore[reportUnnecessaryComparison] —— 内部自调用传 None（见 _chat_stream docstring）
     resume_wait: Optional[float] = None if internal_resume else 5.0
-    async with _chat_start_gate(user_id, conversation_id, wait_seconds=resume_wait):
+    async with AsyncExitStack() as _chat_gate_stack:
+        if _chat_has_shared_run_store():
+            await _chat_gate_stack.enter_async_context(
+                _chat_start_gate(user_id, conversation_id, wait_seconds=resume_wait)
+            )
+        else:
+            _chat_fb_lock = _enqueue_admission_fallback_locks.setdefault(
+                (user_id, conversation_id), asyncio.Lock()
+            )
+            await _chat_gate_stack.enter_async_context(_chat_fb_lock)
+        await _chat_gate_stack.enter_async_context(
+            _conversation_delete_admission_gate(
+                user_id, conversation_id, wait_sec=5.0, fail_closed_on_redis_error=False
+            )
+        )
+        if await asyncio.to_thread(_deletion_data.is_conversation_deleting, conversation_id, user_id=user_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "conversation_deleting",
+                    "message": "该对话正在删除，已禁止启动或继续运行任务。",
+                },
+            )
         return await _chat_stream(conversation_id, request, http_request, user_id, x_flops_device_id)
 
 
@@ -24965,6 +25031,459 @@ async def upgrade_encrypted_child_kconv(
     return {"ok": True, "upgraded": True}
 
 
+_PENDING_DELETION_BATCH_LOCKS: Dict[str, asyncio.Lock] = {}
+_PROCESS_DELETION_OWNER_ID: str = f"pid:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+_CONV_DELETE_GATE_PREFIX = "conv_delete_gate"
+_CONV_DELETE_GATE_TTL_MS = 15_000
+_LUA_RELEASE_CONV_DELETE_GATE = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+)
+
+
+@asynccontextmanager
+async def _conversation_delete_admission_gate(
+    user_id: str,
+    conversation_id: str,
+    *,
+    wait_sec: float = 5.0,
+    fail_closed_on_redis_error: bool = False,
+) -> AsyncGenerator[None, None]:
+    """Cross-process Redis mutex serializing `delete_conversation` Phase A tombstone freeze
+    against `chat_v2` / `send_queue` run admission across multiple worker processes.
+    """
+    r = redis_client_user
+    if r is None or not user_id or not conversation_id:
+        yield
+        return
+    gate_key = f"{_CONV_DELETE_GATE_PREFIX}:{user_id}:{conversation_id}"
+    token = uuid.uuid4().hex
+    deadline = time.monotonic() + max(0.05, float(wait_sec))
+    acquired = False
+
+    def _try_acquire() -> bool:
+        return bool(r.set(gate_key, token, nx=True, px=_CONV_DELETE_GATE_TTL_MS))
+
+    def _release() -> None:
+        eval_fn = getattr(r, "eval", None)
+        if callable(eval_fn):
+            eval_fn(_LUA_RELEASE_CONV_DELETE_GATE, 1, gate_key, token)
+        else:
+            cur = r.get(gate_key)
+            cur_s = cur.decode("utf-8", "replace") if isinstance(cur, (bytes, bytearray)) else str(cur or "")
+            if cur_s == token:
+                r.delete(gate_key)
+
+    while True:
+        try:
+            acquired = await asyncio.to_thread(_try_acquire)
+        except Exception as exc:
+            if fail_closed_on_redis_error:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "deletion_gate_unavailable",
+                        "message": f"无法获取跨进程对话删除互斥锁，已中止删除: {exc}",
+                    },
+                ) from exc
+            yield
+            return
+        if acquired:
+            break
+        if time.monotonic() >= deadline:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "conversation_admission_busy",
+                    "message": "对话状态正在并发切换，请稍后重试。",
+                },
+            )
+        await asyncio.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            await asyncio.to_thread(_release)
+        except Exception:
+            pass
+
+
+def _pending_deletion_lock_for(batch_id: str) -> asyncio.Lock:
+    lock = _PENDING_DELETION_BATCH_LOCKS.get(batch_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PENDING_DELETION_BATCH_LOCKS[batch_id] = lock
+    return lock
+
+
+def _purge_single_conversation_storage_sync(user_id: str, cid: str) -> Dict[str, Any]:
+    """幂等清理单条对话的 SQLite、Redis 根/索引、订阅、置顶、内建浏览器与 FlowTask 反向索引。"""
+    assert redis_client_user is not None
+    from agent.conversation_system.store import delete_conversation_completely
+
+    key = f"conversation:{user_id}:{cid}"
+    raw_meta = redis_client_user.get(key)
+    delete_conversation_completely(redis_client_user, key, sqlite_first=True)
+    _clear_inflight_awaiting(redis_client_user, user_id, cid)
+    archive_events.publish(redis_client_user, user_id)
+    try:
+        redis_client_user.delete(subagent_children_index_key(user_id, cid))
+    except Exception:
+        pass
+
+    prev_ftpid: Optional[str] = None
+    prev_ftfid: Optional[str] = None
+    try:
+        meta_blob = raw_meta.decode("utf-8") if isinstance(raw_meta, bytes) else (str(raw_meta) if raw_meta else "")
+        meta_obj: Any = json.loads(meta_blob) if meta_blob else {}
+        if isinstance(meta_obj, dict):
+            meta_dict = cast(Dict[str, Any], meta_obj)
+            _pp = str(meta_dict.get("k_conv_parent") or "").strip()
+            if _pp:
+                remove_encrypted_child_of_parent(redis_client_user, user_id, _pp, cid)
+            v = meta_dict.get("flowtask_project_id")
+            if isinstance(v, str) and v.strip():
+                prev_ftpid = v.strip()
+            vf = meta_dict.get("flowtask_folder_id")
+            if isinstance(vf, str) and vf.strip():
+                prev_ftfid = vf.strip()
+    except Exception:
+        prev_ftpid = None
+        prev_ftfid = None
+
+    try:
+        purge_conversation_subscriptions(redis_client_user, user_id, cid)
+    except Exception:
+        pass
+
+    pins_val = patch_pins(redis_client_user, user_id, [{"op": "remove", "id": cid}])
+    redis_client_user.srem(f"conversations:{user_id}", cid)
+
+    try:
+        cobrowser_store.clear_conversation(redis_client_user, user_id, cid)
+    except Exception:  # noqa: BLE001
+        logger.exception("cobrowser clear_conversation on delete failed: %s", cid)
+
+    if prev_ftpid:
+        try:
+            remove_conversation_from_flowtask_project(redis_client_user, user_id, prev_ftpid, cid)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "remove flowtask reverse index on delete failed: uid=%s pid=%s cid=%s",
+                user_id, prev_ftpid, cid,
+            )
+    if prev_ftfid:
+        try:
+            remove_conversation_from_flowtask_folder(redis_client_user, user_id, prev_ftfid, cid)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "remove flowtask folder reverse index on delete failed: uid=%s fid=%s cid=%s",
+                user_id, prev_ftfid, cid,
+            )
+    return pins_val
+
+
+async def execute_recoverable_deletion_batch(
+    batch: Dict[str, Any],
+    *,
+    flops_authorization: Optional[str] = None,
+    x_client_instance_id: Optional[str] = None,
+    is_background_recovery: bool = False,
+) -> Dict[str, Any]:
+    """执行/续跑已持久化到 SQLite `pending_conversation_deletions` 的可恢复删除批次。
+
+    - 同批次通过进程内 `_pending_deletion_lock_for(batch_id)` + 跨进程 SQLite 租约
+      (`try_acquire_batch_lease`) 双重串行化，防止多 worker / 后台协程 / 手动重试竞争；
+    - 运维紧急止血开关 `FLOPS_DISABLE_DRAFT_CASCADE_DELETE=1` 对新建、手动续跑与后台自动恢复
+      均生效：一旦开启立即阻断一切未完成的 FlowDoc 草稿删除；
+    - 阶段 B（FlowDoc 自底向上分批原子清理，附带 `required_ancestor_id` + `expected_parents`
+      WATCH 前置校验）与阶段 C（SQLite/Redis 终态删除）均幂等可恢复；
+    - 任一对话的 FlowDoc 清理未完成前，绝不进入阶段 C、绝不返回 200；遇到取消/崩溃/503/409 时，
+      持久墓碑继续保留（并记录 attempts/next_retry_at/last_error），由后台恢复任务自动收敛，
+      同时支持用户随时手动点击重试。
+    """
+    uid = str(batch["user_id"])
+    prim = str(batch["primary_cid"])
+    batch_id = str(batch["batch_id"])
+    batch_lock = _pending_deletion_lock_for(batch_id)
+
+    async with batch_lock:
+        # 持锁后重读权威 SQLite 批次，避免并发重试重复执行已完成项
+        fresh = await asyncio.to_thread(_deletion_data.get_pending_batch_for_conversation, uid, prim)
+        if fresh is None:
+            return {
+                "ok": True,
+                "response": {
+                    "message": "Conversation deleted successfully",
+                    "drafts_retained": not bool(batch.get("delete_drafts", True)),
+                    "drafts_cleanup": {
+                        "ok": True,
+                        "deleted": False,
+                        "reason": "already_completed",
+                        "deleted_folder_ids": [],
+                    },
+                    "drafts_cleanup_by_conversation": {},
+                    "batch_id": batch_id,
+                },
+            }
+
+        items = cast(List[Dict[str, Any]], fresh["items"])
+        delete_drafts_flag = bool(fresh.get("delete_drafts", True))
+        needs_flowdoc_cleanup = any(
+            bool(it.get("delete_drafts")) and not bool(it.get("flowdoc_cleaned")) for it in items
+        )
+        if needs_flowdoc_cleanup and is_draft_cascade_delete_killswitch_active():
+            pending_cids = [str(it["conversation_id"]) for it in items if not it.get("flowdoc_cleaned")]
+            return {
+                "ok": False,
+                "http_status": 409,
+                "skipped_killswitch": True,
+                "detail": {
+                    "code": "draft_cascade_delete_temporarily_blocked",
+                    "deletion_state": "deleting",
+                    "retryable": True,
+                    "batch_id": batch_id,
+                    "pending_conversation_ids": pending_cids,
+                    "message": (
+                        "草稿随对话删除应急止血开关已开启，已暂停该删除批次的草稿清理；"
+                        "请等待运维解除开关后再继续恢复。"
+                    ),
+                },
+            }
+
+        lease_owner = f"{_PROCESS_DELETION_OWNER_ID}:{uuid.uuid4().hex[:6]}"
+        got_lease = await asyncio.to_thread(
+            _deletion_data.try_acquire_batch_lease, uid, batch_id, lease_owner, ttl_sec=60.0
+        )
+        if not got_lease:
+            return {
+                "ok": False,
+                "http_status": 409,
+                "skipped_busy": True,
+                "detail": {
+                    "code": "conversation_delete_in_progress",
+                    "deletion_state": "deleting",
+                    "retryable": True,
+                    "batch_id": batch_id,
+                    "message": "该对话的删除批次正在另一个进程中执行，请稍候自动完成。",
+                },
+            }
+
+        try:
+            cleanup_by_cid: Dict[str, Any] = {}
+            failed_status = 0
+
+            # 阶段 B：对尚未 flowdoc_cleaned 的对话执行自底向上分批原子 FlowDoc 清理
+            for item in items:
+                cid = str(item["conversation_id"])
+                if not item.get("delete_drafts") or item.get("flowdoc_cleaned"):
+                    cleanup_by_cid[cid] = {
+                        "ok": True,
+                        "deleted": False,
+                        "reason": "already_cleaned" if item.get("flowdoc_cleaned") else "retained",
+                        "deleted_folder_ids": [],
+                    }
+                    continue
+                if is_draft_cascade_delete_killswitch_active():
+                    return {
+                        "ok": False,
+                        "http_status": 409,
+                        "skipped_killswitch": True,
+                        "detail": {
+                            "code": "draft_cascade_delete_temporarily_blocked",
+                            "deletion_state": "deleting",
+                            "retryable": True,
+                            "batch_id": batch_id,
+                            "message": "草稿随对话删除应急止血开关已开启，已中止后续草稿清理。",
+                        },
+                    }
+                _fd_base, _fd_header = _get_flowdoc_config(uid, cid, flops_authorization=flops_authorization)
+
+                async def _renew_batch_lease_and_check_killswitch() -> Dict[str, Any]:
+                    if is_draft_cascade_delete_killswitch_active():
+                        return {
+                            "ok": False,
+                            "http_status": 409,
+                            "error_code": "draft_cascade_delete_temporarily_blocked",
+                            "reason": "应急止血开关已开启，已中止后续分块草稿清理",
+                        }
+                    renewed = await asyncio.to_thread(
+                        _deletion_data.try_acquire_batch_lease, uid, batch_id, lease_owner, ttl_sec=60.0
+                    )
+                    if not renewed:
+                        return {
+                            "ok": False,
+                            "http_status": 409,
+                            "error_code": "conversation_delete_in_progress",
+                            "reason": "删除批次租约续期失败，已安全中止交由后续恢复",
+                        }
+                    return {"ok": True}
+
+                cres = await cleanup_session_draft_folder(
+                    base_url=_fd_base,
+                    auth_header=_fd_header,
+                    user_id=uid,
+                    conversation_id=cid,
+                    lock_wait_sec=1.0 if is_background_recovery else None,
+                    on_round_tick=_renew_batch_lease_and_check_killswitch,
+                )
+                cleanup_by_cid[cid] = cres
+                if cres.get("ok"):
+                    await asyncio.to_thread(_deletion_data.mark_flowdoc_cleaned, uid, cid)
+                    item["flowdoc_cleaned"] = True
+                elif cres.get("error_code") == "draft_cascade_delete_temporarily_blocked":
+                    return {
+                        "ok": False,
+                        "http_status": 409,
+                        "skipped_killswitch": True,
+                        "detail": {
+                            "code": "draft_cascade_delete_temporarily_blocked",
+                            "deletion_state": "deleting",
+                            "retryable": True,
+                            "batch_id": batch_id,
+                            "message": "草稿随对话删除应急止血开关已开启，已中止后续草稿清理。",
+                        },
+                    }
+                else:
+                    err_msg = str(cres.get("reason") or cres.get("error_code") or "flowdoc_cleanup_failed")
+                    await asyncio.to_thread(_deletion_data.record_deletion_error, uid, cid, err_msg)
+                    st = 409 if int(cres.get("http_status") or 0) == 409 else 503
+                    failed_status = st if failed_status == 0 else max(failed_status, st)
+
+            if failed_status:
+                pending_cids = [str(it["conversation_id"]) for it in items if not it.get("flowdoc_cleaned")]
+                return {
+                    "ok": False,
+                    "http_status": failed_status,
+                    "detail": {
+                        "code": "conversation_delete_pending_recovery",
+                        "deletion_state": "deleting",
+                        "retryable": True,
+                        "batch_id": batch_id,
+                        "pending_conversation_ids": pending_cids,
+                        "message": (
+                            "对话已进入删除中状态并冻结写入，但清理草稿区暂时失败；"
+                            "后台将自动重试恢复，您也可稍后再次点击删除以立即完成清理（已转正到主目录的文档不受影响）。"
+                        ),
+                        "drafts_cleanup_by_conversation": cleanup_by_cid,
+                    },
+                }
+
+            # 阶段 C：全部 FlowDoc 草稿清理完成 → 依次执行 SQLite/Redis 终态删除并摘除墓碑
+            def _purge_batch_sync() -> Tuple[Optional[Dict[str, Any]], List[str]]:
+                last_pins: Optional[Dict[str, Any]] = None
+                purged: List[str] = []
+                for it in items:
+                    cid_p = str(it["conversation_id"])
+                    try:
+                        last_pins = _purge_single_conversation_storage_sync(uid, cid_p)
+                    except Exception as exc:
+                        _deletion_data.record_deletion_error(uid, cid_p, f"purge_failed: {exc}")
+                        raise
+                    _deletion_data.complete_deletion_item(uid, cid_p)
+                    purged.append(cid_p)
+                return last_pins, purged
+
+            pins_last, deleted_cids_out = await asyncio.to_thread(_purge_batch_sync)
+            _PENDING_DELETION_BATCH_LOCKS.pop(batch_id, None)
+
+            if pins_last is not None:
+                await _inbox_sse_broadcast_line(uid, f"data: {json.dumps({'type': 'conversation_pins', **pins_last})}\n\n")
+            for _del_cid in deleted_cids_out:
+                try:
+                    await _inbox_sse_notify_conversation_awaiting_user(uid, _del_cid, False, reason="deleted")
+                except Exception:
+                    pass
+            try:
+                await _inbox_sse_notify_sidebar_refresh(uid, "conversation_delete", x_client_instance_id)
+            except Exception:
+                pass
+
+            primary_cleanup = cleanup_by_cid.get(
+                prim,
+                {"ok": True, "deleted": False, "reason": "not_found", "deleted_folder_ids": []},
+            )
+            return {
+                "ok": True,
+                "response": {
+                    "message": "Conversation deleted successfully",
+                    "drafts_retained": not delete_drafts_flag,
+                    "drafts_cleanup": primary_cleanup,
+                    "drafts_cleanup_by_conversation": cleanup_by_cid,
+                    "batch_id": batch_id,
+                },
+            }
+        finally:
+            try:
+                await asyncio.to_thread(_deletion_data.release_batch_lease, uid, batch_id, lease_owner)
+            except Exception:
+                pass
+
+
+async def recover_pending_conversation_deletions(*, due_only: bool = False) -> Dict[str, Any]:
+    """扫描 SQLite `pending_conversation_deletions` 并幂等自动收敛未完结删除批次。"""
+    batches = await asyncio.to_thread(_deletion_data.list_all_pending_batches, due_only=due_only)
+    if is_draft_cascade_delete_killswitch_active():
+        return {
+            "total_batches": len(batches),
+            "recovered": 0,
+            "still_pending": len(batches),
+            "skipped_killswitch": True,
+            "errors": [],
+        }
+    recovered = 0
+    still_pending = 0
+    skipped_busy = 0
+    errors: List[str] = []
+    for batch in batches:
+        try:
+            res = await execute_recoverable_deletion_batch(
+                batch, flops_authorization=None, is_background_recovery=True
+            )
+            if res.get("ok"):
+                recovered += 1
+            elif res.get("skipped_busy"):
+                skipped_busy += 1
+                still_pending += 1
+            else:
+                still_pending += 1
+        except Exception as exc:
+            still_pending += 1
+            errors.append(f"{batch.get('batch_id')}: {exc}")
+            logger.warning("recover_pending_conversation_deletions batch=%s failed: %s", batch.get("batch_id"), exc)
+    return {
+        "total_batches": len(batches),
+        "recovered": recovered,
+        "still_pending": still_pending,
+        "skipped_busy": skipped_busy,
+        "errors": errors,
+    }
+
+
+async def run_pending_deletion_recovery_worker(
+    *,
+    interval_sec: float = 15.0,
+    stop_event: Optional[asyncio.Event] = None,
+) -> None:
+    """后台自动恢复协程：启动即扫一次未完结删除批次，随后按周期扫描到期的重试批次并自动收敛。"""
+    first_pass = True
+    while True:
+        try:
+            await recover_pending_conversation_deletions(due_only=not first_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("pending deletion recovery worker iteration failed")
+        first_pass = False
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=max(0.05, float(interval_sec)))
+                return
+            except asyncio.TimeoutError:
+                continue
+        else:
+            await asyncio.sleep(max(0.05, float(interval_sec)))
+
+
 @app.delete("/api/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
@@ -24975,9 +25494,27 @@ async def delete_conversation(
     """删除对话"""
     key = f"conversation:{user_id}:{conversation_id}"
     _cascade = str(request.query_params.get("cascade") or "").strip().lower() in ("1", "true", "yes")
-    # 用户确认：对话删除时默认随之删除该对话草稿区（已转正文档不受影响）；显式 ?delete_drafts=false 可保留。
     _raw_del_drafts = str(request.query_params.get("delete_drafts") or "").strip().lower()
     _delete_drafts = _raw_del_drafts not in ("0", "false", "no")
+    _fd_auth = (request.headers.get("Authorization") or "").strip() or None
+
+    # 若本对话已处于持久化 `deleting` 墓碑态（如上次中途遇 FlowDoc 503 / 取消中断 / SQLite 异常 / 服务重启），
+    # 立即按原批次幂等续跑，绝不误报 404，也不丢失原级联列表；若应急止血开关已开启则阻断续跑。
+    _existing_pending = await asyncio.to_thread(
+        _deletion_data.get_pending_batch_for_conversation, user_id, conversation_id
+    )
+    if _existing_pending is not None:
+        _resume_res = await execute_recoverable_deletion_batch(
+            _existing_pending,
+            flops_authorization=_fd_auth,
+            x_client_instance_id=x_client_instance_id,
+        )
+        if not _resume_res.get("ok"):
+            raise HTTPException(
+                status_code=int(_resume_res.get("http_status") or 503),
+                detail=_resume_res.get("detail"),
+            )
+        return cast(Dict[str, Any], _resume_res["response"])
     try:
         has_rt = await _realtime_call_manager.has_active_call_async(
             user_id, conversation_id, fail_closed=True
@@ -25009,20 +25546,39 @@ async def delete_conversation(
 
     def _has_live_chat_v2_run(cids: List[str]) -> List[str]:
         assert redis_client_user is not None
+        from agent.conversation_system.data import conversation as _conv_data_chk
+
         live: List[str] = []
         for _cid_chk in cids:
+            rids: List[str] = []
             try:
                 _rm = redis_client_user.get(f"conversation:{user_id}:{_cid_chk}")
-                if not _rm:
-                    continue
-                _mb = _rm.decode("utf-8") if isinstance(_rm, bytes) else str(_rm)
-                _mo: Any = json.loads(_mb) if _mb else {}
-                if isinstance(_mo, dict):
-                    _mo_d = cast(Dict[str, Any], _mo)
-                    if _chat_v2_run_is_live_checked(_mo_d.get("active_chat_v2_run_id")) is True:
-                        live.append(_cid_chk)
+                if _rm:
+                    _mb = _rm.decode("utf-8") if isinstance(_rm, bytes) else str(_rm)
+                    _mo: Any = json.loads(_mb) if _mb else {}
+                    if isinstance(_mo, dict):
+                        _r1 = str(cast(Dict[str, Any], _mo).get("active_chat_v2_run_id") or "").strip()
+                        if _r1:
+                            rids.append(_r1)
             except Exception:
+                # 读运行态失败保守视作有活跃任务（fail-closed）
+                live.append(_cid_chk)
                 continue
+            try:
+                _smeta = _conv_data_chk.get_conversation(_cid_chk)
+                if isinstance(_smeta, dict) and str(_smeta.get("user_id") or "") == user_id:
+                    _r2 = str(_smeta.get("active_chat_v2_run_id") or "").strip()
+                    if _r2 and _r2 not in rids:
+                        rids.append(_r2)
+            except Exception:
+                live.append(_cid_chk)
+                continue
+            for _rid in rids:
+                _state = _chat_v2_run_is_live_checked(_rid)
+                # True（明确运行中）或 None（Redis 瞬断未知）均保守拦截（fail-closed）
+                if _state is not False:
+                    live.append(_cid_chk)
+                    break
         return live
 
     def _preflight_delete_sync() -> Tuple[str, Any]:
@@ -25175,11 +25731,153 @@ async def delete_conversation(
         )
     preflight_cids = cast(List[str], preflight_payload)
 
-    # 紧急安全止血（fail-closed）：在完成跨存储可恢复删除协议之前，禁止提前删除任何 FlowDoc 草稿。
-    # 仅做只读草稿核验：若任一待删对话存在草稿、存在歧义草稿节点、或无法连接/鉴权 FlowDoc 确认是否无草稿，
-    # 均直接拒绝删除并返回明确可操作错误，不删任何草稿也不删对话，绝不静默保留却谎称已随对话删除。
-    _fd_auth = (request.headers.get("Authorization") or "").strip() or None
     _fd_base, _fd_header = _get_flowdoc_config(user_id, conversation_id, flops_authorization=_fd_auth)
+
+    # ── Phase 2 可恢复删除协议（除非运维显式开启 FLOPS_DISABLE_DRAFT_CASCADE_DELETE=1 紧急止血） ──
+    if not is_draft_cascade_delete_killswitch_active():
+        if _delete_drafts:
+            # 建墓碑前先做只读可达性与歧义核验：FlowDoc 已不可达或存在歧义草稿节点时，
+            # 直接 503/409 拒绝且保持对话完整 ACTIVE，不产生无谓墓碑。
+            _pre_inspect = await inspect_session_draft_folders(
+                base_url=_fd_base,
+                auth_header=_fd_header,
+                user_id=user_id,
+                conversation_ids=preflight_cids,
+            )
+            if not _pre_inspect.get("ok"):
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "draft_cleanup_unavailable",
+                        "reason": _pre_inspect.get("error_code"),
+                        "message": "暂时无法连接 FlowDoc 校验草稿区，已取消删除对话，请稍后重试。",
+                    },
+                )
+            if _pre_inspect.get("ambiguous_ids"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "ambiguous_draft_nodes",
+                        "message": "检测到无法可靠识别归属的歧义草稿节点，为防止误删已中止删除对话。",
+                        "ambiguous_draft_node_ids": _pre_inspect.get("ambiguous_ids") or [],
+                    },
+                )
+
+        # 阶段 A：与 chat_v2 / send_queue 共用 _chat_start_gate + 跨进程 Redis 门禁串行冻结全部目标
+        # （包括任何晚到子对话 `_late_children`，均先纳入有序加锁集合再提交墓碑，绝不未锁即纳入或跨批跳过）
+        def _freeze_batch_sync(locked_set: Set[str]) -> Tuple[str, Any]:
+            assert redis_client_user is not None
+            raw_m = redis_client_user.get(key)
+            if not raw_m and not hybrid_store.conversation_exists(conversation_id, user_id):
+                return ("not_found", None)
+            _unup = list_unupgraded_encrypted_children(redis_client_user, user_id, conversation_id)
+            if _unup and not _cascade:
+                return ("conflict", _unup)
+            cur_targets: List[str] = [conversation_id]
+            if _unup and _cascade:
+                cur_targets.extend(_unup)
+            unlocked_targets = [c for c in cur_targets if c not in locked_set]
+            if unlocked_targets:
+                return ("need_more_locks", sorted(locked_set | set(cur_targets)))
+            live_now = _has_live_chat_v2_run(cur_targets)
+            if live_now:
+                return ("active_run", live_now)
+            try:
+                batch_obj = _deletion_data.begin_deletion_batch(
+                    user_id, conversation_id, cur_targets, delete_drafts=_delete_drafts
+                )
+            except _deletion_data.DeletionBatchConflictError as exc_bc:
+                return ("batch_conflict", exc_bc.conflicting_cids)
+            # 墓碑提交后立刻再读一次 Redis 子对话索引，捕获提交前最后微秒并发注册的新子对话（此时尚未碰 FlowDoc）
+            _post_unup = list_unupgraded_encrypted_children(redis_client_user, user_id, conversation_id)
+            _late_children = [c for c in _post_unup if c not in cur_targets]
+            if _late_children:
+                _deletion_data.abort_unstarted_batch(user_id, str(batch_obj["batch_id"]))
+                if not _cascade:
+                    return ("conflict", _post_unup)
+                return ("need_more_locks", sorted(locked_set | set(cur_targets) | set(_late_children)))
+            return ("ok", batch_obj)
+
+        _gate_cids = sorted(set(preflight_cids))
+        freeze_tag = ""
+        freeze_payload: Any = None
+        for _freeze_round in range(4):
+            async with AsyncExitStack() as _del_gate_stack:
+                for _gcid in _gate_cids:
+                    if _chat_has_shared_run_store():
+                        await _del_gate_stack.enter_async_context(_chat_start_gate(user_id, _gcid))
+                    else:
+                        _del_fallback_lock = _enqueue_admission_fallback_locks.setdefault(
+                            (user_id, _gcid), asyncio.Lock()
+                        )
+                        await _del_gate_stack.enter_async_context(_del_fallback_lock)
+                    await _del_gate_stack.enter_async_context(
+                        _conversation_delete_admission_gate(
+                            user_id, _gcid, wait_sec=5.0, fail_closed_on_redis_error=True
+                        )
+                    )
+                freeze_tag, freeze_payload = await asyncio.to_thread(_freeze_batch_sync, set(_gate_cids))
+            if freeze_tag == "need_more_locks":
+                _gate_cids = cast(List[str], freeze_payload)
+                continue
+            break
+
+        if freeze_tag == "need_more_locks":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "cascade_targets_changed",
+                    "message": "删除冻结期间持续检测到新加密子对话，为防止漏删已中止，请稍后重试。",
+                },
+            )
+        if freeze_tag == "batch_conflict":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "child_deletion_in_progress",
+                    "conflicting_conversation_ids": cast(List[str], freeze_payload),
+                    "message": "级联子对话已处于另一删除批次中，请等待该子对话清理完成后重试。",
+                },
+            )
+
+        if freeze_tag == "not_found":
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        if freeze_tag == "conflict":
+            _unup_f = cast(List[Any], freeze_payload)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "encrypted_children_depend_on_this",
+                    "message": (
+                        f"此对话托管着 {len(_unup_f)} 个加密子对话的密钥；直接删除会让它们永久无法解密。"
+                        "请先在客户端打开这些子对话（会自动升级为独立加密），或用 cascade=true 连同它们一起删除。"
+                    ),
+                    "children": _unup_f,
+                },
+            )
+        if freeze_tag == "active_run":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "conversation_run_active",
+                    "message": "当前对话（或级联子对话）有正在运行的任务，请先停止任务后再删除对话。",
+                    "active_conversation_ids": cast(List[str], freeze_payload),
+                },
+            )
+
+        exec_res = await execute_recoverable_deletion_batch(
+            cast(Dict[str, Any], freeze_payload),
+            flops_authorization=_fd_auth,
+            x_client_instance_id=x_client_instance_id,
+        )
+        if not exec_res.get("ok"):
+            raise HTTPException(
+                status_code=int(exec_res.get("http_status") or 503),
+                detail=exec_res.get("detail"),
+            )
+        return cast(Dict[str, Any], exec_res["response"])
+
+    # ── 运维紧急止血路径（仅 FLOPS_DISABLE_DRAFT_CASCADE_DELETE=1 时触发） ──
     if _delete_drafts:
         _inspect_res = await inspect_session_draft_folders(
             base_url=_fd_base,
@@ -25427,10 +26125,13 @@ if _sqlite_accounts:
         )
         if _account_peers:
             app.state.user_peer_cleanup_task = asyncio.create_task(run_peer_cleanup_worker(_account_peers))
+        app.state.pending_conv_del_recovery_task = asyncio.create_task(
+            run_pending_deletion_recovery_worker()
+        )
 
     @app.on_event("shutdown")  # pyright: ignore[reportDeprecated] —— 与启动事件配对
     async def _stop_user_mirror_worker() -> None:  # pyright: ignore[reportUnusedFunction]
-        for name in ("user_mirror_task", "user_peer_cleanup_task"):
+        for name in ("user_mirror_task", "user_peer_cleanup_task", "pending_conv_del_recovery_task"):
             task = getattr(app.state, name, None)
             if task is not None:
                 task.cancel()

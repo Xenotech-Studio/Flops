@@ -1836,6 +1836,9 @@ def subagent_children_index_key(user_id: str, parent_conversation_id: str) -> st
 def add_encrypted_child_of_parent(r: Any, user_id: str, parent_id: str, child_id: str) -> None:
     if r is None or not user_id or not parent_id or not child_id:
         return
+    from .data import deletions as _deletion_data
+    if _deletion_data.is_conversation_deleting(parent_id, user_id=user_id):
+        raise RuntimeError(f"Parent conversation {parent_id} is being deleted")
     try:
         r.sadd(subagent_children_index_key(user_id, parent_id), child_id)
     except Exception:

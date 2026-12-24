@@ -26,7 +26,9 @@ import asyncio
 import base64
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
+import inspect
 import logging
+import os
 import posixpath
 import re
 import time
@@ -39,6 +41,7 @@ import httpx
 from agent.conversation_system import conversation_grants as _grants
 from agent.conversation_system import conversation_refs as _refs
 from agent.conversation_system.data import conversation as _conversation_data
+from agent.conversation_system.data import deletions as _deletion_data
 from agent.conversation_system.data.hybrid_store import get_conv_messages
 from agent.crypto_system.crypto_context import get_active_kconv
 from agent.tools.flowdoc.client import (
@@ -64,6 +67,15 @@ SYSTEM_ROLE_SESSION_DRAFT_AREA = "session_draft_area"
 _COOPERATE_INBOX_FOLDER_ID = "__flowdoc_coop_inbox__"
 _DRAFT_FOLDER_CACHE_PREFIX = "flowdoc_session_draft_folder"
 _DRAFT_LOCK_PREFIX = "flowdoc_session_draft_lock"
+
+
+def is_draft_cascade_delete_killswitch_active() -> bool:
+    """运维紧急止血开关：置 1 时强制退回 fail-closed 409 拦截，不执行任何 FlowDoc 草稿删除。"""
+    return str(os.getenv("FLOPS_DISABLE_DRAFT_CASCADE_DELETE", "0")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 _DRAFT_LOCK_TTL_MS = 30_000
 _DRAFT_LOCK_WAIT_SEC = 10.0
 _LOCAL_LOCKS_MAX = 2048
@@ -77,6 +89,10 @@ _LOCAL_USER_LOCKS: "OrderedDict[str, asyncio.Lock]" = OrderedDict()
 _LUA_RELEASE_LOCK = (
     "if redis.call('get', KEYS[1]) == ARGV[1] then "
     "return redis.call('del', KEYS[1]) else return 0 end"
+)
+_LUA_RENEW_LOCK = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end"
 )
 
 AccessMode = Literal["read", "write"]
@@ -232,14 +248,17 @@ def _redis_release_lock_sync(r: Any, key: str, token: str) -> None:
             r.delete(key)
 
 
-async def _acquire_distributed_lock(user_id: str) -> Optional[Tuple[str, str]]:
+async def _acquire_distributed_lock(
+    user_id: str, *, wait_sec: Optional[float] = None
+) -> Optional[Tuple[str, str]]:
     """通过线程池执行 Redis 分布式锁，避免阻塞事件循环；已配置 Redis 但锁异常时 fail-closed。"""
     r = redis_clients.redis_client_user
     if r is None or not user_id:
         return None
     lock_key = f"{_DRAFT_LOCK_PREFIX}:{user_id}"
     token = uuid.uuid4().hex
-    deadline = time.monotonic() + _DRAFT_LOCK_WAIT_SEC
+    wait_budget = _DRAFT_LOCK_WAIT_SEC if wait_sec is None else max(0.05, float(wait_sec))
+    deadline = time.monotonic() + wait_budget
     while True:
         try:
             acquired = await asyncio.to_thread(_redis_set_nx_px, r, lock_key, token, _DRAFT_LOCK_TTL_MS)
@@ -253,6 +272,34 @@ async def _acquire_distributed_lock(user_id: str) -> Optional[Tuple[str, str]]:
         if time.monotonic() >= deadline:
             raise DraftAreaError("草稿区域正在并发初始化，请稍后重试", code="draft_lock_timeout")
         await asyncio.sleep(0.05)
+
+
+def _redis_renew_lock_sync(r: Any, key: str, token: str, ttl_ms: int) -> bool:
+    eval_fn = getattr(r, "eval", None)
+    if callable(eval_fn):
+        return bool(eval_fn(_LUA_RENEW_LOCK, 1, key, token, ttl_ms))
+    cur = r.get(key)
+    cur_s = cur.decode("utf-8", "replace") if isinstance(cur, (bytes, bytearray)) else str(cur or "")
+    if cur_s == token:
+        pexpire_fn = getattr(r, "pexpire", None)
+        if callable(pexpire_fn):
+            return bool(pexpire_fn(key, ttl_ms))
+        return True
+    return False
+
+
+async def _renew_distributed_lock(handle: Optional[Tuple[str, str]]) -> bool:
+    """在长分块清理每轮刷新 Redis 锁 TTL；若锁已被抢占/丢失返回 False 触发安全中止。"""
+    if handle is None:
+        return True
+    r = redis_clients.redis_client_user
+    if r is None:
+        return True
+    lock_key, token = handle
+    try:
+        return await asyncio.to_thread(_redis_renew_lock_sync, r, lock_key, token, _DRAFT_LOCK_TTL_MS)
+    except Exception:
+        return False
 
 
 async def _release_distributed_lock(handle: Optional[Tuple[str, str]]) -> None:
@@ -821,8 +868,10 @@ async def ensure_session_draft_folder(
     if not uid or not sid:
         raise DraftAreaError("缺少有效的用户或对话身份，无法创建对话草稿箱", code="invalid_identity")
 
-    if conversation_encryption_status(uid, sid) == "missing":
+    if await asyncio.to_thread(conversation_encryption_status, uid, sid) == "missing":
         raise DraftAreaError("目标对话不存在或不属于当前用户，已拒绝创建草稿箱", code="invalid_identity")
+    if await asyncio.to_thread(_deletion_data.is_conversation_deleting, sid, user_id=uid):
+        raise DraftAreaError("当前对话正在删除，已禁止新建或写入草稿区", code="conversation_deleting")
 
     folder_name = session_draft_folder_name(sid)
     logical_path = session_draft_logical_path(sid)
@@ -831,6 +880,11 @@ async def ensure_session_draft_folder(
     async with local_lock:
         dist_handle = await _acquire_distributed_lock(uid)
         try:
+            # 持锁后再核一次删除墓碑与对话存在性，彻底关闭 ACTIVE→DELETING→PURGED 窗口
+            if await asyncio.to_thread(_deletion_data.is_conversation_deleting, sid, user_id=uid):
+                raise DraftAreaError("当前对话正在删除，已禁止新建或写入草稿区", code="conversation_deleting")
+            if await asyncio.to_thread(conversation_encryption_status, uid, sid) == "missing":
+                raise DraftAreaError("目标对话已删除或不存在，已拒绝创建草稿箱", code="invalid_identity")
             try:
                 flat = await get_tree(base_url, auth_header)
             except Exception as exc:
@@ -1236,6 +1290,37 @@ async def guard_item_access(
             "error": "禁止直接修改、删除或写入 /tmp 草稿根目录；请写入当前对话草稿区（@drafts）。",
         }
 
+    # deleting 墓碑栅栏：禁止任何直接按 ID 的写入/编辑/新建子文档/移入操作落到正在删除的对话草稿区
+    uid = str(user_id or "").strip()
+    if uid:
+        try:
+            deleting_ids = await asyncio.to_thread(_deletion_data.list_deleting_conversation_ids, uid)
+        except Exception as exc:
+            return {
+                "success": False,
+                "error_code": "conversation_deleting_check_unavailable",
+                "error": f"无法核验对话删除状态，已拒绝写入: {exc}",
+            }
+        if deleting_ids:
+            owner_sid = index.owner_of_node(iid)
+            is_ambig = index.is_ambiguous(iid)
+            if owner_sid is None and not is_ambig and iid not in index.by_id:
+                owner_sid, is_ambig, _is_cont = await _resolve_item_owner_session(
+                    iid, index, base_url=base_url, auth_header=auth_header
+                )
+            if is_ambig:
+                return {
+                    "success": False,
+                    "error_code": "draft_access_denied",
+                    "error": "目标草稿归属异常或无法校验，已拒绝写入。",
+                }
+            if owner_sid and owner_sid in deleting_ids:
+                return {
+                    "success": False,
+                    "error_code": "conversation_deleting",
+                    "error": "该草稿所属对话正在删除，已禁止写入、修改或新建内容。",
+                }
+
     if iid in index.session_folder_owner:
         if allow_system_container_write or allow_own_session_container_as_parent:
             return None
@@ -1282,6 +1367,8 @@ async def resolve_parent_id_for_write(
     if not val:
         return "", None
 
+    # guard_item_access 在单次 get_tree() 内统一校验系统容器保护 + deleting 墓碑栅栏；
+    # 上游树读取异常一律 fail-closed（绝不在跨会话写入时 fail-open）。
     err = await guard_item_access(
         val,
         access_mode="write",
@@ -2007,6 +2094,26 @@ async def guard_proxy_item_access(
     if owner_sid is None:
         return None
 
+    if is_mutation:
+        uid = str(user_id or "").strip()
+        if uid:
+            try:
+                is_del = await asyncio.to_thread(
+                    _deletion_data.is_conversation_deleting, owner_sid, user_id=uid
+                )
+            except Exception as exc:
+                return (
+                    503,
+                    "conversation_deleting_check_unavailable",
+                    f"无法核验草稿所属对话删除状态，已拒绝代理写入: {exc}",
+                )
+            if is_del:
+                return (
+                    409,
+                    "conversation_deleting",
+                    "目标对话正在删除，已禁止经代理向该对话草稿区写入、新建、编辑或移入内容。",
+                )
+
     if is_mutation and is_container and not allow_session_container_as_parent:
         return (
             403,
@@ -2089,24 +2196,158 @@ async def inspect_session_draft_folders(
     }
 
 
+def _plan_bottom_up_delete_chunk(
+    index: DraftTreeIndex,
+    root_folder_ids: List[str],
+    *,
+    max_batch_items: int = 90,
+    max_chunk_nodes: int = 400,
+) -> Tuple[List[str], str, Optional[str], Dict[str, str]]:
+    """为 `flowdoc-server` `POST /api/tree/items/batch-delete` 规划单次受 WATCH 前置条件保护的原子批次。
+
+    返回 `(chunk_ids, required_ancestor_id, required_ancestor_parent_id, expected_parents)`：
+    - 每轮只针对单一草稿根文件夹 `target_root = root_folder_ids[0]` 规划，因此可向 `flowdoc-server`
+      传递严格 `required_ancestor_id = target_root`、`required_ancestor_parent_id = tmp_root_id`
+      与 `expected_parents`；
+    - 精确计入未挂侧栏树（`skipTreeAttach=True`、不在 `index.by_id` 中）的 `meta.subdocs` 节点权重，
+      防止多子文档草稿箱（如 350 篇 paper 各带 3 个 subdoc = 1,401 节点）被低估触发 `413 batch_too_large`；
+      若单个锚点文档自身挂载超过 `max_chunk_nodes` 个内嵌 subdoc，亦会直接按 `subdoc_id`（附带
+      `expected_parents={subdoc_id: anchor_id}`）分批删除。
+    """
+    target_root = str(root_folder_ids[0]).strip()
+    root_node = index.by_id.get(target_root)
+    target_root_parent_id = (
+        str(root_node.get("parentId") or "").strip() or None
+        if isinstance(root_node, dict)
+        else None
+    )
+    children_map: Dict[str, List[str]] = {}
+    unattached_subdocs: Dict[str, List[str]] = {}
+    for nid, node in index.by_id.items():
+        kids: List[str] = []
+        seen_k: Set[str] = set()
+        raw_children = node.get("children")
+        if isinstance(raw_children, list):
+            for c in cast(List[Any], raw_children):
+                cs = str(c or "").strip()
+                if cs and cs in index.by_id and cs not in seen_k:
+                    seen_k.add(cs)
+                    kids.append(cs)
+        unattached: List[str] = []
+        seen_u: Set[str] = set()
+        raw_subdocs = _node_meta(node).get("subdocs")
+        if isinstance(raw_subdocs, list):
+            for entry in cast(List[Any], raw_subdocs):
+                sid_s = ""
+                if isinstance(entry, str):
+                    sid_s = entry.strip()
+                elif isinstance(entry, dict):
+                    sid_s = str(cast(Dict[str, Any], entry).get("id") or "").strip()
+                if not sid_s:
+                    continue
+                if sid_s in index.by_id:
+                    if sid_s not in seen_k:
+                        seen_k.add(sid_s)
+                        kids.append(sid_s)
+                elif sid_s not in seen_u:
+                    seen_u.add(sid_s)
+                    unattached.append(sid_s)
+        children_map[nid] = kids
+        if unattached:
+            unattached_subdocs[nid] = unattached
+
+    subtree_size: Dict[str, int] = {}
+    visiting: Set[str] = set()
+
+    def _size(nid: str) -> int:
+        if nid in subtree_size:
+            return subtree_size[nid]
+        if nid in visiting:
+            return 1
+        visiting.add(nid)
+        total = 1 + len(unattached_subdocs.get(nid, ()))
+        for cid in children_map.get(nid, ()):
+            total += _size(cid)
+        visiting.discard(nid)
+        subtree_size[nid] = total
+        return total
+
+    def _expected_parents_for(ids: List[str], overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        ep: Dict[str, str] = {}
+        ov = overrides or {}
+        for iid in ids:
+            if iid in ov:
+                ep[iid] = ov[iid]
+                continue
+            nd = index.by_id.get(iid)
+            pid = str(nd.get("parentId") or "").strip() if isinstance(nd, dict) else ""
+            if pid:
+                ep[iid] = pid
+        return ep
+
+    if _size(target_root) <= max_chunk_nodes:
+        return [target_root], target_root, target_root_parent_id, _expected_parents_for([target_root])
+
+    chunk: List[str] = []
+    chunk_set: Set[str] = set()
+    chunk_parent_overrides: Dict[str, str] = {}
+    chunk_nodes = 0
+
+    def _collect(parent_id: str) -> None:
+        nonlocal chunk_nodes
+        if len(chunk) >= max_batch_items or chunk_nodes >= max_chunk_nodes:
+            return
+        for sub_id in unattached_subdocs.get(parent_id, ()):
+            if len(chunk) >= max_batch_items or chunk_nodes >= max_chunk_nodes:
+                return
+            if sub_id in chunk_set:
+                continue
+            chunk.append(sub_id)
+            chunk_set.add(sub_id)
+            chunk_parent_overrides[sub_id] = parent_id
+            chunk_nodes += 1
+        for child_id in children_map.get(parent_id, ()):
+            if len(chunk) >= max_batch_items or chunk_nodes >= max_chunk_nodes:
+                return
+            if child_id in chunk_set:
+                continue
+            sz = _size(child_id)
+            if sz <= max_chunk_nodes:
+                if chunk_nodes + sz <= max_chunk_nodes:
+                    chunk.append(child_id)
+                    chunk_set.add(child_id)
+                    chunk_nodes += sz
+            else:
+                _collect(child_id)
+
+    _collect(target_root)
+    chosen = chunk if chunk else [target_root]
+    return chosen, target_root, target_root_parent_id, _expected_parents_for(chosen, chunk_parent_overrides)
+
+
 async def cleanup_session_draft_folder(
     *,
     base_url: str,
     auth_header: str,
     user_id: str,
     conversation_id: str,
-    max_conflict_retries: int = 3,
+    max_conflict_retries: int = 5,
+    max_chunk_rounds: int = 200,
+    lock_wait_sec: Optional[float] = None,
+    on_round_tick: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Any]:
-    """清理指定对话的 `/tmp/session-drafts-<sessionid>/`（对话删除时默认调用）。
+    """清理指定对话的 `/tmp/session-drafts-<sessionid>/`（仅在持久化删除墓碑提交后调用）。
 
     安全与并发保证：
-    - 严格只定位仍属于该 `conversation_id` 的会话草稿文件夹，绝不删除 `/tmp`、歧义目录、
-      其他对话草稿，或已移入正式目录的转正文档；
-    - 使用 FlowDoc 原子 `POST /api/tree/items/batch-delete`（Redis WATCH + MULTI/EXEC +
-      FlowBase 软删恢复），若用户在删除窗口内将某文档拖拽转正，WATCH 触发 409 冲突并
-      重新拉树重试，绝不误删并发转正文档；
-    - FlowDoc 不可达、鉴权缺失或多次冲突仍未收敛时返回 `ok=False`，由上层中止对话删除以防
-      草稿静默残留（支持重试）。
+    - 严格只定位仍直属 `/tmp` 草稿根且归属该 `conversation_id` 的会话草稿文件夹，绝不删除 `/tmp`、
+      歧义目录、脱离 `/tmp` 的位移草稿目录、其他对话草稿，或已移入正式目录的转正文档；
+    - 树中存在任何歧义草稿节点或脱离 `/tmp` 的位移草稿目录时 fail-closed 返回 `ok=False`；
+    - 使用 FlowDoc 原子 `POST /api/tree/items/batch-delete`（同 Redis WATCH 事务内校验
+      `required_ancestor_id` + `required_ancestor_parent_id` + `expected_parents` + FlowBase 软删恢复），
+      精确计入未挂树 `meta.subdocs` 并对 `413 batch_too_large` 自适应折半缩块；
+    - 每轮分块前均复查应急止血开关、续期 Redis 分布式锁、并回调 `on_round_tick` 续期 SQLite 租约；
+    - 分布式锁异常/争用/超时未知结果统一转为结构化失败（409/503），交由调用方落退避而非抛未捕获 500；
+    - 公共 COS 附件与 FlowDoc 历史 Yjs 快照沿用 FlowDoc 删除语义保留，避免误删共享附件。
     """
     uid = (user_id or "").strip()
     sid = _normalize_session_id(conversation_id)
@@ -2120,7 +2361,6 @@ async def cleanup_session_draft_folder(
             "deleted_folder_ids": [],
         }
     if not base_url:
-        # 当前环境未启用 FlowDoc 服务时无需清理，安全放行对话删除
         return {
             "ok": True,
             "deleted": False,
@@ -2137,12 +2377,77 @@ async def cleanup_session_draft_folder(
             "deleted_folder_ids": [],
         }
 
-    attempts = max(1, int(max_conflict_retries))
+    conflict_limit = max(1, int(max_conflict_retries))
+    rounds_limit = max(1, int(max_chunk_rounds))
+    deleted_folder_ids: Set[str] = set()
+    deleted_all_ids: List[str] = []
+    chunks_executed = 0
+    consecutive_conflicts = 0
+    cur_max_batch_items = 90
+    cur_max_chunk_nodes = 400
+
     local_lock = _local_lock_for_user(uid)
     async with local_lock:
-        dist_handle = await _acquire_distributed_lock(uid)
         try:
-            for attempt in range(attempts):
+            dist_handle = await _acquire_distributed_lock(uid, wait_sec=lock_wait_sec)
+        except DraftAreaError as exc:
+            st_lock = 409 if exc.code in ("draft_lock_timeout", "draft_lock_busy") else 503
+            return {
+                "ok": False,
+                "deleted": False,
+                "error_code": exc.code or "draft_lock_unavailable",
+                "http_status": st_lock,
+                "reason": exc.message,
+                "deleted_folder_ids": sorted(deleted_folder_ids),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "deleted": False,
+                "error_code": "draft_lock_unavailable",
+                "http_status": 503,
+                "reason": str(exc),
+                "deleted_folder_ids": sorted(deleted_folder_ids),
+            }
+        try:
+            for _round in range(rounds_limit):
+                if is_draft_cascade_delete_killswitch_active():
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": "draft_cascade_delete_temporarily_blocked",
+                        "http_status": 409,
+                        "reason": "应急止血开关已开启，已中止后续分块草稿清理",
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                        "partial_deleted_ids": deleted_all_ids,
+                    }
+                if _round > 0:
+                    if not await _renew_distributed_lock(dist_handle):
+                        return {
+                            "ok": False,
+                            "deleted": False,
+                            "error_code": "draft_lock_lost",
+                            "http_status": 409,
+                            "reason": "长分块清理期间 Redis 分布式锁续期失败，已安全中止交由后续恢复",
+                            "deleted_folder_ids": sorted(deleted_folder_ids),
+                            "partial_deleted_ids": deleted_all_ids,
+                        }
+                    if on_round_tick is not None:
+                        tick_res: Any = on_round_tick()
+                        if inspect.isawaitable(tick_res):
+                            tick_res = await tick_res
+                        if isinstance(tick_res, dict):
+                            tick_dict = cast(Dict[str, Any], tick_res)
+                            if not tick_dict.get("ok", True):
+                                return {
+                                    "ok": False,
+                                    "deleted": False,
+                                    "error_code": str(tick_dict.get("error_code") or "round_tick_aborted"),
+                                    "http_status": int(tick_dict.get("http_status") or 409),
+                                    "reason": str(tick_dict.get("reason") or "round tick aborted cleanup"),
+                                    "deleted_folder_ids": sorted(deleted_folder_ids),
+                                    "partial_deleted_ids": deleted_all_ids,
+                                }
                 try:
                     flat = await get_tree(base_url, auth_header)
                 except Exception as exc:
@@ -2152,29 +2457,77 @@ async def cleanup_session_draft_folder(
                         "error_code": "flowdoc_tree_unavailable",
                         "http_status": 503,
                         "reason": str(exc),
-                        "deleted_folder_ids": [],
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                        "partial_deleted_ids": deleted_all_ids,
                     }
                 index = classify_draft_tree(flat)
-                folder_ids = [
+                if index.ambiguous_draft_node_ids:
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": "ambiguous_draft_nodes",
+                        "http_status": 409,
+                        "ambiguous_ids": sorted(index.ambiguous_draft_node_ids),
+                        "reason": "树中存在无法可靠识别归属的歧义草稿节点，已中止清理",
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                    }
+                raw_folder_ids = [
                     fid
                     for fid in index.session_folder_ids_by_session.get(sid, ())
                     if not index.is_tmp_root(fid) and not index.is_ambiguous(fid)
                 ]
+                # 保守防误删：若会话草稿目录本身已脱离 `/tmp` 草稿根（如被历史直连拖进正式目录），
+                # 绝不从正式目录删除，立即 409 fail-closed！
+                displaced_ids = [
+                    fid
+                    for fid in raw_folder_ids
+                    if str(index.by_id.get(fid, {}).get("parentId") or "").strip() not in index.tmp_root_ids
+                ]
+                if displaced_ids:
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": "displaced_draft_folder",
+                        "http_status": 409,
+                        "displaced_folder_ids": sorted(displaced_ids),
+                        "reason": "检测到会话草稿目录已脱离 /tmp 草稿根，为防误删正式目录已拒绝清理",
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                    }
+                folder_ids = raw_folder_ids
                 if not folder_ids:
                     _clear_cached_draft_folder_id(uid, sid)
                     return {
                         "ok": True,
-                        "deleted": False,
-                        "reason": "not_found",
-                        "deleted_folder_ids": [],
+                        "deleted": bool(deleted_all_ids),
+                        "reason": "deleted" if deleted_all_ids else "not_found",
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                        "deleted_ids": deleted_all_ids,
+                        "chunks_executed": chunks_executed,
                     }
 
+                chunk_ids, req_ancestor_id, req_ancestor_parent_id, exp_parents = _plan_bottom_up_delete_chunk(
+                    index,
+                    folder_ids,
+                    max_batch_items=cur_max_batch_items,
+                    max_chunk_nodes=cur_max_chunk_nodes,
+                )
                 try:
-                    res = await batch_delete_items(base_url, auth_header, folder_ids)
+                    res = await batch_delete_items(
+                        base_url,
+                        auth_header,
+                        chunk_ids,
+                        required_ancestor_id=req_ancestor_id,
+                        required_ancestor_parent_id=req_ancestor_parent_id,
+                        expected_parents=exp_parents,
+                    )
                 except FlowDocBatchDeleteError as exc:
-                    # 并发移动（如文档转正）触发 WATCH 409 或目标已被并发删除 404 → 重新拉树收敛
-                    if exc.status_code in (404, 409) and attempt + 1 < attempts:
-                        await asyncio.sleep(0.05 * (attempt + 1))
+                    if exc.status_code == 413 and (cur_max_chunk_nodes > 1 or cur_max_batch_items > 1):
+                        cur_max_chunk_nodes = max(1, cur_max_chunk_nodes // 2)
+                        cur_max_batch_items = max(1, cur_max_batch_items // 2)
+                        continue
+                    if exc.status_code in (404, 409) and consecutive_conflicts < conflict_limit:
+                        consecutive_conflicts += 1
+                        await asyncio.sleep(0.05 * consecutive_conflicts)
                         continue
                     return {
                         "ok": False,
@@ -2184,7 +2537,8 @@ async def cleanup_session_draft_folder(
                         ),
                         "http_status": exc.status_code,
                         "reason": str(exc),
-                        "deleted_folder_ids": [],
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                        "partial_deleted_ids": deleted_all_ids,
                     }
                 except Exception as exc:
                     return {
@@ -2193,24 +2547,26 @@ async def cleanup_session_draft_folder(
                         "error_code": "flowdoc_delete_failed",
                         "http_status": 503,
                         "reason": str(exc),
-                        "deleted_folder_ids": [],
+                        "deleted_folder_ids": sorted(deleted_folder_ids),
+                        "partial_deleted_ids": deleted_all_ids,
                     }
 
-                _clear_cached_draft_folder_id(uid, sid)
-                deleted_ids = cast(List[str], res.get("deleted_ids") or folder_ids)
-                return {
-                    "ok": True,
-                    "deleted": True,
-                    "deleted_folder_ids": folder_ids,
-                    "deleted_ids": deleted_ids,
-                }
+                consecutive_conflicts = 0
+                chunks_executed += 1
+                batch_deleted = cast(List[str], res.get("deleted_ids") or chunk_ids)
+                deleted_all_ids.extend(batch_deleted)
+                for fid in folder_ids:
+                    if fid in chunk_ids or fid in batch_deleted:
+                        deleted_folder_ids.add(fid)
+
             return {
                 "ok": False,
                 "deleted": False,
-                "error_code": "batch_delete_conflict",
-                "http_status": 409,
-                "reason": "Draft folder changed concurrently; retry deletion",
-                "deleted_folder_ids": [],
+                "error_code": "cleanup_rounds_exceeded",
+                "http_status": 503,
+                "reason": "Draft folder deletion exceeded max chunk rounds; retry to continue",
+                "deleted_folder_ids": sorted(deleted_folder_ids),
+                "partial_deleted_ids": deleted_all_ids,
             }
         finally:
             await _release_distributed_lock(dist_handle)

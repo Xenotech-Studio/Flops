@@ -115,6 +115,12 @@ export function conversationListFingerprint(list) {
       (c.chat_v2_running ? "1" : "0") +
       "|" +
       (c.chat_v2_unread ? "1" : "0") +
+      "|" +
+      (c.deleting || c.deletion_state === "deleting" ? "1" : "0") +
+      "|" +
+      String(c.deletion_state ?? "") +
+      "|" +
+      String(c.deletion_error ?? "") +
       "\n";
   }
   return s;

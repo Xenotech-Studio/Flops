@@ -596,6 +596,9 @@ def fork_conversation(
     抛 ValueError 表示输入不合法（caller 转 400）；其它异常 caller 转 500。
     """
     src_key = conversation_meta_key(user_id, src_cid)
+    from .data import deletions as _deletion_data
+    if _deletion_data.is_conversation_deleting(src_cid, user_id=user_id):
+        raise ValueError("source conversation is being deleted")
     if not r.exists(src_key):
         raise ValueError("source conversation not found")
 

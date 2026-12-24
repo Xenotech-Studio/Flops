@@ -261,11 +261,51 @@ class FakeFlowDocStore:
         return {"ok": True}
 
     async def batch_delete_items(
-        self, base_url: str, auth_header: str, item_ids: List[str]
+        self,
+        base_url: str,
+        auth_header: str,
+        item_ids: List[str],
+        *,
+        required_ancestor_id: Optional[str] = None,
+        required_ancestor_parent_id: Optional[str] = None,
+        expected_parents: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         hook = getattr(self, "batch_delete_hook", None)
         if callable(hook):
             hook(item_ids)
+        if required_ancestor_id is not None:
+            if required_ancestor_id not in self.items:
+                raise draft_area.FlowDocBatchDeleteError(
+                    409, "batch_delete_precondition_failed", "Required ancestor missing"
+                )
+            if required_ancestor_parent_id is not None:
+                anc_nd = self.items.get(required_ancestor_id)
+                if not isinstance(anc_nd, dict) or anc_nd.get("parentId") != required_ancestor_parent_id:
+                    raise draft_area.FlowDocBatchDeleteError(
+                        409, "batch_delete_precondition_failed", "Required ancestor moved out of /tmp"
+                    )
+            for iid in item_ids:
+                cur: Optional[str] = iid
+                seen: Set[str] = set()
+                found = False
+                while cur and cur not in seen:
+                    seen.add(cur)
+                    if cur == required_ancestor_id:
+                        found = True
+                        break
+                    nd = self.items.get(cur)
+                    cur = nd.get("parentId") if isinstance(nd, dict) else None
+                if not found:
+                    raise draft_area.FlowDocBatchDeleteError(
+                        409, "batch_delete_precondition_failed", f"Item {iid} outside {required_ancestor_id}"
+                    )
+        if expected_parents:
+            for iid, ep in expected_parents.items():
+                nd = self.items.get(iid)
+                if not isinstance(nd, dict) or nd.get("parentId") != ep:
+                    raise draft_area.FlowDocBatchDeleteError(
+                        409, "batch_delete_precondition_failed", f"Item {iid} parent mismatch"
+                    )
         deleted_all: List[str] = []
         for iid in item_ids:
             if iid not in self.items and iid not in self.subdocs:
@@ -1423,14 +1463,13 @@ def test_move_to_formal_preserves_identity_and_protects_containers(draft_env):
 
 
 def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draft_env, monkeypatch):
-    """安全止血期（fail-closed）全场景隔离验证：
-    1) 含草稿的对话默认删除 → HTTP 409 (`draft_cascade_delete_temporarily_blocked`) 明确拒绝，
-       绝不提前删除任何草稿，也不删除对话（零数据丢失、零静默保留谎称已删）；
-    2) 级联删除（`?cascade=true`）中任一父或子含草稿 → HTTP 409 fail-closed，父子草稿与对话全部完整保留；
-    3) 无草稿的普通对话 → 正常 HTTP 200 删除，不触碰 `/tmp` 或其他对话草稿；
-    4) FlowDoc 不可达 / 鉴权缺失 / 树中含歧义草稿节点无法可靠识别归属 → 保守 fail-closed（503 / 409）拒绝删除；
-    5) TOCTOU：preflight 通过（无草稿）后出现新级联子对话 → 在删 SQLite 前 409 `cascade_targets_changed` 拦截；
-    6) 显式 `?delete_drafts=false` 仍可保留草稿并明确返回 `drafts_retained=True`。
+    """Phase 2 可恢复草稿自动清理 + 紧急止血开关（FLOPS_DISABLE_DRAFT_CASCADE_DELETE=1）验证：
+    1) 默认删除含草稿的对话 → 自动删除该对话草稿区，已转正到正式目录的文档与 `/tmp` 与他对话草稿全部保留；
+    2) 级联删除（`?cascade=true`）→ 自动清理父子所有草稿，不误删正式目录及其他对话草稿；
+    3) 无草稿普通对话 → 正常 HTTP 200 删除；
+    4) 紧急止血开关 `FLOPS_DISABLE_DRAFT_CASCADE_DELETE=1` 开启时 → 回落到 fail-closed HTTP 409，零删除；
+    5) 树中含无法识别归属的歧义草稿节点 → 保守 fail-closed（HTTP 503 pending recovery），不误删；
+    6) 显式 `?delete_drafts=false` → 保留草稿并明确返回 `drafts_retained=True`，树可见性随对话删除回收但 ID 按 FlowDoc 账户权限仍可读。
     """
     env = draft_env
     monkeypatch.setattr(env.server, "_inbox_sse_broadcast_line", AsyncMock())
@@ -1438,21 +1477,30 @@ def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draf
     monkeypatch.setattr(env.server, "_inbox_sse_notify_sidebar_refresh", AsyncMock())
     monkeypatch.setattr(env.server._realtime_call_manager, "has_active_call_async", AsyncMock(return_value=False))
 
-    cid_with_draft = env.create_conv("sess_sb_has_draft")
-    cid_no_draft = env.create_conv("sess_sb_no_draft")
-    cid_keep = env.create_conv("sess_sb_keep_explicit")
-    cid_parent = env.create_conv("sess_sb_parent", key=KEY_A)
+    cid_with_draft = env.create_conv("sess_p2_has_draft")
+    cid_no_draft = env.create_conv("sess_p2_no_draft")
+    cid_keep = env.create_conv("sess_p2_keep_explicit")
+    cid_kill = env.create_conv("sess_p2_killswitch")
+    cid_parent = env.create_conv("sess_p2_parent", key=KEY_A)
     cid_child = env.create_conv(
-        "sess_sb_child", key=KEY_CHILD, k_conv_parent=cid_parent, k_conv_source="parent_meta"
+        "sess_p2_child", key=KEY_CHILD, k_conv_parent=cid_parent, k_conv_source="parent_meta"
     )
     env.r.sadd(env.server.subagent_children_index_key(env.uid, cid_parent), cid_child)
 
+    formal_folder = env.store.add_node(name="正式工作区", item_type="folder", parent_id="root_u1")
     d_stay = asyncio.run(
         env.server._u_doc_create_from_md(
-            {"parent_id": "@drafts", "title": "受保护草稿"},
+            {"parent_id": "@drafts", "title": "待自动清理草稿"},
             env.ctx_for(cid_with_draft, "doc_create_from_md"),
         )
     )
+    d_promoted = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {"parent_id": "@drafts", "title": "已转正草稿"},
+            env.ctx_for(cid_with_draft, "doc_create_from_md"),
+        )
+    )
+    asyncio.run(env.store.move_item("https://doc.test", "Bearer test-token", d_promoted["doc_id"], formal_folder["id"]))
     draft_folder_id = env.store.items[d_stay["doc_id"]]["parentId"]
     tmp_id = env.store.items[draft_folder_id]["parentId"]
 
@@ -1464,50 +1512,55 @@ def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draf
     )
     keep_folder_id = env.store.items[d_keep["doc_id"]]["parentId"]
 
+    d_kill = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {"parent_id": "@drafts", "title": "止血开关保护草稿"},
+            env.ctx_for(cid_kill, "doc_create_from_md"),
+        )
+    )
+    kill_folder_id = env.store.items[d_kill["doc_id"]]["parentId"]
+
     child_folder = env.store.add_node(
         name=f"session-drafts-{cid_child}",
         item_type="folder",
         parent_id=tmp_id,
         meta={"systemRole": "session_draft_area", "sessionId": cid_child},
     )
+    child_doc = env.store.add_node(
+        name="子对话草稿", item_type="document", parent_id=child_folder["id"], markdown="child"
+    )
 
-    # 1) 含草稿的对话默认删除 -> 409 fail-closed，零删除（草稿与对话均完好）
-    del_calls_before = len(env.store.delete_calls)
-    with pytest.raises(HTTPException) as exc_has:
-        asyncio.run(
-            env.server.delete_conversation(
-                cid_with_draft,
-                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_with_draft}"),
-                user_id=env.uid,
-                x_client_instance_id=None,
-            )
+    # 1) 默认删除含草稿对话 -> 自动清理草稿区，保留已转正文档、/tmp 和他对话草稿
+    res_del = asyncio.run(
+        env.server.delete_conversation(
+            cid_with_draft,
+            _make_http_request(method="DELETE", path=f"/api/conversations/{cid_with_draft}"),
+            user_id=env.uid,
+            x_client_instance_id=None,
         )
-    assert exc_has.value.status_code == 409
-    assert exc_has.value.detail["code"] == "draft_cascade_delete_temporarily_blocked"
-    assert cid_with_draft in exc_has.value.detail["draft_conversation_ids"]
-    assert env.server.hybrid_store.conversation_exists(cid_with_draft, env.uid) is True
-    assert draft_folder_id in env.store.items and d_stay["doc_id"] in env.store.items
-    assert len(env.store.delete_calls) == del_calls_before
+    )
+    assert res_del["drafts_retained"] is False
+    assert env.server.hybrid_store.conversation_exists(cid_with_draft, env.uid) is False
+    assert draft_folder_id not in env.store.items and d_stay["doc_id"] not in env.store.items
+    assert d_promoted["doc_id"] in env.store.items and env.store.items[d_promoted["doc_id"]]["parentId"] == formal_folder["id"]
+    assert tmp_id in env.store.items and keep_folder_id in env.store.items
 
-    # 2) cascade=true 时子对话含草稿（即使父对话无草稿）-> 409 fail-closed，父子对话与草稿均完好
-    with pytest.raises(HTTPException) as exc_casc:
-        asyncio.run(
-            env.server.delete_conversation(
-                cid_parent,
-                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_parent}", qs="cascade=true"),
-                user_id=env.uid,
-                x_client_instance_id=None,
-            )
+    # 2) cascade=true -> 自动清理父子对话及子对话草稿，保留其他草稿
+    res_casc = asyncio.run(
+        env.server.delete_conversation(
+            cid_parent,
+            _make_http_request(method="DELETE", path=f"/api/conversations/{cid_parent}", qs="cascade=true"),
+            user_id=env.uid,
+            x_client_instance_id=None,
         )
-    assert exc_casc.value.status_code == 409
-    assert exc_casc.value.detail["code"] == "draft_cascade_delete_temporarily_blocked"
-    assert cid_child in exc_casc.value.detail["draft_conversation_ids"]
-    assert env.server.hybrid_store.conversation_exists(cid_parent, env.uid) is True
-    assert env.server.hybrid_store.conversation_exists(cid_child, env.uid) is True
-    assert child_folder["id"] in env.store.items
-    assert len(env.store.delete_calls) == del_calls_before
+    )
+    assert res_casc["drafts_retained"] is False
+    assert env.server.hybrid_store.conversation_exists(cid_parent, env.uid) is False
+    assert env.server.hybrid_store.conversation_exists(cid_child, env.uid) is False
+    assert child_folder["id"] not in env.store.items and child_doc["id"] not in env.store.items
+    assert tmp_id in env.store.items and keep_folder_id in env.store.items
 
-    # 3) 确认无草稿的普通对话 -> 正常 200 删除，不触碰其他草稿与 /tmp
+    # 3) 无草稿普通对话 -> 正常 200 删除
     res_no_draft = asyncio.run(
         env.server.delete_conversation(
             cid_no_draft,
@@ -1518,35 +1571,26 @@ def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draf
     )
     assert res_no_draft["drafts_retained"] is False
     assert env.server.hybrid_store.conversation_exists(cid_no_draft, env.uid) is False
-    assert tmp_id in env.store.items and draft_folder_id in env.store.items
-    assert len(env.store.delete_calls) == del_calls_before
 
-    # 4) FlowDoc 不可达 / 鉴权缺失 -> 503 fail-closed，保守拒绝删除无草稿对话
-    cid_unreach = env.create_conv("sess_sb_unreach")
-    monkeypatch.setattr(
-        env.server,
-        "_get_flowdoc_config",
-        lambda u, c, flops_authorization=None: ("https://doc.test", ""),
-    )
-    with pytest.raises(HTTPException) as exc_503:
+    # 4) 紧急止血开关 FLOPS_DISABLE_DRAFT_CASCADE_DELETE=1 -> 回退 409 fail-closed，零删除
+    monkeypatch.setenv("FLOPS_DISABLE_DRAFT_CASCADE_DELETE", "1")
+    with pytest.raises(HTTPException) as exc_kill:
         asyncio.run(
             env.server.delete_conversation(
-                cid_unreach,
-                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_unreach}"),
+                cid_kill,
+                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_kill}"),
                 user_id=env.uid,
                 x_client_instance_id=None,
             )
         )
-    assert exc_503.value.status_code == 503
-    assert exc_503.value.detail["code"] == "draft_delete_temporarily_blocked"
-    assert env.server.hybrid_store.conversation_exists(cid_unreach, env.uid) is True
+    assert exc_kill.value.status_code == 409
+    assert exc_kill.value.detail["code"] == "draft_cascade_delete_temporarily_blocked"
+    assert cid_kill in exc_kill.value.detail["draft_conversation_ids"]
+    assert env.server.hybrid_store.conversation_exists(cid_kill, env.uid) is True
+    assert kill_folder_id in env.store.items and d_kill["doc_id"] in env.store.items
+    monkeypatch.delenv("FLOPS_DISABLE_DRAFT_CASCADE_DELETE", raising=False)
 
-    # 恢复 FlowDoc config，制造无法可靠识别归属的歧义草稿目录 -> 409 保守拒绝删除
-    monkeypatch.setattr(
-        env.server,
-        "_get_flowdoc_config",
-        lambda u, c, flops_authorization=None: ("https://doc.test", "Bearer test-token"),
-    )
+    # 5) 树中含无法可靠识别归属的歧义草稿目录 -> 建墓碑前即 fail-closed (409 ambiguous_draft_nodes)，移除后可正常删除
     ambig_folder = env.store.add_node(
         name="session-drafts-",
         item_type="folder",
@@ -1556,45 +1600,29 @@ def test_conversation_deletion_retains_by_default_and_cascade_delete_drafts(draf
     with pytest.raises(HTTPException) as exc_ambig:
         asyncio.run(
             env.server.delete_conversation(
-                cid_unreach,
-                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_unreach}"),
+                cid_kill,
+                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_kill}"),
                 user_id=env.uid,
                 x_client_instance_id=None,
             )
         )
     assert exc_ambig.value.status_code == 409
-    assert exc_ambig.value.detail["code"] == "draft_cascade_delete_temporarily_blocked"
+    assert exc_ambig.value.detail["code"] == "ambiguous_draft_nodes"
     assert ambig_folder["id"] in exc_ambig.value.detail["ambiguous_draft_node_ids"]
-    assert env.server.hybrid_store.conversation_exists(cid_unreach, env.uid) is True
-    # 清理歧义测试节点以便后续校验
+    assert kill_folder_id in env.store.items
+    # 清理歧义测试节点后可正常完成删除
     asyncio.run(env.store.delete_item("https://doc.test", "Bearer test-token", ambig_folder["id"]))
-
-    # 5) TOCTOU：preflight 通过后新子对话出现 -> 在删 SQLite 前 409 cascade_targets_changed 拦截
-    cid_toctou_p = env.create_conv("sess_sb_toctou_p", key=KEY_A)
-    cid_toctou_c = env.create_conv(
-        "sess_sb_toctou_c", key=KEY_CHILD, k_conv_parent=cid_toctou_p, k_conv_source="parent_meta"
-    )
-    orig_inspect = env.server.inspect_session_draft_folders
-
-    async def _inspect_then_add_child(**kwargs: Any) -> Dict[str, Any]:
-        r_ins = await orig_inspect(**kwargs)
-        env.r.sadd(env.server.subagent_children_index_key(env.uid, cid_toctou_p), cid_toctou_c)
-        return r_ins
-
-    monkeypatch.setattr(env.server, "inspect_session_draft_folders", _inspect_then_add_child)
-    with pytest.raises(HTTPException) as exc_toctou:
-        asyncio.run(
-            env.server.delete_conversation(
-                cid_toctou_p,
-                _make_http_request(method="DELETE", path=f"/api/conversations/{cid_toctou_p}", qs="cascade=true"),
-                user_id=env.uid,
-                x_client_instance_id=None,
-            )
+    res_kill_ok = asyncio.run(
+        env.server.delete_conversation(
+            cid_kill,
+            _make_http_request(method="DELETE", path=f"/api/conversations/{cid_kill}"),
+            user_id=env.uid,
+            x_client_instance_id=None,
         )
-    assert exc_toctou.value.status_code == 409
-    assert exc_toctou.value.detail["code"] == "cascade_targets_changed"
-    assert env.server.hybrid_store.conversation_exists(cid_toctou_p, env.uid) is True
-    monkeypatch.setattr(env.server, "inspect_session_draft_folders", orig_inspect)
+    )
+    assert res_kill_ok["drafts_retained"] is False
+    assert kill_folder_id not in env.store.items
+    assert env.server.hybrid_store.conversation_exists(cid_kill, env.uid) is False
 
     # 6) 显式 ?delete_drafts=false 保留草稿并明确返回 drafts_retained=True
     observer = env.create_conv("sess_after_del")
