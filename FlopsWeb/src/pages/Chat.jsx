@@ -11378,7 +11378,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                                         onMouseEnter={() => setSlashMenuActiveIdx(idx)}
                                       >
                                         <span className="slash-skill-menu__slug">{cmd.command}</span>
-                                        <span className="slash-skill-menu__badge slash-skill-menu__badge--direct">{cmd.label}</span>
+                                        <span className="slash-skill-menu__badge slash-skill-menu__badge--direct">command</span>
                                         <span className="slash-skill-menu__desc">{cmd.description}</span>
                                       </button>
                                     );
