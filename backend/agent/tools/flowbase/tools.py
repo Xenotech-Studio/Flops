@@ -1093,7 +1093,10 @@ TOOL_FB_BASE_CREATE = {
             "properties": {
                 "title": {"type": "string", "description": "Base 名称。"},
                 "description": {"type": "string", "description": "可选说明。"},
-                "parent_id": {"type": "string", "description": "可选。FlowDoc 树中父节点 id。"},
+                "parent_id": {
+                    "type": "string",
+                    "description": "可选。FlowDoc 树中父节点 id；不传或空字符串 \"\" 则创建在用户正式根目录下。用户要求创建的正式多维表格/Base 属交付物，应放入正式目录（遵从指定目录或结合上下文与 doc_get_tree 合理落位；真不清楚时用 ask_user_question 给出真实目录选项）；仅临时/过程性中间表或用户明确要求放「Flops草稿区」时才传 \"@drafts\"。",
+                },
             },
             "required": ["title"],
         },

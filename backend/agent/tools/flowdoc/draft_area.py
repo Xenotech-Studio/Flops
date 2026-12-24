@@ -2,7 +2,7 @@
 
 核心契约与访问隔离边界：
 - 逻辑路径位于用户 FlowDoc 根目录下：`/tmp/session-drafts-<sessionid>/`（非 OS `/tmp`）。
-- 面向用户展示名：「对话草稿箱」；按稳定 `conversation_id` 绑定，支持明文对话与加密对话。
+- 面向用户展示名：「Flops草稿区」；按稳定 `conversation_id` 绑定，支持明文对话与加密对话。
 - **明文存储事实**：FlowDoc 文档与 COS 附件沿用既有明文存储架构（不对草稿额外做 `K_conv` 加密），
   不削弱既有正式 FlowDoc 的读写体验。
 - **按需创建与并发幂等**：首次写入前不空建目录；并发初始化使用有界进程内锁 + 非阻塞 Redis 分布式锁
@@ -53,7 +53,7 @@ from infra import redis_clients
 logger = logging.getLogger(__name__)
 
 DRAFT_ROOT_FOLDER_NAME = "tmp"
-DRAFT_ROOT_DISPLAY_NAME = "对话草稿箱"
+DRAFT_ROOT_DISPLAY_NAME = "Flops草稿区"
 SESSION_DRAFT_PREFIX = "session-drafts-"
 DRAFT_ALIAS = "@drafts"
 
@@ -2185,13 +2185,13 @@ TOOL_DOC_GET_DRAFT_AREA: Dict[str, Any] = {
     "function": {
         "name": "doc_get_draft_area",
         "description": (
-            "获取当前对话专属的 FlowDoc「对话草稿箱」稳定入口（逻辑路径 `/tmp/session-drafts-<sessionid>/`，别名 `@drafts`）。"
-            "**适用边界**：仅用于真正临时、过程性、用户通常无需关心的中间资料（如超长网页原文自动留存）或用户明确要求放入草稿箱时；"
+            "获取当前对话专属的 FlowDoc「Flops草稿区」稳定入口（逻辑路径 `/tmp/session-drafts-<sessionid>/`，别名 `@drafts`）。"
+            "**适用边界**：仅用于真正临时、过程性、用户通常无需关心的中间资料（如超长网页原文自动留存）或用户明确要求放入「Flops草稿区」/ 草稿时；"
             "用户明确要求创建的正式交付文档/artifact 应放入正式目录，不要默认写入 `@drafts`。"
             "明文与加密对话均可使用（沿用 FlowDoc 明文存储）。"
-            "默认 `create=false` 仅检查草稿箱是否已存在（按需创建，不空建目录）；传 `create=true` 时幂等创建并返回 `folder_id`。"
+            "默认 `create=false` 仅检查草稿区是否已存在（按需创建，不空建目录）；传 `create=true` 时幂等创建并返回 `folder_id`。"
             "需写入草稿区时，也可直接在 `doc_create_from_md` / `doc_create_folder` / `doc_move` / `doc_get_tree` / `doc_search` / "
-            "`doc_transcription_create` / `flowbase_base_create` 中显式将 `parent_id` 或 `root_id` 设为 `\"@drafts\"`。"
+            "`doc_transcription_create` / `doc_paper_import_from_pdf_url` / `doc_paper_import_from_arxiv` / `flowbase_base_create` 中显式将 `parent_id` 或 `root_id` 设为 `\"@drafts\"`。"
         ),
         "parameters": {
             "type": "object",
@@ -2245,7 +2245,7 @@ async def doc_get_draft_area_handler(
             "display_name": DRAFT_ROOT_DISPLAY_NAME,
             "session_id": sid,
             "message": (
-                f"当前对话草稿箱已就绪（{DRAFT_ROOT_DISPLAY_NAME}，逻辑路径 {logical_path}，"
+                f"当前对话的「{DRAFT_ROOT_DISPLAY_NAME}」已就绪（逻辑路径 {logical_path}，"
                 f"folder_id={info['folder_id']}，也可直接使用 parent_id=\"{DRAFT_ALIAS}\"）。"
             ),
         }
@@ -2272,7 +2272,7 @@ async def doc_get_draft_area_handler(
             "display_name": DRAFT_ROOT_DISPLAY_NAME,
             "session_id": sid,
             "message": (
-                f"当前对话草稿箱尚未创建（按需创建，逻辑路径 {logical_path}）。"
+                f"当前对话的「{DRAFT_ROOT_DISPLAY_NAME}」尚未创建（按需创建，逻辑路径 {logical_path}）。"
                 f"首次写入时传 parent_id=\"{DRAFT_ALIAS}\" 或调 doc_get_draft_area(create=true) 即可自动幂等创建。"
             ),
         }
@@ -2297,7 +2297,7 @@ async def doc_get_draft_area_handler(
         "item_count": len(direct_children),
         "items": direct_children[:50],
         "message": (
-            f"当前对话草稿箱（{DRAFT_ROOT_DISPLAY_NAME}，逻辑路径 {logical_path}，"
+            f"当前对话的「{DRAFT_ROOT_DISPLAY_NAME}」（逻辑路径 {logical_path}，"
             f"folder_id={folder_id}，含 {len(direct_children)} 个直接子项）。"
         ),
     }

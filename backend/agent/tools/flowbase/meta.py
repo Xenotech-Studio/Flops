@@ -19,7 +19,7 @@ PACKAGES = [
 - **formula**：`options.formula_expression` 以 `{字段名}` 引用其它字段，支持 + - * / 括号与 SUM/AVG/COUNT/MIN/MAX；值由系统物化、只读。
 
 **工具（17 个，命名即层级 `flowbase_<实体>_<动作>`）**：
-- **Base**：`flowbase_base_create`（建 Base，返回 base_id + 挂 FlowDoc 指针节点）
+- **Base**：`flowbase_base_create`（建 Base，返回 base_id + 挂 FlowDoc 指针节点；用户要求创建的正式数据表/Base 放正式目录，仅临时/过程性中间表或用户明说放「Flops草稿区」时才传 `parent_id="@drafts"`）
 - **发现**：Base 就是 FlowDoc 树上的一种文档节点，用 `doc_get_tree` 找它（按名字/位置）；拿到的树节点 id 可**直接**传给下面任何 `base_id` 参数，无需换算。
   - `flowbase_content_list(base_id)`：列出**某个 Base** 内全部条目（表/仪表盘/内嵌文档混排；`base_id` 接受 Base id 或其 FlowDoc 树节点 id）。每条带 `kind`，其值即下一步工具前缀：`table`→`flowbase_table_*`（条目直接带回该表 schema）、`dashboard`→`flowbase_dashboard_*`、`subdoc`→FlowDoc 工具
 - **Table**：`flowbase_table_create`（建表含初始 schema）/ `flowbase_table_delete` / `flowbase_table_alter_schema`（add/rename/update/delete/reorder 字段；op 粒度，rename 保数据+改公式、delete 拦截被依赖字段）

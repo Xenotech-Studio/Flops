@@ -13,12 +13,12 @@ PACKAGES = [
         "system_prompt": """
 ## FlowDoc 文档工具包（已打开）
 **树**：`doc_get_tree` 返回树状文本（非整棵 JSON），含类型、名称、**完整节点 id**（约 12 位 hex）、更新时间等；id 用于 read / write / edit / patch / delete / move / `doc_create_folder` 的 parent_id。树过大会自动折叠层级（可传 `depth` / `root_id` 控制）。
-**对话草稿箱（`@drafts`）**：每个对话（明文与加密对话均可，沿用 FlowDoc 明文存储）拥有独立草稿区（逻辑路径 `/tmp/session-drafts-<sessionid>/`，用户界面名「对话草稿箱」），按需创建、并发幂等、跨轮保留。**适用边界（重要）**：`@drafts` **仅用于真正临时、过程性、用户通常无需关心的中间资料**（例如超长网页原文自动留存、仅供本轮推理使用的临时摘录/中间草稿），或**用户明确要求放入草稿箱 / `@drafts`** 的内容。**不要把用户明确要求创建的交付物 / 正式文档（如「帮我创建一篇文档 / 写方案 / 整理笔记 / 纪要」等用户在意的产出）默认放进 `@drafts`**，这类产出应放在**正式目录**。需要操作草稿区时，可调 `doc_get_draft_area` 查看/按需初始化，或在 `doc_create_from_md` / `doc_create_folder` / `doc_move` / `doc_get_tree` / `doc_search` / `doc_transcription_create` / `flowbase_base_create` 中显式传 `"@drafts"` 作为 `parent_id` / `root_id`。本对话对自有草稿区正常读写，且可用 `doc_move` 将草稿转正移入正式目录（保持 ID、子文档、附件与历史引用）；其他对话仅当具备既有完整正文读取授权时可见且严格只读，未授权草稿不可见。
+**Flops草稿区（`@drafts`）**：每个对话（明文与加密对话均可，沿用 FlowDoc 明文存储）拥有独立草稿区（逻辑路径 `/tmp/session-drafts-<sessionid>/`，侧栏用户界面名「Flops草稿区」），按需创建、并发幂等、跨轮保留。**适用边界（重要）**：`@drafts` **仅用于真正临时、过程性、用户通常无需关心的中间资料**（例如超长网页原文自动留存、仅供本轮推理使用的临时摘录/中间草稿），或**用户明确要求放入「Flops草稿区」/ 草稿**的内容。**不要把用户明确要求创建的交付物 / 正式文档（如「帮我创建一篇文档 / 写方案 / 整理笔记 / 纪要 / 导入论文 / 建表」等用户在意的产出）默认放进 `@drafts`**，这类产出应放在**正式目录**。需要操作草稿区时，可调 `doc_get_draft_area` 查看/按需初始化，或在 `doc_create_from_md` / `doc_create_folder` / `doc_move` / `doc_get_tree` / `doc_search` / `doc_transcription_create` / `doc_paper_import_from_pdf_url` / `doc_paper_import_from_arxiv` / `flowbase_base_create` 中显式传 `"@drafts"` 作为 `parent_id` / `root_id`。本对话对自有草稿区正常读写，且可用 `doc_move` 将草稿转正移入正式目录（保持 ID、子文档、附件与历史引用）；其他对话仅当具备既有完整正文读取授权时可见且严格只读，未授权草稿不可见。
 **搜**：`doc_search` 标题+正文搜索直接拿 id（正文命中带片段）——用户 @ 提及文档但没给 id、或只记得内容片段时**首选**，不必翻树。整串命中优先、多词拆词 AND，长句不中就换短关键词。正文只覆盖普通文档，paper/转写/网页/多维表格**只搜标题**。
 **先读后改**：对某 `doc_id` 调用 `doc_write_as_md` / `doc_edit_as_md` 前，须**本对话内已成功 `doc_read` 同一篇**（`write` 的少数例外见下）。历史里更早的 read **可能已过时**（他端已改、上一轮已写回等），**禁止凭记忆拼 `old_string`**，须以**最近一次** read 的正文为准（含缩进换行）；锚点尽量短且默认全文唯一。`doc_read` 成功后**少写铺垫**，同一轮 `tool_calls` 里尽快接写/编；要给用户交代放在**写类工具成功之后**，简短即可。任一写类工具成功后，**下一笔编辑前必须再 `doc_read`**。
 **改已有文档（重要）**：只要是在**已有正文**上做增删改，**默认** `doc_edit_as_md`（一处一次；多处就连发多次，每次之间记得再 `doc_read`）。**不要轻易** `doc_write_as_md`：整篇覆盖会丢掉未写入参数中的全部旧内容。**仅当**（1）已用 `doc_create_from_md` 建好空文档后首次灌入、或目标**实质为空**；（2）用户**明确**要求整篇重写或清空重写；（3）正文已损坏、无法用替换可靠修复——才用 `doc_write_as_md`。不要因「一次生成全文更省事」而整篇覆盖。
-**新建文档与存放位置（重要）**：用 **`doc_create_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `doc_read` / `doc_edit_as_md`。**存放目录按以下规则决定**（既不要把正式交付物默认塞进 `@drafts`，也不要每建一篇文档都机械弹窗）：
-1. **用户明确指定了位置**（某正式文件夹/文档、文档根目录，或明确要求放草稿箱/`@drafts`）：严格遵从；仅给出名称时先 `doc_get_tree` / `doc_search` 查真实节点 ID，禁止猜测或虚构 ID。
+**新建文档与存放位置（重要）**：用 **`doc_create_from_md`**（`parent_id`、`title`、可选 **`initial_content_from_md`**）一次完成创建与初稿；需要空文档则省略初稿或传空字符串，再按需 `doc_read` / `doc_edit_as_md`。其中 `parent_id` 为必填字段：**放正式根目录时传 `doc_get_tree` 中的用户根文件夹真实 ID，或传空字符串 `""`**（禁止编造 `"root"` / `"/"` 等虚构值）。**存放目录按以下规则决定**（既不要把正式交付物默认塞进 `@drafts`，也不要每建一篇文档都机械弹窗）：
+1. **用户明确指定了位置**（某正式文件夹/文档、文档根目录，或明确要求放「Flops草稿区」/`@drafts`）：严格遵从；仅给出名称时先 `doc_get_tree` / `doc_search` 查真实节点 ID，禁止猜测或虚构 ID。
 2. **用户未指定位置，且是用户在意的正式交付物**：先结合当前对话上下文（如正在某项目/目录下协作）与 `doc_get_tree` 里的真实正式目录判断。能合理确定归属（上下文明确指向某目录、已有清晰匹配的正式目录、或正式目录结构简单无歧义）时，直接建在对应正式目录（或正式根目录），不必打断用户。
 3. **确实难以判断该放哪个正式目录**（例如正式树下有多个同样合理的候选目录且上下文无线索）：先用 `doc_get_tree` 获取真实目录，再调 **`ask_user_question`** 让用户选——选项放 **2~4 个真实存在的目录**（可含「文档根目录」），**禁止虚构不存在的目录名**；前端交互卡自带「其他（可自定义）」自由输入框，无需额外占选项写「其他」，用户可直接输入目标路径或新建文件夹名；收到自定义路径后再按真实树查找或按需 `doc_create_folder` 落位。
 4. **仅真正临时、过程性中间资料**（如网页原文暂存、内部草稿）或用户明确说放草稿时，才传 `parent_id="@drafts"`。
@@ -83,7 +83,7 @@ PACKAGES = [
         "system_prompt": """## 论文工具（已打开）
 处理 FlowDoc 树里类型为 **paper** 的节点（论文阅读 / 导入 / 富文本批注）。
 **读论文**：paper 节点**不要**用 `doc_read`（那是富文本 Markdown）。须 `doc_paper_get_sections` 取章节结构（仅已缓存 HTML）；若 `error_code=html_not_cached` 则 `doc_paper_bake_html` 抓取后再读；无 HTML 版时 `no_html_available`。读正文用 `doc_paper_read`（可传 `section_id` / `outline_index` / `section_path`）。
-**导入新 paper**：从 PDF URL（含聊天 COS 附件）用 `doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）；从 arxiv 用 `doc_paper_import_from_arxiv`。
+**导入新 paper**：从 PDF URL（含聊天 COS 附件）用 `doc_paper_import_from_pdf_url`（服务端重新上传 COS 后再绑定 pdf_url，勿把附件 URL 当最终论文 URL）；从 arxiv 用 `doc_paper_import_from_arxiv`。用户要求导入的论文属正式交付物，应放入正式目录（遵从指定目录、或结合上下文与 `doc_get_tree` 合理落位、省略 `parent_id` 放正式根目录；真不清楚时用 `ask_user_question` 提供真实目录选项）；仅临时/过程性资料或用户明确要求放「Flops草稿区」时才传 `parent_id="@drafts"`。
 **paper 下富文本子文档**：必须用 `doc_paper_create_note_subdoc` / `doc_paper_create_exp_subdoc`（固定 NOTE / EXP 稿，与客户端一致；勿对 paper 用父包的 `doc_create_subdoc` 建 document）。""",
     },
     {
@@ -93,6 +93,6 @@ PACKAGES = [
         "system_prompt": """## 会议记录工具（已打开）
 处理 FlowDoc 树里类型为 **transcription（会议记录 / 转写）** 的节点。
 **读转写**：transcription 节点**不要**用 `doc_read`（那是富文本 Markdown）。须用 `doc_transcription_read`——默认返回纯文本摘录（有 `max_chars` 截断），`output=json` 返回结构化转写条目（含说话人与时间线）。节点 id 来自 `doc_get_tree`。
-**记录会议 / 对话**：先用 `doc_transcription_create(parent_id, title)` 创建侧栏树中的转写节点（parent_id 省略或为空时在用户根目录），然后用 `doc_transcription_write(doc_id, entries, mode, metadata)`。每条 entries 为 `{speaker, time, content}`，time 为 HH:MM:SS（未知时省略/null/空字符串）；metadata 可含 time、location、speakerList。mode=append 追加，replace（默认）覆盖正文；已有内容先读，只有用户要求重写时才覆盖。只修改提供的 metadata 键，null 清空该键。transcription 节点禁止用 `doc_write_as_md` / `doc_edit_as_md` 写入，它们会破坏说话人与时间线结构。""",
+**记录会议 / 对话**：先用 `doc_transcription_create(parent_id, title)` 创建侧栏树中的转写节点（正式会议记录应放入正式目录：遵从指定目录、或结合上下文与 `doc_get_tree` 合理落位，`parent_id` 省略或空字符串 `""` 表示用户正式根目录，真不清楚时用 `ask_user_question` 提供真实目录选项；仅临时/过程性草稿或用户明确要求放「Flops草稿区」时才传 `"@drafts"`），然后用 `doc_transcription_write(doc_id, entries, mode, metadata)`。每条 entries 为 `{speaker, time, content}`，time 为 HH:MM:SS（未知时省略/null/空字符串）；metadata 可含 time、location、speakerList。mode=append 追加，replace（默认）覆盖正文；已有内容先读，只有用户要求重写时才覆盖。只修改提供的 metadata 键，null 清空该键。transcription 节点禁止用 `doc_write_as_md` / `doc_edit_as_md` 写入，它们会破坏说话人与时间线结构。""",
     },
 ]

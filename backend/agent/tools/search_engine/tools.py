@@ -381,7 +381,7 @@ async def _fetch_pages_write_flowdoc_for_page(
             page["flowdoc_in_draft_area"] = bool(in_draft_area)
             page["flowdoc_message"] = doc_res.get("message", "")
             page["flowdoc_hint"] = (
-                "全文已自动存入当前对话临时草稿区（@drafts），可用 doc_read(doc_id) 按块阅读原始全文；如需长期保留可用 doc_move 移入正式目录。"
+                "全文已自动存入当前对话的「Flops草稿区」（@drafts），可用 doc_read(doc_id) 按块阅读原始全文；如需长期保留可用 doc_move 移入正式目录。"
                 if in_draft_area
                 else "全文已写入指定 FlowDoc 目录，可用 doc_read(doc_id) 按块阅读。用完后可 doc_delete 删除或 doc_move 整理。"
             )
@@ -1093,7 +1093,7 @@ TOOL_FETCH_URL_RENDERED = {
     "type": "function",
     "function": {
         "name": "fetch_url_rendered",
-        "description": "**读网页信息的首选工具**：经无头浏览器完整渲染后取正文（静态页也照渲染，不做「先 HTTP 试试」的取巧），因此能拿到 JS 渲染出来的内容。两种产出由 summarize 决定：summarize=false（默认）返回瘦身后的**原文纯文本** pages（每页含 original_char_count、text_plain、truncated、policy_applied 等），适合引用原话、核对措辞、通读；summarize=true 交**概括模型**消化后返回 readings（结构化摘要、与 goal 相关的要点、可延伸阅读的 .links），是二手信息、**不含全文**。超长策略 oversize_policy 默认 flowdoc（上下文内仅首尾摘要，完整原文默认写入当前对话临时草稿区 `@drafts`，明确传 `flowdoc_parent_id` 时写入指定目录；返回 flowdoc_doc_id 可用 doc_read 慢慢读，如需正式保存可 doc_move 移入正式目录或用后 doc_delete）；head_tail=仅首尾不写 FlowDoc；full=不截断直至硬上限。若只要原始字节 / JSON / HTTP 状态码，或要**看网上的一张图**，改用 fetch_url（裸 HTTP，不过浏览器）。若某条含 error 或读不到有效正文，常见原因是反爬、人机验证、登录墙、超时等**工具侧限制**，**不代表该 URL 虚假**；搜索引擎能返回的链接通常表示页面真实存在，勿把抓取失败当作「假新闻」依据。",
+        "description": "**读网页信息的首选工具**：经无头浏览器完整渲染后取正文（静态页也照渲染，不做「先 HTTP 试试」的取巧），因此能拿到 JS 渲染出来的内容。两种产出由 summarize 决定：summarize=false（默认）返回瘦身后的**原文纯文本** pages（每页含 original_char_count、text_plain、truncated、policy_applied 等），适合引用原话、核对措辞、通读；summarize=true 交**概括模型**消化后返回 readings（结构化摘要、与 goal 相关的要点、可延伸阅读的 .links），是二手信息、**不含全文**。超长策略 oversize_policy 默认 flowdoc（上下文内仅首尾摘要，完整原文默认写入当前对话的「Flops草稿区」 `@drafts`，明确传 `flowdoc_parent_id` 时写入指定目录；返回 flowdoc_doc_id 可用 doc_read 慢慢读，如需正式保存可 doc_move 移入正式目录或用后 doc_delete）；head_tail=仅首尾不写 FlowDoc；full=不截断直至硬上限。若只要原始字节 / JSON / HTTP 状态码，或要**看网上的一张图**，改用 fetch_url（裸 HTTP，不过浏览器）。若某条含 error 或读不到有效正文，常见原因是反爬、人机验证、登录墙、超时等**工具侧限制**，**不代表该 URL 虚假**；搜索引擎能返回的链接通常表示页面真实存在，勿把抓取失败当作「假新闻」依据。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1141,7 +1141,7 @@ TOOL_FETCH_URL_RENDERED = {
                 },
                 "flowdoc_parent_id": {
                     "type": "string",
-                    "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id；省略或空字符串或 \"@drafts\" 时自动归入当前对话草稿箱（/tmp/session-drafts-<sessionid>/），绝不静默回退到用户根目录；明确传入其他文件夹/文档 id 时尊重指定目的地。",
+                    "description": "oversize_policy=flowdoc 且需新建文档时，文档父节点 id；省略或空字符串或 \"@drafts\" 时自动归入当前对话的「Flops草稿区」（/tmp/session-drafts-<sessionid>/），绝不静默回退到用户根目录；明确传入其他文件夹/文档 id 时尊重指定目的地。",
                 },
                 "use_proxy": {
                     "type": "boolean",

@@ -724,7 +724,7 @@ def test_on_demand_creation_concurrency_idempotency_and_cross_turn_retention(dra
     assert res_check["exists"] is False
     assert res_check["alias"] == "@drafts"
     assert res_check["logical_path"] == "/tmp/session-drafts-sess_alpha/"
-    assert res_check["display_name"] == "对话草稿箱"
+    assert res_check["display_name"] == "Flops草稿区"
     assert len(env.store.create_calls) == 0
 
     tree_empty = asyncio.run(env.server._u_doc_get_tree({"root_id": "@drafts"}, env.ctx_for(cid, "doc_get_tree")))
@@ -768,7 +768,7 @@ def test_on_demand_creation_concurrency_idempotency_and_cross_turn_retention(dra
     assert res_turn2["folder_id"] == draft_fid
     assert res_turn2["item_count"] == 1
     tree_res = asyncio.run(env.server._u_doc_get_tree({}, env.ctx_for(cid, "doc_get_tree")))
-    assert "对话草稿箱" in tree_res["tree"]
+    assert "Flops草稿区" in tree_res["tree"]
     assert "@drafts" in tree_res["tree"]
     assert "草稿笔记1" in tree_res["tree"]
 
@@ -1536,7 +1536,7 @@ def test_http_draft_area_endpoint_ownership_and_plaintext_ok(draft_env):
     assert res["success"] is True
     assert res["exists"] is True
     assert res["logical_path"] == "/tmp/session-drafts-sess_http_own/"
-    assert res["display_name"] == "对话草稿箱"
+    assert res["display_name"] == "Flops草稿区"
 
 
 def test_sync_overview_strips_encrypted_drafts(draft_env, monkeypatch):
@@ -2681,21 +2681,39 @@ def test_deliverable_formal_placement_vs_draft_boundary_and_ask_user_custom_path
         assert "未指定存放目录时优先归入" not in (pkg_prompt or ""), f"misleading copy remains in {pkg_path}"
 
     def _registered_tool(name: str) -> Dict[str, Any]:
-        for domain in ("/tools", "/tools/flowdoc", "/tools/web_search"):
+        for domain in (
+            "/tools",
+            "/tools/flowdoc",
+            "/tools/flowdoc/transcription",
+            "/tools/flowdoc/paper",
+            "/tools/flowdoc/base",
+            "/tools/web_search",
+        ):
             for t in DEFAULT_REGISTRY.tools_for_domain(domain):
                 fn = t.get("function") or {}
                 if fn.get("name") == name:
                     return fn
         raise AssertionError(f"tool {name} not registered")
 
+    assert "Flops草稿区" in flowdoc_prompt and "对话草稿箱" not in flowdoc_prompt
+    assert '空字符串 `""`' in flowdoc_prompt
+
     fn_create = _registered_tool("doc_create_from_md")
     fn_draft = _registered_tool("doc_get_draft_area")
     fn_ask = _registered_tool("ask_user_question")
     fn_fetch = _registered_tool("fetch_url_rendered")
-    assert "正式目录" in fn_create["parameters"]["properties"]["parent_id"]["description"]
-    assert "不要默认写入 `@drafts`" in fn_draft["description"]
+    fn_tr = _registered_tool("doc_transcription_create")
+    fn_pdf = _registered_tool("doc_paper_import_from_pdf_url")
+    fn_arxiv = _registered_tool("doc_paper_import_from_arxiv")
+    fn_base = _registered_tool("flowbase_base_create")
+    create_pid_desc = fn_create["parameters"]["properties"]["parent_id"]["description"]
+    assert "正式目录" in create_pid_desc and "Flops草稿区" in create_pid_desc and '空字符串 `""`' in create_pid_desc
+    assert "不要默认写入 `@drafts`" in fn_draft["description"] and "Flops草稿区" in fn_draft["description"]
     assert "其他（可自定义）" in fn_ask["description"]
-    assert "@drafts" in fn_fetch["description"]
+    assert "@drafts" in fn_fetch["description"] and "Flops草稿区" in fn_fetch["description"]
+    for fn_sub in (fn_tr, fn_pdf, fn_arxiv, fn_base):
+        pdesc = fn_sub["parameters"]["properties"]["parent_id"]["description"]
+        assert "正式目录" in pdesc and "Flops草稿区" in pdesc and "@drafts" in pdesc
 
     # 准备真实正式目录树
     cid = env.create_conv("sess_deliverable_policy")
@@ -2732,6 +2750,19 @@ def test_deliverable_formal_placement_vs_draft_boundary_and_ask_user_custom_path
     )
     assert r_root["success"] is True
     assert env.store.items[r_root["doc_id"]]["parentId"] == "root_u1"
+
+    r_root_id = asyncio.run(
+        env.server._u_doc_create_from_md(
+            {
+                "parent_id": "root_u1",
+                "title": "根目录显式ID文档",
+                "initial_content_from_md": "# 根目录显式ID文档\n\n显式根ID落正式根目录",
+            },
+            env.ctx_for(cid, "doc_create_from_md"),
+        )
+    )
+    assert r_root_id["success"] is True
+    assert env.store.items[r_root_id["doc_id"]]["parentId"] == "root_u1"
 
     # 确认以上正式交付操作未触发创建草稿箱
     r_da_before = asyncio.run(

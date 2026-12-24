@@ -7972,16 +7972,25 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const sendMessageRef = useRef(sendMessage);
   sendMessageRef.current = sendMessage;
 
-  // ask_user_question 点选：卡片派发 flopsAskUserAnswer(detail.{answers, ack}) → POST /ask/answer
+  const askAnswerInFlightRef = useRef(false);
+
+  // ask_user_question 点选：卡片派发 flopsAskUserAnswer(detail.{conversationId, answers, nonce, ack}) → POST /ask/answer
   // 写 redis 解阻塞当前正阻塞等待的本轮 run；答案作为该工具的返回值回到主 agent，同一轮续跑（不结束本轮）。
+  // 仅在 HTTP 2xx 确认成功后才归档 answeredAskAnswersRef 并覆盖 messages，失败时不污染状态并经 ack 回传错误供卡片重试。
   useEffect(() => {
     const onAnswer = (e) => {
       const answers = e?.detail?.answers;
       const ack = typeof e?.detail?.ack === 'function' ? e.detail.ack : null;
       if (!Array.isArray(answers) || !answers.length) return;
       const cid = String(conversationIdRef.current || '').trim();
-      const targetCid = String(e?.detail?.conversationId || '').trim();
-      if (!cid || (targetCid && targetCid !== cid)) return;
+      if (!cid) return;
+      const evCid = String(e?.detail?.conversationId || '').trim();
+      if (evCid && evCid !== cid) return;
+      if (askAnswerInFlightRef.current) {
+        ack?.({ ok: false, error: '正在提交中，请稍候' });
+        return;
+      }
+      askAnswerInFlightRef.current = true;
       const submitPromise = (async () => {
         try {
           // 挂起/恢复：加密对话重发 k_conv_wire，供服务端续起 run 解密对话续跑（零知识，不持久持钥）。
@@ -8013,8 +8022,9 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
             console.error('[ask/answer]', errMsg);
             return { ok: false, error: errMsg };
           }
-          // Bug2（resume 提问卡显示为未选择态）：确认提交成功后归档 answers 以便 hydrate 还原选中态。
-          {
+          // Bug2（resume 提问卡显示为未选择态）：仅在服务端确认成功后把用户提交的 answers 按「问题内容签名」
+          // 归档（answeredAskAnswersRef）并覆盖到对应未终态 ask block 的 result 上；失败时绝不污染，保留重试能力。
+          if (String(conversationIdRef.current || '').trim() === cid) {
             const curMsgs = Array.isArray(messagesRef.current) ? messagesRef.current : [];
             let pendingSig = null;
             for (const msg of curMsgs) {
@@ -8038,11 +8048,14 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           pollResumeRunRef.current?.(cid);
           return { ok: true };
         } catch (err) {
+          const errMsg = err?.message || String(err || '网络错误，请重试');
           console.error('[ask/answer]', err);
-          return { ok: false, error: err?.message || String(err || '提交失败，请重试') };
+          return { ok: false, error: errMsg };
+        } finally {
+          askAnswerInFlightRef.current = false;
         }
       })();
-      if (ack) ack(submitPromise);
+      ack?.(submitPromise);
     };
     window.addEventListener('flopsAskUserAnswer', onAnswer);
     return () => window.removeEventListener('flopsAskUserAnswer', onAnswer);

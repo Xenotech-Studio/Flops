@@ -112,7 +112,7 @@ TOOL_DOC_PAPER_IMPORT_FROM_PDF_URL = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "可选。父文件夹节点 id；不传则创建在用户根目录下。",
+                    "description": "可选。父文件夹节点 id；不传或空字符串 \"\" 则创建在用户正式根目录下。用户要求导入的论文属正式交付物，应放入正式目录（遵从指定目录或结合上下文与 doc_get_tree 合理落位；真不清楚时用 ask_user_question 给出真实目录选项）；仅临时/过程性资料或用户明确要求放「Flops草稿区」时才传 \"@drafts\"。",
                 },
                 "title": {
                     "type": "string",
@@ -153,7 +153,7 @@ TOOL_DOC_PAPER_IMPORT_FROM_ARXIV = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "可选。父文件夹节点 id；不传则创建在用户根目录下。",
+                    "description": "可选。父文件夹节点 id；不传或空字符串 \"\" 则创建在用户正式根目录下。用户要求导入的论文属正式交付物，应放入正式目录（遵从指定目录或结合上下文与 doc_get_tree 合理落位；真不清楚时用 ask_user_question 给出真实目录选项）；仅临时/过程性资料或用户明确要求放「Flops草稿区」时才传 \"@drafts\"。",
                 },
                 "title": {
                     "type": "string",

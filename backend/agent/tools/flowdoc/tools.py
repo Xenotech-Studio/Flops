@@ -379,7 +379,7 @@ TOOL_DOC_GET_TREE: Dict[str, Any] = {
             "properties": {
                 "root_id": {
                     "type": "string",
-                    "description": "可选。若提供，只返回以该节点为根的子树（仍输出树状文本）；传 \"@drafts\" 可直接查看当前对话草稿箱（/tmp/session-drafts-<sessionid>/）。",
+                    "description": "可选。若提供，只返回以该节点为根的子树（仍输出树状文本）；传 \"@drafts\" 可直接查看当前对话的「Flops草稿区」（/tmp/session-drafts-<sessionid>/）。",
                 },
                 "depth": {
                     "type": "integer",
@@ -410,7 +410,7 @@ TOOL_DOC_SEARCH = {
                 },
                 "root_id": {
                     "type": "string",
-                    "description": "可选。只在该节点的子树内搜索；传 \"@drafts\" 仅在当前对话草稿箱内搜索。",
+                    "description": "可选。只在该节点的子树内搜索；传 \"@drafts\" 仅在当前对话的「Flops草稿区」内搜索。",
                 },
                 "max_results": {
                     "type": "integer",
@@ -438,7 +438,7 @@ TOOL_DOC_CREATE_FROM_MD = {
             "properties": {
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 ID（正式文件夹、用户根文件夹或另一篇文档的 id；**仅**存放真正临时/过程性中间资料或用户明确要求放草稿箱时才传 \"@drafts\"）。用户明确要求创建的正式交付文档应放入正式目录：优先遵从指定目录；未指定时结合上下文与 doc_get_tree 合理落位到真实正式目录（不必机械弹窗）；确实不清楚放哪时用 ask_user_question 给出从 doc_get_tree 查到的 2~4 个真实目录选项（卡片自带「其他（可自定义）」输入框支持自填路径），禁止猜测虚构目录，也不要默认塞进 \"@drafts\"。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
+                    "description": "父节点 ID（正式文件夹、用户根文件夹或另一篇文档的 id；**放用户正式根目录请传 `doc_get_tree` 中的根文件夹真实 id 或空字符串 `\"\"`**，禁止编造 `\"root\"` / `\"/\"` 等虚构值；**仅**存放真正临时/过程性中间资料或用户明确要求放「Flops草稿区」时才传 `\"@drafts\"`）。用户明确要求创建的正式交付文档应放入正式目录：优先遵从指定目录；未指定时结合上下文与 doc_get_tree 合理落位到真实正式目录（不必机械弹窗）；确实不清楚放哪时用 ask_user_question 给出从 doc_get_tree 查到的 2~4 个真实目录选项（卡片自带「其他（可自定义）」输入框支持自填路径），禁止猜测虚构目录，也不要默认塞进 `\"@drafts\"`。注意：**文件夹的父节点只能是文件夹**，但文档类节点（document/transcription/webpage/paper）可以挂在任意类型节点下，包括另一篇文档。",
                 },
                 "title": {
                     "type": "string",
@@ -472,7 +472,7 @@ TOOL_DOC_CREATE_FOLDER = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "父节点 id（某正式文件夹或用户根文件夹）；**省略或空字符串**则在用户正式**根**下创建；仅在临时/过程性草稿或用户明确要求放草稿箱时才传 \"@drafts\"。",
+                    "description": "父节点 id（某正式文件夹或用户根文件夹）；**省略或空字符串 `\"\"`** 则在用户正式**根**下创建；仅在临时/过程性草稿或用户明确要求放「Flops草稿区」时才传 `\"@drafts\"`。",
                 },
             },
             "required": ["name"],
@@ -513,7 +513,7 @@ TOOL_DOC_MOVE = {
                 },
                 "parent_id": {
                     "type": "string",
-                    "description": "目标父节点 ID（文件夹、根文件夹、另一篇文档的 id，或 \"@drafts\" 表示当前对话草稿箱）。注意：文件夹只能移到文件夹下；文档类节点（document/transcription/webpage/paper）可移到文件夹或另一篇文档下。将草稿移动到正式目录会保持文档 ID、子文档、附件与历史引用。",
+                    "description": "目标父节点 ID（文件夹、根文件夹、另一篇文档的 id，或 \"@drafts\" 表示当前对话的「Flops草稿区」）。注意：文件夹只能移到文件夹下；文档类节点（document/transcription/webpage/paper）可移到文件夹或另一篇文档下。将草稿移动到正式目录会保持文档 ID、子文档、附件与历史引用。",
                 },
             },
             "required": ["item_id", "parent_id"],
@@ -824,10 +824,10 @@ async def doc_get_tree_handler(
             logical_path = session_draft_logical_path(cid_s)
             return {
                 "success": True,
-                "tree": f"{DRAFT_ROOT_DISPLAY_NAME} ({DRAFT_ALIAS})\n（草稿箱尚未创建或为空；逻辑路径 {logical_path}）",
+                "tree": f"{DRAFT_ROOT_DISPLAY_NAME} ({DRAFT_ALIAS})\n（草稿区尚未创建或为空；逻辑路径 {logical_path}）",
                 "meta": {"node_count": 0, "root_count": 0, "draft_area_exists": False},
                 "message": (
-                    f"当前对话草稿箱尚未创建（按需创建，逻辑路径 {logical_path}）。"
+                    f"当前对话的「{DRAFT_ROOT_DISPLAY_NAME}」尚未创建（按需创建，逻辑路径 {logical_path}）。"
                     f"首次向 parent_id=\"{DRAFT_ALIAS}\" 写入时会自动幂等创建。"
                 ),
             }
@@ -950,7 +950,7 @@ async def doc_search_handler(
                 "mode": mode_s,
                 "results": [],
                 "total_matched": 0,
-                "message": "当前对话草稿箱尚未创建或为空，无命中。",
+                "message": f"当前对话的「{DRAFT_ROOT_DISPLAY_NAME}」尚未创建或为空，无命中。",
             })
         effective_root_id = resolved_root
         filtered_flat, _, visible_ids = filter_tree_for_session(

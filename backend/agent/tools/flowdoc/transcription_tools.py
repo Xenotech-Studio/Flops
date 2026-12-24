@@ -108,7 +108,10 @@ TOOL_DOC_TRANSCRIPTION_CREATE = {
         "parameters": {
             "type": "object",
             "properties": {
-                "parent_id": {"type": "string", "description": "父节点 id；省略或空字符串表示用户根目录。"},
+                "parent_id": {
+                    "type": "string",
+                    "description": "可选。父节点 id；省略或空字符串 \"\" 表示用户正式根目录。正式会议记录/转写属用户交付物，应放入正式目录（遵从指定目录或结合上下文与 doc_get_tree 合理落位；真不清楚时用 ask_user_question 给出真实目录选项）；仅临时/过程性草稿或用户明确要求放「Flops草稿区」时才传 \"@drafts\"。",
+                },
                 "title": {"type": "string", "description": "会议记录标题。"},
             },
             "required": ["title"],

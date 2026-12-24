@@ -182,7 +182,7 @@ async def flowdoc_get_session_draft_area(
     create: bool = Query(False),
     user_id: str = Depends(get_current_user_id),
 ):
-    """当前登录用户查询（或按需创建）其名下指定对话的 FlowDoc「对话草稿箱」稳定入口。"""
+    """当前登录用户查询（或按需创建）其名下指定对话的 FlowDoc「Flops草稿区」稳定入口。"""
     cid = (conversation_id or "").strip()
     if not cid:
         raise HTTPException(status_code=400, detail="missing conversation_id")
