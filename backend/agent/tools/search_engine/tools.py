@@ -459,31 +459,27 @@ async def _fetch_url_rendered_plain(
                     _emit_plain_page(stream_sink, k, p)
             else:
                 # 超长网页未指定目的地（或显式传 @drafts）时自动归入当前对话草稿箱；
-                # 明确指定目的地时尊重用户选择并校验权限；任一步失败一律 fail-closed，绝不回退用户根目录。
+                # 明确指定目的地时尊重用户选择并始终校验草稿权限（含空 conversation_id / test_tool）；
+                # 加密对话或任一步失败一律 fail-closed，绝不回退用户根目录。
                 target_parent = parent
                 resolve_err: str | None = None
                 uid_s = (_user_id or "").strip()
                 cid_s = (_conversation_id or "").strip()
-                if uid_s and cid_s:
-                    resolved_pid, err_dict = await resolve_parent_id_for_write(
-                        parent,
-                        user_id=uid_s,
-                        conversation_id=cid_s,
-                        base_url=base_url,
-                        auth_header=auth_header,
-                        default_to_drafts=True,
+                resolved_pid, err_dict = await resolve_parent_id_for_write(
+                    parent,
+                    user_id=uid_s,
+                    conversation_id=cid_s,
+                    base_url=base_url,
+                    auth_header=auth_header,
+                    default_to_drafts=True,
+                )
+                if err_dict is not None or not resolved_pid:
+                    resolve_err = str(
+                        (err_dict or {}).get("error")
+                        or "无法确定目标草稿目录，已拒绝回退写入用户根目录"
                     )
-                    if err_dict is not None or not resolved_pid:
-                        resolve_err = str(
-                            (err_dict or {}).get("error")
-                            or "无法确定目标草稿目录，已拒绝回退写入用户根目录"
-                        )
-                    else:
-                        target_parent = resolved_pid
-                elif not parent:
-                    resolve_err = (
-                        "缺少对话上下文，无法路由到当前对话草稿箱；已拒绝回退写入用户根目录。"
-                    )
+                else:
+                    target_parent = resolved_pid
 
                 if resolve_err is not None:
                     for k, p in pending:

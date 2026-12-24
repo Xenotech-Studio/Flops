@@ -209,8 +209,9 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(  # pyright: ignore[repo
     )
     if not base_url or not auth_header:
         return False, None
-    # 防绕过：目标若位于无权/只读的草稿区域，绝不代执行 doc_read 泄密，交由下游写工具按草稿权限直接拒绝。
-    if user_id and conversation_id:
+    # 防绕过：目标若位于无权/只读/加密禁用草稿区域（含 conversation_id 为空场景），
+    # 绝不代执行 doc_read 泄密，交由下游写工具按草稿权限直接拒绝。
+    if user_id:
         try:
             from agent.tools.flowdoc.draft_area import guard_item_access
 
@@ -218,7 +219,7 @@ async def _flowdoc_coerce_write_to_read_if_gate_blocked(  # pyright: ignore[repo
                 doc_id,
                 access_mode="write",
                 user_id=user_id,
-                conversation_id=conversation_id,
+                conversation_id=conversation_id or "",
                 base_url=base_url,
                 auth_header=auth_header,
             )

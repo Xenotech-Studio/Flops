@@ -294,10 +294,6 @@ from agent.tools.flowbase.tools import (
     flowbase_app_delete_handler,  # pyright: ignore[reportUnknownVariableType]
     execute_flowbase_tool,  # pyright: ignore[reportUnknownVariableType]
 )
-from agent.tools.flowdoc.draft_area import (
-    TOOL_DOC_GET_DRAFT_AREA,
-    doc_get_draft_area_handler,
-)
 from agent.tools.flowdoc.tools import (
     TOOL_FEISHU_SYNC_LIST_TARGETS,
     TOOL_FEISHU_SYNC_PUSH,

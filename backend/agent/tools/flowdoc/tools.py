@@ -808,11 +808,12 @@ async def doc_get_tree_handler(
         flat = []
 
     effective_root_id = root_id
-    if user_id and conversation_id:
+    if user_id is not None:
+        cid_s = conversation_id or ""
         resolved_root, is_empty_drafts, root_err = await resolve_root_id_for_read(
             root_id,
             user_id=user_id,
-            conversation_id=conversation_id,
+            conversation_id=cid_s,
             base_url=base_url,
             auth_header=auth_header,
             flat_tree=flat,
@@ -820,7 +821,7 @@ async def doc_get_tree_handler(
         if root_err:
             return root_err
         if is_empty_drafts:
-            logical_path = session_draft_logical_path(conversation_id)
+            logical_path = session_draft_logical_path(cid_s)
             return {
                 "success": True,
                 "tree": f"{DRAFT_ROOT_DISPLAY_NAME} ({DRAFT_ALIAS})\n（草稿箱尚未创建或为空；逻辑路径 {logical_path}）",
@@ -834,7 +835,7 @@ async def doc_get_tree_handler(
         filtered_flat, _, _ = filter_tree_for_session(
             flat,
             user_id=user_id,
-            current_conversation_id=conversation_id,
+            current_conversation_id=cid_s,
         )
         flat = cast(List[Any], filtered_flat)
 
@@ -913,14 +914,15 @@ async def doc_search_handler(
     except (TypeError, ValueError):
         limit = 20
 
-    session_scoped = bool(user_id and conversation_id)
+    session_scoped = user_id is not None
     filtered_flat: Optional[List[Dict[str, Any]]] = None
     visible_ids: Optional[Set[str]] = None
     filtered_by_id: Dict[str, Dict[str, Any]] = {}
     effective_root_id = root_id
 
     if session_scoped:
-        assert user_id is not None and conversation_id is not None
+        assert user_id is not None
+        cid_s = conversation_id or ""
         try:
             raw_flat = await get_tree(base_url, auth_header)
         except Exception as exc:
@@ -934,7 +936,7 @@ async def doc_search_handler(
         resolved_root, is_empty_drafts, root_err = await resolve_root_id_for_read(
             root_id,
             user_id=user_id,
-            conversation_id=conversation_id,
+            conversation_id=cid_s,
             base_url=base_url,
             auth_header=auth_header,
             flat_tree=raw_flat,
@@ -954,7 +956,7 @@ async def doc_search_handler(
         filtered_flat, _, visible_ids = filter_tree_for_session(
             raw_flat,
             user_id=user_id,
-            current_conversation_id=conversation_id,
+            current_conversation_id=cid_s,
         )
         filtered_by_id = {
             str(n["id"]): n for n in filtered_flat if n.get("id") is not None
@@ -1028,6 +1030,52 @@ async def doc_search_handler(
             if e.get("snippet"):
                 entry["snippet"] = e["snippet"]
             results.append(entry)
+
+        # 缓解 flowdoc-server /api/search 50 条硬上限截断导致合法正式文档标题被未授权草稿挤出的饥饿问题：
+        # 当标题模式或混合模式下可见结果不足 limit 时，用已过滤全量树的标题命中补齐（绝不泄密）。
+        upstream_results_raw = cast(List[Dict[str, Any]], api.get("results") or [])
+        upstream_capped = bool(
+            session_scoped
+            and (int(api.get("total_matched") or 0) > len(results) or len(upstream_results_raw) >= upstream_limit)
+        )
+        if session_scoped and mode_s in ("title", "both") and len(results) < limit and filtered_flat is not None:
+            pool_nodes: List[Dict[str, Any]] = filtered_flat
+            if effective_root_id:
+                sub_pool = _filter_flat_to_subtree(cast(List[Any], filtered_flat), effective_root_id)
+                pool_nodes = sub_pool if sub_pool is not None else []
+            seen_result_ids: Set[str] = {str(r.get("id") or "") for r in results}
+            ql_sup = q.lower()
+            terms_sup = [t for t in ql_sup.split() if t]
+            exact_sup: List[Dict[str, Any]] = []
+            term_sup: List[Dict[str, Any]] = []
+            for n in pool_nodes:
+                nid_s = str(n.get("id") or "")
+                if not nid_s or nid_s in seen_result_ids:
+                    continue
+                nl_s = str(n.get("name") or "").lower()
+                if ql_sup in nl_s:
+                    exact_sup.append(n)
+                elif len(terms_sup) > 1 and all(t in nl_s for t in terms_sup):
+                    term_sup.append(n)
+            def _updated_ts(x: Dict[str, Any]) -> float:
+                v = x.get("updatedAt")
+                return float(v) if isinstance(v, (int, float)) else 0.0
+
+            exact_sup.sort(key=_updated_ts, reverse=True)
+            term_sup.sort(key=_updated_ts, reverse=True)
+            for n in exact_sup + term_sup:
+                if len(results) >= limit:
+                    break
+                nid_s = str(n.get("id") or "")
+                n_title += 1
+                results.append({
+                    "id": nid_s,
+                    "type": str(n.get("type") or "node"),
+                    "label": _doc_node_label(n, time_zone),
+                    "path": _filtered_path_of(nid_s),
+                    "matched": ["title"],
+                })
+
         total = len(results) if session_scoped else (api.get("total_matched") or len(results))
         scanned = api.get("content_docs_scanned")
         message = f"命中 {total} 个节点（标题命中 {n_title}、正文命中 {n_content}"
@@ -1036,6 +1084,8 @@ async def doc_search_handler(
         message += "）。"
         if not session_scoped and total > limit:
             message += f"仅返回前 {limit} 个。"
+        if upstream_capped and mode_s in ("content", "both"):
+            message += "（注：上游正文搜索存在单次 50 条上限，已按当前会话权限过滤并用可见标题补齐；如需精准定位某目录请传 root_id。）"
         if not results:
             message = "无命中。可换更短的关键词重试（多词按 AND 匹配），或 doc_get_tree 浏览层级。"
         return truncate_tool_output({

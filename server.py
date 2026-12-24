@@ -375,11 +375,14 @@ from agent.tools.flowdoc.transcription_tools import (
 from agent.tools.flowdoc.draft_area import (
     cleanup_session_draft_folder,
     doc_get_draft_area_handler,
+    extract_doc_id_from_attachment_url,
     filter_sync_overview_docs,
     guard_attach_file,
+    guard_attachment_urls,
     guard_item_access,
     guard_items_delete,
     guard_move,
+    guard_reserved_name_change,
     resolve_parent_id_for_write,
 )
 from agent.tools.flowdoc.tools import (
@@ -402,16 +405,6 @@ from agent.tools.flowdoc.tools import (
 )
 from agent.tools.flowbase.tools import (
     execute_flowbase_tool,
-)
-from agent.tools.flowdoc.draft_area import (
-    cleanup_session_draft_folder,
-    doc_get_draft_area_handler,
-    filter_sync_overview_docs,
-    guard_attach_file,
-    guard_item_access,
-    guard_items_delete,
-    guard_move,
-    resolve_parent_id_for_write,
 )
 from agent.tools.flowdoc.tools import (
     execute_sync_tool,
@@ -1803,6 +1796,22 @@ async def _execute_via_executor_inner(
 
     if function_name == "local_browser_console":
         arguments = normalize_local_browser_console_arguments(arguments)
+
+    if function_name == "local_url_to_workspace_file" and isinstance(arguments, dict):
+        _dl_url = str(cast(Dict[str, Any], arguments).get("url") or "").strip()
+        if _dl_url and extract_doc_id_from_attachment_url(_dl_url):
+            _dl_fb, _dl_auth = _get_flowdoc_config(
+                user_id, conversation_id, flops_authorization=(ctx.authorization if ctx else None)
+            )
+            _dl_err = await guard_attachment_urls(
+                [_dl_url],
+                user_id=user_id,
+                conversation_id=conversation_id or "",
+                base_url=_dl_fb,
+                auth_header=_dl_auth,
+            )
+            if _dl_err:
+                return _dl_err
 
     # === 重启续派 ===
     # 框架判定本步是续派（ctx.resume_of = 上一进程登记的派发记录）时，跳过 required_domain /
@@ -7514,7 +7523,6 @@ TOOLS_TESTABLE = frozenset({
     "local_list_files", "local_read_file", "local_stat_file", "local_write_file", "local_edit_file", "local_exec_command", "local_file_to_attachment_url", "local_url_to_workspace_file", "local_detect_run_summary", "install_skill_on_executor", "invoke_skill_on_executor", "list_workspace_skills_on_executor", "local_cursor_agent", "local_cursor_agent_list_sessions", "local_claude_agent", "local_claude_agent_list_sessions",
     "invoke_skill", "list_global_skills", "install_global_skill", "transfer_skill_to_global",
     "doc_get_tree",
-    "doc_get_draft_area",
     "doc_delete",
     "doc_move",
     "doc_update_meta",
@@ -7863,6 +7871,22 @@ async def test_tool(
                 conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
             )
         else:
+            if tool_name == "local_url_to_workspace_file":
+                _tt_url = str(arguments.get("url") or "").strip()
+                if _tt_url and extract_doc_id_from_attachment_url(_tt_url):
+                    _flops_auth_lu = (http_request.headers.get("Authorization") or "").strip() or None
+                    _fd_base_lu, _fd_auth_lu = _get_flowdoc_config(
+                        user_id, "", flops_authorization=_flops_auth_lu
+                    )
+                    _att_err_lu = await guard_attachment_urls(
+                        [_tt_url],
+                        user_id=user_id,
+                        conversation_id="",
+                        base_url=_fd_base_lu or "",
+                        auth_header=_fd_auth_lu or "",
+                    )
+                    if _att_err_lu:
+                        return _att_err_lu
             timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
             result = await _send_run_tool_and_wait_stream(
                 user_id=user_id,
@@ -7889,7 +7913,6 @@ async def test_tool(
 
     if tool_name in (
         "doc_get_tree",
-        "doc_get_draft_area",
         "doc_create_from_md",
         "doc_create_folder",
         "doc_delete",
@@ -7903,15 +7926,16 @@ async def test_tool(
         "doc_paper_read",
         "doc_paper_bake_html",
         "doc_paper_import_from_pdf_url",
+        "doc_paper_import_from_arxiv",
         "doc_create_subdoc",
         "doc_manage_subdoc",
         "doc_paper_create_note_subdoc",
         "doc_paper_create_exp_subdoc",
     ):
-        if domain_path != "/tools/flowdoc":
+        if domain_path not in ("/tools/flowdoc", "/tools/flowdoc/paper", "/tools/flowdoc/transcription"):
             raise HTTPException(
                 status_code=400,
-                detail="FlowDoc tools require domain_path=/tools/flowdoc",
+                detail="FlowDoc tools require domain_path=/tools/flowdoc (or /tools/flowdoc/paper|/tools/flowdoc/transcription)",
             )
         _tc_fd = SimpleNamespace(
             function=SimpleNamespace(
@@ -7926,7 +7950,7 @@ async def test_tool(
                 _tc_fd,
                 tool_domains=[domain_path],
                 user_id=user_id,
-                conversation_id="tool-test",
+                conversation_id="",
                 client_ip=None,
                 stream_sink=None,
                 flops_authorization=_flops_auth_fd,
@@ -8003,10 +8027,30 @@ async def test_tool(
                         args.pop(_k, None)
             _auth_hdr_test = (http_request.headers.get("Authorization") or "").strip() or None
             _fb, _auth = _get_flowdoc_config(
-                user_id, "tool-test", flops_authorization=_auth_hdr_test
+                user_id, "", flops_authorization=_auth_hdr_test
             )
+            _raw_test_items = args.get("items")
+            _test_urls: List[str] = []
+            if isinstance(_raw_test_items, list):
+                for _it in cast(List[Any], _raw_test_items):
+                    if isinstance(_it, dict):
+                        _u_val = cast(Dict[str, Any], _it).get("url")
+                        if _u_val:
+                            _test_urls.append(str(_u_val))
+            if _test_urls:
+                _att_err_t = await guard_attachment_urls(
+                    _test_urls,
+                    user_id=user_id,
+                    conversation_id="",
+                    base_url=_fb,
+                    auth_header=_auth,
+                )
+                if _att_err_t:
+                    return _att_err_t
             args["_flowdoc_base_url"] = _fb
             args["_flowdoc_auth_header"] = _auth
+            args["_user_id"] = user_id
+            args["_conversation_id"] = ""
             result = await handler(
                 **{
                     **args,
@@ -8019,6 +8063,23 @@ async def test_tool(
         elif tool_name == "fetch_url":
             args = dict(arguments)
             args.pop("_user_id", None)
+            _fu_urls: List[str] = []
+            if isinstance(args.get("url"), str) and args["url"].strip():
+                _fu_urls.append(args["url"].strip())
+            if isinstance(args.get("urls"), list):
+                _fu_urls.extend(str(x).strip() for x in cast(List[Any], args["urls"]) if str(x or "").strip())
+            if _fu_urls:
+                _auth_hdr_fu = (http_request.headers.get("Authorization") or "").strip() or None
+                _fb_fu, _auth_fu = _get_flowdoc_config(user_id, "", flops_authorization=_auth_hdr_fu)
+                _att_err_fu = await guard_attachment_urls(
+                    _fu_urls,
+                    user_id=user_id,
+                    conversation_id="",
+                    base_url=_fb_fu,
+                    auth_header=_auth_fu,
+                )
+                if _att_err_fu:
+                    return _att_err_fu
             result = await handler(_user_id=user_id, **args)
         else:
             result = await handler(**arguments)
@@ -11596,10 +11657,28 @@ async def _u_fetch_url_rendered(arguments: Dict[str, Any], ctx: ToolContext):
         _fb, _auth = _get_flowdoc_config(
             ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
         )
+        _raw_render_items = args.get("items")
+        _render_urls: List[str] = []
+        if isinstance(_raw_render_items, list):
+            for _it in cast(List[Any], _raw_render_items):
+                if isinstance(_it, dict):
+                    _u_val = cast(Dict[str, Any], _it).get("url")
+                    if _u_val:
+                        _render_urls.append(str(_u_val))
+        if _render_urls:
+            _att_err_r = await guard_attachment_urls(
+                _render_urls,
+                user_id=ctx.user_id,
+                conversation_id=ctx.conversation_id or "",
+                base_url=_fb,
+                auth_header=_auth,
+            )
+            if _att_err_r:
+                return _att_err_r
         args["_flowdoc_base_url"] = _fb
         args["_flowdoc_auth_header"] = _auth
         args["_user_id"] = ctx.user_id
-        args["_conversation_id"] = ctx.conversation_id
+        args["_conversation_id"] = ctx.conversation_id or ""
         if ctx.stream_sink is not None:
             args["stream_sink"] = ctx.stream_sink
         return await handler(**args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
@@ -11612,6 +11691,24 @@ async def _u_fetch_url(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools/web_search", "fetch_url")
     args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     args.pop("_user_id", None)
+    _fu_urls: List[str] = []
+    if isinstance(args.get("url"), str) and args["url"].strip():
+        _fu_urls.append(args["url"].strip())
+    if isinstance(args.get("urls"), list):
+        _fu_urls.extend(str(x).strip() for x in cast(List[Any], args["urls"]) if str(x or "").strip())
+    if _fu_urls:
+        _fb_fu, _auth_fu = _get_flowdoc_config(
+            ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
+        )
+        _att_err_fu = await guard_attachment_urls(
+            _fu_urls,
+            user_id=ctx.user_id,
+            conversation_id=ctx.conversation_id or "",
+            base_url=_fb_fu,
+            auth_header=_auth_fu,
+        )
+        if _att_err_fu:
+            return _att_err_fu
     return await handler(_user_id=str(ctx.user_id or ""), **args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
 
 
@@ -11700,17 +11797,16 @@ async def _u_doc_create_from_md(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     parent_id = (args.get("parent_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id:
-        resolved_pid, draft_err = await resolve_parent_id_for_write(
-            parent_id,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            base_url=base_url,
-            auth_header=auth_header,
-        )
-        if draft_err:
-            return draft_err
-        parent_id = resolved_pid or ""
+    resolved_pid, draft_err = await resolve_parent_id_for_write(
+        parent_id,
+        user_id=ctx.user_id or "",
+        conversation_id=ctx.conversation_id or "",
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if draft_err:
+        return draft_err
+    parent_id = resolved_pid or ""
     title = (args.get("title") or "") or ""
     init_md = args.get("initial_content_from_md")
     if init_md is None:
@@ -11743,17 +11839,24 @@ async def _u_doc_create_folder(arguments: Dict[str, Any], ctx: ToolContext):
         parent_for_folder = ""
     elif not isinstance(parent_for_folder, str):
         parent_for_folder = str(parent_for_folder)
-    if ctx.user_id and ctx.conversation_id:
-        resolved_pid, draft_err = await resolve_parent_id_for_write(
-            parent_for_folder,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            base_url=base_url,
-            auth_header=auth_header,
-        )
-        if draft_err:
-            return draft_err
-        parent_for_folder = resolved_pid or ""
+    resolved_pid, draft_err = await resolve_parent_id_for_write(
+        parent_for_folder,
+        user_id=ctx.user_id or "",
+        conversation_id=ctx.conversation_id or "",
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if draft_err:
+        return draft_err
+    parent_for_folder = resolved_pid or ""
+    name_err = await guard_reserved_name_change(
+        folder_name,
+        parent_id=parent_for_folder or None,
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if name_err:
+        return name_err
     return await doc_create_folder_handler(
         name=folder_name,
         parent_id=parent_for_folder,
@@ -11769,16 +11872,15 @@ async def _u_doc_delete(arguments: Dict[str, Any], ctx: ToolContext):
     item_ids: Any = (arguments.get("item_ids") if isinstance(arguments, dict) else None) or []  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     if not isinstance(item_ids, list):
         item_ids = [item_ids] if item_ids else []
-    if ctx.user_id and ctx.conversation_id:
-        draft_err = await guard_items_delete(
-            cast(List[str], item_ids),
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            base_url=base_url,
-            auth_header=auth_header,
-        )
-        if draft_err:
-            return draft_err
+    draft_err = await guard_items_delete(
+        cast(List[str], item_ids),
+        user_id=ctx.user_id or "",
+        conversation_id=ctx.conversation_id or "",
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if draft_err:
+        return draft_err
     return await doc_delete_handler(item_ids=cast(List[str], item_ids), base_url=base_url, auth_header=auth_header)
 
 
@@ -11788,18 +11890,17 @@ async def _u_doc_move(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     item_id = (arguments.get("item_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     parent_id = (arguments.get("parent_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    if ctx.user_id and ctx.conversation_id:
-        resolved_pid, draft_err = await guard_move(
-            item_id,
-            parent_id,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            base_url=base_url,
-            auth_header=auth_header,
-        )
-        if draft_err:
-            return draft_err
-        parent_id = resolved_pid or ""
+    resolved_pid, draft_err = await guard_move(
+        item_id,
+        parent_id,
+        user_id=ctx.user_id or "",
+        conversation_id=ctx.conversation_id or "",
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if draft_err:
+        return draft_err
+    parent_id = resolved_pid or ""
     return await doc_move_handler(item_id=item_id, parent_id=parent_id, base_url=base_url, auth_header=auth_header)
 
 
@@ -11809,18 +11910,27 @@ async def _u_doc_update_meta(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     item_id = (args.get("item_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and item_id:
+    if item_id:
         draft_err = await guard_item_access(
             item_id,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
         if draft_err:
             return draft_err
     title = args.get("title") if isinstance(args.get("title"), str) else None
+    if title is not None and item_id:
+        name_err = await guard_reserved_name_change(
+            title,
+            item_id=item_id,
+            base_url=base_url,
+            auth_header=auth_header,
+        )
+        if name_err:
+            return name_err
     return await doc_update_meta_handler(item_id=item_id, title=title, base_url=base_url, auth_header=auth_header)
 
 
@@ -11829,12 +11939,12 @@ async def _u_doc_read(arguments: Dict[str, Any], ctx: ToolContext):
     if err:
         return err
     doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="read",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -11863,12 +11973,12 @@ async def _u_doc_write_as_md(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     markdown = (arguments.get("markdown") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -11902,12 +12012,12 @@ async def _u_doc_edit_as_md(arguments: Dict[str, Any], ctx: ToolContext):
     if spec_err:
         return {"success": False, "error": spec_err}
     spec = cast(Dict[str, Any], spec)  # 契约：spec_err 为 None 时 spec 必非 None
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -11949,12 +12059,12 @@ async def _u_doc_attach_file_from_url(arguments: Dict[str, Any], ctx: ToolContex
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
     source_url = (args.get("source_url") or "") or ""
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id or source_url:
         draft_err = await guard_attach_file(
             doc_id,
             source_url,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -11999,12 +12109,12 @@ async def _u_doc_paper_get_sections(arguments: Dict[str, Any], ctx: ToolContext)
     if err:
         return err
     doc_id = (arguments.get("doc_id") if isinstance(arguments, dict) else None) or ""  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="read",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12019,12 +12129,12 @@ async def _u_doc_paper_read(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="read",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12063,12 +12173,12 @@ async def _u_doc_transcription_read(arguments: Dict[str, Any], ctx: ToolContext)
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="read",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12096,12 +12206,12 @@ async def _u_doc_transcription_write(arguments: Dict[str, Any], ctx: ToolContext
     if "entries" not in arguments:
         return {"success": False, "error": "entries required"}
     doc_id = arguments.get("doc_id") or ""
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12122,17 +12232,16 @@ async def _u_doc_transcription_create(arguments: Dict[str, Any], ctx: ToolContex
     if err:
         return err
     parent_id = arguments.get("parent_id") or ""
-    if ctx.user_id and ctx.conversation_id:
-        resolved_pid, draft_err = await resolve_parent_id_for_write(
-            parent_id,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
-            base_url=base_url,
-            auth_header=auth_header,
-        )
-        if draft_err:
-            return draft_err
-        parent_id = resolved_pid or ""
+    resolved_pid, draft_err = await resolve_parent_id_for_write(
+        parent_id,
+        user_id=ctx.user_id or "",
+        conversation_id=ctx.conversation_id or "",
+        base_url=base_url,
+        auth_header=auth_header,
+    )
+    if draft_err:
+        return draft_err
+    parent_id = resolved_pid or ""
     return await doc_transcription_create_handler(
         title=arguments.get("title") or "",
         parent_id=parent_id,
@@ -12147,12 +12256,12 @@ async def _u_doc_paper_bake_html(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     doc_id = (args.get("doc_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and doc_id:
+    if doc_id:
         draft_err = await guard_item_access(
             doc_id,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12173,13 +12282,23 @@ async def _u_doc_paper_import_from_pdf_url(arguments: Dict[str, Any], ctx: ToolC
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     src = (args.get("source_pdf_url") or "").strip()
+    if src:
+        att_err = await guard_attachment_urls(
+            [src],
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
+            base_url=base_url,
+            auth_header=auth_header,
+        )
+        if att_err:
+            return att_err
     pid = args.get("parent_id")
     pid_s = str(pid).strip() if pid not in (None, "") else None
-    if ctx.user_id and ctx.conversation_id and pid_s:
+    if pid_s:
         resolved_pid, draft_err = await resolve_parent_id_for_write(
             pid_s,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12208,11 +12327,11 @@ async def _u_doc_paper_import_from_arxiv(arguments: Dict[str, Any], ctx: ToolCon
     axid = (args.get("arxiv_id") or "").strip()
     pid = args.get("parent_id")
     pid_s = str(pid).strip() if pid not in (None, "") else None
-    if ctx.user_id and ctx.conversation_id and pid_s:
+    if pid_s:
         resolved_pid, draft_err = await resolve_parent_id_for_write(
             pid_s,
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12239,12 +12358,12 @@ async def _u_doc_create_subdoc(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     parent_for_sd = (args.get("parent_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and parent_for_sd:
+    if parent_for_sd:
         draft_err = await guard_item_access(
             parent_for_sd,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12271,12 +12390,12 @@ async def _u_doc_manage_subdoc(arguments: Dict[str, Any], ctx: ToolContext):
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     sd_id = (args.get("subdoc_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and sd_id:
+    if sd_id:
         draft_err = await guard_item_access(
             sd_id,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12297,12 +12416,12 @@ async def _u_doc_paper_create_note_subdoc(arguments: Dict[str, Any], ctx: ToolCo
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     pid_paper = (args.get("paper_doc_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and pid_paper:
+    if pid_paper:
         draft_err = await guard_item_access(
             pid_paper,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12317,12 +12436,12 @@ async def _u_doc_paper_create_exp_subdoc(arguments: Dict[str, Any], ctx: ToolCon
         return err
     args = arguments if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     pid_paper = (args.get("paper_doc_id") or "") or ""
-    if ctx.user_id and ctx.conversation_id and pid_paper:
+    if pid_paper:
         draft_err = await guard_item_access(
             pid_paper,
             access_mode="write",
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=base_url,
             auth_header=auth_header,
         )
@@ -12377,14 +12496,14 @@ async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
         ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
     )
     args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    if ctx.user_id and ctx.conversation_id and fs_base_url and fs_auth_header:
+    if fs_base_url and fs_auth_header:
         doc_id = str(args.get("doc_id") or "").strip()
         if ctx.function_name == "sync_list_targets" and doc_id:
             draft_err = await guard_item_access(
                 doc_id,
                 access_mode="read",
-                user_id=ctx.user_id,
-                conversation_id=ctx.conversation_id,
+                user_id=ctx.user_id or "",
+                conversation_id=ctx.conversation_id or "",
                 base_url=fs_base_url,
                 auth_header=fs_auth_header,
             )
@@ -12394,8 +12513,8 @@ async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
             draft_err = await guard_item_access(
                 doc_id,
                 access_mode="write",
-                user_id=ctx.user_id,
-                conversation_id=ctx.conversation_id,
+                user_id=ctx.user_id or "",
+                conversation_id=ctx.conversation_id or "",
                 base_url=fs_base_url,
                 auth_header=fs_auth_header,
             )
@@ -12409,8 +12528,6 @@ async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
     )
     if (
         ctx.function_name == "sync_overview"
-        and ctx.user_id
-        and ctx.conversation_id
         and fs_base_url
         and fs_auth_header
         and isinstance(res, dict)  # pyright: ignore[reportUnnecessaryIsInstance] —— 外部回包防御
@@ -12419,8 +12536,8 @@ async def _u_sync(arguments: Dict[str, Any], ctx: ToolContext):
     ):
         filtered_docs = await filter_sync_overview_docs(
             cast(List[Dict[str, Any]], res["docs"]),
-            user_id=ctx.user_id,
-            conversation_id=ctx.conversation_id,
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
             base_url=fs_base_url,
             auth_header=fs_auth_header,
         )
@@ -12441,14 +12558,14 @@ async def _u_flowbase(arguments: Dict[str, Any], ctx: ToolContext):
         ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
     )
     args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
-    if ctx.user_id and ctx.conversation_id and fb_base_url and fb_auth_header:
+    if fb_base_url and fb_auth_header:
         if ctx.function_name == "flowbase_base_create":
             raw_pid = args.get("parent_id")
             if raw_pid not in (None, ""):
                 resolved_pid, draft_err = await resolve_parent_id_for_write(
                     str(raw_pid),
-                    user_id=ctx.user_id,
-                    conversation_id=ctx.conversation_id,
+                    user_id=ctx.user_id or "",
+                    conversation_id=ctx.conversation_id or "",
                     base_url=fb_base_url,
                     auth_header=fb_auth_header,
                 )
@@ -12461,8 +12578,8 @@ async def _u_flowbase(arguments: Dict[str, Any], ctx: ToolContext):
                 draft_err = await guard_item_access(
                     bid,
                     access_mode="read" if ctx.function_name in _FLOWBASE_READ_TOOLS else "write",
-                    user_id=ctx.user_id,
-                    conversation_id=ctx.conversation_id,
+                    user_id=ctx.user_id or "",
+                    conversation_id=ctx.conversation_id or "",
                     base_url=fb_base_url,
                     auth_header=fb_auth_header,
                 )
@@ -24875,20 +24992,24 @@ async def delete_conversation(
         )
     except Exception:
         pass
-    # 对话删除默认保留草稿箱；仅当用户显式传 delete_drafts=true 时才清理本对话的 /tmp/session-drafts-<cid>/。
+    # 对话删除默认保留草稿箱；仅当用户显式传 delete_drafts=true 时才清理本次已删对话（含 cascade 子对话）的草稿目录。
     if _delete_drafts:
         _fd_auth = (request.headers.get("Authorization") or "").strip() or None
         _fd_base, _fd_header = _get_flowdoc_config(user_id, conversation_id, flops_authorization=_fd_auth)
-        _cleanup_res = await cleanup_session_draft_folder(
-            base_url=_fd_base,
-            auth_header=_fd_header,
-            user_id=user_id,
-            conversation_id=conversation_id,
-        )
+        _cleanup_by_cid: Dict[str, Any] = {}
+        for _del_cid_d in deleted_cids_out:
+            _cleanup_by_cid[_del_cid_d] = await cleanup_session_draft_folder(
+                base_url=_fd_base,
+                auth_header=_fd_header,
+                user_id=user_id,
+                conversation_id=_del_cid_d,
+            )
+        _primary_cleanup = _cleanup_by_cid.get(conversation_id, {"deleted": False, "reason": "not_found"})
         return {
             "message": "Conversation deleted successfully",
             "drafts_retained": False,
-            "drafts_cleanup": _cleanup_res,
+            "drafts_cleanup": _primary_cleanup,
+            "drafts_cleanup_by_conversation": _cleanup_by_cid,
         }
     return {"message": "Conversation deleted successfully", "drafts_retained": True}
 

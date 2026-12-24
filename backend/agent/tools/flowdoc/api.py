@@ -8,9 +8,10 @@ GET      /api/flowdoc/tree/item/{doc_id}
 WS       /api/flowdoc/ws/{doc_id}
 """
 import asyncio
+import json
 import logging
 import os
-from typing import Optional, Dict
+from typing import Any, Optional, Dict, List, cast
 
 import httpx
 from infra.device_attribution import origin_headers
@@ -25,7 +26,13 @@ from agent.tools.flowdoc.gate import (
     _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
 )
 from agent.tools.flowdoc.client import get_item as flowdoc_client_get_item
-from agent.tools.flowdoc.draft_area import doc_get_draft_area_handler
+from agent.tools.flowdoc.draft_area import (
+    conversation_encryption_status,
+    doc_get_draft_area_handler,
+    filter_proxy_tree_nodes,
+    guard_proxy_item_access,
+    guard_reserved_name_change,
+)
 from agent.conversation_system.data import conversation as _conversation_data
 from subsystems.user_system import get_user_id_from_token
 
@@ -83,6 +90,12 @@ async def flowdoc_proxy_snapshot(
         raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
     if not auth_header:
         raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    proxy_block = await guard_proxy_item_access(
+        did, user_id=user_id, base_url=base_url, auth_header=auth_header, is_mutation=True
+    )
+    if proxy_block is not None:
+        st, code, msg = proxy_block
+        raise HTTPException(status_code=st, detail={"error_code": code, "message": msg})
     body = await request.body()
     url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
     headers = {"Content-Type": "application/octet-stream", "Authorization": auth_header}
@@ -121,6 +134,12 @@ async def flowdoc_proxy_get_snapshot(
         raise HTTPException(status_code=502, detail="FLOWDOC_API_BASE_URL not configured")
     if not auth_header:
         raise HTTPException(status_code=401, detail="missing FlowDoc auth")
+    proxy_block = await guard_proxy_item_access(
+        did, user_id=user_id, base_url=base_url, auth_header=auth_header, is_mutation=False
+    )
+    if proxy_block is not None:
+        st, code, msg = proxy_block
+        raise HTTPException(status_code=st, detail={"error_code": code, "message": msg})
     url = f"{base_url.rstrip('/')}/api/doc/{did}/snapshot"
     headers: Dict[str, str] = {}
     if auth_header:
@@ -159,6 +178,14 @@ async def flowdoc_get_session_draft_area(
     row = _conversation_data.get_conversation(cid)
     if row is None or str(row.get("user_id") or "") != user_id:
         raise HTTPException(status_code=404, detail="conversation not found")
+    if conversation_encryption_status(user_id, cid) == "encrypted":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error_code": "encrypted_conversation_draft_disabled",
+                "message": "加密对话已禁用 FlowDoc 明文草稿箱入口，不以普通登录态替代 K_conv 授权。",
+            },
+        )
     flops_auth = (request.headers.get("Authorization") or "").strip()
     base_url, auth_header = _get_flowdoc_config(
         user_id, cid, flops_authorization=flops_auth or None
@@ -196,6 +223,12 @@ async def flowdoc_get_tree_item_meta(
         return {"success": False, "error": "FLOWDOC_API_BASE_URL not configured"}
     if not auth_header:
         return {"success": False, "error": "missing FlowDoc auth"}
+    proxy_block = await guard_proxy_item_access(
+        did, user_id=user_id, base_url=base_url, auth_header=auth_header, is_mutation=False
+    )
+    if proxy_block is not None:
+        _, code, msg = proxy_block
+        return {"success": False, "error_code": code, "error": msg, "id": did}
     try:
         item = await flowdoc_client_get_item(base_url, auth_header, did)
         raw_name = item.get("name")
@@ -261,9 +294,132 @@ async def flowdoc_tree_api_proxy(
         ct = (request.headers.get("content-type") or "").strip()
         if ct:
             headers["Content-Type"] = ct
+
+    # Flops 代理层草稿区安全护栏：屏蔽加密对话草稿 + 禁止删/移/改名系统容器 + 禁止命名劫持
+    sub_parts = [p for p in sub.split("/") if p]
+    if sub == "items/batch-delete" and request.method == "POST":
+        try:
+            payload_bd = json.loads((body or b"").decode("utf-8"))
+        except Exception:
+            payload_bd = {}
+        payload_bd_dict = cast(Dict[str, Any], payload_bd) if isinstance(payload_bd, dict) else {}
+        raw_ids: Any = payload_bd_dict.get("item_ids")
+        if isinstance(raw_ids, list):
+            for tid in cast(List[Any], raw_ids):
+                tid_s = str(tid or "").strip()
+                if not tid_s:
+                    continue
+                pb = await guard_proxy_item_access(
+                    tid_s, user_id=user_id, base_url=base_url, auth_header=auth_header, is_mutation=True
+                )
+                if pb is not None:
+                    st, code, msg = pb
+                    return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+    elif len(sub_parts) >= 2 and sub_parts[0] == "item":
+        target_iid = sub_parts[1]
+        is_mut = request.method != "GET"
+        pb = await guard_proxy_item_access(
+            target_iid, user_id=user_id, base_url=base_url, auth_header=auth_header, is_mutation=is_mut
+        )
+        if pb is not None:
+            st, code, msg = pb
+            return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+        if request.method == "PUT" and len(sub_parts) == 2 and body:
+            try:
+                put_data = json.loads(body.decode("utf-8"))
+            except Exception:
+                put_data = {}
+            if isinstance(put_data, dict):
+                put_dict = cast(Dict[str, Any], put_data)
+                if put_dict.get("parentId") not in (None, ""):
+                    pb_dst = await guard_proxy_item_access(
+                        str(put_dict.get("parentId") or ""),
+                        user_id=user_id,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                        is_mutation=True,
+                        allow_session_container_as_parent=True,
+                    )
+                    if pb_dst is not None:
+                        st, code, msg = pb_dst
+                        return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+                if isinstance(put_dict.get("name"), str):
+                    name_err = await guard_reserved_name_change(
+                        str(put_dict["name"]),
+                        parent_id=str(put_dict.get("parentId") or "") or None,
+                        item_id=target_iid,
+                        base_url=base_url,
+                        auth_header=auth_header,
+                    )
+                    if name_err is not None:
+                        return JSONResponse(
+                            {"ok": False, "error_code": name_err.get("error_code"), "error": name_err.get("error")},
+                            status_code=403,
+                        )
+                elif put_dict.get("parentId") not in (None, ""):
+                    # 防止把既有名字为 tmp / session-drafts-* 的目录仅通过改 parentId 移入根下劫持
+                    try:
+                        existing_item = await flowdoc_client_get_item(base_url, auth_header, target_iid)
+                        if str(existing_item.get("type") or "") == "folder":
+                            name_err = await guard_reserved_name_change(
+                                str(existing_item.get("name") or ""),
+                                parent_id=str(put_dict.get("parentId") or "") or None,
+                                item_id=target_iid,
+                                base_url=base_url,
+                                auth_header=auth_header,
+                            )
+                            if name_err is not None:
+                                return JSONResponse(
+                                    {"ok": False, "error_code": name_err.get("error_code"), "error": name_err.get("error")},
+                                    status_code=403,
+                                )
+                    except Exception:
+                        pass
+    elif sub == "item" and request.method == "POST" and body:
+        try:
+            post_data = json.loads(body.decode("utf-8"))
+        except Exception:
+            post_data = {}
+        if isinstance(post_data, dict):
+            post_dict = cast(Dict[str, Any], post_data)
+            if post_dict.get("parentId") not in (None, ""):
+                pb_parent = await guard_proxy_item_access(
+                    str(post_dict.get("parentId") or ""),
+                    user_id=user_id,
+                    base_url=base_url,
+                    auth_header=auth_header,
+                    is_mutation=True,
+                    allow_session_container_as_parent=True,
+                )
+                if pb_parent is not None:
+                    st, code, msg = pb_parent
+                    return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+            if str(post_dict.get("type") or "") == "folder" and isinstance(post_dict.get("name"), str):
+                name_err = await guard_reserved_name_change(
+                    str(post_dict["name"]),
+                    parent_id=str(post_dict.get("parentId") or "") or None,
+                    base_url=base_url,
+                    auth_header=auth_header,
+                )
+                if name_err is not None:
+                    return JSONResponse(
+                        {"ok": False, "error_code": name_err.get("error_code"), "error": name_err.get("error")},
+                        status_code=403,
+                    )
+
     try:
         async with httpx.AsyncClient(timeout=60.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
+        if sub == "tree" and request.method == "GET" and r.status_code == 200:
+            try:
+                tree_payload = r.json()
+                if isinstance(tree_payload, dict):
+                    tp = cast(Dict[str, Any], tree_payload)
+                    if tp.get("ok") and isinstance(tp.get("tree"), list):
+                        tp["tree"] = filter_proxy_tree_nodes(cast(List[Any], tp["tree"]), user_id=user_id)
+                        return JSONResponse(content=tp, status_code=200)
+            except Exception:
+                pass
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
     except Exception as e:
@@ -304,6 +460,33 @@ async def flowdoc_paper_api_proxy(
         ct = (request.headers.get("content-type") or "").strip()
         if ct:
             headers["Content-Type"] = ct
+    paper_ids: List[str] = []
+    for k in ("item_id", "doc_id"):
+        qv = (request.query_params.get(k) or "").strip()
+        if qv:
+            paper_ids.append(qv)
+    if body:
+        try:
+            pb_json = json.loads(body.decode("utf-8"))
+            if isinstance(pb_json, dict):
+                pbd = cast(Dict[str, Any], pb_json)
+                for k in ("item_id", "doc_id"):
+                    bv = str(pbd.get(k) or "").strip()
+                    if bv and bv not in paper_ids:
+                        paper_ids.append(bv)
+        except Exception:
+            pass
+    for pid_check in paper_ids:
+        pb = await guard_proxy_item_access(
+            pid_check,
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            is_mutation=request.method != "GET",
+        )
+        if pb is not None:
+            st, code, msg = pb
+            return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
     # translate-arxiv-html/stream 等是 SSE 长流，必须逐块转发，否则代理层缓冲整流会永久 pending
     if sub.startswith("translate-arxiv-html"):
         async def _sse_iter():
@@ -369,6 +552,14 @@ async def flowdoc_proxy_websocket(websocket: WebSocket, doc_id: str):
         return
 
     # 与 FlowDoc 用户系统互通：用 query 里的 Flops token 作为 Bearer 连 FlowDoc
+    ws_auth_header = f"Bearer {token.strip()}" if (token and token.strip()) else ""
+    if ws_auth_header:
+        ws_block = await guard_proxy_item_access(
+            doc_id, user_id=user_id, base_url=base_url, auth_header=ws_auth_header, is_mutation=False
+        )
+        if ws_block is not None:
+            await websocket.close(code=4403, reason=ws_block[1])
+            return
     # websockets>=10 使用 extra_headers；误用 additional_headers 会落入 **kwargs 传到 asyncio.create_connection 并触发 TypeError，导致代理永远连不上 FlowDoc
     extra_headers: Dict[str, str] = origin_headers()
     if token and token.strip():
@@ -475,6 +666,21 @@ async def flowdoc_feishu_api_proxy(
         ct = (request.headers.get("content-type") or "").strip()
         if ct:
             headers["Content-Type"] = ct
+    feishu_parts = [p for p in sub.split("/") if p]
+    feishu_doc_id = (request.query_params.get("doc_id") or "").strip()
+    if not feishu_doc_id and len(feishu_parts) >= 3 and feishu_parts[0] == "sync" and feishu_parts[1] == "docs":
+        feishu_doc_id = feishu_parts[2]
+    if feishu_doc_id:
+        pb = await guard_proxy_item_access(
+            feishu_doc_id,
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            is_mutation=request.method != "GET",
+        )
+        if pb is not None:
+            st, code, msg = pb
+            return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
     # push/push-all 含视频压缩上传，最长 10 分钟
     is_push = sub.endswith("/push") or sub.endswith("/push-all")
     timeout = 600.0 if is_push else 90.0
@@ -524,6 +730,37 @@ async def flowdoc_base_api_proxy(
         ct = (request.headers.get("content-type") or "").strip()
         if ct:
             headers["Content-Type"] = ct
+    base_parts = [p for p in sub.split("/") if p]
+    if len(base_parts) >= 2 and base_parts[0] == "bases":
+        pb = await guard_proxy_item_access(
+            base_parts[1],
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            is_mutation=request.method != "GET",
+        )
+        if pb is not None:
+            st, code, msg = pb
+            return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+    elif sub == "bases" and request.method == "POST" and body:
+        try:
+            b_json = json.loads(body.decode("utf-8"))
+        except Exception:
+            b_json = {}
+        if isinstance(b_json, dict):
+            b_dict = cast(Dict[str, Any], b_json)
+            if b_dict.get("parent_id") not in (None, ""):
+                pb = await guard_proxy_item_access(
+                    str(b_dict.get("parent_id") or ""),
+                    user_id=user_id,
+                    base_url=base_url,
+                    auth_header=auth_header,
+                    is_mutation=True,
+                    allow_session_container_as_parent=True,
+                )
+                if pb is not None:
+                    st, code, msg = pb
+                    return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
     try:
         async with httpx.AsyncClient(timeout=90.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
