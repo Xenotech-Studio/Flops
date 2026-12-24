@@ -55,8 +55,8 @@ SHARED_MARK = "@shared:"
 CONV_KEY_ESCROW_CAPABILITY = "executor.keys.conv_escrow.v1"
 SUBAGENT_KEY_ESCROW_CAPABILITY = "executor.keys.subagent_escrow.v1"
 
-#: 共享设备上不开放的能力前缀（首版浏览器不共享）。
-SHARED_BLOCKED_CAPABILITY_PREFIXES: Tuple[str, ...] = ("executor.browser",)
+#: 共享设备上不开放的能力前缀（首版浏览器与桌面控制均不共享）。
+SHARED_BLOCKED_CAPABILITY_PREFIXES: Tuple[str, ...] = ("executor.browser", "executor.computer_use")
 
 #: 任务账 TTL：后台任务可能跑很久；与子 agent keystash 同为 7 天。
 TASK_ACTOR_TTL_SECONDS = 7 * 24 * 3600

@@ -55,6 +55,7 @@ _ORDER: List[str] = [
     "/tools/on_executor/basic",
     "/tools/on_executor/cocoder",
     "/tools/on_executor/cobrowser",
+    "/tools/on_executor/computer_use",
     "/tools/on_resource_node/wechat",
     "/tools/subagent",
     "/tools/flowdrive",

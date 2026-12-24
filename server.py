@@ -1897,6 +1897,13 @@ async def _execute_via_executor_inner(
             online_executors=online_executors,
         )
 
+    if function_name in COMPUTER_USE_TOOL_NAMES and not requested_executor_id:
+        logger.info("[executor] 桌面控制工具 %s 缺少显式 device_id，拒绝（不回落会话默认）", function_name)
+        return computer_use_device_required_refusal(
+            function_name=function_name,
+            online_executors=online_executors,
+        )
+
     bound_id = _bound_executor_id_from_conversation(conv_data)
     # 绑定的机器离线 → 拒绝，不改投。绑定是用户的显式动作，而 device_id 的 schema 说明
     # 承诺的就是「当前会话绑定的设备」——那台不在时换一台属于代码比文档多做一步。
@@ -1927,6 +1934,14 @@ async def _execute_via_executor_inner(
             "success": False,
             "error": _shared_br,
             "error_code": "shared_executor_browser_disabled",
+            "device_id": active_device_id,
+        }
+    _shared_cu = _shared_computer_use_refusal(user_id, active_device_id, function_name)
+    if _shared_cu:
+        return {
+            "success": False,
+            "error": _shared_cu,
+            "error_code": "shared_executor_computer_use_disabled",
             "device_id": active_device_id,
         }
 
@@ -8016,6 +8031,9 @@ def _cocoder_require_online_executor(user_id: str, requested_executor_id: str, t
     _shared_br = _shared_browser_refusal(user_id, active_device_id, tool_name)
     if _shared_br:
         raise HTTPException(status_code=403, detail=_shared_br)
+    _shared_cu = _shared_computer_use_refusal(user_id, active_device_id, tool_name)
+    if _shared_cu:
+        raise HTTPException(status_code=403, detail=_shared_cu)
     executor_key = _executor_record_key(user_id, active_device_id)
     if not redis_client_user or not redis_client_user.exists(executor_key):
         raise HTTPException(status_code=400, detail=f"Executor {_executor_offline_display(user_id, active_device_id)} is offline")
@@ -9812,6 +9830,7 @@ from agent.tools import init_tool_registry
 from agent.tools.tool_defs import (
     ASK_USER_QUESTION_TTL_SECONDS,
     BROWSER_TOOL_NAMES,
+    COMPUTER_USE_TOOL_NAMES,
     LOCAL_TOOL_CAPABILITY_REQUIREMENTS,
     SENSITIVE_REVIEW_TTL_SECONDS,
     SUBAGENT_SESSION_DEVICE_TTL_SECONDS,
@@ -10143,6 +10162,7 @@ from agent.tools.executor_target import (
     bound_device_is_offline,
     bound_device_offline_refusal,
     browser_device_required_refusal,
+    computer_use_device_required_refusal,
     no_target_refusal,
     pick_active_device,
     session_owner_routing,
@@ -12190,6 +12210,16 @@ def _shared_browser_refusal(user_id: str, device_id: Any, tool_name: str) -> Opt
     if not _xshare.is_shared_id(device_id):
         return None
     return "共享执行端暂不开放浏览器能力（Cobrowser / local_browser_*），请改用自己的设备。"
+
+
+def _shared_computer_use_refusal(user_id: str, device_id: Any, tool_name: str) -> Optional[str]:
+    """共享设备首版不开放桌面控制能力：是 Computer Use 工具且目标是共享设备 → 返回拒绝文案。"""
+    name = str(tool_name or "")
+    if not (name.startswith("local_computer_") or name in COMPUTER_USE_TOOL_NAMES):
+        return None
+    if not _xshare.is_shared_id(device_id):
+        return None
+    return "共享执行端暂不开放桌面控制能力（Computer Use / local_computer_*），请改用自己的设备。"
 
 
 def _executor_display_name(user_id: str, device_id: str) -> str:
@@ -16295,6 +16325,9 @@ async def _send_run_tool_and_wait_stream(
         _br = _shared_browser_refusal(user_id, device_id, tool_name)
         if _br:
             return {"success": False, "error": _br, "error_code": "shared_executor_browser_disabled"}
+        _cu = _shared_computer_use_refusal(user_id, device_id, tool_name)
+        if _cu:
+            return {"success": False, "error": _cu, "error_code": "shared_executor_computer_use_disabled"}
     elif _xshare.is_shared_id(device_id):
         # 组合 id 却没有授权（已撤权 / 伪造）：与「未注册」同一种失败，不说明原因。
         return {"success": False, "error": f"Executor {device_id} is not available", "error_code": "executor_not_registered"}

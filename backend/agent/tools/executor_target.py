@@ -247,6 +247,43 @@ def browser_device_required_refusal(
     }
 
 
+def computer_use_device_required_refusal(
+    *,
+    function_name: str,
+    online_executors: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """桌面控制工具缺 ``device_id`` 时的拒绝（**不回落到会话默认执行端**）。
+
+    与浏览器工具同理：屏幕与键鼠输入是物理设备独占资源，必须由本次调用显式指定目标机器，
+    绝不能依赖用户不可见的会话默认绑定而误控其它电脑。
+    """
+    candidates = [
+        {
+            "device_id": ex.get("device_id"),
+            "device_name": ex.get("device_name"),
+            "online": bool(ex.get("online")),
+        }
+        for ex in (online_executors or [])
+        if "executor.computer_use" in (ex.get("capabilities") or [])
+    ]
+    if candidates:
+        hint = (
+            "桌面控制（Computer Use）直接操作目标电脑的屏幕与键鼠，必须显式指定 device_id。"
+            f"请在本次调用带上 device_id（可选：{', '.join(str(c['device_name'] or c['device_id']) for c in candidates)}）。"
+        )
+    else:
+        hint = "当前没有具备桌面控制能力（executor.computer_use）的在线执行端 —— 需要在目标 macOS 或 Windows 机器上运行 FlopsDesktop。"
+    return {
+        "success": False,
+        "error": f"{function_name} requires an explicit device_id (computer use tools never fall back to the session default executor).",
+        "error_code": "computer_use_device_id_required",
+        "requires_device_id": True,
+        "tool_name": function_name,
+        "computer_use_executors": candidates,
+        "hint": hint,
+    }
+
+
 __all__ = [
     "SESSION_SCOPED_TOOLS",
     "session_owner_routing",
@@ -257,4 +294,5 @@ __all__ = [
     "bound_device_offline_refusal",
     "no_target_refusal",
     "browser_device_required_refusal",
+    "computer_use_device_required_refusal",
 ]

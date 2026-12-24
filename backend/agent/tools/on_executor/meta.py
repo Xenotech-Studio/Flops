@@ -13,21 +13,24 @@ PACKAGES = [
         # llm_system/prompts.py 的 format_tool_packages），所以这条简介必须把
         # "里面有什么"说全，否则子包等于被埋起来。
         "path": "/tools/on_executor",
-        "name": "执行端本机能力（命令行 / 终端 / 内建浏览器）",
+        "name": "执行端本机能力（命令行 / 终端 / 内建浏览器 / 桌面操作）",
         "description": (
             "用户那台已连接设备上的本机能力总入口。**用户说「浏览器/CoBrowser/browser use/打开某个网站」→ cobrowser；"
+            "「操作桌面/点桌面上的某个软件/截屏看屏幕/Computer Use」→ computer_use；"
             "「打开终端/命令行」「在终端里接着敲」「跑要交互的程序」→ cocoder；"
             "「跑一下这条命令拿结果」「我电脑上的文件」→ basic。要找的都在这里。**"
-            "打开本包会露出三个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、"
+            "打开本包会露出四个子包：**basic**（读写本机文件、列目录、跑命令、本机文件↔可分享链接）、"
             "**cocoder**（Cocoder 工作区的**终端面板**——真交互式终端：开命令行、在终端里连着敲、接管用户那个终端、"
             "跑要输入/要 TTY 的程序；跟 basic 那种跑完就退、不留状态的一次性命令**不是一回事**）、"
             "**cobrowser**（FlopsDesktop 内建浏览器 CoBrowser——**和用户同一个浏览器、同一份登录态**，"
-            "能打开网页、点击、输入、截图）。"
+            "能打开网页、点击、输入、截图）、"
+            "**computer_use**（FlopsDesktop 跨平台桌面控制——macOS / Windows 截屏及屏幕尺寸、鼠标移动/点击/滚动、键盘输入，"
+            "须用户在目标桌面端显式开启授权且操作全程可见）。"
             "只想搜公开资料、读静态页面时不必来这里，用 /tools/web_search 更直接。需有在线执行端。"
         ),
         "system_prompt": """## 执行端本机能力（已打开）
 
-这里是用户**那台设备本机**的能力。三个子包各管一摊，**它们的工具不随本包一起可用**——
+这里是用户**那台设备本机**的能力。四个子包各管一摊，**它们的工具不随本包一起可用**——
 先 `open_tool_packages(["<子包路径>"])` 打开对应子包，再调用其中的工具。
 
 ### 怎么选
@@ -45,6 +48,11 @@ PACKAGES = [
   **用户说「浏览器」「CoBrowser」「browser use」「打开/看看某个网站」，指的就是它。**
   要点是：**你和用户共用同一个浏览器实例与同一份登录态**——用户自己登录过的站点，你直接就能操作，
   不需要凭据；页面能点击、输入、滚动、截图、处理弹窗。
+
+- **`/tools/on_executor/computer_use`** — **FlopsDesktop 桌面控制（Computer Use，macOS / Windows）**。
+  当目标不是网页或命令行，而是桌面原生应用/系统界面时使用：查看屏幕尺寸与权限状态、截屏、移动/点击/滚动鼠标、
+  输入文本与按键。须显式指定 `device_id`、且由用户在目标桌面端显式开启授权后才可执行。能用 `basic`、`cocoder`
+  或 `cobrowser` 直接完成的事优先用对应专用包，不要滥用桌面像素操作。
 
 ### 浏览器 vs 网页搜索，别选错
 
@@ -181,5 +189,33 @@ PACKAGES = [
 - **多标签**：`local_browser_tabs(op="list")` 看有哪些页；op=new/select/close 管理。绝大多数操作都在当前活动标签上进行，无需先切换。
 - **越权与安全**：只操作与当前任务相关的页面；不要在与用户意图无关的站点上执行破坏性动作（下单、删除、转账等）前应向用户确认。
 - 该浏览器有独立持久化分区，用户登录过的站点重启后仍在登录态；你无需、也无法拿到明文 cookie。""",
+    },
+    {
+        "path": "/tools/on_executor/computer_use",
+        "name": "桌面控制工具包（Computer Use · macOS / Windows）",
+        "description": (
+            "跨平台桌面控制（macOS / Windows）：查看显示器尺寸与授权就绪状态（local_computer_screen_info）、"
+            "截取桌面画面并附带逻辑坐标系尺寸（local_computer_screenshot）、鼠标移动/点击/滚动"
+            "（local_computer_mouse_move / local_computer_mouse_click / local_computer_mouse_scroll）、"
+            "Unicode 文本输入与按键/快捷键（local_computer_type / local_computer_press_key）。"
+            "仅当在线桌面端具备 executor.computer_use 能力、打开本包、且显式指定 device_id 时可用；"
+            "目标桌面端还须由用户显式开启 Computer Use 开关（macOS 另须授予屏幕录制/辅助功能权限），操作期间桌面可见状态条。"
+        ),
+        "system_prompt": """## 桌面控制工具包（Computer Use，已打开）
+
+你可以在用户显式授权的 macOS / Windows 桌面端上观察屏幕并发送鼠标与键盘输入。
+
+**核心安全与授权边界**
+- **必须显式传 `device_id`**：桌面控制永远不回落到会话默认执行端，也绝不开放给共享设备。
+- **用户授权与可见性**：用户必须在 FlopsDesktop 设置中显式开启「桌面控制（Computer Use）」开关（macOS 还须具备对应系统权限）；每次截屏、鼠标、键盘操作都会在目标桌面上显示可见的活动提示条，用户可随时点「立即停止」。
+- **遇到未授权/缺权限时**：如实向用户说明返回的错误码与缺少的开关/权限（macOS 可引导用户在 FlopsDesktop 设置页完成拖拽授权），不要反复盲试，更不要尝试用命令行修改系统 TCC。
+
+**统一跨平台坐标与操作闭环**
+1. 先调 `local_computer_screen_info(device_id=...)` 查看显示器列表、逻辑尺寸与授权/权限状态（只读，不截屏）。
+2. 需要观察画面时调 `local_computer_screenshot(device_id=..., display_id=...)`；下一轮你会直接看到截图。
+3. **统一坐标系**：所有鼠标坐标 `(x, y)` 均为目标显示器左上角 `(0, 0)` 起的**逻辑坐标（DIP）**，范围为 `[0, logical_width) × [0, logical_height)`。截图默认按逻辑尺寸采样，若因尺寸过大发生缩放，请按返回的 `logical_width`/`logical_height`（或 `coord_scale_x`/`coord_scale_y`）换算。
+4. **统一滚轮方向**：`delta_y > 0` 向下滚动（内容向上移），`delta_y < 0` 向上滚动；`delta_x > 0` 向右滚动。
+5. **统一跨平台快捷键**：`local_computer_press_key` 的 `modifiers` 支持 `"primary"`（macOS 自动映射为 Command，Windows 自动映射为 Ctrl），以及显式 `"cmd"`/`"meta"`/`"ctrl"`/`"alt"`/`"shift"`。
+6. 每次关键交互后再截屏核对结果；不要在用户未授权的范围或无关窗口内乱点、不要在未确认前执行高风险破坏性操作。""",
     },
 ]

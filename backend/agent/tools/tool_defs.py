@@ -1223,6 +1223,154 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             }
         }
     },
+    # ── 桌面控制（Computer Use，macOS / Windows 统一跨平台契约）──
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_screen_info",
+            "description": (
+                "只读查询目标桌面端的显示器列表（display_id、主屏标记、逻辑尺寸与物理尺寸、scale_factor）、"
+                "当前鼠标逻辑位置、操作系统平台、用户 Computer Use 总开关状态以及权限/会话就绪状态（不截屏、不操作桌面）。"
+                "必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_screenshot",
+            "description": (
+                "在用户已开启桌面控制授权的前提下，截取指定显示器（默认主屏）的当前桌面画面，并返回精确的逻辑坐标尺寸"
+                "（display_id、logical_width、logical_height、origin_x、origin_y、scale_factor、image_width、image_height）。"
+                "下一轮可直接看到截图；操作期间目标桌面显示可见状态条。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "display_id": {"type": "string", "description": "可选。目标显示器 ID（来自 local_computer_screen_info）；省略时截取主显示器。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_mouse_move",
+            "description": (
+                "将鼠标光标移动到目标显示器逻辑坐标 (x, y)（原点 (0,0) 为目标显示器左上角，单位 DIP，与 local_computer_screenshot 返回的 logical_width/logical_height 一致）。"
+                "必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "目标显示器内逻辑 X 坐标（0 <= x < logical_width）。"},
+                    "y": {"type": "number", "description": "目标显示器内逻辑 Y 坐标（0 <= y < logical_height）。"},
+                    "display_id": {"type": "string", "description": "可选。目标显示器 ID；省略时使用主显示器。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_mouse_click",
+            "description": (
+                "在目标显示器逻辑坐标 (x, y) 执行鼠标点击（支持单击/双击/三击、左/右/中键与修饰键）。"
+                "坐标单位为目标显示器逻辑 DIP（与 local_computer_screenshot 返回一致）。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "目标显示器内逻辑 X 坐标。"},
+                    "y": {"type": "number", "description": "目标显示器内逻辑 Y 坐标。"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left", "description": "鼠标按键：left（默认）/ right / middle。"},
+                    "click_count": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "连击次数：1=单击（默认），2=双击，3=三击。"},
+                    "modifiers": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["primary", "cmd", "meta", "ctrl", "alt", "shift"]},
+                        "description": "可选。点击期间按住的修饰键；primary 在 macOS 映射为 cmd，在 Windows 映射为 ctrl。",
+                    },
+                    "display_id": {"type": "string", "description": "可选。目标显示器 ID；省略时使用主显示器。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_mouse_scroll",
+            "description": (
+                "在目标显示器逻辑坐标 (x, y) 发送鼠标滚轮事件。统一跨平台方向：delta_y > 0 向下滚动（页面内容上移），"
+                "delta_y < 0 向上滚动；delta_x > 0 向右滚动，delta_x < 0 向左滚动。单位为近似滚动步进像素/增量。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number", "description": "滚动位置的目标显示器逻辑 X 坐标。"},
+                    "y": {"type": "number", "description": "滚动位置的目标显示器逻辑 Y 坐标。"},
+                    "delta_x": {"type": "number", "default": 0, "description": "水平滚动量（>0 向右，<0 向左），默认 0。"},
+                    "delta_y": {"type": "number", "default": 0, "description": "垂直滚动量（>0 向下，<0 向上），默认 0。delta_x 与 delta_y 至少一个非 0。"},
+                    "display_id": {"type": "string", "description": "可选。目标显示器 ID；省略时使用主显示器。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["x", "y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_type",
+            "description": (
+                "向当前桌面焦点输入 Unicode 文本字符串（支持中英文、数字与常见符号；按需先点击目标输入框获得焦点）。"
+                "单次最多 2000 字符；特殊功能键或组合快捷键请用 local_computer_press_key。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要输入的非空文本（上限 2000 字符）。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_press_key",
+            "description": (
+                "向当前桌面焦点发送单个功能键或快捷键组合（如 enter、tab、escape、backspace、up/down/left/right、f1..f12、a..z、0..9）。"
+                "modifiers 支持跨平台 primary（macOS→cmd，Windows→ctrl）以及 cmd/meta/ctrl/alt/shift。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "按键名，例如 enter、tab、escape、backspace、delete、space、up、down、left、right、home、end、page_up、page_down、f1..f12、a..z、0..9。"},
+                    "modifiers": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["primary", "cmd", "meta", "ctrl", "alt", "shift"]},
+                        "description": "可选。修饰键列表；primary 在 macOS 映射为 cmd，在 Windows 映射为 ctrl。",
+                    },
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["key"],
+            },
+        },
+    },
 ]
 
 
@@ -1290,6 +1438,14 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_wait_cancel": ["executor.browser", "executor.browser.wait"],
     # 跨机中继（非 LLM 工具，无 schema）：远端 UI 经 /api/cobrowser/exec 直连本机浏览器，能力门同 browser。
     "local_browser_relay": ["executor.browser"],
+    # 桌面控制（Computer Use，macOS / Windows）——仅运行 FlopsDesktop 且暴露桌面桥的桌面执行端可用
+    "local_computer_screen_info": ["executor.computer_use"],
+    "local_computer_screenshot": ["executor.computer_use"],
+    "local_computer_mouse_move": ["executor.computer_use"],
+    "local_computer_mouse_click": ["executor.computer_use"],
+    "local_computer_mouse_scroll": ["executor.computer_use"],
+    "local_computer_type": ["executor.computer_use"],
+    "local_computer_press_key": ["executor.computer_use"],
     # 仅供 bg_tasks 详情 HTTP 端点内部使用，不进 agent 工具包
     "local_task_detail": ["executor.task.detail"],
     "local_typer_test": [],
@@ -1310,6 +1466,12 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
 # 长在某台机器上的资源，开在哪台必须是本次调用的明确选择；"默认用哪台"只留在前端视图层。
 BROWSER_TOOL_NAMES = frozenset(
     name for name, caps in LOCAL_TOOL_CAPABILITY_REQUIREMENTS.items() if "executor.browser" in caps
+)
+
+# 桌面控制工具集合：同浏览器工具，从能力表派生。必须显式带 device_id（不吃会话默认执行端），
+# 且在共享设备上默认禁止（见 executor_sharing.SHARED_BLOCKED_CAPABILITY_PREFIXES）。
+COMPUTER_USE_TOOL_NAMES = frozenset(
+    name for name, caps in LOCAL_TOOL_CAPABILITY_REQUIREMENTS.items() if "executor.computer_use" in caps
 )
 
 
@@ -1363,6 +1525,16 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
         "local_browser_unshare_window",
         "local_browser_wait_change",
         "local_browser_wait_cancel",
+    ],
+    # 桌面控制工具包（虚拟包：工具由桌面执行端 Electron 主进程经回环桥提供，服务端无 handler）。
+    "/tools/on_executor/computer_use": [
+        "local_computer_screen_info",
+        "local_computer_screenshot",
+        "local_computer_mouse_move",
+        "local_computer_mouse_click",
+        "local_computer_mouse_scroll",
+        "local_computer_type",
+        "local_computer_press_key",
     ],
     # 统一 subagent 工具包（与 executor 解耦：有些 agent 类型才需要 executor）
     "/tools/subagent": [
