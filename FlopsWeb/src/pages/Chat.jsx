@@ -10748,6 +10748,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   draftsSectionMode="session"
                   currentConversationId={conversationId}
                   conversationTitleById={conversationTitleById}
+                  agentDisplayName={composerAgentLabel}
                   getAuthHeaders={getAuthHeaders}
                   headerSlot={
                     <SidebarModeSwitcher
@@ -10850,6 +10851,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                   activeDocId={cowriterActiveDocId}
                   conversationId={conversationId}
                   conversationTitleById={conversationTitleById}
+                  agentDisplayName={composerAgentLabel}
                   getKConvWire={getCurrentConversationKConvWire}
                   serverBaseUrl=""
                   getAuthHeaders={getAuthHeaders}
@@ -11977,6 +11979,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               draftsSectionMode="session"
               currentConversationId={conversationId}
               conversationTitleById={conversationTitleById}
+              agentDisplayName={composerAgentLabel}
               getAuthHeaders={getAuthHeaders}
               onPickDocument={(id, detail) => {
                 setComposerFlowdocPickOpen(false);

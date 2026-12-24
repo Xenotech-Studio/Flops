@@ -1410,6 +1410,7 @@ export default function CowriterDocPane({
   activeDocId,
   conversationId,
   conversationTitleById = null,
+  agentDisplayName = '',
   serverBaseUrl = '',
   getAuthHeaders,
   token,
@@ -1905,6 +1906,7 @@ export default function CowriterDocPane({
           draftsSectionMode="session"
           currentConversationId={conversationId}
           conversationTitleById={conversationTitleById}
+          agentDisplayName={agentDisplayName}
           getAuthHeaders={getAuthHeaders}
         />
       ) : null}

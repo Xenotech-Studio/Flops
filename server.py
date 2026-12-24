@@ -24975,7 +24975,9 @@ async def delete_conversation(
     """删除对话"""
     key = f"conversation:{user_id}:{conversation_id}"
     _cascade = str(request.query_params.get("cascade") or "").strip().lower() in ("1", "true", "yes")
-    _delete_drafts = str(request.query_params.get("delete_drafts") or "").strip().lower() in ("1", "true", "yes")
+    # 用户确认：对话删除时默认随之删除该对话草稿区（已转正文档不受影响）；显式 ?delete_drafts=false 可保留。
+    _raw_del_drafts = str(request.query_params.get("delete_drafts") or "").strip().lower()
+    _delete_drafts = _raw_del_drafts not in ("0", "false", "no")
     try:
         has_rt = await _realtime_call_manager.has_active_call_async(
             user_id, conversation_id, fail_closed=True
@@ -25004,6 +25006,19 @@ async def delete_conversation(
                     "message": "A realtime call is still stopping on another worker; retry deletion shortly.",
                 },
             )
+
+    def _preflight_delete_sync() -> Tuple[str, Any]:
+        assert redis_client_user is not None
+        raw_meta = redis_client_user.get(key)
+        if not raw_meta and not hybrid_store.conversation_exists(conversation_id, user_id):
+            return ("not_found", None)
+        _unupgraded = list_unupgraded_encrypted_children(redis_client_user, user_id, conversation_id)
+        if _unupgraded and not _cascade:
+            return ("conflict", _unupgraded)
+        targets: List[str] = [conversation_id]
+        if _unupgraded and _cascade:
+            targets.extend(_unupgraded)
+        return ("ok", targets)
 
     def _delete_conversation_sync() -> Tuple[str, Any]:
         assert redis_client_user is not None
@@ -25101,6 +25116,49 @@ async def delete_conversation(
                 )
         return ("ok", (pins_val, deleted_cids))
 
+    preflight_tag, preflight_payload = await asyncio.to_thread(_preflight_delete_sync)
+    if preflight_tag == "not_found":
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if preflight_tag == "conflict":
+        _unupgraded_pre = cast(List[Any], preflight_payload)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "encrypted_children_depend_on_this",
+                "message": (
+                    f"此对话托管着 {len(_unupgraded_pre)} 个加密子对话的密钥；直接删除会让它们永久无法解密。"
+                    "请先在客户端打开这些子对话（会自动升级为独立加密），或用 cascade=true 连同它们一起删除。"
+                ),
+                "children": _unupgraded_pre,
+            },
+        )
+    preflight_cids = cast(List[str], preflight_payload)
+
+    # 先清理 FlowDoc 中仍属于被删对话草稿区的目录（采用原子 WATCH batch-delete，绝不触碰已转正文档或 /tmp）。
+    # 若草稿清理失败，则在删除 SQLite/Redis 对话之前中止并返回错误，避免对话已删而草稿静默残留；用户可安全重试。
+    _fd_auth = (request.headers.get("Authorization") or "").strip() or None
+    _fd_base, _fd_header = _get_flowdoc_config(user_id, conversation_id, flops_authorization=_fd_auth)
+    _cleanup_by_cid: Dict[str, Any] = {}
+    if _delete_drafts:
+        for _pre_cid in preflight_cids:
+            _cres = await cleanup_session_draft_folder(
+                base_url=_fd_base,
+                auth_header=_fd_header,
+                user_id=user_id,
+                conversation_id=_pre_cid,
+            )
+            _cleanup_by_cid[_pre_cid] = _cres
+            if not _cres.get("ok"):
+                _err_status = 409 if int(_cres.get("http_status") or 0) == 409 else 503
+                raise HTTPException(
+                    status_code=_err_status,
+                    detail={
+                        "code": "draft_cleanup_failed",
+                        "message": "清理本对话草稿区失败，为避免草稿残留已取消删除对话，请稍后重试。",
+                        "drafts_cleanup_by_conversation": _cleanup_by_cid,
+                    },
+                )
+
     status_tag, payload = await asyncio.to_thread(_delete_conversation_sync)
     if status_tag == "not_found":
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -25133,19 +25191,18 @@ async def delete_conversation(
         )
     except Exception:
         pass
-    # 对话删除默认保留草稿箱；仅当用户显式传 delete_drafts=true 时才清理本次已删对话（含 cascade 子对话）的草稿目录。
     if _delete_drafts:
-        _fd_auth = (request.headers.get("Authorization") or "").strip() or None
-        _fd_base, _fd_header = _get_flowdoc_config(user_id, conversation_id, flops_authorization=_fd_auth)
-        _cleanup_by_cid: Dict[str, Any] = {}
-        for _del_cid_d in deleted_cids_out:
-            _cleanup_by_cid[_del_cid_d] = await cleanup_session_draft_folder(
-                base_url=_fd_base,
-                auth_header=_fd_header,
-                user_id=user_id,
-                conversation_id=_del_cid_d,
-            )
-        _primary_cleanup = _cleanup_by_cid.get(conversation_id, {"deleted": False, "reason": "not_found"})
+        for _extra_cid in deleted_cids_out:
+            if _extra_cid not in _cleanup_by_cid:
+                _cleanup_by_cid[_extra_cid] = await cleanup_session_draft_folder(
+                    base_url=_fd_base,
+                    auth_header=_fd_header,
+                    user_id=user_id,
+                    conversation_id=_extra_cid,
+                )
+        _primary_cleanup = _cleanup_by_cid.get(
+            conversation_id, {"ok": True, "deleted": False, "reason": "not_found"}
+        )
         return {
             "message": "Conversation deleted successfully",
             "drafts_retained": False,

@@ -42,8 +42,9 @@ from agent.conversation_system.data import conversation as _conversation_data
 from agent.conversation_system.data.hybrid_store import get_conv_messages
 from agent.crypto_system.crypto_context import get_active_kconv
 from agent.tools.flowdoc.client import (
+    FlowDocBatchDeleteError,
+    batch_delete_items,
     create_tree_item,
-    delete_item,
     get_item,
     get_tree,
     update_tree_item,
@@ -2021,49 +2022,123 @@ async def cleanup_session_draft_folder(
     auth_header: str,
     user_id: str,
     conversation_id: str,
+    max_conflict_retries: int = 3,
 ) -> Dict[str, Any]:
-    """显式清理指定对话的 `/tmp/session-drafts-<sessionid>/`（仅在用户明确选择 delete_drafts=true 时调用）。
+    """清理指定对话的 `/tmp/session-drafts-<sessionid>/`（对话删除时默认调用）。
 
-    严格只删除匹配该 `conversation_id` 的会话草稿文件夹，绝不删除 `/tmp` 或其他会话草稿。
+    安全与并发保证：
+    - 严格只定位仍属于该 `conversation_id` 的会话草稿文件夹，绝不删除 `/tmp`、歧义目录、
+      其他对话草稿，或已移入正式目录的转正文档；
+    - 使用 FlowDoc 原子 `POST /api/tree/items/batch-delete`（Redis WATCH + MULTI/EXEC +
+      FlowBase 软删恢复），若用户在删除窗口内将某文档拖拽转正，WATCH 触发 409 冲突并
+      重新拉树重试，绝不误删并发转正文档；
+    - FlowDoc 不可达、鉴权缺失或多次冲突仍未收敛时返回 `ok=False`，由上层中止对话删除以防
+      草稿静默残留（支持重试）。
     """
     uid = (user_id or "").strip()
     sid = _normalize_session_id(conversation_id)
     if not uid or not sid:
-        return {"deleted": False, "reason": "invalid_identity"}
-    if not base_url or not auth_header:
-        return {"deleted": False, "reason": "flowdoc_unconfigured"}
+        return {
+            "ok": False,
+            "deleted": False,
+            "error_code": "invalid_identity",
+            "http_status": 400,
+            "reason": "invalid_identity",
+            "deleted_folder_ids": [],
+        }
+    if not base_url:
+        # 当前环境未启用 FlowDoc 服务时无需清理，安全放行对话删除
+        return {
+            "ok": True,
+            "deleted": False,
+            "reason": "flowdoc_unconfigured",
+            "deleted_folder_ids": [],
+        }
+    if not auth_header:
+        return {
+            "ok": False,
+            "deleted": False,
+            "error_code": "flowdoc_auth_unavailable",
+            "http_status": 503,
+            "reason": "FlowDoc auth header unavailable",
+            "deleted_folder_ids": [],
+        }
 
+    attempts = max(1, int(max_conflict_retries))
     local_lock = _local_lock_for_user(uid)
     async with local_lock:
         dist_handle = await _acquire_distributed_lock(uid)
         try:
-            flat = await get_tree(base_url, auth_header)
-            index = classify_draft_tree(flat)
-            folder_ids = [
-                fid
-                for fid in index.session_folder_ids_by_session.get(sid, ())
-                if not index.is_tmp_root(fid) and not index.is_ambiguous(fid)
-            ]
-            if not folder_ids:
-                _clear_cached_draft_folder_id(uid, sid)
-                return {"deleted": False, "reason": "not_found", "deleted_folder_ids": []}
-
-            deleted_ids: List[str] = []
-            errors: List[str] = []
-            for fid in folder_ids:
+            for attempt in range(attempts):
                 try:
-                    await delete_item(base_url, auth_header, fid)
-                    deleted_ids.append(fid)
+                    flat = await get_tree(base_url, auth_header)
                 except Exception as exc:
-                    errors.append(f"{fid}: {exc}")
-            _clear_cached_draft_folder_id(uid, sid)
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": "flowdoc_tree_unavailable",
+                        "http_status": 503,
+                        "reason": str(exc),
+                        "deleted_folder_ids": [],
+                    }
+                index = classify_draft_tree(flat)
+                folder_ids = [
+                    fid
+                    for fid in index.session_folder_ids_by_session.get(sid, ())
+                    if not index.is_tmp_root(fid) and not index.is_ambiguous(fid)
+                ]
+                if not folder_ids:
+                    _clear_cached_draft_folder_id(uid, sid)
+                    return {
+                        "ok": True,
+                        "deleted": False,
+                        "reason": "not_found",
+                        "deleted_folder_ids": [],
+                    }
+
+                try:
+                    res = await batch_delete_items(base_url, auth_header, folder_ids)
+                except FlowDocBatchDeleteError as exc:
+                    # 并发移动（如文档转正）触发 WATCH 409 或目标已被并发删除 404 → 重新拉树收敛
+                    if exc.status_code in (404, 409) and attempt + 1 < attempts:
+                        await asyncio.sleep(0.05 * (attempt + 1))
+                        continue
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": exc.error_code or (
+                            "batch_delete_conflict" if exc.status_code == 409 else "batch_delete_failed"
+                        ),
+                        "http_status": exc.status_code,
+                        "reason": str(exc),
+                        "deleted_folder_ids": [],
+                    }
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "deleted": False,
+                        "error_code": "flowdoc_delete_failed",
+                        "http_status": 503,
+                        "reason": str(exc),
+                        "deleted_folder_ids": [],
+                    }
+
+                _clear_cached_draft_folder_id(uid, sid)
+                deleted_ids = cast(List[str], res.get("deleted_ids") or folder_ids)
+                return {
+                    "ok": True,
+                    "deleted": True,
+                    "deleted_folder_ids": folder_ids,
+                    "deleted_ids": deleted_ids,
+                }
             return {
-                "deleted": len(deleted_ids) > 0 and not errors,
-                "deleted_folder_ids": deleted_ids,
-                "errors": errors or None,
+                "ok": False,
+                "deleted": False,
+                "error_code": "batch_delete_conflict",
+                "http_status": 409,
+                "reason": "Draft folder changed concurrently; retry deletion",
+                "deleted_folder_ids": [],
             }
-        except Exception as exc:
-            return {"deleted": False, "reason": str(exc)}
         finally:
             await _release_distributed_lock(dist_handle)
 

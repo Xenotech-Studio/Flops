@@ -207,6 +207,7 @@ export default function CowriterFlowDocTreeSidebar({
   currentConversationId = "",
   conversationTitleById = null,
   getAuthHeaders = null,
+  agentDisplayName = "",
 }) {
   const [flat, setFlat] = useState([]);
   const [rootId, setRootId] = useState(null);
@@ -747,7 +748,7 @@ export default function CowriterFlowDocTreeSidebar({
                                 >
                                   {CURRENT_SESSION_DRAFTS_FOLDER_TITLE}
                                 </span>
-                                <CurrentSessionDraftsHelpHint />
+                                <CurrentSessionDraftsHelpHint agentName={agentDisplayName} />
                                 {showCurrentOpenDot ? (
                                   <span className="cowriter-flowdoc-tree-open-marker" aria-hidden>
                                     ·

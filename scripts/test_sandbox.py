@@ -155,6 +155,7 @@ class TestSandbox:
         self.log = None
         self.environ = None
         self.config_transport_key = None
+        self.config_flowdoc_url = None
         self.config_module_added = False
         self.old_tempdir = tempfile.tempdir
         self.shared = False
@@ -248,6 +249,8 @@ class TestSandbox:
                 self.config_module_added = True
             self.config_transport_key = getattr(config, 'FLOPS_TRANSPORT_PRIVATE_KEY_PATH', None)
             config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = str(transport_key_path)
+            self.config_flowdoc_url = getattr(config, 'FLOWDOC_API_BASE_URL', None)
+            config.FLOWDOC_API_BASE_URL = ''
             install_guards(self.root, self.socket)
             atexit.register(self.close)
             return self
@@ -330,6 +333,11 @@ class TestSandbox:
             else:
                 config.FLOPS_TRANSPORT_PRIVATE_KEY_PATH = self.config_transport_key
             self.config_transport_key = None
+            if self.config_flowdoc_url is None:
+                config.__dict__.pop('FLOWDOC_API_BASE_URL', None)
+            else:
+                config.FLOWDOC_API_BASE_URL = self.config_flowdoc_url
+            self.config_flowdoc_url = None
             if self.config_module_added:
                 sys.modules.pop('config', None)
                 self.config_module_added = False

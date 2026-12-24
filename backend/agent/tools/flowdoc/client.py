@@ -206,6 +206,15 @@ async def create_document(base_url: str, auth_header: str, title: str, parent_id
         return data.get("item", {})
 
 
+class FlowDocBatchDeleteError(Exception):
+    """FlowDoc 原子批量删除失败（携带 HTTP 状态码与服务端 error_code 供并发重试/失败判定）。"""
+
+    def __init__(self, status_code: int, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.error_code = str(error_code or "")
+
+
 async def delete_item(base_url: str, auth_header: str, item_id: str) -> Dict[str, Any]:
     """删除 FlowDoc 中的单个文档或文件夹（递归删除子项）。"""
     if not base_url:
@@ -221,6 +230,40 @@ async def delete_item(base_url: str, auth_header: str, item_id: str) -> Dict[str
         if not data.get("ok"):
             raise Exception(data.get("error", "Failed to delete item"))
         return data
+
+
+async def batch_delete_items(
+    base_url: str,
+    auth_header: str,
+    item_ids: List[str],
+) -> Dict[str, Any]:
+    """调用 FlowDoc 原子 WATCH+MULTI/EXEC 批量删除接口（POST /api/tree/items/batch-delete）。
+
+    并发移动（如文档转正）修改树结构时，flowdoc-server 会因 Redis WATCH 返回 409
+    `batch_delete_conflict`，绝不误删并发移出的节点。
+    """
+    if not base_url:
+        raise ValueError("FLOWDOC_API_BASE_URL is not set")
+    clean_ids = [str(x).strip() for x in item_ids if str(x or "").strip()]
+    if not clean_ids:
+        return {"success": True, "deleted_ids": [], "deleted_root_ids": []}
+    async with httpx.AsyncClient(trust_env=False, headers=origin_headers()) as client:
+        r = await client.post(
+            f"{base_url.rstrip('/')}/api/tree/items/batch-delete",
+            headers=_headers(auth_header),
+            json={"item_ids": clean_ids},
+            timeout=20.0,
+        )
+        try:
+            raw_data: Any = r.json()
+        except Exception:
+            raw_data = {}
+        payload: Dict[str, Any] = cast(Dict[str, Any], raw_data) if isinstance(raw_data, dict) else {}
+        if r.status_code != 200 or not payload.get("success"):
+            err_code = str(payload.get("error_code") or "")
+            err_msg = str(payload.get("error") or payload.get("detail") or f"HTTP {r.status_code}")
+            raise FlowDocBatchDeleteError(r.status_code, err_code, err_msg)
+        return payload
 
 
 async def move_item(base_url: str, auth_header: str, item_id: str, parent_id: str) -> Dict[str, Any]:

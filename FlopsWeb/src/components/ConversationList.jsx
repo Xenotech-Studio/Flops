@@ -1194,6 +1194,9 @@ export default function ConversationList({
         clearArchivingOut(sid);
         onConversationDeletedRef.current?.(sid);
         void onRefreshArchivesRef.current?.();
+        try {
+          window.dispatchEvent(new CustomEvent('flowdocDocTreeChanged'));
+        } catch { /* ignore */ }
         setUnarchiveInIds((prev) => {
           if (!prev.has(sid)) return prev;
           const n = new Set(prev);
@@ -1219,6 +1222,15 @@ export default function ConversationList({
         ) {
           navigate('/');
         }
+      } else {
+        let msg = `删除对话失败（HTTP ${response.status}）`;
+        try {
+          const errJson = await response.json();
+          const detail = errJson?.detail;
+          if (typeof detail === 'string' && detail.trim()) msg = detail.trim();
+          else if (detail && typeof detail.message === 'string' && detail.message.trim()) msg = detail.message.trim();
+        } catch { /* ignore */ }
+        alert(msg);
       }
     } catch (error) {
       if (activeAccountKeyRef.current === capturedKey) {

@@ -2,21 +2,37 @@ import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CircleHelp } from "lucide-react";
 import "./ModelCapabilityIcons.css";
+import {
+  CURRENT_SESSION_DRAFTS_HELP_TEXT,
+  DEFAULT_DRAFT_AGENT_NAME,
+  buildCurrentSessionDraftsHelpText,
+  normalizeDraftTooltipAgentName,
+} from "./currentSessionDraftsHelpText.js";
 
-export const CURRENT_SESSION_DRAFTS_HELP_TEXT =
-  "用于存放本对话研究过程中的临时资料，正式文档仍放在正式目录。";
+export {
+  CURRENT_SESSION_DRAFTS_HELP_TEXT,
+  DEFAULT_DRAFT_AGENT_NAME,
+  buildCurrentSessionDraftsHelpText,
+  normalizeDraftTooltipAgentName,
+};
 
 /**
  * 聊天文档侧栏「本对话草稿区」标题右侧的低调问号说明按钮。
  *
  * - 支持鼠标 hover 与键盘 Tab 聚焦（Escape 可关闭）；
  * - tooltip 经 portal 挂到 document.body 并按视口边界夹紧，避免被窄侧栏或滚动容器裁剪；
- * - 点击/触摸/按键均阻止冒泡，不会触发父级文件夹行折叠。
+ * - 点击/触摸/按键均阻止冒泡，不会触发父级文件夹行折叠；
+ * - 实时跟随当前对话所选 Agent 名称（缺省 Flops）。
  */
 export default function CurrentSessionDraftsHelpHint({
-  text = CURRENT_SESSION_DRAFTS_HELP_TEXT,
+  agentName = "",
+  text,
   label = "本对话草稿区说明",
 }) {
+  const resolvedText =
+    typeof text === "string" && text.trim()
+      ? text
+      : buildCurrentSessionDraftsHelpText(agentName);
   const anchorRef = useRef(null);
   const tipRef = useRef(null);
   const tipId = useId();
@@ -53,7 +69,7 @@ export default function CurrentSessionDraftsHelpHint({
       window.removeEventListener("scroll", place, true);
       observer?.disconnect();
     };
-  }, [open, text]);
+  }, [open, resolvedText]);
 
   return (
     <>
@@ -104,7 +120,7 @@ export default function CurrentSessionDraftsHelpHint({
                 visibility: position ? "visible" : "hidden",
               }}
             >
-              {text}
+              {resolvedText}
             </div>,
             document.body,
           )
