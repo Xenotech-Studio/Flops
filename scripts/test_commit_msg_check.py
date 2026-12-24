@@ -66,8 +66,20 @@ class CommitMessagePolicyTest(unittest.TestCase):
         self.check_message('fix: valid title\n\nGenerated with [Claude Code](https://example.com)\n', False)
 
     def test_existing_title_and_breaking_change_rules(self):
-        for title in ('bad title', 'Feat: uppercase', 'feat:add Codex login', 'feat:  extra space', 'fix!: missing explanation'):
+        for title in (
+            'bad title',
+            'Feat: uppercase',
+            'Security: uppercase',
+            'security:missing space',
+            'security!: missing explanation',
+            'feat:add Codex login',
+            'feat:  extra space',
+            'fix!: missing explanation',
+        ):
             self.check_message(title + '\n', False)
+        self.check_message('security: harden parser\n')
+        self.check_message('security(flops-chat-ui): block unverified card excerpts\n')
+        self.check_message('security(api)!: tighten verification\n\nBREAKING CHANGE: reject unsigned tokens\n')
         self.check_message('feat(api)!: add Codex login\n\nBREAKING CHANGE: requires login\n')
         self.check_message('chore(release): bump version\n')
 

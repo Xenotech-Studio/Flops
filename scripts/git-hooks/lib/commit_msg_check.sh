@@ -53,13 +53,13 @@ title="$(awk '!/^#/ && NF { print; exit }' "$msg_file")"
 # Conventional Commits 的收紧实现：类型全小写（大小写敏感，规范建议团队自定，
 # 本仓选全小写）；可带 (范围)，范围内 / \ , 等分隔符均可；破坏性变更在冒号前
 # 加 !（feat!: 或 feat(api)!:）；冒号必须半角 : 且后面恰好一个空格；描述非空。
-types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|security'
 scope='(\([^)]+\))?'
 type_head="^(${types})${scope}!?: "
 if ! [[ "$title" =~ ${type_head}[^[:space:]] ]]; then
     {
         echo "✗ 标题须为「类型: 描述」或「类型(范围): 描述」，类型限定（全小写，大小写敏感）："
-        echo "  feat fix docs style refactor perf test build ci chore revert"
+        echo "  feat fix docs style refactor perf test build ci chore revert security"
         echo "  冒号用半角 : 且后面恰好一个空格；破坏性变更在冒号前加 !（如 feat!: 或 feat(api)!:）。"
         echo "  当前标题：$title"
         echo "  紧急情况可用 git commit --no-verify 跳过（不推荐）。"
