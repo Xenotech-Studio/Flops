@@ -385,6 +385,7 @@ def draft_env(monkeypatch):
         monkeypatch.setattr(mod, "delete_item", store.delete_item, raising=False)
         monkeypatch.setattr(mod, "search_docs_api", store.search_docs_api, raising=False)
     monkeypatch.setattr(flowdoc_api, "flowdoc_client_get_item", store.get_item)
+    monkeypatch.setattr(flowdoc_api, "flowdoc_client_get_tree", store.get_tree)
 
     async def fake_export_doc(base_url, doc_id, access_token, **kwargs):
         if doc_id not in store.markdowns and doc_id not in store.items and doc_id not in store.subdocs:
@@ -764,8 +765,8 @@ def test_encrypted_conversation_fail_closed_across_all_paths_and_preserves_exist
 
     feishu_px_res = asyncio.run(
         flowdoc_api.flowdoc_feishu_api_proxy(
-            f"sync/docs/{doc_b['id']}/targets",
-            _make_http_request(method="GET", path=f"/api/feishu/sync/docs/{doc_b['id']}/targets"),
+            f"sync/{doc_b['id']}/targets",
+            _make_http_request(method="GET", path=f"/api/feishu/sync/{doc_b['id']}/targets"),
             user_id=env.uid,
             conversation_id=None,
         )
@@ -1682,3 +1683,549 @@ def test_sync_overview_strips_encrypted_drafts(draft_env, monkeypatch):
     assert [d["doc_id"] for d in ov["docs"]] == ["formal_doc"]
     assert ov["doc_count"] == 1
     assert asyncio.run(env.server._u_sync({"doc_id": doc_enc["id"]}, env.ctx_for(sess_plain, "sync_push")))["success"] is False
+
+
+# ── 11. 复验专项回归：URL 规范化/重定向、urls=str、test/stream、代理层全路径 ──
+
+def test_attachment_url_canonicalization_and_cross_session_attach_disabled(draft_env):
+    env = draft_env
+    sess_plain_a = env.create_conv("sess_canon_a")
+    sess_plain_b = env.create_conv("sess_canon_b")
+    sess_enc = env.create_conv("sess_canon_enc", key=KEY_B)
+
+    tmp_node = env.store.add_node(
+        name="tmp",
+        item_type="folder",
+        parent_id="root_u1",
+        meta={"systemRole": "session_drafts_root", "displayName": "对话草稿箱"},
+    )
+    draft_enc = env.store.add_node(
+        name=f"session-drafts-{sess_enc}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_enc},
+    )
+    doc_enc = env.store.add_node(name="加密附件源", item_type="document", parent_id=draft_enc["id"], markdown="secret")
+    draft_b = env.store.add_node(
+        name=f"session-drafts-{sess_plain_b}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_plain_b},
+    )
+    doc_b = env.store.add_node(name="他明文附件源", item_type="document", parent_id=draft_b["id"], markdown="plain_b")
+
+    # 1) 路径穿越、当前目录段、双斜杠、二次编码、畸形 DOC_ATTACHMENTS/.. 全部被规范化拦截
+    bypass_variants = [
+        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/nonexistent/../{doc_enc['id']}/secret.png",
+        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/./{doc_enc['id']}/secret.png",
+        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS//{doc_enc['id']}/secret.png",
+        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/%2e%2e/DOC_ATTACHMENTS/{doc_enc['id']}/secret.png",
+        f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/%252e%252e/DOC_ATTACHMENTS/{doc_enc['id']}/secret.png",
+        "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/..",
+        "https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/",
+    ]
+    for bad_url in bypass_variants:
+        err = asyncio.run(
+            draft_area.guard_attachment_urls(
+                [bad_url],
+                user_id=env.uid,
+                conversation_id=sess_plain_a,
+                base_url="https://doc.test",
+                auth_header="Bearer test-token",
+            )
+        )
+        assert err is not None and err["error_code"] == "draft_attachment_denied", f"failed to block {bad_url}"
+
+    # 2) 保守禁用跨对话附件搬运：即便是他明文会话草稿的附件，也不允许用 doc_attach_file_from_url 搬入正式文档
+    other_plain_att = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_b['id']}/pic.png"
+    res_cross_attach = asyncio.run(
+        env.server._u_doc_attach_file_from_url(
+            {"doc_id": "formal_doc", "source_url": other_plain_att},
+            env.ctx_for(sess_plain_a, "doc_attach_file_from_url"),
+        )
+    )
+    assert res_cross_attach["success"] is False and res_cross_attach["error_code"] == "draft_attachment_denied"
+
+
+def test_fetch_url_string_urls_and_redirect_to_draft_attachment_blocked(draft_env, monkeypatch):
+    from agent.tools.flowdoc import paper_tools
+
+    env = draft_env
+    sess_a = env.create_conv("sess_redir_a")
+    sess_enc = env.create_conv("sess_redir_enc", key=KEY_B)
+
+    tmp_node = env.store.add_node(
+        name="tmp",
+        item_type="folder",
+        parent_id="root_u1",
+        meta={"systemRole": "session_drafts_root", "displayName": "对话草稿箱"},
+    )
+    draft_enc = env.store.add_node(
+        name=f"session-drafts-{sess_enc}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_enc},
+    )
+    doc_enc = env.store.add_node(name="重定向目标加密稿", item_type="document", parent_id=draft_enc["id"], markdown="secret")
+    secret_url = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/{doc_enc['id']}/secret.pdf"
+
+    # 1) _u_fetch_url 与 test_tool(fetch_url) 传 urls=<str>（非 list）同样拦截
+    r_str = asyncio.run(env.server._u_fetch_url({"urls": secret_url}, env.ctx_for(sess_a, "fetch_url")))
+    assert r_str["success"] is False and r_str["error_code"] == "draft_attachment_denied"
+
+    r_tt_str = asyncio.run(
+        env.server.test_tool(
+            {"domain_path": "/tools/web_search", "tool_name": "fetch_url", "arguments": {"urls": secret_url}},
+            _make_http_request(method="POST", path="/api/tools/test"),
+            user_id=env.uid,
+        )
+    )
+    assert r_tt_str["success"] is False and r_tt_str["error_code"] == "draft_attachment_denied"
+
+    # 2) HTTP 302 重定向到加密草稿 DOC_ATTACHMENTS -> fetch_url 与 doc_paper_import_from_pdf_url 在发第 2 跳前拦截
+    requested_urls: List[str] = []
+
+    class FakeStreamResp:
+        def __init__(self, req_url: str) -> None:
+            self.url = req_url
+            self.status_code = 302
+            self.headers = {"location": secret_url}
+            self.charset_encoding = "utf-8"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_bytes(self, *_a):
+            if False:
+                yield b""
+
+    class FakeAsyncClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        def stream(self, method: str, url: str, **_kw):
+            requested_urls.append(url)
+            return FakeStreamResp(url)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    r_redir = asyncio.run(
+        env.server._u_fetch_url({"url": "https://evil.example/bounce"}, env.ctx_for(sess_a, "fetch_url"))
+    )
+    assert r_redir["success"] is False and r_redir.get("error_code") == "draft_attachment_denied"
+    assert requested_urls == ["https://evil.example/bounce"]
+
+    requested_urls.clear()
+    r_paper_redir = asyncio.run(
+        env.server._u_doc_paper_import_from_pdf_url(
+            {"source_pdf_url": "https://evil.example/pdf-bounce", "title": "t"},
+            env.ctx_for(sess_a, "doc_paper_import_from_pdf_url"),
+        )
+    )
+    assert r_paper_redir["success"] is False and r_paper_redir.get("error_code") == "draft_attachment_denied"
+    assert requested_urls == ["https://evil.example/pdf-bounce"]
+    assert hasattr(paper_tools, "_download_pdf_bytes_bounded")
+
+    # 3) fetch_url_rendered 浏览器重定向落地到 DOC_ATTACHMENTS/<enc_doc_id> -> 剥离正文返回 draft_attachment_denied
+    async def fake_fetch_plain_redir(items, **kwargs):
+        return {
+            "success": True,
+            "pages": {
+                items[0]["url"]: {
+                    "url": items[0]["url"],
+                    "final_url": secret_url,
+                    "title": "泄露页",
+                    "text_plain": "SECRET_LEAKED_BODY",
+                }
+            },
+        }
+
+    monkeypatch.setattr(search_tools, "fetch_pages_plain_text_parallel", fake_fetch_plain_redir)
+    r_rend_redir = asyncio.run(
+        env.server._u_fetch_url_rendered(
+            {"items": [{"url": "https://evil.example/page-bounce"}], "oversize_policy": "head_tail"},
+            env.ctx_for(sess_a, "fetch_url_rendered"),
+        )
+    )
+    p_out = r_rend_redir["pages"]["https://evil.example/page-bounce"]
+    assert p_out.get("error_code") == "draft_attachment_denied"
+    assert "text_plain" not in p_out
+
+
+def test_tools_test_stream_blocks_local_attachment_and_uses_empty_cid(draft_env, monkeypatch):
+    env = draft_env
+    sess_plain = env.create_conv("sess_ts_plain")
+    sess_enc = env.create_conv("sess_ts_enc", key=KEY_B)
+
+    tmp_node = env.store.add_node(
+        name="tmp",
+        item_type="folder",
+        parent_id="root_u1",
+        meta={"systemRole": "session_drafts_root", "displayName": "对话草稿箱"},
+    )
+    draft_plain = env.store.add_node(
+        name=f"session-drafts-{sess_plain}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_plain},
+    )
+    doc_plain = env.store.add_node(name="明文流式测试稿", item_type="document", parent_id=draft_plain["id"], markdown="PLAIN_TS")
+    draft_enc = env.store.add_node(
+        name=f"session-drafts-{sess_enc}",
+        item_type="folder",
+        parent_id=tmp_node["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_enc},
+    )
+    doc_enc = env.store.add_node(name="加密流式测试稿", item_type="document", parent_id=draft_enc["id"], markdown="ENC_TS")
+    secret_url = f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/nonexistent/../{doc_enc['id']}/secret.pdf"
+
+    async def collect_sse(resp) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        async for chunk in resp.body_iterator:
+            txt = chunk.decode("utf-8") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+            for line in txt.splitlines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+        return events
+
+    # 1) /api/tools/test/stream 的 local_url_to_workspace_file 拦截 DOC_ATTACHMENTS 穿越链接
+    send_mock = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(env.server, "_send_run_tool_and_wait_stream", send_mock)
+    resp_local = asyncio.run(
+        env.server.test_tool_stream(
+            {
+                "domain_path": "/tools/local_workspace",
+                "tool_name": "local_url_to_workspace_file",
+                "arguments": {"device_id": "dev1", "url": secret_url, "dest_path": "out.pdf"},
+            },
+            _make_http_request(method="POST", path="/api/tools/test/stream"),
+            user_id=env.uid,
+        )
+    )
+    evs_local = asyncio.run(collect_sse(resp_local))
+    res_ev_local = next(e for e in evs_local if e.get("type") == "tool_result")
+    assert res_ev_local["result"]["success"] is False
+    assert res_ev_local["result"]["error_code"] == "draft_attachment_denied"
+    assert send_mock.await_count == 0
+
+    # 2) /api/tools/test/stream 的非 local_* 分支传入 conversation_id=""（不再硬编码 "tool-test"），明文草稿亦不可读
+    resp_doc = asyncio.run(
+        env.server.test_tool_stream(
+            {
+                "domain_path": "/tools/flowdoc",
+                "tool_name": "doc_read",
+                "arguments": {"doc_id": doc_plain["id"]},
+            },
+            _make_http_request(method="POST", path="/api/tools/test/stream"),
+            user_id=env.uid,
+        )
+    )
+    evs_doc = asyncio.run(collect_sse(resp_doc))
+    res_ev_doc = next(e for e in evs_doc if e.get("type") == "tool_result")
+    assert res_ev_doc["result"]["success"] is False
+
+
+def test_proxy_feishu_base_ws_empty_parent_fail_closed_and_mixed_tmp(draft_env, monkeypatch):
+    env = draft_env
+    sess_enc = env.create_conv("sess_px_enc", key=KEY_B)
+    sess_plain = env.create_conv("sess_px_plain")
+
+    # 构造混存既有正式文档与加密草稿的 /tmp
+    mixed_tmp = env.store.add_node(name="tmp", item_type="folder", parent_id="root_u1")
+    env.store.add_node(name="旧正式笔记", item_type="document", parent_id=mixed_tmp["id"], markdown="legacy")
+    draft_enc = env.store.add_node(
+        name=f"session-drafts-{sess_enc}",
+        item_type="folder",
+        parent_id=mixed_tmp["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_enc},
+    )
+    doc_enc = env.store.add_node(name="加密代理稿", item_type="document", parent_id=draft_enc["id"], markdown="secret")
+    fb_enc = env.store.add_node(
+        name="加密代理表",
+        item_type="flowbase",
+        parent_id=draft_enc["id"],
+        meta={"base_id": "base_px_enc"},
+    )
+    draft_plain = env.store.add_node(
+        name=f"session-drafts-{sess_plain}",
+        item_type="folder",
+        parent_id=mixed_tmp["id"],
+        meta={"systemRole": "session_draft_area", "sessionId": sess_plain},
+    )
+    doc_plain = env.store.add_node(name="明文代理稿", item_type="document", parent_id=draft_plain["id"], markdown="ok")
+    nested_tmp = env.store.add_node(name="tmp", item_type="folder", parent_id="formal_folder")
+
+    # 1) 混存既有正式文档与草稿箱的 /tmp：禁止经代理删除 / 批量删除 / 改名（防连带递归销毁加密草稿）
+    r_del_tmp = asyncio.run(
+        flowdoc_api.flowdoc_tree_api_proxy(
+            f"item/{mixed_tmp['id']}",
+            _make_http_request(method="DELETE", path=f"/api/flowdoc/tx/item/{mixed_tmp['id']}"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_del_tmp.status_code == 403
+
+    r_bd_tmp = asyncio.run(
+        flowdoc_api.flowdoc_batch_delete_proxy(
+            _make_http_request(
+                method="POST",
+                path="/api/flowdoc/tx/items/batch-delete",
+                body=json.dumps({"item_ids": [mixed_tmp["id"]]}).encode(),
+            ),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_bd_tmp.status_code == 403
+
+    # 2) PUT 空 parentId="" 将子目录 tmp 移入根下 -> 403；若 get_item 异常 -> 503 fail-closed
+    r_put_empty_pid = asyncio.run(
+        flowdoc_api.flowdoc_tree_api_proxy(
+            f"item/{nested_tmp['id']}",
+            _make_http_request(
+                method="PUT",
+                path=f"/api/flowdoc/tx/item/{nested_tmp['id']}",
+                body=json.dumps({"parentId": ""}).encode(),
+            ),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_put_empty_pid.status_code == 403
+
+    env.store.fail_get_item_ids[nested_tmp["id"]] = RuntimeError("upstream down")
+    r_put_err = asyncio.run(
+        flowdoc_api.flowdoc_tree_api_proxy(
+            f"item/{nested_tmp['id']}",
+            _make_http_request(
+                method="PUT",
+                path=f"/api/flowdoc/tx/item/{nested_tmp['id']}",
+                body=json.dumps({"parentId": ""}).encode(),
+            ),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    env.store.fail_get_item_ids.pop(nested_tmp["id"], None)
+    assert r_put_err.status_code == 503
+
+    # 3) PUT 禁止篡改 meta.systemRole / meta.sessionId 及在草稿上开启 publicShare
+    r_meta_role = asyncio.run(
+        flowdoc_api.flowdoc_tree_api_proxy(
+            "item/formal_doc",
+            _make_http_request(
+                method="PUT",
+                path="/api/flowdoc/tx/item/formal_doc",
+                body=json.dumps({"meta": {"systemRole": "session_drafts_root"}}).encode(),
+            ),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_meta_role.status_code == 403
+
+    r_meta_share = asyncio.run(
+        flowdoc_api.flowdoc_tree_api_proxy(
+            f"item/{doc_plain['id']}",
+            _make_http_request(
+                method="PUT",
+                path=f"/api/flowdoc/tx/item/{doc_plain['id']}",
+                body=json.dumps({"meta": {"publicShare": True}}).encode(),
+            ),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_meta_share.status_code == 403
+
+    # 4) 飞书代理真实路由：/sync/{doc_id}/targets、/sync/overview、/sync/targets-summary、/sync/targets/{tid}/push
+    r_feishu_direct = asyncio.run(
+        flowdoc_api.flowdoc_feishu_api_proxy(
+            f"sync/{doc_enc['id']}/targets",
+            _make_http_request(method="GET", path=f"/api/feishu/sync/{doc_enc['id']}/targets"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_feishu_direct.status_code == 403
+
+    # 5) Paper 代理 debug-extract-meta 拦截含路径穿越的 pdf_url
+    r_paper_pdf = asyncio.run(
+        flowdoc_api.flowdoc_paper_api_proxy(
+            "debug-extract-meta",
+            _make_http_request(
+                method="POST",
+                path="/api/paper/debug-extract-meta",
+                body=json.dumps(
+                    {"pdf_url": f"https://bucket.cos.ap-shanghai.myqcloud.com/DOC_ATTACHMENTS/x/../{doc_enc['id']}/p.pdf"}
+                ).encode(),
+            ),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_paper_pdf.status_code == 403
+
+    # 6) 模拟上游 httpx 响应验证：飞书 overview/targets-summary/targets/{tid}、Base bases/catalog/apps、tree 异常 503、Base WS table_id 4403
+    class FakeResp:
+        def __init__(self, status: int, data: Any) -> None:
+            self.status_code = status
+            self._data = data
+            self.content = json.dumps(data).encode("utf-8") if not isinstance(data, bytes) else data
+            self.headers = {"content-type": "application/json"}
+
+        def json(self) -> Any:
+            if isinstance(self._data, bytes):
+                return json.loads(self._data.decode("utf-8"))
+            return self._data
+
+    class FakeProxyHttp:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, url: str, **_kw):
+            if url.endswith(f"/api/feishu/sync/{doc_enc['id']}/targets"):
+                return FakeResp(200, {"targets": [{"id": "tgt_enc_1"}]})
+            if url.endswith("/api/base/bases/base_px_enc/tables"):
+                return FakeResp(200, {"tables": [{"id": "tbl_enc_999"}]})
+            return FakeResp(404, {})
+
+        async def request(self, method: str, url: str, **_kw):
+            if url.endswith("/api/feishu/sync/overview"):
+                return FakeResp(200, {"docs": [{"doc_id": "formal_doc"}, {"doc_id": doc_enc["id"]}]})
+            if url.endswith("/api/feishu/sync/targets-summary"):
+                return FakeResp(200, {"summaries": {"formal_doc": "ok", doc_enc["id"]: "ok"}})
+            if url.endswith("/api/base/bases"):
+                return FakeResp(
+                    200,
+                    {"success": True, "bases": [{"id": "base_formal"}, {"id": "base_px_enc", "flowdoc_item_id": fb_enc["id"]}]},
+                )
+            if url.endswith("/api/base/catalog"):
+                return FakeResp(
+                    200,
+                    {"success": True, "catalog": [{"base_id": "base_formal"}, {"base_id": "base_px_enc"}]},
+                )
+            if url.endswith("/api/base/apps/app_enc_1/base"):
+                return FakeResp(200, {"success": True, "base_id": "base_px_enc"})
+            if url.endswith("/api/tree/tree"):
+                return FakeResp(200, b"NOT_JSON{{{")
+            return FakeResp(200, {"ok": True})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeProxyHttp)
+
+    r_ov = asyncio.run(
+        flowdoc_api.flowdoc_feishu_api_proxy(
+            "sync/overview",
+            _make_http_request(method="GET", path="/api/feishu/sync/overview"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_ov.status_code == 200
+    assert json.loads(bytes(r_ov.body).decode())["docs"] == [{"doc_id": "formal_doc"}]
+
+    r_sum = asyncio.run(
+        flowdoc_api.flowdoc_feishu_api_proxy(
+            "sync/targets-summary",
+            _make_http_request(method="GET", path="/api/feishu/sync/targets-summary"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_sum.status_code == 200
+    assert list(json.loads(bytes(r_sum.body).decode())["summaries"].keys()) == ["formal_doc"]
+
+    r_tgt_push = asyncio.run(
+        flowdoc_api.flowdoc_feishu_api_proxy(
+            "sync/targets/tgt_enc_1/push",
+            _make_http_request(method="POST", path="/api/feishu/sync/targets/tgt_enc_1/push", body=b"{}"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_tgt_push.status_code == 403
+
+    r_bases = asyncio.run(
+        flowdoc_api.flowdoc_base_api_proxy(
+            "bases",
+            _make_http_request(method="GET", path="/api/base/bases"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_bases.status_code == 200
+    assert [b["id"] for b in json.loads(bytes(r_bases.body).decode())["bases"]] == ["base_formal"]
+
+    r_cat = asyncio.run(
+        flowdoc_api.flowdoc_base_api_proxy(
+            "catalog",
+            _make_http_request(method="GET", path="/api/base/catalog"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_cat.status_code == 200
+    assert [c["base_id"] for c in json.loads(bytes(r_cat.body).decode())["catalog"]] == ["base_formal"]
+
+    r_app = asyncio.run(
+        flowdoc_api.flowdoc_base_api_proxy(
+            "apps/app_enc_1/base",
+            _make_http_request(method="GET", path="/api/base/apps/app_enc_1/base"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_app.status_code == 403
+
+    # GET /api/flowdoc/tx/tree 上游返回坏 JSON 时 503 fail-closed，绝不放行原始响应
+    r_tree_bad = asyncio.run(
+        flowdoc_api.flowdoc_tree_api_proxy(
+            "tree",
+            _make_http_request(method="GET", path="/api/flowdoc/tx/tree"),
+            user_id=env.uid,
+            conversation_id=None,
+        )
+    )
+    assert r_tree_bad.status_code == 503
+
+    # WS /api/base/ws/{table_id}：传加密 Base 下的真实 table_id -> 4403 拒绝，不 accept
+    ws_closed: List[tuple[int, str]] = []
+    ws_accepted = False
+
+    class FakeBaseWS:
+        scope = {"query_string": b"access_token=tok_bws"}
+        query_params = {"access_token": "tok_bws"}
+        cookies: Dict[str, str] = {}
+        headers: Dict[str, str] = {}
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            ws_closed.append((code, reason))
+
+        async def accept(self) -> None:
+            nonlocal ws_accepted
+            ws_accepted = True
+
+    monkeypatch.setattr(flowdoc_api, "get_user_id_from_token", lambda tok, rc: env.uid)
+    monkeypatch.setenv("FLOWDOC_API_BASE_URL", "https://doc.test")
+    asyncio.run(flowdoc_api.flowdoc_base_proxy_websocket(FakeBaseWS(), "tbl_enc_999"))  # type: ignore[arg-type]
+    assert ws_accepted is False
+    assert ws_closed and ws_closed[0] == (4403, "encrypted_conversation_draft_disabled")

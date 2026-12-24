@@ -375,7 +375,6 @@ from agent.tools.flowdoc.transcription_tools import (
 from agent.tools.flowdoc.draft_area import (
     cleanup_session_draft_folder,
     doc_get_draft_area_handler,
-    extract_doc_id_from_attachment_url,
     filter_sync_overview_docs,
     guard_attach_file,
     guard_attachment_urls,
@@ -384,6 +383,7 @@ from agent.tools.flowdoc.draft_area import (
     guard_move,
     guard_reserved_name_change,
     resolve_parent_id_for_write,
+    url_mentions_doc_attachments,
 )
 from agent.tools.flowdoc.tools import (
     _reject_nested_flowdoc_arguments,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
@@ -1799,7 +1799,7 @@ async def _execute_via_executor_inner(
 
     if function_name == "local_url_to_workspace_file" and isinstance(arguments, dict):
         _dl_url = str(cast(Dict[str, Any], arguments).get("url") or "").strip()
-        if _dl_url and extract_doc_id_from_attachment_url(_dl_url):
+        if _dl_url and url_mentions_doc_attachments(_dl_url):
             _dl_fb, _dl_auth = _get_flowdoc_config(
                 user_id, conversation_id, flops_authorization=(ctx.authorization if ctx else None)
             )
@@ -7790,6 +7790,22 @@ async def test_tool(
 
     # local_* 与 install/invoke skill 走 WebSocket 下发 run_tool，与对话/流式测试一致
     if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
+        if tool_name == "local_url_to_workspace_file":
+            _tt_url = str(arguments.get("url") or "").strip()
+            if _tt_url and url_mentions_doc_attachments(_tt_url):
+                _flops_auth_lu = (http_request.headers.get("Authorization") or "").strip() or None
+                _fd_base_lu, _fd_auth_lu = _get_flowdoc_config(
+                    user_id, "", flops_authorization=_flops_auth_lu
+                )
+                _att_err_lu = await guard_attachment_urls(
+                    [_tt_url],
+                    user_id=user_id,
+                    conversation_id="",
+                    base_url=_fd_base_lu or "",
+                    auth_header=_fd_auth_lu or "",
+                )
+                if _att_err_lu:
+                    return _att_err_lu
         requested_executor_id = (arguments.get("device_id") or "").strip()
         if not requested_executor_id:
             raise HTTPException(status_code=400, detail="local tool test requires device_id in arguments")
@@ -7871,22 +7887,6 @@ async def test_tool(
                 conversation_id=FLOPS_TOOL_TEST_INFLIGHT_CONVERSATION_ID,
             )
         else:
-            if tool_name == "local_url_to_workspace_file":
-                _tt_url = str(arguments.get("url") or "").strip()
-                if _tt_url and extract_doc_id_from_attachment_url(_tt_url):
-                    _flops_auth_lu = (http_request.headers.get("Authorization") or "").strip() or None
-                    _fd_base_lu, _fd_auth_lu = _get_flowdoc_config(
-                        user_id, "", flops_authorization=_flops_auth_lu
-                    )
-                    _att_err_lu = await guard_attachment_urls(
-                        [_tt_url],
-                        user_id=user_id,
-                        conversation_id="",
-                        base_url=_fd_base_lu or "",
-                        auth_header=_fd_auth_lu or "",
-                    )
-                    if _att_err_lu:
-                        return _att_err_lu
             timeout_seconds = _tool_wait_timeout_seconds(tool_name, arguments)
             result = await _send_run_tool_and_wait_stream(
                 user_id=user_id,
@@ -8063,14 +8063,19 @@ async def test_tool(
         elif tool_name == "fetch_url":
             args = dict(arguments)
             args.pop("_user_id", None)
+            args.pop("_conversation_id", None)
+            args.pop("_flowdoc_base_url", None)
+            args.pop("_flowdoc_auth_header", None)
             _fu_urls: List[str] = []
             if isinstance(args.get("url"), str) and args["url"].strip():
                 _fu_urls.append(args["url"].strip())
-            if isinstance(args.get("urls"), list):
+            if isinstance(args.get("urls"), str) and args["urls"].strip():
+                _fu_urls.append(args["urls"].strip())
+            elif isinstance(args.get("urls"), list):
                 _fu_urls.extend(str(x).strip() for x in cast(List[Any], args["urls"]) if str(x or "").strip())
+            _auth_hdr_fu = (http_request.headers.get("Authorization") or "").strip() or None
+            _fb_fu, _auth_fu = _get_flowdoc_config(user_id, "", flops_authorization=_auth_hdr_fu)
             if _fu_urls:
-                _auth_hdr_fu = (http_request.headers.get("Authorization") or "").strip() or None
-                _fb_fu, _auth_fu = _get_flowdoc_config(user_id, "", flops_authorization=_auth_hdr_fu)
                 _att_err_fu = await guard_attachment_urls(
                     _fu_urls,
                     user_id=user_id,
@@ -8080,7 +8085,13 @@ async def test_tool(
                 )
                 if _att_err_fu:
                     return _att_err_fu
-            result = await handler(_user_id=user_id, **args)
+            result = await handler(
+                _user_id=user_id,
+                _conversation_id="",
+                _flowdoc_base_url=_fb_fu,
+                _flowdoc_auth_header=_auth_fu,
+                **args,
+            )
         else:
             result = await handler(**arguments)
         return result
@@ -9719,6 +9730,22 @@ async def test_tool_stream(
                 return
             # local_* 与 install/invoke skill：与 test_tool 相同经 WS run_tool，可转发执行端流式 chunk
             if tool_name.startswith("local_") or tool_name in ("install_skill_on_executor", "invoke_skill_on_executor"):
+                if tool_name == "local_url_to_workspace_file":
+                    _tts_url = str(arguments.get("url") or "").strip()
+                    if _tts_url and url_mentions_doc_attachments(_tts_url):
+                        _fd_base_lus, _fd_auth_lus = _get_flowdoc_config(
+                            user_id, "", flops_authorization=flops_auth_for_tool_test
+                        )
+                        _att_err_lus = await guard_attachment_urls(
+                            [_tts_url],
+                            user_id=user_id,
+                            conversation_id="",
+                            base_url=_fd_base_lus or "",
+                            auth_header=_fd_auth_lus or "",
+                        )
+                        if _att_err_lus:
+                            yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': _att_err_lus}, ensure_ascii=False)}\n\n"
+                            return
                 if not redis_client_user:
                     yield f"data: {json.dumps({'type': 'tool_result', 'index': INDEX, 'tool_name': tool_name, 'result': {'success': False, 'error': 'Redis not available for local executor'}}, ensure_ascii=False)}\n\n"
                     return
@@ -9852,7 +9879,7 @@ async def test_tool_stream(
                 )
             )
             tool_domains = [domain_path]
-            conversation_id = "tool-test"
+            conversation_id = ""
 
             stream_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
 
@@ -11691,15 +11718,20 @@ async def _u_fetch_url(arguments: Dict[str, Any], ctx: ToolContext):
     handler = get_tool_handler("/tools/web_search", "fetch_url")
     args = dict(arguments) if isinstance(arguments, dict) else {}  # pyright: ignore[reportUnnecessaryIsInstance] —— arguments 声明为 Dict 但源自 tool_call（LLM 侧结构，运行时未必遵守）
     args.pop("_user_id", None)
+    args.pop("_conversation_id", None)
+    args.pop("_flowdoc_base_url", None)
+    args.pop("_flowdoc_auth_header", None)
     _fu_urls: List[str] = []
     if isinstance(args.get("url"), str) and args["url"].strip():
         _fu_urls.append(args["url"].strip())
-    if isinstance(args.get("urls"), list):
+    if isinstance(args.get("urls"), str) and args["urls"].strip():
+        _fu_urls.append(args["urls"].strip())
+    elif isinstance(args.get("urls"), list):
         _fu_urls.extend(str(x).strip() for x in cast(List[Any], args["urls"]) if str(x or "").strip())
+    _fb_fu, _auth_fu = _get_flowdoc_config(
+        ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
+    )
     if _fu_urls:
-        _fb_fu, _auth_fu = _get_flowdoc_config(
-            ctx.user_id, ctx.conversation_id, flops_authorization=ctx.authorization
-        )
         _att_err_fu = await guard_attachment_urls(
             _fu_urls,
             user_id=ctx.user_id,
@@ -11709,7 +11741,13 @@ async def _u_fetch_url(arguments: Dict[str, Any], ctx: ToolContext):
         )
         if _att_err_fu:
             return _att_err_fu
-    return await handler(_user_id=str(ctx.user_id or ""), **args)  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
+    return await handler(
+        _user_id=str(ctx.user_id or ""),
+        _conversation_id=ctx.conversation_id or "",
+        _flowdoc_base_url=_fb_fu,
+        _flowdoc_auth_header=_auth_fu,
+        **args,
+    )  # pyright: ignore[reportOptionalCall] —— 注册表内建工具，init_tool_registry 时必已注册
 
 
 for _dom, _name, _adapter in [
@@ -12309,6 +12347,15 @@ async def _u_doc_paper_import_from_pdf_url(arguments: Dict[str, Any], ctx: ToolC
     tbh = args.get("try_bake_html")
     if tbh is None:
         tbh = True
+    async def _paper_pdf_url_guard(u_check: str) -> Optional[Dict[str, Any]]:
+        return await guard_attachment_urls(
+            [u_check],
+            user_id=ctx.user_id or "",
+            conversation_id=ctx.conversation_id or "",
+            base_url=base_url,
+            auth_header=auth_header,
+        )
+
     return await doc_paper_import_from_pdf_url_handler(
         src,
         base_url=base_url,
@@ -12316,6 +12363,7 @@ async def _u_doc_paper_import_from_pdf_url(arguments: Dict[str, Any], ctx: ToolC
         parent_id=pid_s,
         title=tit,
         try_bake_html=bool(tbh),
+        url_guard=_paper_pdf_url_guard,
     )
 
 

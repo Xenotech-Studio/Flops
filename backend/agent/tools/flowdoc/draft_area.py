@@ -21,6 +21,7 @@ import asyncio
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 import logging
+import posixpath
 import re
 import time
 import uuid
@@ -1398,20 +1399,60 @@ async def guard_move(
     return resolved_parent, None
 
 
-def extract_doc_id_from_attachment_url(source_url: Optional[str]) -> Optional[str]:
-    """若 URL 路径包含 `DOC_ATTACHMENTS/<doc_id>/...`，提取源 `doc_id` 以防附件越权读取/搬运。"""
+def _canonicalize_attachment_url_path(source_url: Optional[str]) -> Tuple[str, bool]:
+    """对 URL path 执行循环解码 + 反斜杠归一 + 连续斜杠折叠 + RFC 3986 normpath。
+
+    返回 `(normalized_path, mentions_doc_attachments)`：
+    - 只要解码前或规范化后任一形态提及 `DOC_ATTACHMENTS` 即标记 `mentions_doc_attachments=True`，
+      供上层在无法可靠解析 `doc_id`（例如 `DOC_ATTACHMENTS/..` 或 `DOC_ATTACHMENTS/`）时 fail-closed。
+    """
     raw = str(source_url or "").strip()
     if not raw:
-        return None
+        return "", False
     try:
-        path = unquote(urlparse(raw).path or "")
+        parsed = urlparse(raw)
+        path = parsed.path or ""
+        if not path and "://" not in raw:
+            path = raw.split("?", 1)[0].split("#", 1)[0]
     except Exception:
         path = raw
-    m = _DOC_ATTACHMENTS_KEY_RE.search(path)
+
+    decoded = path
+    for _ in range(4):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    decoded = decoded.replace("\\", "/")
+    collapsed = re.sub(r"/{2,}", "/", decoded)
+    norm = posixpath.normpath(collapsed) if collapsed else ""
+    if collapsed.endswith("/") and norm not in ("", "/"):
+        norm = norm + "/"
+    mentions = ("doc_attachments" in collapsed.lower()) or ("doc_attachments" in norm.lower())
+    return norm, mentions
+
+
+def url_mentions_doc_attachments(source_url: Optional[str]) -> bool:
+    """判断 URL（经解码/归一化前后）是否涉及 `DOC_ATTACHMENTS` 路径。"""
+    _, mentions = _canonicalize_attachment_url_path(source_url)
+    return mentions
+
+
+def extract_doc_id_from_attachment_url(source_url: Optional[str]) -> Optional[str]:
+    """规范化 URL 路径后提取 `DOC_ATTACHMENTS/<doc_id>/...` 中的源 `doc_id`。
+
+    注意：仅用于应用层防跨对话工具误用/绕过，**不能**替代公网 COS 桶的对象级鉴权。
+    """
+    norm, mentions = _canonicalize_attachment_url_path(source_url)
+    if not mentions or not norm:
+        return None
+    m = _DOC_ATTACHMENTS_KEY_RE.search(norm)
     if not m:
         return None
     did = m.group(1).strip()
-    return did or None
+    if not did or did in (".", ".."):
+        return None
+    return did
 
 
 async def guard_attachment_urls(
@@ -1423,12 +1464,28 @@ async def guard_attachment_urls(
     auth_header: str,
     flat_tree: Optional[List[Any]] = None,
     redis_client: Any = None,
+    require_draft_write: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """跨工具统一拦截对未授权草稿 `DOC_ATTACHMENTS/<src_doc_id>/` URL 的读取/下载/导入。"""
+    """跨工具统一拦截对未授权草稿 `DOC_ATTACHMENTS/<src_doc_id>/` URL 的读取/下载/导入。
+
+    - 先对每条 URL 执行循环解码 + `posixpath.normpath` + 折叠 `//` 规范化，防止 `..`/`.`/`//` 绕过；
+    - 若 URL 提及 `DOC_ATTACHMENTS` 但无法规范解析出有效 `doc_id`，直接 fail-closed 拒绝；
+    - 当 `require_draft_write=True`（如 `doc_attach_file_from_url` 跨文档搬运）时，禁止从任意他会话草稿搬运附件。
+    """
     src_doc_ids: List[str] = []
     for u in urls:
-        did = extract_doc_id_from_attachment_url(u)
-        if did and did not in src_doc_ids:
+        norm, mentions = _canonicalize_attachment_url_path(u)
+        if not mentions:
+            continue
+        m = _DOC_ATTACHMENTS_KEY_RE.search(norm) if norm else None
+        did = m.group(1).strip() if m else ""
+        if not did or did in (".", ".."):
+            return {
+                "success": False,
+                "error_code": "draft_attachment_denied",
+                "error": "检测到畸形或含路径穿越的 DOC_ATTACHMENTS 链接，已默认拒绝访问。",
+            }
+        if did not in src_doc_ids:
             src_doc_ids.append(did)
     if not src_doc_ids:
         return None
@@ -1449,10 +1506,11 @@ async def guard_attachment_urls(
             "error": f"无法校验文档附件草稿权限，已拒绝访问: {exc}",
         }
 
+    src_mode: AccessMode = "write" if require_draft_write else "read"
     for src_doc_id in src_doc_ids:
         err_src = await guard_item_access(
             src_doc_id,
-            access_mode="read",
+            access_mode=src_mode,
             user_id=user_id,
             conversation_id=conversation_id,
             base_url=base_url,
@@ -1464,7 +1522,7 @@ async def guard_attachment_urls(
             return {
                 "success": False,
                 "error_code": "draft_attachment_denied",
-                "error": "无权访问该文档附件（来源文档属于已禁用或未授权的对话草稿区域）。",
+                "error": "无权访问该文档附件（来源文档属于已禁用、未授权或禁止跨会话搬运的对话草稿区域）。",
             }
     return None
 
@@ -1479,7 +1537,7 @@ async def guard_attach_file(
     auth_header: str,
     redis_client: Any = None,
 ) -> Optional[Dict[str, Any]]:
-    """校验附件挂载：目标 doc 必须可写，且若源 URL 指向 `DOC_ATTACHMENTS/<src_id>/` 则源 doc 必须可读。"""
+    """校验附件挂载：目标 doc 必须可写，且源 URL 若指向草稿区附件则仅允许本明文会话自身（禁止跨对话附件搬运）。"""
     try:
         flat = await get_tree(base_url, auth_header)
     except Exception as exc:
@@ -1506,6 +1564,7 @@ async def guard_attach_file(
         auth_header=auth_header,
         flat_tree=flat,
         redis_client=redis_client,
+        require_draft_write=True,
     )
 
 
@@ -1598,6 +1657,83 @@ def filter_proxy_tree_nodes(flat: List[Any], *, user_id: str) -> List[Dict[str, 
     return out
 
 
+def list_proxy_blocked_draft_ids(flat: List[Any], *, user_id: str) -> Tuple[Set[str], Set[str]]:
+    """返回代理层必须屏蔽的加密/异常草稿节点集合 `(blocked_node_ids, blocked_base_ids)`。"""
+    index = classify_draft_tree(flat)
+    blocked_sessions: Set[str] = set()
+    for sid in index.session_folder_ids_by_session.keys():
+        if conversation_encryption_status(user_id, sid) == "encrypted":
+            blocked_sessions.add(sid)
+
+    blocked_nodes: Set[str] = set(index.ambiguous_draft_node_ids)
+    for nid, owner_sid in index.node_owner_session.items():
+        if owner_sid in blocked_sessions:
+            blocked_nodes.add(nid)
+
+    blocked_bases: Set[str] = set()
+    for bid, nid in index.flowbase_node_by_base_id.items():
+        if nid in blocked_nodes:
+            blocked_bases.add(bid)
+            blocked_bases.add(nid)
+    return blocked_nodes, blocked_bases
+
+
+def is_protected_proxy_meta_mutation(
+    meta_dict: Dict[str, Any], *, is_draft_or_container: bool
+) -> Optional[str]:
+    """阻止经代理直接篡改草稿系统元信息（systemRole / sessionId）或公开分享草稿（publicShare）。"""
+    for reserved_key in ("systemRole", "sessionId"):
+        if reserved_key in meta_dict:
+            return f"禁止经代理直接写入或篡改草稿系统元信息字段 {reserved_key}。"
+    if is_draft_or_container and "publicShare" in meta_dict and meta_dict.get("publicShare"):
+        return "禁止经代理为对话草稿区域节点开启 publicShare 公开分享。"
+    return None
+
+
+async def guard_proxy_attachment_urls(
+    urls: Sequence[str],
+    *,
+    user_id: str,
+    base_url: str,
+    auth_header: str,
+    flat_tree: Optional[List[Any]] = None,
+) -> Optional[Tuple[int, str, str]]:
+    """供 Flops 代理路由（如 `/api/paper/debug-extract-meta`）校验外部 `pdf_url`/`url` 不指向加密/异常草稿附件。"""
+    src_doc_ids: List[str] = []
+    for u in urls:
+        norm, mentions = _canonicalize_attachment_url_path(u)
+        if not mentions:
+            continue
+        m = _DOC_ATTACHMENTS_KEY_RE.search(norm) if norm else None
+        did = m.group(1).strip() if m else ""
+        if not did or did in (".", ".."):
+            return (
+                403,
+                "draft_attachment_denied",
+                "检测到畸形或含路径穿越的 DOC_ATTACHMENTS 链接，已拒绝代理转发。",
+            )
+        if did not in src_doc_ids:
+            src_doc_ids.append(did)
+    if not src_doc_ids:
+        return None
+    try:
+        flat = flat_tree if flat_tree is not None else await get_tree(base_url, auth_header)
+    except Exception as exc:
+        return (503, "draft_auth_check_unavailable", f"无法校验附件草稿权限: {exc}")
+    for did in src_doc_ids:
+        pb = await guard_proxy_item_access(
+            did,
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            is_mutation=False,
+            flat_tree=flat,
+        )
+        if pb is not None:
+            return pb
+    return None
+
+
 async def guard_proxy_item_access(
     item_id: str,
     *,
@@ -1612,7 +1748,7 @@ async def guard_proxy_item_access(
 
     返回 `None` 表示允许放行；否则返回 `(http_status, error_code, error_message)`：
     - 任何**加密对话**草稿节点（读/写/WS/删除）一律 403 fail-closed，不以普通登录态放行；
-    - 任何对 `/tmp` 草稿根或 `session-drafts-*` 容器本身的删/改名/移位一律 403 拦截；
+    - 任何对 `/tmp` 草稿根（含混存既有正式文档与草稿箱的 `/tmp`）或 `session-drafts-*` 容器本身的删/改名/移位一律 403 拦截；
     - 归属校验上游失败一律 503 fail-closed。
     """
     iid = str(item_id or "").strip()
@@ -1625,12 +1761,24 @@ async def guard_proxy_item_access(
 
     index = classify_draft_tree(flat)
     if index.is_tmp_root(iid):
-        if is_mutation and iid not in index.tmp_has_legacy_formal_children:
-            return (
-                403,
-                "draft_root_protected",
-                "禁止经代理删除、重命名或移动对话草稿箱根目录 /tmp。",
+        if is_mutation:
+            has_any_session_drafts = any(
+                str(index.by_id.get(fid, {}).get("parentId") or "").strip() == iid
+                for fids in index.session_folder_ids_by_session.values()
+                for fid in fids
             )
+            if iid not in index.tmp_has_legacy_formal_children:
+                return (
+                    403,
+                    "draft_root_protected",
+                    "禁止经代理删除、重命名或移动对话草稿箱根目录 /tmp。",
+                )
+            if has_any_session_drafts and not allow_session_container_as_parent:
+                return (
+                    403,
+                    "draft_root_protected",
+                    "该 /tmp 目录内包含对话草稿箱（含可能存在的加密草稿），禁止经代理删除、重命名或移动 /tmp 本身。",
+                )
         return None
 
     owner_sid, is_ambiguous, is_container = await _resolve_item_owner_session(

@@ -25,13 +25,20 @@ from agent.tools.flowdoc.gate import (
     _get_flowdoc_config,  # pyright: ignore[reportPrivateUsage]
     _get_flowdoc_ws_url,  # pyright: ignore[reportPrivateUsage]
 )
-from agent.tools.flowdoc.client import get_item as flowdoc_client_get_item
+from agent.tools.flowdoc.client import (
+    get_item as flowdoc_client_get_item,
+    get_tree as flowdoc_client_get_tree,
+)
 from agent.tools.flowdoc.draft_area import (
+    classify_draft_tree,
     conversation_encryption_status,
     doc_get_draft_area_handler,
     filter_proxy_tree_nodes,
+    guard_proxy_attachment_urls,
     guard_proxy_item_access,
     guard_reserved_name_change,
+    is_protected_proxy_meta_mutation,
+    list_proxy_blocked_draft_ids,
 )
 from agent.conversation_system.data import conversation as _conversation_data
 from subsystems.user_system import get_user_id_from_token
@@ -331,9 +338,30 @@ async def flowdoc_tree_api_proxy(
                 put_data = {}
             if isinstance(put_data, dict):
                 put_dict = cast(Dict[str, Any], put_data)
-                if put_dict.get("parentId") not in (None, ""):
+                # 拒绝经代理篡改草稿系统元信息（systemRole / sessionId）或公开分享草稿（publicShare）
+                if isinstance(put_dict.get("meta"), dict):
+                    try:
+                        flat_meta = await flowdoc_client_get_tree(base_url, auth_header)
+                    except Exception as exc_tm:
+                        return JSONResponse(
+                            {"ok": False, "error_code": "draft_auth_check_unavailable", "error": f"无法校验元信息写入权限: {exc_tm}"},
+                            status_code=503,
+                        )
+                    idx_meta = classify_draft_tree(flat_meta)
+                    meta_err = is_protected_proxy_meta_mutation(
+                        cast(Dict[str, Any], put_dict["meta"]),
+                        is_draft_or_container=idx_meta.is_in_any_draft_area(target_iid),
+                    )
+                    if meta_err is not None:
+                        return JSONResponse(
+                            {"ok": False, "error_code": "draft_meta_protected", "error": meta_err},
+                            status_code=403,
+                        )
+                has_parent_key = "parentId" in put_dict
+                raw_put_parent = put_dict.get("parentId")
+                if raw_put_parent not in (None, ""):
                     pb_dst = await guard_proxy_item_access(
-                        str(put_dict.get("parentId") or ""),
+                        str(raw_put_parent or ""),
                         user_id=user_id,
                         base_url=base_url,
                         auth_header=auth_header,
@@ -344,10 +372,16 @@ async def flowdoc_tree_api_proxy(
                         st, code, msg = pb_dst
                         return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
                 if isinstance(put_dict.get("name"), str):
+                    # 若显式传了 parentId="" / None，flowdoc-server 会把节点移到用户根下，须按空父目录检查保留名
+                    eff_pid: Optional[str] = (
+                        ("" if raw_put_parent in (None, "") else str(raw_put_parent).strip())
+                        if has_parent_key
+                        else None
+                    )
                     name_err = await guard_reserved_name_change(
                         str(put_dict["name"]),
-                        parent_id=str(put_dict.get("parentId") or "") or None,
-                        item_id=target_iid,
+                        parent_id=eff_pid,
+                        item_id=None if has_parent_key else target_iid,
                         base_url=base_url,
                         auth_header=auth_header,
                     )
@@ -356,25 +390,30 @@ async def flowdoc_tree_api_proxy(
                             {"ok": False, "error_code": name_err.get("error_code"), "error": name_err.get("error")},
                             status_code=403,
                         )
-                elif put_dict.get("parentId") not in (None, ""):
-                    # 防止把既有名字为 tmp / session-drafts-* 的目录仅通过改 parentId 移入根下劫持
+                elif has_parent_key:
+                    # 防止把既有名字为 tmp / session-drafts-* 的目录仅通过改 parentId（含 ""/None 移至根下）劫持；
+                    # 上游 get_item 异常必须 503 fail-closed，禁止静默放行
                     try:
                         existing_item = await flowdoc_client_get_item(base_url, auth_header, target_iid)
-                        if str(existing_item.get("type") or "") == "folder":
-                            name_err = await guard_reserved_name_change(
-                                str(existing_item.get("name") or ""),
-                                parent_id=str(put_dict.get("parentId") or "") or None,
-                                item_id=target_iid,
-                                base_url=base_url,
-                                auth_header=auth_header,
+                    except Exception as exc_gi:
+                        return JSONResponse(
+                            {"ok": False, "error_code": "draft_auth_check_unavailable", "error": f"无法核实被移动节点属性: {exc_gi}"},
+                            status_code=503,
+                        )
+                    if str(existing_item.get("type") or "") == "folder":
+                        eff_pid_mv = "" if raw_put_parent in (None, "") else str(raw_put_parent).strip()
+                        name_err = await guard_reserved_name_change(
+                            str(existing_item.get("name") or ""),
+                            parent_id=eff_pid_mv,
+                            item_id=None,
+                            base_url=base_url,
+                            auth_header=auth_header,
+                        )
+                        if name_err is not None:
+                            return JSONResponse(
+                                {"ok": False, "error_code": name_err.get("error_code"), "error": name_err.get("error")},
+                                status_code=403,
                             )
-                            if name_err is not None:
-                                return JSONResponse(
-                                    {"ok": False, "error_code": name_err.get("error_code"), "error": name_err.get("error")},
-                                    status_code=403,
-                                )
-                    except Exception:
-                        pass
     elif sub == "item" and request.method == "POST" and body:
         try:
             post_data = json.loads(body.decode("utf-8"))
@@ -382,6 +421,16 @@ async def flowdoc_tree_api_proxy(
             post_data = {}
         if isinstance(post_data, dict):
             post_dict = cast(Dict[str, Any], post_data)
+            if isinstance(post_dict.get("meta"), dict):
+                meta_err_post = is_protected_proxy_meta_mutation(
+                    cast(Dict[str, Any], post_dict["meta"]),
+                    is_draft_or_container=False,
+                )
+                if meta_err_post is not None:
+                    return JSONResponse(
+                        {"ok": False, "error_code": "draft_meta_protected", "error": meta_err_post},
+                        status_code=403,
+                    )
             if post_dict.get("parentId") not in (None, ""):
                 pb_parent = await guard_proxy_item_access(
                     str(post_dict.get("parentId") or ""),
@@ -413,13 +462,19 @@ async def flowdoc_tree_api_proxy(
         if sub == "tree" and request.method == "GET" and r.status_code == 200:
             try:
                 tree_payload = r.json()
-                if isinstance(tree_payload, dict):
-                    tp = cast(Dict[str, Any], tree_payload)
-                    if tp.get("ok") and isinstance(tp.get("tree"), list):
-                        tp["tree"] = filter_proxy_tree_nodes(cast(List[Any], tp["tree"]), user_id=user_id)
-                        return JSONResponse(content=tp, status_code=200)
-            except Exception:
-                pass
+                if not isinstance(tree_payload, dict):
+                    raise ValueError("unexpected tree response payload")
+                tp = cast(Dict[str, Any], tree_payload)
+                if tp.get("ok") and isinstance(tp.get("tree"), list):
+                    tp["tree"] = filter_proxy_tree_nodes(cast(List[Any], tp["tree"]), user_id=user_id)
+                    return JSONResponse(content=tp, status_code=200)
+                return JSONResponse(content=tp, status_code=200)
+            except Exception as exc_tf:
+                logging.getLogger(__name__).warning("flowdoc tree proxy filter failed (fail-closed): %s", exc_tf)
+                return JSONResponse(
+                    {"ok": False, "error_code": "draft_auth_check_unavailable", "error": "无法过滤加密草稿节点，已拒绝返回原始目录树。"},
+                    status_code=503,
+                )
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
     except Exception as e:
@@ -461,10 +516,15 @@ async def flowdoc_paper_api_proxy(
         if ct:
             headers["Content-Type"] = ct
     paper_ids: List[str] = []
+    paper_urls: List[str] = []
     for k in ("item_id", "doc_id"):
         qv = (request.query_params.get(k) or "").strip()
         if qv:
             paper_ids.append(qv)
+    for uk in ("pdf_url", "source_pdf_url", "url"):
+        quv = (request.query_params.get(uk) or "").strip()
+        if quv:
+            paper_urls.append(quv)
     if body:
         try:
             pb_json = json.loads(body.decode("utf-8"))
@@ -474,6 +534,10 @@ async def flowdoc_paper_api_proxy(
                     bv = str(pbd.get(k) or "").strip()
                     if bv and bv not in paper_ids:
                         paper_ids.append(bv)
+                for uk in ("pdf_url", "source_pdf_url", "url"):
+                    buv = str(pbd.get(uk) or "").strip()
+                    if buv and buv not in paper_urls:
+                        paper_urls.append(buv)
         except Exception:
             pass
     for pid_check in paper_ids:
@@ -486,6 +550,16 @@ async def flowdoc_paper_api_proxy(
         )
         if pb is not None:
             st, code, msg = pb
+            return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+    if paper_urls:
+        pb_url = await guard_proxy_attachment_urls(
+            paper_urls,
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=auth_header,
+        )
+        if pb_url is not None:
+            st, code, msg = pb_url
             return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
     # translate-arxiv-html/stream 等是 SSE 长流，必须逐块转发，否则代理层缓冲整流会永久 pending
     if sub.startswith("translate-arxiv-html"):
@@ -668,8 +742,12 @@ async def flowdoc_feishu_api_proxy(
             headers["Content-Type"] = ct
     feishu_parts = [p for p in sub.split("/") if p]
     feishu_doc_id = (request.query_params.get("doc_id") or "").strip()
-    if not feishu_doc_id and len(feishu_parts) >= 3 and feishu_parts[0] == "sync" and feishu_parts[1] == "docs":
-        feishu_doc_id = feishu_parts[2]
+    # flowdoc-server 真实飞书同步路由：/sync/{flowdoc_doc_id}/targets|wiki-parents|push-all、
+    # /sync/overview、/sync/targets-summary、/sync/targets/{target_id}[/push|/pull]
+    if not feishu_doc_id and len(feishu_parts) >= 2 and feishu_parts[0] == "sync":
+        seg1 = feishu_parts[1]
+        if seg1 not in ("overview", "targets-summary", "targets"):
+            feishu_doc_id = seg1
     if feishu_doc_id:
         pb = await guard_proxy_item_access(
             feishu_doc_id,
@@ -681,12 +759,81 @@ async def flowdoc_feishu_api_proxy(
         if pb is not None:
             st, code, msg = pb
             return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+
+    # /sync/targets/{target_id}[/push|/pull]：反查是否属于加密/异常草稿文档，无法核实时 503 fail-closed
+    if len(feishu_parts) >= 3 and feishu_parts[0] == "sync" and feishu_parts[1] == "targets":
+        target_id_check = feishu_parts[2]
+        try:
+            flat_fs = await flowdoc_client_get_tree(base_url, auth_header)
+        except Exception as exc_fs:
+            return JSONResponse(
+                {"ok": False, "error_code": "draft_auth_check_unavailable", "error": f"无法校验飞书同步目标归属: {exc_fs}"},
+                status_code=503,
+            )
+        blocked_nodes_fs, _ = list_proxy_blocked_draft_ids(flat_fs, user_id=user_id)
+        if blocked_nodes_fs:
+            try:
+                async with httpx.AsyncClient(timeout=30.0, trust_env=False, headers=origin_headers()) as chk_client:
+                    for b_doc_id in blocked_nodes_fs:
+                        tr = await chk_client.get(
+                            f"{base_url.rstrip('/')}/api/feishu/sync/{b_doc_id}/targets",
+                            headers={"Authorization": auth_header},
+                        )
+                        if tr.status_code == 200:
+                            t_data: Any = tr.json()
+                            t_list: List[Any] = (
+                                cast(List[Any], cast(Dict[str, Any], t_data).get("targets"))
+                                if isinstance(t_data, dict) and isinstance(cast(Dict[str, Any], t_data).get("targets"), list)
+                                else (cast(List[Any], t_data) if isinstance(t_data, list) else [])
+                            )
+                            for t_item in t_list:
+                                if isinstance(t_item, dict) and str(cast(Dict[str, Any], t_item).get("id") or "") == target_id_check:
+                                    return JSONResponse(
+                                        {"ok": False, "error_code": "encrypted_conversation_draft_disabled", "error": "禁止经代理操作加密对话草稿的飞书同步目标。"},
+                                        status_code=403,
+                                    )
+                        elif tr.status_code != 404:
+                            raise RuntimeError(f"upstream targets check HTTP {tr.status_code}")
+            except Exception as exc_chk:
+                return JSONResponse(
+                    {"ok": False, "error_code": "draft_auth_check_unavailable", "error": f"无法核实飞书同步目标归属: {exc_chk}"},
+                    status_code=503,
+                )
+
     # push/push-all 含视频压缩上传，最长 10 分钟
     is_push = sub.endswith("/push") or sub.endswith("/push-all")
     timeout = 600.0 if is_push else 90.0
     try:
         async with httpx.AsyncClient(timeout=timeout, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
+        if request.method == "GET" and r.status_code == 200 and sub in ("sync/overview", "sync/targets-summary"):
+            try:
+                flat_f2 = await flowdoc_client_get_tree(base_url, auth_header)
+                blocked_nodes_f2, _ = list_proxy_blocked_draft_ids(flat_f2, user_id=user_id)
+                payload_f2 = r.json()
+                if not isinstance(payload_f2, dict):
+                    raise ValueError("unexpected feishu sync payload")
+                pd_f2 = cast(Dict[str, Any], payload_f2)
+                if sub == "sync/overview" and isinstance(pd_f2.get("docs"), list):
+                    pd_f2["docs"] = [
+                        d for d in cast(List[Any], pd_f2["docs"])
+                        if not (
+                            isinstance(d, dict)
+                            and str(cast(Dict[str, Any], d).get("doc_id") or cast(Dict[str, Any], d).get("flowdoc_doc_id") or "").strip() in blocked_nodes_f2
+                        )
+                    ]
+                elif sub == "sync/targets-summary" and isinstance(pd_f2.get("summaries"), dict):
+                    pd_f2["summaries"] = {
+                        k: v for k, v in cast(Dict[str, Any], pd_f2["summaries"]).items()
+                        if str(k).strip() not in blocked_nodes_f2
+                    }
+                return JSONResponse(content=pd_f2, status_code=200)
+            except Exception as exc_f2:
+                logging.getLogger(__name__).warning("flowdoc feishu proxy filter failed (fail-closed): %s", exc_f2)
+                return JSONResponse(
+                    {"ok": False, "error_code": "draft_auth_check_unavailable", "error": "无法过滤加密草稿同步记录，已拒绝返回。"},
+                    status_code=503,
+                )
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
     except Exception as e:
@@ -742,6 +889,19 @@ async def flowdoc_base_api_proxy(
         if pb is not None:
             st, code, msg = pb
             return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+    elif sub == "catalog":
+        q_bid = (request.query_params.get("base_id") or "").strip()
+        if q_bid:
+            pb_cat = await guard_proxy_item_access(
+                q_bid,
+                user_id=user_id,
+                base_url=base_url,
+                auth_header=auth_header,
+                is_mutation=False,
+            )
+            if pb_cat is not None:
+                st, code, msg = pb_cat
+                return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
     elif sub == "bases" and request.method == "POST" and body:
         try:
             b_json = json.loads(body.decode("utf-8"))
@@ -764,6 +924,53 @@ async def flowdoc_base_api_proxy(
     try:
         async with httpx.AsyncClient(timeout=90.0, trust_env=False, headers=origin_headers()) as client:
             r = await client.request(request.method, upstream, headers=headers, content=body)
+        if request.method == "GET" and r.status_code == 200 and (
+            sub in ("bases", "catalog")
+            or (len(base_parts) == 3 and base_parts[0] == "apps" and base_parts[2] == "base")
+        ):
+            try:
+                flat_fb = await flowdoc_client_get_tree(base_url, auth_header)
+                blocked_nodes_fb, blocked_bases_fb = list_proxy_blocked_draft_ids(flat_fb, user_id=user_id)
+                blocked_all_fb = blocked_nodes_fb | blocked_bases_fb
+                fb_payload = r.json()
+                if not isinstance(fb_payload, dict):
+                    raise ValueError("unexpected flowbase response")
+                fb_dict = cast(Dict[str, Any], fb_payload)
+                if sub == "bases" and isinstance(fb_dict.get("bases"), list):
+                    fb_dict["bases"] = [
+                        b for b in cast(List[Any], fb_dict["bases"])
+                        if not (
+                            isinstance(b, dict)
+                            and (
+                                str(cast(Dict[str, Any], b).get("id") or "").strip() in blocked_all_fb
+                                or str(cast(Dict[str, Any], b).get("flowdoc_item_id") or "").strip() in blocked_all_fb
+                            )
+                        )
+                    ]
+                    return JSONResponse(content=fb_dict, status_code=200)
+                if sub == "catalog" and isinstance(fb_dict.get("catalog"), list):
+                    fb_dict["catalog"] = [
+                        c for c in cast(List[Any], fb_dict["catalog"])
+                        if not (
+                            isinstance(c, dict)
+                            and str(cast(Dict[str, Any], c).get("base_id") or "").strip() in blocked_all_fb
+                        )
+                    ]
+                    return JSONResponse(content=fb_dict, status_code=200)
+                if len(base_parts) == 3 and base_parts[0] == "apps" and base_parts[2] == "base":
+                    ret_bid = str(fb_dict.get("base_id") or "").strip()
+                    if ret_bid and ret_bid in blocked_all_fb:
+                        return JSONResponse(
+                            {"ok": False, "error_code": "encrypted_conversation_draft_disabled", "error": "禁止经代理访问加密对话草稿关联的 FlowBase。"},
+                            status_code=403,
+                        )
+                    return JSONResponse(content=fb_dict, status_code=200)
+            except Exception as exc_fb:
+                logging.getLogger(__name__).warning("flowdoc base proxy filter failed (fail-closed): %s", exc_fb)
+                return JSONResponse(
+                    {"ok": False, "error_code": "draft_auth_check_unavailable", "error": "无法过滤加密草稿 FlowBase，已拒绝返回。"},
+                    status_code=503,
+                )
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
         return Response(content=r.content, status_code=r.status_code, media_type=media)
     except Exception as e:
@@ -834,6 +1041,58 @@ async def flowdoc_base_proxy_websocket(websocket: WebSocket, table_id: str):
         return
 
     # Belt-and-suspenders: also send the Bearer header (harmless if the query wins).
+    ws_auth_hdr = f"Bearer {token.strip()}" if (token and token.strip()) else ""
+    if ws_auth_hdr:
+        try:
+            flat_wsb = await flowdoc_client_get_tree(base_url, ws_auth_hdr)
+        except Exception:
+            await websocket.close(code=4503, reason="draft_auth_check_unavailable")
+            return
+        wsb_block = await guard_proxy_item_access(
+            table_id,
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=ws_auth_hdr,
+            is_mutation=False,
+            flat_tree=flat_wsb,
+        )
+        if wsb_block is not None:
+            await websocket.close(code=4403 if wsb_block[0] == 403 else 4503, reason=wsb_block[1])
+            return
+        # 若该用户存在加密/异常草稿 FlowBase，则再核对 table_id 是否属于其中任一被屏蔽 Base
+        _, blocked_bases_ws = list_proxy_blocked_draft_ids(flat_wsb, user_id=user_id)
+        if blocked_bases_ws:
+            idx_wsb = classify_draft_tree(flat_wsb)
+            # 仅对真实的 FlowBase base_id 查 tables，避免重复查 node id
+            canon_blocked_bases = sorted(
+                {
+                    bid
+                    for bid, nid in idx_wsb.flowbase_node_by_base_id.items()
+                    if bid in blocked_bases_ws and bid != nid
+                }
+                or blocked_bases_ws
+            )
+            try:
+                async with httpx.AsyncClient(timeout=20.0, trust_env=False, headers=origin_headers()) as chk_client:
+                    for b_id in canon_blocked_bases:
+                        tr = await chk_client.get(
+                            f"{base_url.rstrip('/')}/api/base/bases/{b_id}/tables",
+                            headers={"Authorization": ws_auth_hdr},
+                        )
+                        if tr.status_code == 200:
+                            tdata: Any = tr.json()
+                            tlist: Any = cast(Dict[str, Any], tdata).get("tables") if isinstance(tdata, dict) else []
+                            if isinstance(tlist, list):
+                                for tb in cast(List[Any], tlist):
+                                    if isinstance(tb, dict) and str(cast(Dict[str, Any], tb).get("id") or "").strip() == str(table_id).strip():
+                                        await websocket.close(code=4403, reason="encrypted_conversation_draft_disabled")
+                                        return
+                        elif tr.status_code != 404:
+                            raise RuntimeError(f"upstream base tables check HTTP {tr.status_code}")
+            except Exception:
+                await websocket.close(code=4503, reason="draft_auth_check_unavailable")
+                return
+
     extra_headers: Dict[str, str] = origin_headers()
     if token and token.strip():
         extra_headers["Authorization"] = f"Bearer {token.strip()}"

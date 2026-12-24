@@ -8,7 +8,7 @@ import asyncio
 import logging
 import re
 import uuid
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -458,26 +458,60 @@ def _safe_pdf_object_name(url: str, fallback_stem: str) -> str:
     return base[:160]
 
 
-async def _download_pdf_bytes_bounded(url: str, max_bytes: int) -> bytes:
+class _PdfUrlBlockedError(Exception):
+    def __init__(self, err_dict: Dict[str, Any]) -> None:
+        super().__init__(str(err_dict.get("error") or "blocked"))
+        self.err_dict = err_dict
+
+
+_PDF_MAX_REDIRECTS = 10
+
+
+async def _download_pdf_bytes_bounded(
+    url: str,
+    max_bytes: int,
+    *,
+    url_guard: Optional[Callable[[str], Awaitable[Optional[Dict[str, Any]]]]] = None,
+) -> bytes:
     u = (url or "").strip()
     if not u.startswith(("http://", "https://")):
         raise ValueError("source_pdf_url 须为 http(s) 链接")
-    # 外部 PDF（arXiv 等）：强制走代理，且不读 env（确定行为，不靠泄漏的 env 碰运气）
+    if url_guard is not None:
+        blk = await url_guard(u)
+        if blk is not None:
+            raise _PdfUrlBlockedError(blk)
+    # 外部 PDF（arXiv 等）：显式逐跳检查重定向 Location，防止 301/302 跳转到受保护 DOC_ATTACHMENTS
     async with httpx.AsyncClient(
-        follow_redirects=True, timeout=httpx.Timeout(180.0), proxy=get_proxy_url(), trust_env=False
+        follow_redirects=False, timeout=httpx.Timeout(180.0), proxy=get_proxy_url(), trust_env=False
     ) as client:
-        async with client.stream("GET", u) as r:
-            r.raise_for_status()
-            chunks: List[bytes] = []
-            total = 0
-            async for chunk in r.aiter_bytes(1024 * 1024):
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f"PDF 超过大小上限（{max_bytes} 字节）")
-                chunks.append(chunk)
-    return b"".join(chunks)
+        cur_url = u
+        for _ in range(_PDF_MAX_REDIRECTS + 1):
+            async with client.stream("GET", cur_url) as r:
+                if r.status_code in (301, 302, 303, 307, 308):
+                    loc = (r.headers.get("location") or "").strip()
+                    if not loc:
+                        r.raise_for_status()
+                    next_url = str(httpx.URL(cur_url).join(loc))
+                    if not next_url.startswith(("http://", "https://")):
+                        raise ValueError("重定向目标须为 http(s) 链接")
+                    if url_guard is not None:
+                        blk = await url_guard(next_url)
+                        if blk is not None:
+                            raise _PdfUrlBlockedError(blk)
+                    cur_url = next_url
+                    continue
+                r.raise_for_status()
+                chunks: List[bytes] = []
+                total = 0
+                async for chunk in r.aiter_bytes(1024 * 1024):
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"PDF 超过大小上限（{max_bytes} 字节）")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        raise ValueError(f"PDF 重定向次数超过上限（{_PDF_MAX_REDIRECTS}）")
 
 
 async def doc_paper_import_from_pdf_url_handler(
@@ -488,6 +522,7 @@ async def doc_paper_import_from_pdf_url_handler(
     parent_id: Optional[str] = None,
     title: Optional[str] = None,
     try_bake_html: bool = True,
+    url_guard: Optional[Callable[[str], Awaitable[Optional[Dict[str, Any]]]]] = None,
 ) -> Dict[str, Any]:
     """
     下载 PDF → 重传 COS → 创建 paper → 写入 meta（与独立站拖 PDF 一致）。
@@ -499,7 +534,9 @@ async def doc_paper_import_from_pdf_url_handler(
         return {"success": False, "error": "source_pdf_url 不能为空"}
 
     try:
-        raw = await _download_pdf_bytes_bounded(src, _DEFAULT_PAPER_IMPORT_MAX_BYTES)
+        raw = await _download_pdf_bytes_bounded(src, _DEFAULT_PAPER_IMPORT_MAX_BYTES, url_guard=url_guard)
+    except _PdfUrlBlockedError as blk_exc:
+        return blk_exc.err_dict
     except Exception as e:
         logger.exception("doc_paper_import_from_pdf_url: download failed")
         return {"success": False, "error": f"下载 PDF 失败: {e}"}

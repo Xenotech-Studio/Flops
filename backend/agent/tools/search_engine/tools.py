@@ -11,15 +11,18 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Callable
-from typing import Any, Coroutine, Dict, cast
+from collections.abc import Awaitable, Callable
+from typing import Any, Coroutine, Dict, Optional, cast
 from urllib.parse import unquote, urlsplit
 
 from .engine_crawler import web_search, pick_top_n_results_via_llm_mask
 from .tencent_search import tencent_web_search
 from .serpapi_search import serpapi_web_search
 from agent.tools.flowdoc.tools import doc_create_from_md_handler  # pyright: ignore[reportUnknownVariableType] —— flowdoc/tools.py 返回裸 dict，跨目录不在本次改动范围
-from agent.tools.flowdoc.draft_area import resolve_parent_id_for_write
+from agent.tools.flowdoc.draft_area import (
+    guard_attachment_urls,
+    resolve_parent_id_for_write,
+)
 from agent.tools.web_reading.goal_reading import (
     _PLAIN_FULL_ABSOLUTE_MAX_CHARS,  # pyright: ignore[reportPrivateUsage]
     _PLAIN_HEAD_TAIL_DEFAULT_HEAD,  # pyright: ignore[reportPrivateUsage]
@@ -272,6 +275,10 @@ async def _fetch_url_rendered_summarized(
     litellm_api_base: str | None = None,
     summarizer_model_id: str | None = None,
     use_proxy: bool | None = None,
+    _flowdoc_base_url: str | None = None,
+    _flowdoc_auth_header: str | None = None,
+    _user_id: str | None = None,
+    _conversation_id: str | None = None,
     stream_sink: Callable[[Dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -299,6 +306,30 @@ async def _fetch_url_rendered_summarized(
             use_proxy=use_proxy,
             stream_sink=stream_sink,
         )
+        if _user_id is not None or _flowdoc_base_url:
+            for rk, rv in list(readings.items()):
+                if not isinstance(rv, dict):
+                    continue
+                rvd = cast(Dict[str, Any], rv)
+                cand_urls = [
+                    str(rvd.get(k) or "").strip()
+                    for k in ("final_url", "url")
+                    if str(rvd.get(k) or "").strip()
+                ]
+                if cand_urls:
+                    att_err = await guard_attachment_urls(
+                        cand_urls,
+                        user_id=str(_user_id or ""),
+                        conversation_id=str(_conversation_id or ""),
+                        base_url=str(_flowdoc_base_url or ""),
+                        auth_header=str(_flowdoc_auth_header or ""),
+                    )
+                    if att_err is not None:
+                        readings[rk] = {
+                            "url": rvd.get("url") or rk,
+                            "error": att_err.get("error") or "blocked",
+                            "error_code": att_err.get("error_code") or "draft_attachment_denied",
+                        }
         return {"success": True, "summarize": True, "goal": goal, "readings": readings}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -436,6 +467,36 @@ async def _fetch_url_rendered_plain(
     base_url = (_flowdoc_base_url or "").strip()
     auth_header = (_flowdoc_auth_header or "").strip()
     pages = result.get("pages")
+    # 浏览器重定向落地复检：防止经外站 302 跳转到受保护 DOC_ATTACHMENTS/<draft_doc>/
+    if isinstance(pages, dict) and (_user_id is not None or base_url):
+        pages_chk = cast(Dict[str, Any], pages)
+        for pk, pv in list(pages_chk.items()):
+            if not isinstance(pv, dict):
+                continue
+            pvd = cast(Dict[str, Any], pv)
+            cand_urls = [
+                str(pvd.get(k) or "").strip()
+                for k in ("final_url", "url")
+                if str(pvd.get(k) or "").strip()
+            ]
+            if not cand_urls:
+                continue
+            att_err = await guard_attachment_urls(
+                cand_urls,
+                user_id=str(_user_id or ""),
+                conversation_id=str(_conversation_id or ""),
+                base_url=base_url,
+                auth_header=auth_header,
+            )
+            if att_err is not None:
+                pages_chk[pk] = {
+                    "url": pvd.get("url") or pk,
+                    "error": att_err.get("error") or "blocked",
+                    "error_code": att_err.get("error_code") or "draft_attachment_denied",
+                    "loading": False,
+                    "phase": "done",
+                }
+                _emit_plain_page(stream_sink, pk, pages_chk[pk])
     if isinstance(pages, dict) and pol == "flowdoc":
         pages = cast(Dict[str, Any], pages)
         pending: list[tuple[str, Dict[str, Any]]] = []
@@ -564,6 +625,10 @@ async def fetch_url_rendered_handler(
             litellm_api_base=litellm_api_base,
             summarizer_model_id=summarizer_model_id,
             use_proxy=up,
+            _flowdoc_base_url=_flowdoc_base_url,
+            _flowdoc_auth_header=_flowdoc_auth_header,
+            _user_id=_user_id,
+            _conversation_id=_conversation_id,
             stream_sink=stream_sink,
         )
     return await _fetch_url_rendered_plain(
@@ -696,42 +761,86 @@ async def _fetch_url_upload_image(data: bytes, *, url: str, user_id: str) -> dic
     }
 
 
+_FETCH_URL_MAX_REDIRECTS = 10
+
+
 async def _fetch_url_one(
-    url: str, *, timeout: float, user_id: str, use_proxy: bool | None = None
+    url: str,
+    *,
+    timeout: float,
+    user_id: str,
+    use_proxy: bool | None = None,
+    url_guard: Callable[[str], Awaitable[Optional[Dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
-    """取回单条 URL，返回结果行。网络层失败才写 error；4xx/5xx 与二进制都是「成功取到」的终态。"""
+    """取回单条 URL，返回结果行。网络层失败才写 error；4xx/5xx 与二进制都是「成功取到」的终态。
+
+    采用显式重定向循环（`follow_redirects=False`），每跳 `Location` 在发起请求前执行
+    `url_guard`，防止经 301/302 跳转绕过 `DOC_ATTACHMENTS` 草稿附件检查。
+    """
     import httpx
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
-    # 逐 URL 解析：默认自动（内网与常见国内站直连），use_proxy 显式 True/False 时强制覆盖
-    proxy = _resolve_proxy_for_url(url, use_proxy=use_proxy)
+    if url_guard is not None:
+        blk_init = await url_guard(url)
+        if blk_init is not None:
+            return {
+                "url": url,
+                "error_code": blk_init.get("error_code") or "draft_attachment_denied",
+                "error": blk_init.get("error") or "blocked",
+            }
+    data = b""
+    content_type = ""
+    charset: Optional[str] = None
+    byte_capped = False
+    row: dict[str, Any] = {}
     try:
-        async with httpx.AsyncClient(follow_redirects=True, proxy=proxy, trust_env=False) as client:
-            async with client.stream("GET", url, timeout=timeout, headers=headers) as r:
-                chunks: list[bytes] = []
-                total = 0
-                byte_capped = False
-                async for chunk in r.aiter_bytes():
-                    if total + len(chunk) > _FETCH_URL_MAX_BYTES:
-                        chunks.append(chunk[: _FETCH_URL_MAX_BYTES - total])
-                        total = _FETCH_URL_MAX_BYTES
-                        byte_capped = True
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                data = b"".join(chunks)
-                content_type = r.headers.get("content-type") or ""
-                charset = r.charset_encoding
-                row: dict[str, Any] = {
-                    "url": url,
-                    "final_url": str(r.url),
-                    "status_code": r.status_code,
-                    "content_type": content_type,
-                    "byte_len": total,
-                }
-                if r.status_code >= 400:
-                    # 状态码原样透传，不伪装成成功也不伪装成工具故障：404 就是 404。
-                    row["http_error"] = True
+        cur_url = url
+        for _ in range(_FETCH_URL_MAX_REDIRECTS + 1):
+            proxy = _resolve_proxy_for_url(cur_url, use_proxy=use_proxy)
+            async with httpx.AsyncClient(follow_redirects=False, proxy=proxy, trust_env=False) as client:
+                async with client.stream("GET", cur_url, timeout=timeout, headers=headers) as r:
+                    if r.status_code in (301, 302, 303, 307, 308):
+                        loc = (r.headers.get("location") or "").strip()
+                        if loc:
+                            next_url = str(httpx.URL(cur_url).join(loc))
+                            if url_guard is not None:
+                                blk_hop = await url_guard(next_url)
+                                if blk_hop is not None:
+                                    return {
+                                        "url": url,
+                                        "final_url": next_url,
+                                        "error_code": blk_hop.get("error_code") or "draft_attachment_denied",
+                                        "error": blk_hop.get("error") or "blocked",
+                                    }
+                            cur_url = next_url
+                            continue
+                    chunks: list[bytes] = []
+                    total = 0
+                    byte_capped = False
+                    async for chunk in r.aiter_bytes():
+                        if total + len(chunk) > _FETCH_URL_MAX_BYTES:
+                            chunks.append(chunk[: _FETCH_URL_MAX_BYTES - total])
+                            total = _FETCH_URL_MAX_BYTES
+                            byte_capped = True
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    data = b"".join(chunks)
+                    content_type = r.headers.get("content-type") or ""
+                    charset = r.charset_encoding
+                    row: dict[str, Any] = {
+                        "url": url,
+                        "final_url": str(r.url),
+                        "status_code": r.status_code,
+                        "content_type": content_type,
+                        "byte_len": total,
+                    }
+                    if r.status_code >= 400:
+                        # 状态码原样透传，不伪装成成功也不伪装成工具故障：404 就是 404。
+                        row["http_error"] = True
+                    break
+        else:
+            return {"url": url, "error": f"重定向次数超过上限（{_FETCH_URL_MAX_REDIRECTS}）"}
     except httpx.TimeoutException:
         return {"url": url, "error": f"请求超时（{timeout:.0f}s）"}
     except Exception as e:
@@ -794,11 +903,14 @@ async def _fetch_url_one(
 
 async def fetch_url_handler(
     url: str | None = None,
-    urls: list[str] | None = None,
+    urls: list[str] | str | None = None,
     *,
     timeout: float | None = None,
     use_proxy: bool | None = None,
     _user_id: str | None = None,
+    _conversation_id: str | None = None,
+    _flowdoc_base_url: str | None = None,
+    _flowdoc_auth_header: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """
@@ -830,7 +942,32 @@ async def fetch_url_handler(
         t_out = _FETCH_URL_TIMEOUT
     t_out = max(1.0, min(t_out, 120.0))
     uid = str(_user_id or "").strip()
+    cid = str(_conversation_id or "").strip()
+    fd_base = str(_flowdoc_base_url or "").strip()
+    fd_auth = str(_flowdoc_auth_header or "").strip()
     up = _coerce_use_proxy(use_proxy)
+
+    url_guard: Callable[[str], Awaitable[Optional[Dict[str, Any]]]] | None = None
+    if _user_id is not None or fd_base or fd_auth:
+        async def _guard_one(u_check: str) -> Optional[Dict[str, Any]]:
+            return await guard_attachment_urls(
+                [u_check],
+                user_id=uid,
+                conversation_id=cid,
+                base_url=fd_base,
+                auth_header=fd_auth,
+            )
+
+        url_guard = _guard_one
+        pre_err = await guard_attachment_urls(
+            targets,
+            user_id=uid,
+            conversation_id=cid,
+            base_url=fd_base,
+            auth_header=fd_auth,
+        )
+        if pre_err is not None:
+            return pre_err
 
     try:
         import httpx  # noqa: F401  # pyright: ignore[reportUnusedImport] —— 仅用于提前探测未安装 httpx；实际请求在 _fetch_url_one 内部各自 import
@@ -838,7 +975,7 @@ async def fetch_url_handler(
         return {"success": False, "error": "未安装 httpx，请 pip install httpx"}
 
     rows = await asyncio.gather(
-        *[_fetch_url_one(u, timeout=t_out, user_id=uid, use_proxy=up) for u in targets],
+        *[_fetch_url_one(u, timeout=t_out, user_id=uid, use_proxy=up, url_guard=url_guard) for u in targets],
         return_exceptions=True,
     )
     out_rows: list[dict[str, Any]] = [
