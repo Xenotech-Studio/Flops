@@ -311,11 +311,16 @@ def _quality_gate_check(
     transcript: str,
     *,
     prev_text: str = "",
+    length_policy: _compaction.SummaryLengthPolicy = _compaction.DEFAULT_SUMMARY_LENGTH_POLICY,
 ) -> Optional[str]:
     """返回 None 表示通过；否则返回失败原因字符串（写日志用）。检测规则见
-    ``flops_agent.engine.compaction.quality_gate_check``：长度地板 / 语言突变。"""
+    ``flops_agent.engine.compaction.quality_gate_check``：共用长度地板 / 语言突变。"""
     return _compaction.quality_gate_check(
-        summary_text, transcript, prev_text=prev_text, enabled=quality_gate_enabled()
+        summary_text,
+        transcript,
+        prev_text=prev_text,
+        enabled=quality_gate_enabled(),
+        length_policy=length_policy,
     )
 
 
@@ -419,10 +424,37 @@ def call_context_summary(prompt: str, model_id: str) -> str:
     return _call_summary_llm(prompt, model_id)
 
 
-def check_context_summary(summary: str, transcript: str, previous: str) -> Optional[Dict[str, Union[str, int, float]]]:
-    """Share the existing quality gate with the generation transaction."""
+def check_context_summary(
+    summary: str,
+    transcript: str,
+    previous: str,
+    *,
+    length_policy: _compaction.SummaryLengthPolicy = _compaction.DEFAULT_SUMMARY_LENGTH_POLICY,
+) -> Optional[Dict[str, Union[str, int, float]]]:
+    """Share the hard quality gate (empty/whitespace only) with the generation transaction."""
     return _compaction.quality_gate_diagnostics(
-        summary, transcript, prev_text=previous, enabled=quality_gate_enabled()
+        summary,
+        transcript,
+        prev_text=previous,
+        enabled=quality_gate_enabled(),
+        length_policy=length_policy,
+    )
+
+
+def context_summary_advisories(
+    summary: str,
+    transcript: str,
+    previous: str,
+    *,
+    length_policy: _compaction.SummaryLengthPolicy = _compaction.DEFAULT_SUMMARY_LENGTH_POLICY,
+) -> List[Dict[str, Union[str, int, float]]]:
+    """Non-blocking soft quality heuristics (short_summary / language_shift)."""
+    return _compaction.quality_advisory_diagnostics(
+        summary,
+        transcript,
+        prev_text=previous,
+        enabled=quality_gate_enabled(),
+        length_policy=length_policy,
     )
 
 
@@ -1049,11 +1081,42 @@ def repair_stale_context_summary(
     return True
 
 
+_EXPLICIT_INCOMPLETE_FINISH_REASONS = frozenset({
+    "length",
+    "max_tokens",
+    "content_filter",
+    "tool_calls",
+    "incomplete",
+    "failed",
+    "cancelled",
+    "canceled",
+    "error",
+})
+
+
+def _explicit_incomplete_finish_reason(finish_reason: object) -> Optional[str]:
+    """Return a fixed reason only when the provider explicitly reported truncation/failure.
+
+    Missing (``None`` / ``""``) and normal provider terminal values (``"stop"``,
+    ``"end_turn"``, ``"completed"``, etc.) return ``None`` and are not hard-rejected.
+    """
+    if not isinstance(finish_reason, str):
+        return None
+    normalized = finish_reason.strip().lower()
+    if normalized in _EXPLICIT_INCOMPLETE_FINISH_REASONS:
+        if normalized == "max_tokens":
+            return "length"
+        if normalized == "canceled":
+            return "cancelled"
+        return normalized
+    return None
+
+
 class IncompleteContextSummary(RuntimeError):
     """The provider returned a rejected partial summary."""
 
     def __init__(self, candidate: str, finish_reason: object = None) -> None:
-        safe_reason = finish_reason if finish_reason in ("length", "content_filter", "tool_calls") else "unknown"
+        safe_reason = _explicit_incomplete_finish_reason(finish_reason) or "unknown"
         super().__init__(f"Context summary incomplete: {safe_reason}")
         self.candidate = candidate
 
@@ -1112,7 +1175,7 @@ def _call_summary_llm(
             choice_result = result["choices"][0]
             candidate = str(choice_result["message"].get("content") or "").strip()
             finish_reason = choice_result.get("finish_reason")
-            if finish_reason != "stop":
+            if _explicit_incomplete_finish_reason(finish_reason) is not None:
                 raise IncompleteContextSummary(candidate, finish_reason)
             return candidate
         from agent.llm_system.request_capture import note_unsupported
@@ -1123,7 +1186,8 @@ def _call_summary_llm(
         )
     # 未传 stream=True，choices[0] 运行时恒为 Choices（非 StreamingChoices）；
     # ModelResponse.choices 的类型标注是 List[Union[Choices, StreamingChoices]]
-    choice = cast("Choices", resp.choices[0]).message
+    choice_obj = cast("Choices", resp.choices[0])
+    choice = choice_obj.message
     text = getattr(choice, "content", None) or ""
     if isinstance(text, list):
         text = cast(List[Any], text)
@@ -1135,7 +1199,11 @@ def _call_summary_llm(
             else:
                 parts.append(str(b))
         text = "".join(parts)
-    return (text or "").strip()
+    candidate = (text or "").strip()
+    finish_reason = getattr(choice_obj, "finish_reason", None)
+    if _explicit_incomplete_finish_reason(finish_reason) is not None:
+        raise IncompleteContextSummary(candidate, finish_reason)
+    return candidate
 
 
 def _fixed_overhead_components(
@@ -2147,7 +2215,7 @@ def _run_compaction_worker_sync(
         set_automatic_compaction_activity(redis_key, True)
     try:
         try:
-            user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
+            user_prompt = _compaction.format_summary_prompt(transcript, prev_text=plan["prev_text"])
             from agent.llm_system.request_capture import summary_scope
             raw_envelope = conv.get("k_conv_blob")
             key_envelope = raw_envelope if isinstance(raw_envelope, str) else None
@@ -2164,7 +2232,7 @@ def _run_compaction_worker_sync(
             )
             return f"skip:{reason_code}"
 
-        if not summary_text or len(summary_text) < 80:
+        if not summary_text or not summary_text.strip():
             return "skip:empty_summary"
 
         gate_fail = _quality_gate_check(
@@ -2269,7 +2337,7 @@ def maybe_compress_and_update_conversation(
         return conversation, False
 
     try:
-        user_prompt = _FROM_SCRATCH_PROMPT.format(transcript=transcript)
+        user_prompt = _compaction.format_summary_prompt(transcript, prev_text=plan["prev_text"])
         from agent.llm_system.request_capture import summary_scope
         with summary_scope(redis_key=redis_key, request_id=request_id, model=main_model_id):
             summary_text = _call_summary_llm(user_prompt, main_model_id)
@@ -2282,8 +2350,8 @@ def maybe_compress_and_update_conversation(
         )
         return conversation, False
 
-    if not summary_text or len(summary_text) < 80:
-        logger.warning("[%s] context_compress: empty/short summary, skip", request_id)
+    if not summary_text or not summary_text.strip():
+        logger.warning("[%s] context_compress: empty summary, skip", request_id)
         return conversation, False
 
     gate_fail = _quality_gate_check(

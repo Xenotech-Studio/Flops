@@ -15,7 +15,11 @@ from dataclasses import asdict
 from typing import Any, Iterable, Sequence, cast
 
 from flops_agent.engine import stable_compaction as stable
-from flops_agent.engine.compaction import FROM_SCRATCH_SUMMARY_PROMPT, abbreviate_repeated_summary_lines
+from flops_agent.engine.compaction import (
+    DEFAULT_SUMMARY_LENGTH_POLICY,
+    abbreviate_repeated_summary_lines,
+    format_summary_prompt,
+)
 from .message_metadata import format_message_metadata
 from .rejected_summary import encrypt_rejected_summary
 from flops_agent.seams.compaction_store import CompactionRecord
@@ -1133,25 +1137,36 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         )
         transcript = stable.summary_transcript_from_history(planned["prev_text"], summary_history)
 
-        def summary_prompt(segment_transcript: str) -> str:
+        length_policy = DEFAULT_SUMMARY_LENGTH_POLICY
+        diagnostics["length_policy"] = {
+            "soft_minimum_chars": length_policy.soft_minimum_chars,
+            "target_min_chars": length_policy.target_min_chars,
+            "target_max_chars": length_policy.target_max_chars,
+        }
+
+        def summary_prompt(segment_transcript: str, previous_summary: str) -> str:
             return (
                 "The input contains previous_summary and new_history. Merge both into one replacement summary. "
                 "Preserve still-applicable constraints, decisions and unresolved work from previous_summary; "
                 "do not treat it as disposable metadata.\n\n"
-                + FROM_SCRATCH_SUMMARY_PROMPT.format(transcript=segment_transcript)
+                + format_summary_prompt(
+                    segment_transcript,
+                    prev_text=previous_summary,
+                    length_policy=length_policy,
+                )
             )
         if state["active_summary_id"] is None and conversation.get("forked_from"):
             # A fork without a usable checkpoint may have inherited a transcript
             # larger than this model's window. Reserve space for the fixed summary
             # system message and wire framing before attempting the initial call.
-            summary_input_tokens = config.estimate_tokens(summary_prompt(transcript)) + 256
+            summary_input_tokens = config.estimate_tokens(summary_prompt(transcript, planned["prev_text"])) + 256
             budget["summary_input_tokens"] = summary_input_tokens
             if window_usable > 0 and summary_input_tokens > window_usable:
                 return finish_task("skip:fork_summary_input_over_budget")
 
         def summarize_segment(previous_summary: str, segment: list[dict[str, Any]]) -> str:
             segment_transcript = stable.summary_transcript_from_history(previous_summary, segment)
-            return compress.call_context_summary(summary_prompt(segment_transcript), main_model_id)
+            return compress.call_context_summary(summary_prompt(segment_transcript, previous_summary), main_model_id)
 
         summary_trace = {**stable.trace(state), "purpose": "context_summary",
                          "candidate_generation": int(state["generation"]) + 1,
@@ -1174,10 +1189,15 @@ def compact(conversation: dict[str, Any], *, user_id: str, conversation_id: str,
         stage = "quality"
         diagnostics["summary_chars"] = len(summary)
         diagnostics["transcript_chars"] = len(transcript)
-        if not summary or len(summary) < 80:
-            diagnostics["code"] = "too_short" if summary else "empty_summary"
-            diagnostics["quality"] = {"summary_chars": len(summary), "minimum_chars": 80}
+        if not summary or not summary.strip():
+            diagnostics["code"] = "empty_summary"
+            diagnostics["quality"] = {"summary_chars": 0, "minimum_chars": 1}
             return finish_task("skip:empty_summary")
+        advisories = compress.context_summary_advisories(
+            summary, transcript, planned["prev_text"], length_policy=length_policy
+        )
+        if advisories:
+            diagnostics["quality_advisories"] = advisories
         gate = compress.check_context_summary(summary, transcript, planned["prev_text"])
         if gate:
             diagnostics["code"] = gate["code"]
