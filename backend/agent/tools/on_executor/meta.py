@@ -207,9 +207,9 @@ PACKAGES = [
 
 **核心安全与共享控制边界**
 - **必须显式传 `device_id`**：桌面控制永远不回落到会话默认执行端，也绝不开放给共享设备。
-- **用户授权与可见性**：用户必须在 FlopsDesktop 设置中显式开启「桌面控制（Computer Use）」开关（macOS 还须具备对应系统权限）；操作期间目标桌面会显示独立可见的 AI 指示光标与顶部状态条，用户随时点「立即停止」或移动物理键鼠即可立刻接管。
-- **物理输入抢占与失败处理**：当返回 `interrupted_by_user`、`user_cooldown_active`、`stale_frame_generation` 或 `foreground_window_changed` 时，**禁止继续沿用旧坐标盲操作**，应等待冷却后重新 `local_computer_screenshot` 观察最新画面再规划；当返回 `input_listener_unavailable`、`secure_input_active`、`session_locked`、`uipi_elevated_target` 或缺权限错误时，如实向用户说明，绝不尝试绕过。
-- **单桌面焦点边界**：AI 可见光标仅作视觉提示，点击/拖拽仍会使用系统物理光标并切换目标窗口焦点；网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。
+- **用户授权与可见性**：用户必须在 FlopsDesktop 设置中显式开启「桌面控制（Computer Use）」开关（macOS 还须具备对应系统权限）；操作期间目标桌面会显示可见的 AI 视觉指示光标（纯视觉叠层，**不是**第二套 OS 物理鼠标）与顶部状态条，用户随时点「立即停止」或移动物理键鼠即可立刻接管。
+- **物理输入抢占与失败处理**：当返回 `interrupted_by_user`、`user_cooldown_active`、`stale_frame_generation`、`foreground_window_changed` 或 `foreground_window_unavailable` 时，**禁止继续沿用旧坐标盲操作**，应等待冷却后重新 `local_computer_screenshot` 观察最新画面再规划；当返回 `input_listener_unavailable`、`secure_input_active`、`session_locked`、`uipi_elevated_target` 或缺权限错误时，如实向用户说明，绝不尝试绕过。
+- **单桌面物理指针与焦点边界**：AI 视觉指示光标仅作视觉标记，所有鼠标移动/点击/拖拽/滚动仍会移动系统唯一物理光标并可能切换目标窗口焦点（`restore_cursor` 仅在无用户微动时做礼貌位置复原，不消除动作期间的指针移动或焦点切换）；网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。
 
 **统一跨平台坐标与操作闭环**
 1. 先调 `local_computer_screen_info(device_id=...)` 查看显示器列表、逻辑尺寸、控制状态（`control_state`、`listener_healthy`、`frame_generation`）与授权状态（只读，不截屏）。

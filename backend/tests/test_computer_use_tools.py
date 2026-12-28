@@ -37,7 +37,12 @@ def test_computer_use_package_and_tools_registered():
     assert COMPUTER_USE_TOOL_NAMES == frozenset(EXPECTED_COMPUTER_USE_TOOLS)
 
     for name in EXPECTED_COMPUTER_USE_TOOLS:
-        assert LOCAL_TOOL_CAPABILITY_REQUIREMENTS[name] == ["executor.computer_use"]
+        expected_caps = (
+            ["executor.computer_use", "executor.computer_use.v2"]
+            if name == "local_computer_mouse_drag"
+            else ["executor.computer_use"]
+        )
+        assert LOCAL_TOOL_CAPABILITY_REQUIREMENTS[name] == expected_caps
         assert DEFAULT_REGISTRY.route_of(name) == ROUTE_EXECUTOR
         assert DEFAULT_REGISTRY.domain_of(name) == "/tools/on_executor/computer_use"
 
@@ -51,18 +56,32 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     cli_names = {t["function"]["name"] for t in visible_cli}
     assert cli_names.isdisjoint(EXPECTED_COMPUTER_USE_TOOLS)
 
-    # With executor.computer_use on Desktop, tools appear only when package is opened
+    # v1-only Desktop executor MUST NOT see v2-gated local_computer_mouse_drag
+    v1_executor = [
+        {
+            "device_id": "mac-v1",
+            "device_name": "Legacy Mac",
+            "online": True,
+            "capabilities": ["executor.computer_use", "executor.computer_use.v1"],
+        }
+    ]
+    visible_closed = build_available_tools_for_chat([], v1_executor)
+    assert {t["function"]["name"] for t in visible_closed}.isdisjoint(EXPECTED_COMPUTER_USE_TOOLS)
+
+    visible_v1_open = build_available_tools_for_chat(["/tools/on_executor/computer_use"], v1_executor)
+    v1_open_names = {t["function"]["name"] for t in visible_v1_open}
+    assert (EXPECTED_COMPUTER_USE_TOOLS - {"local_computer_mouse_drag"}).issubset(v1_open_names)
+    assert "local_computer_mouse_drag" not in v1_open_names
+
+    # v2 Desktop executor sees all Computer Use tools including local_computer_mouse_drag
     desktop_executor = [
         {
             "device_id": "mac-1",
             "device_name": "Steven Mac",
             "online": True,
-            "capabilities": ["executor.computer_use", "executor.computer_use.v1"],
+            "capabilities": ["executor.computer_use", "executor.computer_use.v1", "executor.computer_use.v2"],
         }
     ]
-    visible_closed = build_available_tools_for_chat([], desktop_executor)
-    assert {t["function"]["name"] for t in visible_closed}.isdisjoint(EXPECTED_COMPUTER_USE_TOOLS)
-
     visible_open = build_available_tools_for_chat(["/tools/on_executor/computer_use"], desktop_executor)
     open_names = {t["function"]["name"] for t in visible_open}
     assert EXPECTED_COMPUTER_USE_TOOLS.issubset(open_names)
@@ -77,6 +96,7 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
         assert "expected_foreground_pid" not in params.get("required", [])
     drag_params = by_name["local_computer_mouse_drag"]["parameters"]
     assert set(drag_params["required"]) == {"from_x", "from_y", "to_x", "to_y"}
+    assert "restore_cursor" in drag_params["properties"]
 
 
 def test_computer_use_requires_explicit_device_id_and_blocks_shared_devices():
