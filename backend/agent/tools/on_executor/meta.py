@@ -194,28 +194,30 @@ PACKAGES = [
         "path": "/tools/on_executor/computer_use",
         "name": "桌面控制工具包（Computer Use · macOS / Windows）",
         "description": (
-            "跨平台桌面控制（macOS / Windows）：查看显示器尺寸与授权就绪状态（local_computer_screen_info）、"
-            "截取桌面画面并附带逻辑坐标系尺寸（local_computer_screenshot）、鼠标移动/点击/滚动"
-            "（local_computer_mouse_move / local_computer_mouse_click / local_computer_mouse_scroll）、"
+            "跨平台桌面控制（macOS / Windows）：查看显示器尺寸、共享控制状态与授权就绪状态（local_computer_screen_info）、"
+            "截取桌面画面并附带逻辑坐标系尺寸与 frame_generation（local_computer_screenshot）、鼠标移动/点击/原子拖拽/滚动"
+            "（local_computer_mouse_move / local_computer_mouse_click / local_computer_mouse_drag / local_computer_mouse_scroll）、"
             "Unicode 文本输入与按键/快捷键（local_computer_type / local_computer_press_key）。"
             "仅当在线桌面端具备 executor.computer_use 能力、打开本包、且显式指定 device_id 时可用；"
-            "目标桌面端还须由用户显式开启 Computer Use 开关（macOS 另须授予屏幕录制/辅助功能权限），操作期间桌面可见状态条。"
+            "目标桌面端还须由用户显式开启 Computer Use 开关（macOS 另须授予屏幕录制/辅助功能权限），操作期间桌面可见 AI 指示光标与顶部状态条，用户任意键鼠操作会立即中断并接管。"
         ),
         "system_prompt": """## 桌面控制工具包（Computer Use，已打开）
 
 你可以在用户显式授权的 macOS / Windows 桌面端上观察屏幕并发送鼠标与键盘输入。
 
-**核心安全与授权边界**
+**核心安全与共享控制边界**
 - **必须显式传 `device_id`**：桌面控制永远不回落到会话默认执行端，也绝不开放给共享设备。
-- **用户授权与可见性**：用户必须在 FlopsDesktop 设置中显式开启「桌面控制（Computer Use）」开关（macOS 还须具备对应系统权限）；每次截屏、鼠标、键盘操作都会在目标桌面上显示可见的活动提示条，用户可随时点「立即停止」。
-- **遇到未授权/缺权限时**：如实向用户说明返回的错误码与缺少的开关/权限（macOS 可引导用户在 FlopsDesktop 设置页完成拖拽授权），不要反复盲试，更不要尝试用命令行修改系统 TCC。
+- **用户授权与可见性**：用户必须在 FlopsDesktop 设置中显式开启「桌面控制（Computer Use）」开关（macOS 还须具备对应系统权限）；操作期间目标桌面会显示独立可见的 AI 指示光标与顶部状态条，用户随时点「立即停止」或移动物理键鼠即可立刻接管。
+- **物理输入抢占与失败处理**：当返回 `interrupted_by_user`、`user_cooldown_active`、`stale_frame_generation` 或 `foreground_window_changed` 时，**禁止继续沿用旧坐标盲操作**，应等待冷却后重新 `local_computer_screenshot` 观察最新画面再规划；当返回 `input_listener_unavailable`、`secure_input_active`、`session_locked`、`uipi_elevated_target` 或缺权限错误时，如实向用户说明，绝不尝试绕过。
+- **单桌面焦点边界**：AI 可见光标仅作视觉提示，点击/拖拽仍会使用系统物理光标并切换目标窗口焦点；网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。
 
 **统一跨平台坐标与操作闭环**
-1. 先调 `local_computer_screen_info(device_id=...)` 查看显示器列表、逻辑尺寸与授权/权限状态（只读，不截屏）。
-2. 需要观察画面时调 `local_computer_screenshot(device_id=..., display_id=...)`；下一轮你会直接看到截图。
-3. **统一坐标系**：所有鼠标坐标 `(x, y)` 均为目标显示器左上角 `(0, 0)` 起的**逻辑坐标（DIP）**，范围为 `[0, logical_width) × [0, logical_height)`。截图默认按逻辑尺寸采样，若因尺寸过大发生缩放，请按返回的 `logical_width`/`logical_height`（或 `coord_scale_x`/`coord_scale_y`）换算。
-4. **统一滚轮方向**：`delta_y > 0` 向下滚动（内容向上移），`delta_y < 0` 向上滚动；`delta_x > 0` 向右滚动。
-5. **统一跨平台快捷键**：`local_computer_press_key` 的 `modifiers` 支持 `"primary"`（macOS 自动映射为 Command，Windows 自动映射为 Ctrl），以及显式 `"cmd"`/`"meta"`/`"ctrl"`/`"alt"`/`"shift"`。
-6. 每次关键交互后再截屏核对结果；不要在用户未授权的范围或无关窗口内乱点、不要在未确认前执行高风险破坏性操作。""",
+1. 先调 `local_computer_screen_info(device_id=...)` 查看显示器列表、逻辑尺寸、控制状态（`control_state`、`listener_healthy`、`frame_generation`）与授权状态（只读，不截屏）。
+2. 需要观察画面时调 `local_computer_screenshot(device_id=..., display_id=...)`；记住返回的 `frame_generation`（及需要防焦点漂移时的 `foreground_window.pid`），在后续输入工具中传入 `expected_frame_generation`（与按需 `expected_foreground_pid`）。
+3. **统一坐标系**：所有鼠标坐标均为目标显示器左上角 `(0, 0)` 起的**逻辑坐标（DIP）**，范围为 `[0, logical_width) × [0, logical_height)`。若截图缩放，请按返回的 `logical_width`/`logical_height`（或 `coord_scale_x`/`coord_scale_y`）换算。
+4. **原子拖拽**：拖拽统一用 `local_computer_mouse_drag(from_x, from_y, to_x, to_y, ...)`，支持中断时自动释放鼠标按键。
+5. **统一滚轮方向**：`delta_y > 0` 向下滚动（内容向上移），`delta_y < 0` 向上滚动；`delta_x > 0` 向右滚动。
+6. **统一跨平台快捷键**：`local_computer_press_key` 的 `modifiers` 支持 `"primary"`（macOS→Command，Windows→Ctrl）以及显式 `"cmd"`/`"meta"`/`"ctrl"`/`"alt"`/`"shift"`。
+7. 每次关键交互后再截屏核对结果；不要在用户未授权范围或无关窗口乱点，高风险破坏性操作前须先确认。""",
     },
 ]

@@ -19,6 +19,7 @@ EXPECTED_COMPUTER_USE_TOOLS = {
     "local_computer_screenshot",
     "local_computer_mouse_move",
     "local_computer_mouse_click",
+    "local_computer_mouse_drag",
     "local_computer_mouse_scroll",
     "local_computer_type",
     "local_computer_press_key",
@@ -65,6 +66,17 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     visible_open = build_available_tools_for_chat(["/tools/on_executor/computer_use"], desktop_executor)
     open_names = {t["function"]["name"] for t in visible_open}
     assert EXPECTED_COMPUTER_USE_TOOLS.issubset(open_names)
+
+    # Backward compatibility: v2 guard fields must remain optional on existing tools
+    by_name = {t["function"]["name"]: t["function"] for t in visible_open}
+    for name in ("local_computer_mouse_move", "local_computer_mouse_click", "local_computer_mouse_scroll", "local_computer_type", "local_computer_press_key"):
+        params = by_name[name]["parameters"]
+        assert "expected_frame_generation" in params["properties"]
+        assert "expected_foreground_pid" in params["properties"]
+        assert "expected_frame_generation" not in params.get("required", [])
+        assert "expected_foreground_pid" not in params.get("required", [])
+    drag_params = by_name["local_computer_mouse_drag"]["parameters"]
+    assert set(drag_params["required"]) == {"from_x", "from_y", "to_x", "to_y"}
 
 
 def test_computer_use_requires_explicit_device_id_and_blocks_shared_devices():
