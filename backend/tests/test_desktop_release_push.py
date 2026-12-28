@@ -237,10 +237,19 @@ def test_platform_resolution_is_strict_and_fail_closed():
 
 def test_official_version_and_delivery_state_dedup_and_out_of_order():
     assert desktop_mod.is_official_desktop_version("0.6.1") is True
-    assert desktop_mod.is_official_desktop_version("1.2.3.4") is True
+    assert desktop_mod.is_official_desktop_version("10.20.30") is True
+    assert desktop_mod.is_official_desktop_version("0.0.1") is True
+    # Must match strict 3-part SemVer accepted by electron-updater (semver.parse) & desktop client adapter.
+    assert desktop_mod.is_official_desktop_version("0.6.1.0") is False
+    assert desktop_mod.is_official_desktop_version("1.2.3.4") is False
+    assert desktop_mod.is_official_desktop_version("0.6") is False
+    assert desktop_mod.is_official_desktop_version("1") is False
+    assert desktop_mod.is_official_desktop_version("0.6.01") is False
+    assert desktop_mod.is_official_desktop_version("v0.6.1") is False
     assert desktop_mod.is_official_desktop_version("0.7.0-beta.1") is False
     assert desktop_mod.is_official_desktop_version("0.7.0-rc.1") is False
     assert desktop_mod.is_official_desktop_version("0.7.0-alpha") is False
+    assert desktop_mod.is_official_desktop_version("0.7.0+build.1") is False
     assert desktop_mod.is_official_desktop_version("") is False
     assert desktop_mod.compare_desktop_versions("0.6.10", "0.6.2") > 0
     assert desktop_mod.compare_desktop_versions("1.2", "1.2.0") == 0
@@ -787,12 +796,21 @@ def test_latest_yml_backward_compatibility_with_live_public_shapes_and_legacy_re
         assert f"path: {expected_fn}" in yml
         assert f"isAdminRightsRequired: {expected_admin}" in yml
 
-    # 3. Deterministic tie-breaking: 0.6.1 vs 0.6.1.0 must produce the same winner regardless of order.
-    _seed_release(r, "0.6.1.0", "win32", published=True)
-    assert desktop_mod._compare_desktop_version_deterministic("0.6.1.0", "0.6.1") > 0
-    assert desktop_mod._compare_desktop_version_deterministic("0.6.1", "0.6.1.0") < 0
-    latest_tie = desktop_mod.get_latest_official_release(r, "win32")
-    assert latest_tie is not None and latest_tie["version"] == "0.6.1.0"
+    # 3. Non-x.y.z versions (4-part, 2-part, leading zero) rejected by electron-updater's semver.parse
+    #    must NEVER poison latest*.yml or trigger desktop release push events.
+    published_calls: List[Tuple[str, str]] = []
+    monkeypatch.setattr(
+        desktop_events,
+        "publish_desktop_release",
+        lambda _rc, plat, rel: (published_calls.append((plat, str(rel.get("version") or ""))), True)[1],
+    )
+    for invalid_ver in ("0.6.1.0", "0.9", "0.6.02", "v0.9.0"):
+        _seed_release(r, invalid_ver, "win32", published=False)
+        desktop_mod.set_release_published(r, invalid_ver, "win32", True)
+    assert published_calls == []
+    latest_after_invalid = desktop_mod.get_latest_official_release(r, "win32")
+    assert latest_after_invalid is not None and latest_after_invalid["version"] == "0.6.1"
+    assert "version: 0.6.1" in desktop_mod.get_latest_yml_content(r, "win32")
 
     # 4. Multi-digit minor/patch ordering (0.6.10 > 0.6.2) and channel="prod" compatibility.
     _seed_release(r, "0.6.2", "win32", published=True)

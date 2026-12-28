@@ -37,7 +37,9 @@ PLATFORM_DARWIN_ARM64 = "darwin-arm64"
 PLATFORM_DARWIN_X64 = "darwin-x64"
 PLATFORMS = (PLATFORM_WIN32, PLATFORM_DARWIN_ARM64, PLATFORM_DARWIN_X64)
 STRICT_DESKTOP_PLATFORMS = frozenset(PLATFORMS)
-_OFFICIAL_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+# 与 electron-updater（semver.parse 严格模式）及桌面客户端适配器完全对齐：
+# 仅严格三段正式 SemVer x.y.z（无前导零、无两段/四段、无预发布/build 后缀）。
+_OFFICIAL_VERSION_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
 _OFFICIAL_RELEASE_CHANNELS = frozenset(
     {"", "stable", "official", "release", "latest", "prod", "production"}
 )
@@ -298,7 +300,7 @@ def _version_tuple(version: str) -> Tuple[int, ...]:
 
 
 def is_official_desktop_version(version: Any) -> bool:
-    """仅纯数字点分版本号（如 0.6.1）视为正式版；排除 -beta / -rc / -alpha 等预发布标识。"""
+    """仅严格三段 SemVer x.y.z（无前导零，如 0.6.1）视为正式版；与 electron-updater semver.parse 对齐。"""
     if not isinstance(version, str):
         return False
     return bool(_OFFICIAL_VERSION_RE.fullmatch(version.strip()))
@@ -375,7 +377,7 @@ def get_latest_official_release(
         ),
     )
     out = dict(data)
-    out["version"] = version
+    out["version"] = version.strip()
     out["platform"] = platform
     return out
 
