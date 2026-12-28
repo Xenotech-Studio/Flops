@@ -20023,14 +20023,40 @@ async def _load_conversation_list(
 
 
 _INBOX_CLOUD_RECONCILE_SECONDS = 25.0
+_INBOX_DESKTOP_RELEASE_WAKE = "__desktop_release_wake__"
 
 
 @app.get("/api/conversations/inbox/stream")
-async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)):
+async def conversations_inbox_stream(
+    user_id: str = Depends(get_current_user_id),
+    desktop_platform: Optional[str] = None,
+    x_flops_desktop_platform: Optional[str] = Header(None, alias="X-Flops-Desktop-Platform"),
+    x_client_platform: Optional[str] = Header(None, alias="X-Client-Platform"),
+):
     """侧栏对话列表用 SSE：推送 chat_v2 会话级 running 状态，连接先发 inbox_snapshot。需 Authorization: Bearer。
 
     使用 GET + 标准 SSE，前端可用 fetch + ReadableStream 携带 Bearer（EventSource 无法自定义头）。
-    未连接本条流的客户端仍可仅用 GET /api/conversations 的 chat_v2_running 字段（轮询/事件刷新）。"""
+    未连接本条流的客户端仍可仅用 GET /api/conversations 的 chat_v2_running 字段（轮询/事件刷新）。
+
+    桌面端若通过 query `desktop_platform` 或 header `X-Flops-Desktop-Platform` 声明精确目标平台
+    （win32 / darwin-arm64 / darwin-x64），则复用本条已鉴权连接先订阅后读真源，推送所属平台的最新正式版本，
+    并在连接存续期间于该平台正式发布新版本时实时推送 `desktop_release_latest` 事件。未声明、声明模糊
+    （如裸 darwin）或非桌面客户端静默不订阅，保持完全向后兼容。"""
+    from subsystems.releasing_system import (
+        DesktopReleaseDeliveryState,
+        DesktopReleaseSubscription,
+        format_desktop_release_sse_frame,
+        get_latest_official_release,
+        resolve_desktop_stream_platform,
+        subscribe_desktop_release,
+    )
+
+    resolved_desktop_platform = resolve_desktop_stream_platform(
+        query_platform=desktop_platform,
+        header_platform=x_flops_desktop_platform,
+        client_platform=x_client_platform,
+    )
+
     async def event_stream():
         # 同步 Redis 快照走线程池，避免在事件循环上对该用户全部对话做批量读时阻塞 loop
         # （否则对话多的用户每开一个标签页/SSE 重连都会把整个 worker 卡住，表现为 nginx
@@ -20128,6 +20154,19 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                 archive_wake_pending = True
                 q.put_nowait("")  # Internal signal; never emitted as an SSE frame.
 
+        desktop_delivery: Optional[DesktopReleaseDeliveryState] = (
+            DesktopReleaseDeliveryState(resolved_desktop_platform)
+            if resolved_desktop_platform is not None
+            else None
+        )
+        desktop_wake_pending = False
+
+        def on_desktop_release(release: Dict[str, Any]) -> None:
+            nonlocal desktop_wake_pending
+            if desktop_delivery is not None and desktop_delivery.stage_live(release) and not desktop_wake_pending:
+                desktop_wake_pending = True
+                q.put_nowait(_INBOX_DESKTOP_RELEASE_WAKE)
+
         shutdown_event = _chatv2_shutdown_event
 
         async def wake_for_shutdown(event: asyncio.Event) -> None:
@@ -20138,10 +20177,18 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
         shutdown_watcher = (
             asyncio.create_task(wake_for_shutdown(shutdown_event)) if shutdown_event is not None else None
         )
+        desktop_release_sub: Optional[DesktopReleaseSubscription] = None
         archive_revision: conversation_archives.Revision | None = None
         archive_reconcile_at = 0.0
         known_awaiting_ids: set[str] = set()
         try:
+            # 先完成桌面发版频道订阅（含 Redis SUBSCRIBE 确认），再读取初始正式版本，消除建连/发布竞态。
+            if resolved_desktop_platform is not None:
+                desktop_release_sub = await subscribe_desktop_release(
+                    redis_client_user,
+                    resolved_desktop_platform,
+                    on_desktop_release,
+                )
             snap_run, snap_unread, snap_manual_unread, snap_awaiting, snap_tasks = await asyncio.to_thread(_both_snapshots)
             base_incomplete = snap_run is None or snap_awaiting is None or snap_tasks is None
             if isinstance(snap_awaiting, dict):
@@ -20151,6 +20198,13 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
             yield f"data: {json.dumps({'type': 'inbox_snapshot', 'running': snap_run, 'unread': snap_unread, 'manual_unread': snap_manual_unread, 'awaiting_user': snap_awaiting, 'tasks': snap_tasks, 'cloud_tasks': cloud_tasks, 'cloud_revision': cloud_revision, 'reply_update_events': True}, ensure_ascii=False)}\n\n"
             pins = await asyncio.to_thread(read_pins, redis_client_user, user_id)
             yield f"data: {json.dumps({'type': 'conversation_pins', **pins})}\n\n"
+            if resolved_desktop_platform is not None and desktop_delivery is not None:
+                initial_desktop_release = await asyncio.to_thread(
+                    get_latest_official_release, redis_client_user, resolved_desktop_platform
+                )
+                initial_desktop_event = desktop_delivery.accept_initial(initial_desktop_release)
+                if initial_desktop_event is not None:
+                    yield format_desktop_release_sse_frame(initial_desktop_event)
             reconcile_at = time.monotonic() + _INBOX_CLOUD_RECONCILE_SECONDS
             while shutdown_event is None or not shutdown_event.is_set():
                 now = time.monotonic()
@@ -20187,7 +20241,13 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                     line = await asyncio.wait_for(q.get(), timeout=max(0.001, deadline - time.monotonic()))
                     if shutdown_event is not None and shutdown_event.is_set():
                         break
-                    if line:
+                    if line == _INBOX_DESKTOP_RELEASE_WAKE:
+                        desktop_wake_pending = False
+                        if desktop_delivery is not None:
+                            live_desktop_event = desktop_delivery.consume_live()
+                            if live_desktop_event is not None:
+                                yield format_desktop_release_sse_frame(live_desktop_event)
+                    elif line:
                         if '"conversation_awaiting_user"' in line and line.startswith("data: "):
                             try:
                                 _ev_obj: Any = json.loads(line[6:].strip())
@@ -20216,6 +20276,8 @@ async def conversations_inbox_stream(user_id: str = Depends(get_current_user_id)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if desktop_release_sub is not None:
+                    await desktop_release_sub.close()
                 await _inbox_sse_unregister(user_id, q)
 
     return StreamingResponse(

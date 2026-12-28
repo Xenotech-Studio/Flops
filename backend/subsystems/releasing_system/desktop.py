@@ -8,6 +8,7 @@ Redis：desktop_releases（集合）、desktop_release:{version}:{platform}（Ma
 """
 
 import asyncio
+import functools
 import json
 import re
 import threading
@@ -35,6 +36,9 @@ PLATFORM_LEGACY_DARWIN = "darwin"
 PLATFORM_DARWIN_ARM64 = "darwin-arm64"
 PLATFORM_DARWIN_X64 = "darwin-x64"
 PLATFORMS = (PLATFORM_WIN32, PLATFORM_DARWIN_ARM64, PLATFORM_DARWIN_X64)
+STRICT_DESKTOP_PLATFORMS = frozenset(PLATFORMS)
+_OFFICIAL_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_OFFICIAL_RELEASE_CHANNELS = frozenset({"", "stable", "official", "release", "latest"})
 EXT_TO_PLATFORM = {".exe": PLATFORM_WIN32}
 PLATFORM_LABEL = {
     PLATFORM_WIN32: "Windows",
@@ -70,6 +74,31 @@ def normalize_desktop_platform_param(plat: str) -> str:
     if p == PLATFORM_LEGACY_DARWIN:
         return PLATFORM_DARWIN_ARM64
     return p
+
+
+def resolve_desktop_stream_platform(
+    query_platform: Optional[str] = None,
+    header_platform: Optional[str] = None,
+    client_platform: Optional[str] = None,
+) -> Optional[str]:
+    """解析实时推送订阅声明的桌面端目标平台/架构（严格白名单，绝不猜测）。
+
+    - 仅接受精确平台：win32 / darwin-arm64 / darwin-x64；历史值 darwin 存在架构歧义，拒绝订阅。
+    - 若声明了 X-Client-Platform 且不为 desktop（如 web / mobile / cli），拒绝订阅。
+    - 若 query 与 header 同时提供但取值不一致，fail closed 返回 None。
+    - 缺省或无效值返回 None：连接仍保持正常 inbox SSE，兼容旧客户端/Web/Mobile。
+    """
+    client_plat = client_platform.strip().lower() if isinstance(client_platform, str) else ""
+    if client_plat and client_plat != "desktop":
+        return None
+    q = query_platform.strip().lower() if isinstance(query_platform, str) else ""
+    h = header_platform.strip().lower() if isinstance(header_platform, str) else ""
+    if q and h and q != h:
+        return None
+    candidate = q or h
+    if candidate in STRICT_DESKTOP_PLATFORMS:
+        return candidate
+    return None
 
 
 def _merge_optional_desktop_metadata(
@@ -266,6 +295,72 @@ def _version_tuple(version: str) -> Tuple[int, ...]:
     return tuple(parts) if parts else (0,)
 
 
+def is_official_desktop_version(version: Any) -> bool:
+    """仅纯数字点分版本号（如 0.6.1）视为正式版；排除 -beta / -rc / -alpha 等预发布标识。"""
+    if not isinstance(version, str):
+        return False
+    return bool(_OFFICIAL_VERSION_RE.fullmatch(version.strip()))
+
+
+def compare_desktop_versions(a: str, b: str) -> int:
+    """比较两个桌面版本号：a < b -> -1, a == b -> 0, a > b -> 1（右补 0 对齐长度）。"""
+    ta, tb = _version_tuple(a), _version_tuple(b)
+    max_len = max(len(ta), len(tb))
+    pa = ta + (0,) * (max_len - len(ta))
+    pb = tb + (0,) * (max_len - len(tb))
+    if pa < pb:
+        return -1
+    if pa > pb:
+        return 1
+    return 0
+
+
+def is_official_desktop_release_record(
+    platform: str, version: str, data: Dict[str, Any]
+) -> bool:
+    """判定某条桌面发布记录是否为可向客户端分发的正式版本。"""
+    if platform not in STRICT_DESKTOP_PLATFORMS:
+        return False
+    if not is_official_desktop_version(version):
+        return False
+    if data.get("closed") is True:
+        return False
+    if data.get("published") is not True:
+        return False
+    if data.get("is_beta") is True or data.get("prerelease") is True:
+        return False
+    channel = str(data.get("channel") or "").strip().lower()
+    if channel not in _OFFICIAL_RELEASE_CHANNELS:
+        return False
+    if _is_darwin_platform(platform) and not _is_darwin_release_complete(data):
+        return False
+    return True
+
+
+def get_latest_official_release(
+    redis_client: "Optional[SyncRedisLike]", platform: str
+) -> Optional[Dict[str, Any]]:
+    """返回指定平台的最新正式发布记录（单真源，供 latest*.yml 与实时推送共用）。"""
+    if not redis_client or platform not in STRICT_DESKTOP_PLATFORMS:
+        return None
+    ensure_desktop_darwin_migrated(redis_client)
+    candidates: List[Tuple[str, Dict[str, Any]]] = []
+    for version, _p, data in _load_release_entries(redis_client, platform_filter=platform):
+        if not is_official_desktop_release_record(platform, version, data):
+            continue
+        candidates.append((version, data))
+    if not candidates:
+        return None
+    version, data = max(
+        candidates,
+        key=functools.cmp_to_key(lambda left, right: compare_desktop_versions(left[0], right[0])),
+    )
+    out = dict(data)
+    out["version"] = version
+    out["platform"] = platform
+    return out
+
+
 def get_platform_from_filename(filename: str) -> Optional[str]:
     """根据文件名后缀仅能可靠识别 .exe → win32。.dmg/.zip 必须随表单传 platform（darwin-arm64 / darwin-x64）。"""
     if not filename:
@@ -286,21 +381,12 @@ def get_latest_yml_content(redis_client: "Optional[SyncRedisLike]", platform: st
     """返回指定平台已发布版本中最新版本的 latest.yml 正文。无发布版本时抛出 HTTPException。macOS 仅返回 zip 的地址（应用内更新必须用 zip）。"""
     if not redis_client:
         raise HTTPException(status_code=503, detail="Service unavailable")
-    ensure_desktop_darwin_migrated(redis_client)
     if platform not in PLATFORMS:
         raise HTTPException(status_code=400, detail="Invalid platform")
-    candidates: List[Tuple[str, Dict[str, Any]]] = []
-    for version, _p, data in _load_release_entries(redis_client, platform_filter=platform):
-        if data.get("closed") is True:
-            continue
-        if not data.get("published"):
-            continue
-        if _is_darwin_platform(platform) and not _is_darwin_release_complete(data):
-            continue
-        candidates.append((version, data))
-    if not candidates:
+    data = get_latest_official_release(redis_client, platform)
+    if data is None:
         raise HTTPException(status_code=404, detail=f"No published desktop release for {platform}")
-    version, data = max(candidates, key=lambda t: _version_tuple(t[0]))
+    version = str(data["version"])
     ext = ".exe" if platform == PLATFORM_WIN32 else ".zip"
     release_date = data.get("release_date") or data.get("uploaded_at") or datetime.now(timezone.utc).isoformat()
     path_val = data.get("filename") or f"FlopsDesktop-{version}{ext}"
@@ -595,7 +681,19 @@ def set_release_published(
     if closed is not None:
         data["closed"] = new_closed
     data["close_reason"] = new_close_reason
+
+    should_check_advance = new_published and not new_closed
+    prev_latest = get_latest_official_release(redis_client, platform) if should_check_advance else None
     redis_client.set(key, json.dumps(data))
+    if should_check_advance:
+        new_latest = get_latest_official_release(redis_client, platform)
+        if new_latest is not None and (
+            prev_latest is None
+            or compare_desktop_versions(str(new_latest["version"]), str(prev_latest["version"])) > 0
+        ):
+            from subsystems.releasing_system.desktop_events import publish_desktop_release
+
+            publish_desktop_release(redis_client, platform, new_latest)
     return {
         "message": "Updated",
         "version": version,
@@ -771,7 +869,9 @@ def register_desktop_update_routes(
         published = bool(body.get("published")) if "published" in body else None
         closed = bool(body.get("closed")) if "closed" in body else None
         close_reason = str(body.get("close_reason") or "") if "close_reason" in body else None
-        return set_release_published(redis_client, version, plat, published, closed, close_reason)
+        return await asyncio.to_thread(
+            set_release_published, redis_client, version, plat, published, closed, close_reason
+        )
 
     @app.delete("/api/admin/desktop-releases/{version}")
     async def delete_desktop_release(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
