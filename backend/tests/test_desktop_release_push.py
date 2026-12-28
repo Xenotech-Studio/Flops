@@ -655,3 +655,150 @@ def test_upload_and_delete_never_push_and_pubsub_reconnect_reconciles(
 
     asyncio.run(_run())
 
+
+def test_latest_yml_backward_compatibility_with_live_public_shapes_and_legacy_records(
+    monkeypatch: pytest.MonkeyPatch, pytestconfig: Any, request: pytest.FixtureRequest
+):
+    """Verify get_latest_yml_content parity with legacy selection across win32, darwin-arm64, and darwin-x64.
+
+    Covers historical records missing optional fields (sha512, size, closed, channel, release_date,
+    uploaded_at, filename_dmg, embedded version/platform), beta/prerelease/incomplete exclusion without
+    causing 404 or version downgrade, and deterministic tie-breaking across SMEMBERS order.
+    """
+    r = redis.Redis(unix_socket_path=pytestconfig._flops_test_redis_socket, db=28)
+    request.addfinalizer(r.close)
+    r.flushdb()
+    request.addfinalizer(r.flushdb)
+    monkeypatch.setattr(desktop_mod, "_desktop_legacy_migrated", True)
+
+    # 1. Historical minimal record (like live win32 0.0.1 lacking sha512/size/closed/channel/release_date)
+    r.set(
+        "desktop_release:0.0.1:win32",
+        json.dumps(
+            {
+                "filename": "FlopsDesktop-0.0.1.exe",
+                "published": True,
+                "uploaded_at": "2026-03-08T16:01:07.397112+00:00",
+            }
+        ),
+    )
+    r.sadd("desktop_releases", "0.0.1:win32")
+    yml_hist_win = desktop_mod.get_latest_yml_content(r, "win32")
+    assert "version: 0.0.1" in yml_hist_win
+    assert "url: FlopsDesktop-0.0.1.exe" in yml_hist_win
+    assert "sha512: " in yml_hist_win
+    assert "size: 0" in yml_hist_win
+    assert "releaseDate: '2026-03-08T16:01:07.397112+00:00'" in yml_hist_win
+
+    # Historical minimal Mac record missing optional filename_dmg/sha512/size/closed/release_date
+    # while still having both cos_url (zip) and cos_url_dmg (dmg).
+    r.set(
+        "desktop_release:0.0.4:darwin-arm64",
+        json.dumps(
+            {
+                "filename": "FlopsDesktop-0.0.4-mac.zip",
+                "cos_url": "https://synthetic.example/0.0.4.zip",
+                "cos_url_dmg": "https://synthetic.example/0.0.4.dmg",
+                "published": True,
+            }
+        ),
+    )
+    r.sadd("desktop_releases", "0.0.4:darwin-arm64")
+    yml_hist_mac = desktop_mod.get_latest_yml_content(r, "darwin-arm64")
+    assert "version: 0.0.4" in yml_hist_mac
+    assert "url: FlopsDesktop-0.0.4-mac.zip" in yml_hist_mac
+
+    # 2. Representative live 0.6.1 records across all 3 platforms + higher beta/incomplete/closed traps
+    #    must never 404 or downgrade and must match exact latest*.yml format.
+    r.set(
+        "desktop_release:0.6.1:win32",
+        json.dumps(
+            {
+                "version": "0.6.1",
+                "platform": "win32",
+                "filename": "FlopsDesktop Setup 0.6.1.exe",
+                "cos_url": "https://synthetic.example/win-0.6.1.exe",
+                "sha512": "sha-win-061",
+                "size": 196980256,
+                "published": True,
+                "closed": False,
+                "release_date": "2026-12-22T09:09:59.762677+00:00",
+                "uploaded_at": "2026-12-22T09:09:59.762677+00:00",
+            }
+        ),
+    )
+    r.set(
+        "desktop_release:0.6.1:darwin-arm64",
+        json.dumps(
+            {
+                "version": "0.6.1",
+                "platform": "darwin-arm64",
+                "filename": "FlopsDesktop-0.6.1-mac.zip",
+                "filename_dmg": "FlopsDesktop-0.6.1.dmg",
+                "cos_url": "https://synthetic.example/mac-arm64-0.6.1.zip",
+                "cos_url_dmg": "https://synthetic.example/mac-arm64-0.6.1.dmg",
+                "sha512": "sha-arm64-061",
+                "size": 233942560,
+                "published": True,
+                "closed": False,
+                "release_date": "2026-12-22T08:41:32.928078+00:00",
+                "uploaded_at": "2026-12-22T08:41:32.928078+00:00",
+            }
+        ),
+    )
+    r.set(
+        "desktop_release:0.6.1:darwin-x64",
+        json.dumps(
+            {
+                "version": "0.6.1",
+                "platform": "darwin-x64",
+                "filename": "FlopsDesktop-0.6.1-x64-mac.zip",
+                "filename_dmg": "FlopsDesktop-0.6.1-x64.dmg",
+                "cos_url": "https://synthetic.example/mac-x64-0.6.1.zip",
+                "cos_url_dmg": "https://synthetic.example/mac-x64-0.6.1.dmg",
+                "sha512": "sha-x64-061",
+                "size": 243167233,
+                "published": True,
+                "closed": False,
+                "release_date": "2026-12-22T09:56:36.746295+00:00",
+                "uploaded_at": "2026-12-22T09:56:36.746295+00:00",
+            }
+        ),
+    )
+    r.sadd("desktop_releases", "0.6.1:win32", "0.6.1:darwin-arm64", "0.6.1:darwin-x64")
+
+    # Add higher non-official records (beta tag, channel=beta, incomplete mac, closed) on all platforms.
+    _seed_release(r, "0.7.0-beta.1", "win32", published=True)
+    _seed_release(r, "0.7.0", "win32", published=True, extra={"channel": "beta"})
+    _seed_release(r, "0.7.1", "darwin-arm64", published=True, complete_mac=False)
+    _seed_release(r, "0.7.2-rc.1", "darwin-x64", published=True)
+    _seed_release(r, "0.7.3", "darwin-x64", published=False, closed=True)
+
+    for plat, expected_fn, expected_admin in [
+        ("win32", "FlopsDesktop Setup 0.6.1.exe", "true"),
+        ("darwin-arm64", "FlopsDesktop-0.6.1-mac.zip", "false"),
+        ("darwin-x64", "FlopsDesktop-0.6.1-x64-mac.zip", "false"),
+    ]:
+        yml = desktop_mod.get_latest_yml_content(r, plat)
+        latest = desktop_mod.get_latest_official_release(r, plat)
+        assert latest is not None and latest["version"] == "0.6.1"
+        assert "version: 0.6.1" in yml
+        assert f"url: {expected_fn}" in yml
+        assert f"path: {expected_fn}" in yml
+        assert f"isAdminRightsRequired: {expected_admin}" in yml
+
+    # 3. Deterministic tie-breaking: 0.6.1 vs 0.6.1.0 must produce the same winner regardless of order.
+    _seed_release(r, "0.6.1.0", "win32", published=True)
+    assert desktop_mod._compare_desktop_version_deterministic("0.6.1.0", "0.6.1") > 0
+    assert desktop_mod._compare_desktop_version_deterministic("0.6.1", "0.6.1.0") < 0
+    latest_tie = desktop_mod.get_latest_official_release(r, "win32")
+    assert latest_tie is not None and latest_tie["version"] == "0.6.1.0"
+
+    # 4. Multi-digit minor/patch ordering (0.6.10 > 0.6.2) and channel="prod" compatibility.
+    _seed_release(r, "0.6.2", "win32", published=True)
+    _seed_release(r, "0.6.10", "win32", published=True, extra={"channel": "prod"})
+    latest_multi = desktop_mod.get_latest_official_release(r, "win32")
+    assert latest_multi is not None and latest_multi["version"] == "0.6.10"
+    assert "version: 0.6.10" in desktop_mod.get_latest_yml_content(r, "win32")
+
+

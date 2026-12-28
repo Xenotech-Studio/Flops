@@ -38,7 +38,9 @@ PLATFORM_DARWIN_X64 = "darwin-x64"
 PLATFORMS = (PLATFORM_WIN32, PLATFORM_DARWIN_ARM64, PLATFORM_DARWIN_X64)
 STRICT_DESKTOP_PLATFORMS = frozenset(PLATFORMS)
 _OFFICIAL_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
-_OFFICIAL_RELEASE_CHANNELS = frozenset({"", "stable", "official", "release", "latest"})
+_OFFICIAL_RELEASE_CHANNELS = frozenset(
+    {"", "stable", "official", "release", "latest", "prod", "production"}
+)
 EXT_TO_PLATFORM = {".exe": PLATFORM_WIN32}
 PLATFORM_LABEL = {
     PLATFORM_WIN32: "Windows",
@@ -337,6 +339,21 @@ def is_official_desktop_release_record(
     return True
 
 
+def _compare_desktop_version_deterministic(a: str, b: str) -> int:
+    """确定性版本比较：先按补零语义版本比较，相等时再按段数与字典序消解 Redis SMEMBERS 乱序。"""
+    cmp = compare_desktop_versions(a, b)
+    if cmp != 0:
+        return cmp
+    la, lb = len(_version_tuple(a)), len(_version_tuple(b))
+    if la != lb:
+        return -1 if la < lb else 1
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+
 def get_latest_official_release(
     redis_client: "Optional[SyncRedisLike]", platform: str
 ) -> Optional[Dict[str, Any]]:
@@ -353,7 +370,9 @@ def get_latest_official_release(
         return None
     version, data = max(
         candidates,
-        key=functools.cmp_to_key(lambda left, right: compare_desktop_versions(left[0], right[0])),
+        key=functools.cmp_to_key(
+            lambda left, right: _compare_desktop_version_deterministic(left[0], right[0])
+        ),
     )
     out = dict(data)
     out["version"] = version
