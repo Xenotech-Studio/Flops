@@ -15181,6 +15181,21 @@ async def _handle_ws_executor_task_started(
         pass
 
 
+def _update_executor_ws_metadata(
+    redis_user: "SyncRedisLike", executor_key: str, field: str, value: Any,
+) -> None:
+    try:
+        raw = redis_user.get(executor_key)
+        if raw is None:
+            return
+        payload = json.loads(raw)
+        payload[field] = value
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        redis_user.set(executor_key, json.dumps(payload), xx=True)
+    except Exception:
+        pass
+
+
 @app.websocket("/api/ws/executor")
 async def ws_executor(websocket: WebSocket):
     """本地执行器 WebSocket 长连接：首条消息 auth，之后接收 run_tool、回复 stream_chunk + result。"""
@@ -15215,12 +15230,13 @@ async def ws_executor(websocket: WebSocket):
         if not ok_cv:
             await websocket.send_json({"type": "auth_fail", "error": cv_err})
             return
-        user_id = get_user_id_from_token(token, websocket.app.state.redis_user)
+        user_id = await asyncio.to_thread(get_user_id_from_token, token, websocket.app.state.redis_user)
         if not user_id:
             await websocket.send_json({"type": "auth_fail", "error": "Invalid token"})
             return
         await _register_executor_ws((user_id, device_id), websocket, conn_id, started, msg, eff_core_ver)
         key = (user_id, device_id)
+        executor_key = f"local_executor:{user_id}:{device_id}"
         authed_device_id = device_id
         _log_executor_ws("auth_ok", conn_id, started, device_id=authed_device_id)
         from agent.tools.browser_visual_lifecycle import flush_device
@@ -15251,31 +15267,25 @@ async def ws_executor(websocket: WebSocket):
                 continue
             if data.get("type") == "update_capabilities":
                 caps = data.get("capabilities")
-                if isinstance(caps, list) and user_id and device_id and redis_client_user:
-                    executor_key = f"local_executor:{user_id}:{device_id}"
-                    if redis_client_user.exists(executor_key):
-                        try:
-                            payload: Dict[str, Any] = json.loads(redis_client_user.get(executor_key))
-                            payload["capabilities"] = [str(c) for c in cast(List[Any], caps) if c]
-                            payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-                            redis_client_user.set(executor_key, json.dumps(payload))
-                        except Exception:
-                            pass
+                if isinstance(caps, list) and redis_client_user is not None:
+                    async with _executor_ws_lock:
+                        if _executor_ws_connections.get(key) is not websocket:
+                            break
+                        await asyncio.to_thread(
+                            _update_executor_ws_metadata, redis_client_user, executor_key,
+                            "capabilities", [str(c) for c in cast(List[Any], caps) if c],
+                        )
                 continue
             if data.get("type") == "update_workspace_skills":
-                skills = data.get("workspace_skills")
-                if user_id and device_id and redis_client_user:
-                    executor_key = f"local_executor:{user_id}:{device_id}"
-                    if redis_client_user.exists(executor_key):
-                        try:
-                            payload = json.loads(redis_client_user.get(executor_key))
-                            payload["workspace_skills"] = _normalize_workspace_skills_list(
-                                skills if isinstance(skills, list) else []
-                            )
-                            payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-                            redis_client_user.set(executor_key, json.dumps(payload))
-                        except Exception:
-                            pass
+                if redis_client_user is not None:
+                    skills = data.get("workspace_skills")
+                    async with _executor_ws_lock:
+                        if _executor_ws_connections.get(key) is not websocket:
+                            break
+                        await asyncio.to_thread(
+                            _update_executor_ws_metadata, redis_client_user, executor_key,
+                            "workspace_skills", _normalize_workspace_skills_list(skills if isinstance(skills, list) else []),
+                        )
                 continue
             # 共享执行端：这条连接认证的是主账号，但任务可能是被授权方派发的。事件归属由服务端
             # 自己记的任务账决定（executor_sharing.route_event），不信执行端报的 user_id。
