@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 import ModelCapabilityIcons from './ModelCapabilityIcons.jsx';
 
 export default function ModelPicker({
@@ -15,6 +16,29 @@ export default function ModelPicker({
   onSelect,
   extraClassName = '',
 }) {
+  const listRef = useRef(null);
+  useLayoutEffect(() => {
+    const menu = listRef.current;
+    if (!isOpen || !menu) return undefined;
+    const clamp = () => {
+      menu.style.transform = '';
+      const rect = menu.getBoundingClientRect();
+      const margin = 12;
+      let shift = 0;
+      if (rect.right > window.innerWidth - margin) {
+        shift -= rect.right - (window.innerWidth - margin);
+      }
+      if (rect.left + shift < margin) {
+        shift += margin - (rect.left + shift);
+      }
+      const rounded = Math.round(shift);
+      menu.style.transform = rounded ? `translateX(${rounded}px)` : '';
+    };
+    clamp();
+    window.addEventListener('resize', clamp);
+    return () => window.removeEventListener('resize', clamp);
+  }, [isOpen, options]);
+
   const rowClassName = `model-row${extraClassName ? ` ${extraClassName}` : ''}`;
   return (
     <div className={rowClassName}>
@@ -22,6 +46,7 @@ export default function ModelPicker({
         <button
           type="button"
           className="model-trigger"
+          title={selectedModelLabel || undefined}
           onClick={() => onOpenChange(!isOpen)}
           aria-haspopup="listbox"
           aria-expanded={isOpen}
@@ -36,7 +61,7 @@ export default function ModelPicker({
           </svg>
         </button>
         {isOpen ? (
-          <div className="model-menu" role="listbox" aria-label="选择模型">
+          <div ref={listRef} className="model-menu" role="listbox" aria-label="选择模型">
             {options.map((model) => {
               const priceRef = modelPriceReference[model.value];
               const priceLine =

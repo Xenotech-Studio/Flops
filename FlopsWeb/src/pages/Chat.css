@@ -3887,9 +3887,9 @@ html[data-theme="dark"] .composer-dictation-error {
 .chat-composer-model-agent-row-main {
   display: flex;
   flex-direction: row;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 10px 16px;
+  gap: 0 16px;
   min-width: 0;
   flex: 1 1 auto;
 }
@@ -4134,7 +4134,9 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
 }
 
 .chat-composer-model-agent-row .agent-picker-row {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: clamp(0px, calc((100% - 32px) / 3), 36px);
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   color: var(--color-text-muted);
@@ -4162,7 +4164,8 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
   width: auto;
   max-width: 100%;
   flex: 0 1 auto;
-  min-width: 0;
+  min-width: clamp(0px, calc((100% - 32px) / 3), 36px);
+  align-items: center;
   margin: 0;
   padding: 0;
 }
@@ -4171,6 +4174,9 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
   position: relative;
   display: inline-flex;
   align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   color: var(--color-text-muted);
   font-size: 13px;
 }
@@ -4190,6 +4196,8 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-composer-wrap .model-trigger:focus-visible {
@@ -4199,11 +4207,19 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
 }
 
 .chat-composer-wrap .model-trigger--status {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: default;
   color: var(--color-text-subtle);
 }
 
 .chat-composer-wrap .model-trigger--action {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--color-text-strong);
   font-weight: 500;
 }
@@ -4215,6 +4231,10 @@ html[data-theme="dark"] button.context-ring-compact-btn.context-ring-compact-btn
 
 .chat-composer-wrap .model-value {
   display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
