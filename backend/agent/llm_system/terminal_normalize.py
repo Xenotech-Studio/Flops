@@ -20,7 +20,10 @@ Token = Dict[str, str]  # {"t": "s", "raw": "..."} | {"t": "c", "ch": "..."}
 _TERMNORM_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _TERMNORM_CSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
 _TERMNORM_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]|\x1b[ -/]*[0-9A-Za-z]")
-_TERMNORM_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # 含 0x1b：剥残留 ESC
+_TERMNORM_CTRL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+_TERMNORM_SGR = r"\x1b\[[0-9;:]*m"
+_TERMNORM_SGR_RE = re.compile(_TERMNORM_SGR)
+_TERMNORM_STATIC_RE = re.compile(rf"({_TERMNORM_SGR})|{_TERMNORM_CTRL_RE.pattern}")
 
 
 def _termnorm_emulator_max_chars() -> int:
@@ -58,7 +61,7 @@ def _cheap_linear_normalize(input_s: str) -> str:
         line = _TERMNORM_OTHER_ESC_RE.sub("", line)
         line = _TERMNORM_CTRL_RE.sub("", line)
         out.append(line)
-    return "\n".join(out)
+    return "\n".join(out).rstrip("\n")
 
 
 def _join_tokens(tokens: List[Token]) -> str:
@@ -184,49 +187,54 @@ def _skip_osc(s: str, esc_idx: int) -> Optional[int]:
     return len(s)
 
 
-def _split_incomplete_escape_suffix(s: str) -> Tuple[str, str]:
-    """流式 chunk 可能在 ESC/CSI/OSC 中间截断；末尾不完整序列不参与模拟，原样拼回。"""
+def _strip_incomplete_escape_suffix(s: str) -> str:
+    """工具终态不保留尚未收齐的末尾控制序列。"""
     esc = "\x1b"
     li = s.rfind(esc)
     if li < 0:
-        return s, ""
+        return s
     suf = s[li:]
     if len(suf) == 1:
-        return s[:li], suf
+        return s[:li]
     c1 = suf[1]
     if c1 == "[":
         for i in range(2, len(suf)):
             code = ord(suf[i])
             if 0x40 <= code <= 0x7E:
-                return s, ""
-        return s[:li], suf
+                return s
+        return s[:li]
     if c1 == "]":
         rest = suf[2:]
         if "\x07" in rest:
-            return s, ""
+            return s
         if esc + "\\" in rest:
-            return s, ""
-        return s[:li], suf
+            return s
+        return s[:li]
     if len(suf) == 2:
         code = ord(suf[1])
         if 0x40 <= code <= 0x5F:
-            return s, ""
+            return s
     if len(suf) >= 2 and c1 in "()#":
         if len(suf) < 3:
-            return s[:li], suf
-    return s, ""
+            return s[:li]
+    return s
 
 
 def normalize_terminal_output(input_s: str, *, keep_sgr: bool = True) -> str:
     if not isinstance(input_s, str) or not input_s:  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：上游工具结果字段来自 Any
         return ""
-    # 护栏：大输入或超长行 → 走 O(n) 线性兜底，绝不让 O(行长²) 的模拟器钉死事件循环。
-    if len(input_s) > _termnorm_emulator_max_chars() or _termnorm_has_overlong_line(
-        input_s, _termnorm_emulator_max_line()
+    # 静态文本可以包含 SGR 颜色。无论大小，已生成的终态都直接复用。
+    plain = _TERMNORM_SGR_RE.sub("", input_s) if "\x1b" in input_s else input_s
+    if not _TERMNORM_CTRL_RE.search(plain):
+        return (input_s if keep_sgr else plain).rstrip("\n")
+
+    body = _strip_incomplete_escape_suffix(input_s.replace("\r\n", "\n"))
+    if len(body) > _termnorm_emulator_max_chars() or _termnorm_has_overlong_line(
+        body, _termnorm_emulator_max_line()
     ):
-        return _cheap_linear_normalize(input_s)
-    body, suffix = _split_incomplete_escape_suffix(input_s)
-    return _normalize_terminal_output_core(body, keep_sgr=keep_sgr) + suffix
+        return _cheap_linear_normalize(body)
+    rendered = _normalize_terminal_output_core(body, keep_sgr=keep_sgr)
+    return _TERMNORM_STATIC_RE.sub(r"\1" if keep_sgr else "", rendered).rstrip("\n")
 
 
 def _normalize_terminal_output_core(input_s: str, *, keep_sgr: bool = True) -> str:
@@ -425,6 +433,14 @@ def finalize_exec_terminal_result(
         for _k in ("stdout", "stderr"):
             _v: Any = out.get(_k)
             if isinstance(_v, str) and len(_v) > cap:
-                out[_k] = _v[-cap:]
+                start = len(_v) - cap
+                # 截断点落在颜色序列内部时，跳过整段序列。
+                for sgr in _TERMNORM_SGR_RE.finditer(_v):
+                    if sgr.start() >= start:
+                        break
+                    if sgr.end() > start:
+                        start = sgr.end()
+                        break
+                out[_k] = _v[start:]
         return out
     return normalized

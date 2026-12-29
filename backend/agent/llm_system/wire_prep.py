@@ -11,7 +11,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 logger = logging.getLogger(__name__)
 
-from agent.llm_system.terminal_normalize import normalize_tool_result_terminal_fields
 from agent.llm_system.visual_widget_wire import strip_show_visual_widget_code
 from agent.llm_system.model_identity import market_id_of
 from agent.llm_system.reasoning_wire import extract_canonical_reasoning_text
@@ -766,15 +765,13 @@ def build_llm_messages_with_read_pages_display_stripped(messages: Any) -> List[A
             try:
                 parsed = json.loads(raw_content)
                 if isinstance(parsed, dict):
-                    sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
+                    sanitized = cast(Dict[str, Any], parsed)
                     # 结构化 agent_blocks 体量大、仅供前端卡渲染与 subagent_get_session 回看；
                     # 主 agent 上下文只需 stdout 摘要——从 LLM-wire 剥掉（存储/前端仍保留全量）。
-                    if isinstance(sanitized, dict):
-                        sanitized = cast(Dict[str, Any], sanitized)
-                        if isinstance(sanitized.get("agent_blocks"), list):
-                            _n_ab = len(sanitized["agent_blocks"])
-                            sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
-                            sanitized["agent_blocks_omitted"] = _n_ab
+                    if isinstance(sanitized.get("agent_blocks"), list):
+                        _n_ab = len(sanitized["agent_blocks"])
+                        sanitized = {k: v for k, v in sanitized.items() if k != "agent_blocks"}
+                        sanitized["agent_blocks_omitted"] = _n_ab
                     mm = _strip_to_llm_wire_message(dict(m))
                     mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                     out.append(mm)

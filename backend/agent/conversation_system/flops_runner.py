@@ -3998,9 +3998,11 @@ class FlopsRunner(Runner):
         # 现算而非步顶快照：续起注入（apply_answer）发生在步顶之后，快照会漏掉它 ——
         # 那正是 conv 2ab78437「resume 首步 wire 带占位、模型误判已取消」的成因。
         _sys_head: List[Dict[str, Any]] = [{"role": "system", "content": self._step_system_content}]
-        messages_before_context_cache = (
-            _sys_head + build_llm_messages_with_read_pages_display_stripped(await self.project_messages())
+        projected_messages = await self.project_messages()
+        wire_messages = await asyncio.to_thread(
+            build_llm_messages_with_read_pages_display_stripped, projected_messages,
         )
+        messages_before_context_cache = _sys_head + wire_messages
         _cm_after_dash = maybe_apply_dashscope_context_cache(
             cast(List[Mapping[str, Any]], messages_before_context_cache), model_for_user
         )
@@ -4590,13 +4592,14 @@ class FlopsRunner(Runner):
             "local_exec_command",
             "local_cursor_agent",
             "local_claude_agent",
+            "local_codex_agent",
             "subagent_start",
             "subagent_continue",
         ):
             result = cast(Dict[str, Any], result)
             _raw_stream_stdout = cast(Dict[str, Any], acc_partial).get("stdout") if isinstance(acc_partial, dict) else None
-            result = finalize_exec_terminal_result(
-                result, raw_stream_stdout=_raw_stream_stdout
+            result = await asyncio.to_thread(
+                finalize_exec_terminal_result, result, raw_stream_stdout=_raw_stream_stdout,
             )
             if tool_name in ("subagent_start", "subagent_continue") and isinstance(result, dict):
                 result = cast(Dict[str, Any], result)

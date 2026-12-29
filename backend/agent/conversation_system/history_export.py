@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, cast
 
-from agent.llm_system.terminal_normalize import normalize_tool_result_terminal_fields
 from agent.llm_system.visual_widget_wire import strip_show_visual_widget_code
 
 from agent.llm_system.reasoning_wire import extract_canonical_reasoning_text
@@ -120,19 +119,6 @@ def build_llm_messages_with_read_pages_stripped(
                 mm = _strip_to_llm_wire_message(dict(m))
                 mm["content"] = json.dumps(sanitized, ensure_ascii=False)
                 out.append(mm)
-            except Exception:
-                out.append(_strip_to_llm_wire_message(m))
-            continue
-        if tool_name in ("local_exec_command", "local_cursor_agent"):
-            try:
-                parsed = json.loads(raw_content)
-                if isinstance(parsed, dict):
-                    sanitized = normalize_tool_result_terminal_fields(parsed, keep_sgr=True)
-                    mm = _strip_to_llm_wire_message(dict(m))
-                    mm["content"] = json.dumps(sanitized, ensure_ascii=False)
-                    out.append(mm)
-                else:
-                    out.append(_strip_to_llm_wire_message(m))
             except Exception:
                 out.append(_strip_to_llm_wire_message(m))
             continue
