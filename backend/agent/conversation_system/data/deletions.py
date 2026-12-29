@@ -236,7 +236,8 @@ def begin_deletion_batch(
     _ensure_schema()
     now = time.time()
     new_batch_id = uuid.uuid4().hex
-    with transaction() as conn:
+    # Reserve the writer before reading: a stale WAL snapshot cannot upgrade on INSERT.
+    with transaction(immediate=True) as conn:
         existing = conn.execute(
             "SELECT batch_id, user_id FROM pending_conversation_deletions WHERE conversation_id = ?",
             (prim,),
@@ -450,9 +451,10 @@ def try_acquire_batch_lease(
     if not uid or not bid or not oid:
         return False
     _ensure_schema()
-    ts = float(now) if now is not None else time.time()
-    lease_until = ts + max(1.0, float(ttl_sec))
-    with transaction() as conn:
+    # Reserve the writer before checking ownership; lock wait must not consume the lease.
+    with transaction(immediate=True) as conn:
+        ts = float(now) if now is not None else time.time()
+        lease_until = ts + max(1.0, float(ttl_sec))
         busy = conn.execute(
             """
             SELECT 1 FROM pending_conversation_deletions

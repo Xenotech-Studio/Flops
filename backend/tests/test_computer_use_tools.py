@@ -1,7 +1,7 @@
 """Backend tests for cross-platform Computer Use tool registration, routing, and security gates."""
 from __future__ import annotations
 
-import agent.tools as tools_pkg
+import server  # noqa: F401 -- initialize once, including unified handlers
 from agent.tools.chat_toolset import build_available_tools_for_chat
 from agent.tools.executor_sharing import SHARED_BLOCKED_CAPABILITY_PREFIXES, compose_shared_id
 from agent.tools.executor_target import computer_use_device_required_refusal
@@ -41,7 +41,6 @@ EXPECTED_COMPUTER_USE_TOOLS = EXPECTED_LEGACY_COMPUTER_USE_TOOLS | EXPECTED_WIND
 
 
 def test_computer_use_package_and_tools_registered():
-    tools_pkg.init_tool_registry()
     domain_info, prompts = load_domain_info()
     assert "/tools/on_executor/computer_use" in domain_info
     assert "/tools/on_executor/computer_use" in prompts
@@ -63,7 +62,6 @@ def test_computer_use_package_and_tools_registered():
 
 
 def test_computer_use_visibility_gated_by_capability_and_package_open():
-    tools_pkg.init_tool_registry()
 
     # Without executor.computer_use (e.g. headless CLI / Linux), tools remain hidden even if opened
     cli_executor = [{"device_id": "cli-1", "device_name": "Linux Box", "online": True, "capabilities": ["executor.files.read"]}]

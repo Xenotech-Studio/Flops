@@ -200,6 +200,7 @@ def test_parallel_runs_and_unobserved_failure(archive, provider):
 
 
 def test_steward_bridge_and_usage_attribution(archive, provider, request, monkeypatch):
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD", "1")
     import server
     from agent.memory_system import steward, steward_tasks
 
@@ -396,6 +397,7 @@ def test_interrupted_stream_retry_large_event_and_sync_in_loop(archive, provider
 
 
 def test_native_error_does_not_escape_into_framework_log(archive, provider, monkeypatch, caplog):
+    monkeypatch.setenv("FLOPS_MEMORY_STEWARD", "1")
     import logging
     import server
     from agent.memory_system import steward, steward_tasks

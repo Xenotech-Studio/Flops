@@ -47,7 +47,11 @@ def test_ask_user_question_custom_answer_persisted_and_emitted_on_resume(monkeyp
     import server
     from agent.llm_system import user_provider_keys as _upk
     from agent.tools import chat_dispatch
+    from agent.conversation_system import flops_runner
     from subsystems.user_system import user_apis as _uapis
+
+    monkeypatch.setattr(server, "SUSPEND_RESUME_USER_INPUT", True)
+    monkeypatch.setattr(flops_runner, "SUSPEND_RESUME_USER_INPUT", True)
 
     test_user = "ask_custom_answer_persist_test_user"
     custom_answer = [{"header": "自定义测试", "question": "你今天想喝什么?", "answer": "谁"}]
@@ -82,7 +86,7 @@ def test_ask_user_question_custom_answer_persisted_and_emitted_on_resume(monkeyp
         server.startup_event()
         _upk.set_user_provider_key(test_user, "deepseek", "sk-ask-custom-test-fake")
         monkeypatch.setattr(server, "_suggest_conversation_title_sync", lambda *a, **k: (False, "", None))
-        chat_dispatch.set_llm_stream_client(llm)
+        monkeypatch.setattr(chat_dispatch, "_llm_stream_client", llm)
         orig_override = server.app.dependency_overrides.get(server.get_current_user_id)
         server.app.dependency_overrides[server.get_current_user_id] = lambda: test_user
         try:
