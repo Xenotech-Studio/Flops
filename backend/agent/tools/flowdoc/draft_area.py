@@ -1903,6 +1903,113 @@ def filter_proxy_tree_for_session(
     return out
 
 
+def prepare_proxy_children_order_request(
+    flat: List[Any],
+    *,
+    target_item_id: str,
+    requested_children: List[str],
+    user_id: str,
+    current_conversation_id: str,
+    tree_scope: str = "",
+    redis_client: Any = None,
+) -> Tuple[List[str], Set[str]]:
+    """为代理转发的 `PUT /api/flowdoc/tx/item/{id}/children-order` 透明保留被隐藏的系统草稿根 `/tmp`。
+
+    安全与兼容约束：
+    - 仅在 `target_item_id` 确为当前登录用户自身根目录（`parentId is None`、`type == "folder"`、非虚拟节点）
+      时生效；对任何子目录或他人共享/寄居目录不做任何补齐，原样透传由 flowdoc-server 事务校验；
+    - 仅允许补齐本用户根目录下**不含既有正式文档的纯系统 `/tmp` 草稿根**（`tmp_root_ids - tmp_has_legacy_formal_children`），
+      绝不补齐任何普通正式文档、含正式文档的旧 `/tmp` 或其他存活项，因此无法借此静默删除其他存活项；
+    - 不剔除 `requested_children` 中的未知/非法/外挂 ID，交由 flowdoc-server 在 Redis WATCH 事务内统一拒绝对账；
+    - 返回 `(merged_children, response_strip_ids)`：合并时按原 `root.children` 相对位置插回被隐藏 `/tmp`、保持所有可见项顺序不变，
+      且 `response_strip_ids` 标记所有对当前视图不可见的 `/tmp` ID，由代理在 `200` 响应中剥离以防泄漏隐藏目录。
+    """
+    tid_target = str(target_item_id or "").strip()
+    req_list = [str(c).strip() for c in requested_children]
+    if not tid_target:
+        return (req_list, set())
+
+    own_root: Optional[Dict[str, Any]] = None
+    for raw in flat:
+        if not isinstance(raw, dict):
+            continue
+        node = cast(Dict[str, Any], raw)
+        if node.get("parentId") is None and node.get("type") == "folder" and not node.get("isVirtual"):
+            own_root = node
+            break
+    if own_root is None or str(own_root.get("id") or "").strip() != tid_target:
+        return (req_list, set())
+
+    raw_ch_val = own_root.get("children")
+    raw_root_children: List[str] = (
+        [str(c).strip() for c in cast(List[Any], raw_ch_val) if str(c).strip()]
+        if isinstance(raw_ch_val, list)
+        else []
+    )
+    if not raw_root_children:
+        return (req_list, set())
+
+    index = classify_draft_tree(flat)
+    eligible_tmp_ids: Set[str] = set()
+    for tmp_id in index.tmp_root_ids:
+        if tmp_id in index.tmp_has_legacy_formal_children:
+            continue
+        if tmp_id not in raw_root_children:
+            continue
+        tmp_node = index.by_id.get(tmp_id)
+        if tmp_node is None or str(tmp_node.get("parentId") or "").strip() != tid_target:
+            continue
+        eligible_tmp_ids.add(tmp_id)
+
+    if not eligible_tmp_ids:
+        return (req_list, set())
+
+    cid = str(current_conversation_id or "").strip()
+    scope_norm = str(tree_scope or "").strip().lower()
+    is_session_view = bool(cid or scope_norm == "session")
+
+    session_hidden_tmp_ids: Set[str] = set()
+    if is_session_view:
+        check_read = _make_request_authorizer(user_id, cid, "read", redis_client)
+        allowed_sessions: Set[str] = set()
+        for sid in index.session_folder_ids_by_session.keys():
+            ok, _ = check_read(sid)
+            if ok:
+                allowed_sessions.add(sid)
+        visible_tmp_roots: Set[str] = set(index.tmp_has_legacy_formal_children)
+        for sid in allowed_sessions:
+            for fid in index.session_folder_ids_by_session.get(sid, ()):
+                fnode = index.by_id.get(fid)
+                if fnode is None:
+                    continue
+                fpid = str(fnode.get("parentId") or "").strip()
+                if fpid in index.tmp_root_ids:
+                    visible_tmp_roots.add(fpid)
+        session_hidden_tmp_ids = {t for t in eligible_tmp_ids if t not in visible_tmp_roots}
+        preserve_candidates = session_hidden_tmp_ids
+    else:
+        # 兼容未落库新对话（Desktop treeScope=session 隐藏了 /tmp，但旧客户端 updateChildrenOrder
+        # 未带 conversation_id/scope 参数）：若客户端未包含纯系统 /tmp 则透明保留并在响应中剥离；
+        # Docs 模式客户端原本已含 /tmp，req_set 已命中故原样透传不改写。
+        preserve_candidates = eligible_tmp_ids
+
+    req_set = set(req_list)
+    to_insert: List[Tuple[int, str]] = []
+    auto_preserved: Set[str] = set()
+    for tmp_id in preserve_candidates:
+        if tmp_id not in req_set:
+            to_insert.append((raw_root_children.index(tmp_id), tmp_id))
+            auto_preserved.add(tmp_id)
+
+    merged = list(req_list)
+    to_insert.sort(key=lambda pair: pair[0])
+    for orig_idx, tmp_id in to_insert:
+        merged.insert(min(orig_idx, len(merged)), tmp_id)
+
+    response_strip_ids = set(session_hidden_tmp_ids) | auto_preserved
+    return (merged, response_strip_ids)
+
+
 def filter_proxy_tree_nodes(
     flat: List[Any],
     *,

@@ -43,6 +43,7 @@ from agent.tools.flowdoc.draft_area import (
     guard_reserved_name_change,
     is_protected_proxy_meta_mutation,
     list_proxy_blocked_draft_ids,
+    prepare_proxy_children_order_request,
 )
 from agent.conversation_system.data import conversation as _conversation_data
 from subsystems.user_system import get_user_id_from_token
@@ -300,6 +301,7 @@ async def flowdoc_tree_api_proxy(
 
     # Flops 代理层草稿区安全护栏：屏蔽加密对话草稿 + 禁止删/移/改名系统容器 + 禁止命名劫持
     sub_parts = [p for p in sub.split("/") if p]
+    co_response_strip_ids: set[str] = set()
     if sub == "items/batch-delete" and request.method == "POST":
         try:
             payload_bd = json.loads((body or b"").decode("utf-8"))
@@ -321,12 +323,105 @@ async def flowdoc_tree_api_proxy(
     elif len(sub_parts) >= 2 and sub_parts[0] == "item":
         target_iid = sub_parts[1]
         is_mut = request.method != "GET"
+        is_children_order_put = (
+            request.method == "PUT" and len(sub_parts) == 3 and sub_parts[2] == "children-order"
+        )
+        prefetched_flat_co: Optional[List[Any]] = None
+        if is_children_order_put:
+            try:
+                prefetched_flat_co = await flowdoc_client_get_tree(base_url, auth_header)
+            except Exception as exc_co_tree:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error_code": "draft_auth_check_unavailable",
+                        "error": f"无法校验目录排序权限与草稿容器状态: {exc_co_tree}",
+                    },
+                    status_code=503,
+                )
         pb = await guard_proxy_item_access(
-            target_iid, user_id=user_id, base_url=base_url, auth_header=auth_header, is_mutation=is_mut
+            target_iid,
+            user_id=user_id,
+            base_url=base_url,
+            auth_header=auth_header,
+            is_mutation=is_mut,
+            flat_tree=prefetched_flat_co,
         )
         if pb is not None:
             st, code, msg = pb
             return JSONResponse({"ok": False, "error_code": code, "error": msg}, status_code=st)
+        if is_children_order_put:
+            try:
+                co_raw = json.loads((body or b"").decode("utf-8"))
+            except Exception:
+                return JSONResponse(
+                    {"ok": False, "error_code": "invalid_children_order", "error": "Invalid children-order payload"},
+                    status_code=400,
+                )
+            if not isinstance(co_raw, dict):
+                return JSONResponse(
+                    {"ok": False, "error_code": "invalid_children_order", "error": "Invalid children-order payload"},
+                    status_code=400,
+                )
+            co_dict = cast(Dict[str, Any], co_raw)
+            co_ch_raw = co_dict.get("children")
+            if not isinstance(co_ch_raw, list) or any(
+                not isinstance(c, str) or not c.strip() for c in cast(List[Any], co_ch_raw)
+            ):
+                return JSONResponse(
+                    {"ok": False, "error_code": "invalid_children_order", "error": "children must be a list of non-empty IDs"},
+                    status_code=400,
+                )
+            co_children = [str(c).strip() for c in cast(List[Any], co_ch_raw)]
+            if len(co_children) != len(set(co_children)):
+                return JSONResponse(
+                    {"ok": False, "error_code": "invalid_children_order", "error": "Reorder must not contain duplicate children"},
+                    status_code=400,
+                )
+            co_scope = (request.query_params.get("scope") or "").strip().lower()
+            kconv_tok_co: Any = None
+            wire_hdr_co = (request.headers.get("X-Flops-K-Conv-Wire") or "").strip()
+            if cid and wire_hdr_co:
+                try:
+                    kc_bytes_co = unwrap_key(
+                        wire_hdr_co,
+                        label="K_conv",
+                        decrypt=lambda ct: decrypt_with_transport_priv(TRANSPORT_KEY, ct),
+                    )
+                    kconv_tok_co = set_active_kconv(kc_bytes_co)
+                except Exception as exc_kw_co:
+                    logging.getLogger(__name__).warning(
+                        "flowdoc children-order proxy X-Flops-K-Conv-Wire unwrap failed: %s",
+                        exc_kw_co,
+                    )
+            try:
+                merged_children, co_response_strip_ids = prepare_proxy_children_order_request(
+                    prefetched_flat_co or [],
+                    target_item_id=target_iid,
+                    requested_children=co_children,
+                    user_id=user_id,
+                    current_conversation_id=cid,
+                    tree_scope=co_scope,
+                )
+            except Exception as exc_co_prep:
+                logging.getLogger(__name__).warning(
+                    "flowdoc children-order proxy prepare failed (fail-closed): %s", exc_co_prep
+                )
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error_code": "draft_auth_check_unavailable",
+                        "error": "无法核验隐藏草稿容器状态，已拒绝目录排序。",
+                    },
+                    status_code=503,
+                )
+            finally:
+                clear_active_kconv(kconv_tok_co)
+            if merged_children != co_children:
+                co_out_dict = dict(co_dict)
+                co_out_dict["children"] = merged_children
+                body = json.dumps(co_out_dict, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
         if request.method == "PUT" and len(sub_parts) == 2 and body:
             try:
                 put_data = json.loads(body.decode("utf-8"))
@@ -504,6 +599,35 @@ async def flowdoc_tree_api_proxy(
                 logging.getLogger(__name__).warning("flowdoc tree proxy filter failed (fail-closed): %s", exc_tf)
                 return JSONResponse(
                     {"ok": False, "error_code": "draft_auth_check_unavailable", "error": "无法过滤草稿节点，已拒绝返回原始目录树。"},
+                    status_code=503,
+                )
+        if co_response_strip_ids and r.status_code == 200:
+            try:
+                co_resp_payload = r.json()
+                if not isinstance(co_resp_payload, dict):
+                    raise ValueError("unexpected children-order response payload")
+                co_rp = cast(Dict[str, Any], co_resp_payload)
+                co_item = co_rp.get("item")
+                if isinstance(co_item, dict):
+                    co_item_copy = dict(cast(Dict[str, Any], co_item))
+                    raw_res_ch = co_item_copy.get("children")
+                    if isinstance(raw_res_ch, list):
+                        co_item_copy["children"] = [
+                            c for c in cast(List[Any], raw_res_ch)
+                            if str(c).strip() not in co_response_strip_ids
+                        ]
+                    co_rp["item"] = co_item_copy
+                return JSONResponse(content=co_rp, status_code=200)
+            except Exception as exc_co_resp:
+                logging.getLogger(__name__).warning(
+                    "flowdoc children-order proxy response filter failed (fail-closed): %s", exc_co_resp
+                )
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error_code": "draft_auth_check_unavailable",
+                        "error": "无法过滤隐藏草稿目录响应，已拒绝返回原始结果。",
+                    },
                     status_code=503,
                 )
         media = (r.headers.get("content-type") or "").strip() or "application/json; charset=utf-8"
