@@ -15508,6 +15508,9 @@ async def ws_executor(websocket: WebSocket):
                     logger.warning(f"task_snapshot diff failed device={device_id}: {_e}")
                 continue
             mtype_s = data.get("type")
+            if mtype_s == "term_snapshot":
+                await _terminal_reconcile_snapshot(user_id, device_id, data, conn_id=conn_id)
+                continue
             if isinstance(mtype_s, str) and mtype_s.startswith("term_"):
                 await _terminal_forward_to_client(user_id, device_id, data)
                 continue
@@ -15535,6 +15538,12 @@ async def ws_executor(websocket: WebSocket):
         )
         if not superseded:
             await _close_executor_ws(websocket, conn_id, "close", device_id=authed_device_id)
+
+
+async def _terminal_current_executor_conn_id(user_id: str, device_id: str) -> Optional[str]:
+    _conn_key = _executor_conn_key(user_id, device_id)
+    async with _executor_ws_lock:
+        return _executor_ws_ids.get(_conn_key)
 
 
 async def _terminal_send_to_executor(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
@@ -15634,11 +15643,107 @@ def _terminal_enqueue(client: Dict[str, Any], line: str) -> None:
         pass
 
 
-async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[str, Any]) -> None:
-    """ws_executor 收到 term_* 时调用：查路由表把消息分发给对应客户端。
+async def _terminal_reconcile_snapshot(
+    owner_user_id: str,
+    raw_device_id: str,
+    data: Dict[str, Any],
+    *,
+    conn_id: Optional[str] = None,
+) -> None:
+    """执行端重连补发 term_snapshot 时对账存量 _terminal_routes：
 
-    实时输出/退出/错误广播给该 term 所有在线客户端；reattach 的 replay 回包（term_ready(replay=True)
-    + 紧随的 scrollback 大包）只发给刚 attach 的那个客户端，避免广播 replay 把已在线客户端刷成黑屏。
+    - 存活（term_id in live_set）：短暂断网未重启，绝不误判死亡；对已建连客户端补一次
+      attach_only=True 让执行端重放断网期间积压的 scrollback。
+    - 消失（term_id not in live_set）：
+      · 已建连会话（established=True）→ 补发 attach_only=True 让执行端带回经权限校验的
+        session_gone + cwd_status/last_cwd，并广播给全部同 scope 客户端。
+      · 未建连的全新创建/重激活（attach_only=False）：若发往的是当前新连接（sent_conn_id == conn_id）
+        说明真正在途，跳过不误杀；若发往的是旧半开连接（sent_conn_id != conn_id）说明已丢包，
+        重放其原始 open_payload 避免客户端永久白屏挂死。
+    """
+    raw_ids = data.get("live_term_ids")
+    if not isinstance(raw_ids, list):
+        return
+    live_set = {str(x).strip() for x in cast(List[Any], raw_ids) if str(x).strip()}
+    probes: List[Tuple[str, str, Dict[str, Any]]] = []
+    async with _terminal_routes_lock:
+        for term_id, group in list(_terminal_routes.items()):
+            if (
+                group.get("owner", group["user_id"]) != owner_user_id
+                or group.get("raw_device_id", group["device_id"]) != raw_device_id
+            ):
+                continue
+            clients = cast(List[Dict[str, Any]], group.get("clients") or [])
+            if not clients:
+                continue
+            pending = group["pending"]
+            uid = str(group["user_id"])
+            did = str(group["device_id"])
+            shared = bool(group.get("shared_dispatch"))
+            if not group.get("established") and any(not c.get("attach_only") for c in pending):
+                # 区分真正在新连接在途 vs 发往已断旧连接丢包
+                for c in list(pending):
+                    if c.get("attach_only"):
+                        continue
+                    if conn_id is not None and c.get("sent_conn_id") == conn_id:
+                        continue
+                    orig_payload = c.get("open_payload")
+                    if isinstance(orig_payload, dict):
+                        c["sent_conn_id"] = conn_id
+                        probes.append((uid, did, dict(cast(Dict[str, Any], orig_payload))))
+                continue
+            if term_id not in live_set:
+                probes.append(
+                    (
+                        uid,
+                        did,
+                        {
+                            "type": "term_open",
+                            "term_id": term_id,
+                            "cols": int(group.get("cols") or 80),
+                            "rows": int(group.get("rows") or 24),
+                            "attach_only": True,
+                            "shared_dispatch": shared,
+                            "actor_user_id": uid,
+                        },
+                    )
+                )
+            else:
+                for c in clients:
+                    if c in pending and (conn_id is None or c.get("reattach_conn_id") == conn_id):
+                        continue
+                    c["reattach_conn_id"] = conn_id
+                    if c not in pending:
+                        pending.append(c)
+                    probes.append(
+                        (
+                            uid,
+                            did,
+                            {
+                                "type": "term_open",
+                                "term_id": term_id,
+                                "cols": int(c.get("cols") or group.get("cols") or 80),
+                                "rows": int(c.get("rows") or group.get("rows") or 24),
+                                "attach_only": True,
+                                "shared_dispatch": shared,
+                                "actor_user_id": uid,
+                            },
+                        )
+                    )
+    for uid, did, payload in probes:
+        await _terminal_send_to_executor(uid, did, payload)
+
+
+async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[str, Any]) -> None:
+    """ws_executor 收到 term_* 时调用：查路由表并严格按 owner_scope 把消息分发给对应客户端。
+
+    - 若消息携带 owner_scope 且与路由组不匹配，一律丢弃（禁止把主账号 term_exit/last_cwd
+      或输出转发给连入同一 term_id 的被授权方）。
+    - access_denied：发送错误并立即投递断连哨兵、摘除路由，阻断越权 WS 继续发 term_input。
+    - session_gone：若组内仍有未建连的 attach_only=False 发起方在等自己的 create，仅回给
+      pending 队首（不误杀发起方）；否则广播给组内全部在线客户端。
+    - term_ready：仅当 replay=True 且 has_replay_output 为真时预约 await_output，防止空
+      scrollback 重放吞噬后续实时输出。
     """
     term_id = str(data.get("term_id") or "").strip()
     if not term_id:
@@ -15646,44 +15751,79 @@ async def _terminal_forward_to_client(user_id: str, device_id: str, data: Dict[s
     line = json.dumps(data, ensure_ascii=False)
     async with _terminal_routes_lock:
         group: Optional[Dict[str, Any]] = _terminal_routes.get(term_id)
-        # 本函数的 (user_id, device_id) 是执行端连接身份 = (主账号, 原始 device_id)；
-        # 被授权方打开的终端在组里另记 owner / raw_device_id（共享执行端）。
         if (
             not group
             or group.get("owner", group["user_id"]) != user_id
             or group.get("raw_device_id", group["device_id"]) != device_id
         ):
-            return  # 无客户端在看 / 归属不符：term_output 静默丢弃，执行端 scrollback 兜底
-        mtype = data.get("type")
-        # session_gone 是 attach_only 的 term_open 的**回包**，与 term_ready 同属"谁问谁收"：
-        # 它必须消费掉 pending 队首（否则那条登记一直挂着，下一个客户端的 term_ready 会被投错人），
-        # 也不该广播（别的客户端没发 term_open，凭空收到"终端已结束"会把自己的 tab 也标死）。
-        is_ready = mtype == "term_ready" or (mtype == "term_error" and data.get("code") == "session_gone")
+            return
+        msg_scope = str(data.get("owner_scope") or "").strip()
+        group_scope = str(group.get("owner_scope") or "").strip()
+        if msg_scope and group_scope and msg_scope != group_scope:
+            return
 
-        if is_ready:
-            # term_ready 归属触发它的那个客户端（pending 队首）——replay=True/False 同理，都是
-            # 某个客户端刚发 term_open 的回包，不该广播（尤其 replay=True 会让别人清屏重画）。
+        mtype = data.get("type")
+        err_code = data.get("code") if mtype == "term_error" else None
+
+        if err_code == "access_denied":
+            victims = list(group["clients"])
+            group["clients"] = []
+            group["pending"].clear()
+            group["await_output"] = None
+            group["established"] = False
+            if _terminal_routes.get(term_id) is group:
+                del _terminal_routes[term_id]
+            for c in victims:
+                c["authorized"] = False
+                _terminal_enqueue(c, line)
+                _terminal_enqueue(c, "")  # close sentinel: immediately terminate unauthorized WS
+            return
+
+        if err_code == "session_gone":
+            target = group["pending"].popleft() if group["pending"] else None
+            has_inflight_creator = not group.get("established") and any(
+                not c.get("attach_only") for c in group["pending"]
+            )
+            if has_inflight_creator and target is not None:
+                _terminal_enqueue(target, line)
+                return
+            group["await_output"] = None
+            group["established"] = False
+            for c in group["clients"]:
+                c["session_gone"] = True
+                _terminal_enqueue(c, line)
+            return
+
+        if mtype == "term_ready" or err_code in ("cwd_required", "already_reactivated"):
+            if mtype == "term_ready":
+                group["established"] = True
             target = group["pending"][0] if group["pending"] else None
             if target is not None:
                 group["pending"].popleft()
-                # replay=True 后紧邻的 scrollback term_output 也只归这个客户端；预约它。
-                group["await_output"] = target if data.get("replay") else None
+                if mtype == "term_ready":
+                    target["authorized"] = True
+                    has_replay = bool(data.get("replay")) and bool(data.get("has_replay_output", True))
+                    group["await_output"] = target if has_replay else None
+                else:
+                    group["await_output"] = None
                 _terminal_enqueue(target, line)
             else:
-                # 没有登记的等待者（异常/竞态路径）：退回广播，宁可多刷一次也别把回包吞掉。
                 group["await_output"] = None
                 for c in group["clients"]:
+                    if mtype == "term_ready":
+                        c["authorized"] = True
                     _terminal_enqueue(c, line)
             return
 
         if mtype == "term_output" and group.get("await_output") is not None:
-            # reattach 的 scrollback 重放大包：只给刚 attach 的那个客户端，别广播（否则其它客户端历史被重复灌）。
             target = group["await_output"]
             group["await_output"] = None
             _terminal_enqueue(target, line)
             return
 
-        # 其余（实时 term_output / term_exit / term_error）：广播给该 term 所有在线客户端。
+        if mtype == "term_exit":
+            group["established"] = False
+
         for c in group["clients"]:
             _terminal_enqueue(c, line)
 
@@ -15740,6 +15880,11 @@ async def ws_terminal(websocket: WebSocket):
         cols, rows = 80, 24
     cwd = (qp.get("cwd") or "").strip()
     attach_only = str(qp.get("attach_only") or "").strip().lower() in ("1", "true", "yes")
+    reopen_from = (qp.get("reopen_from") or "").strip()
+    if reopen_from and not _TERMINAL_ID_RE.match(reopen_from):
+        await _fail("invalid reopen_from")
+        return
+    require_cwd = str(qp.get("require_cwd") or "").strip().lower() in ("1", "true", "yes") or bool(reopen_from)
 
     # 旧版执行端（无 executor.terminal 能力）收到 term_open 会静默忽略，客户端会白等——先拒掉。
     try:
@@ -15752,7 +15897,32 @@ async def ws_terminal(websocket: WebSocket):
         return
 
     queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=512)
-    client: Dict[str, Any] = {"ws": websocket, "queue": queue}
+    owner_scope = f"shared:{user_id}" if term_ref.shared else "owner"
+    open_payload: Dict[str, Any] = {
+        "type": "term_open",
+        "term_id": term_id,
+        "cols": cols,
+        "rows": rows,
+        "cwd": cwd,
+        "attach_only": attach_only,
+        "shared_dispatch": bool(term_ref.shared),
+        "actor_user_id": user_id,
+    }
+    if reopen_from:
+        open_payload["reopen_from"] = reopen_from
+    if require_cwd:
+        open_payload["require_cwd"] = True
+
+    client: Dict[str, Any] = {
+        "ws": websocket,
+        "queue": queue,
+        "attach_only": attach_only,
+        "authorized": False,
+        "open_payload": open_payload,
+        "sent_conn_id": None,
+        "cols": cols,
+        "rows": rows,
+    }
     async with _terminal_routes_lock:
         group: Optional[Dict[str, Any]] = _terminal_routes.get(term_id)
         if group is not None and group["user_id"] != user_id:
@@ -15767,6 +15937,11 @@ async def ws_terminal(websocket: WebSocket):
                     # 执行端侧身份（共享执行端时 ≠ 上面两个）：执行端回包按它对账，撤权按它找组。
                     "owner": term_ref.owner,
                     "raw_device_id": term_ref.device_id,
+                    "shared_dispatch": bool(term_ref.shared),
+                    "owner_scope": owner_scope,
+                    "established": False,
+                    "cols": cols,
+                    "rows": rows,
                     "clients": [],
                     "pending": deque(),
                     "await_output": None,
@@ -15787,17 +15962,18 @@ async def ws_terminal(websocket: WebSocket):
     async def _pump_to_client() -> None:
         while True:
             line = await queue.get()
+            if line == "":
+                try:
+                    await websocket.close(code=1008)
+                except Exception:
+                    pass
+                return
             await websocket.send_text(line)
 
     pump_task = asyncio.create_task(_pump_to_client())
     try:
-        opened = await _terminal_send_to_executor(
-            user_id, device_id,
-            {
-                "type": "term_open", "term_id": term_id, "cols": cols, "rows": rows, "cwd": cwd,
-                "attach_only": attach_only,
-            },
-        )
+        client["sent_conn_id"] = await _terminal_current_executor_conn_id(user_id, device_id)
+        opened = await _terminal_send_to_executor(user_id, device_id, open_payload)
         if not opened:
             await _fail(f"Executor {device_id} is offline")
             return
@@ -15810,12 +15986,35 @@ async def ws_terminal(websocket: WebSocket):
             mtype = data.get("type")
             if mtype not in ("term_input", "term_resize", "term_kill"):
                 continue
-            payload: Dict[str, Any] = {"type": mtype, "term_id": term_id}
+            # 未获执行端 term_ready 授权前绝不转发输入/缩放，阻断越权 WS 抢发命令；
+            # 对已确认 session_gone 的同 scope 死 tab 允许 term_kill 以便关闭时清理执行端持久化目录记录
+            #（执行端 _handle_kill 自身仍按 owner_scope 严格隔离，绝不触碰其他账号的会话或 DB 记录）。
+            if mtype == "term_kill":
+                if not (client.get("authorized") or client.get("session_gone")):
+                    continue
+            elif not client.get("authorized"):
+                continue
+            payload: Dict[str, Any] = {
+                "type": mtype,
+                "term_id": term_id,
+                "shared_dispatch": bool(term_ref.shared),
+                "actor_user_id": user_id,
+            }
             if mtype == "term_input":
                 payload["data_b64"] = str(data.get("data_b64") or "")
             elif mtype == "term_resize":
                 payload["cols"] = data.get("cols")
                 payload["rows"] = data.get("rows")
+                try:
+                    c_i = int(data.get("cols") or 0)
+                    r_i = int(data.get("rows") or 0)
+                    if c_i > 0 and r_i > 0:
+                        client["cols"] = c_i
+                        client["rows"] = r_i
+                        my_group["cols"] = c_i
+                        my_group["rows"] = r_i
+                except (TypeError, ValueError):
+                    pass
             if not await _terminal_send_to_executor(user_id, device_id, payload):
                 try:
                     await websocket.send_json(
@@ -15830,24 +16029,31 @@ async def ws_terminal(websocket: WebSocket):
     finally:
         pump_task.cancel()
         was_last = False
+        was_authorized = bool(client.get("authorized"))
         async with _terminal_routes_lock:
             group = _terminal_routes.get(term_id)
             if group is my_group and group is not None:
-                # 按身份摘除本连接（同一 ws 只在 clients 里出现一次，故只摘一次）。
                 group["clients"] = [c for c in group["clients"] if c is not client]
                 try:
                     group["pending"].remove(client)
                 except ValueError:
                     pass
                 if group.get("await_output") is client:
-                    group["await_output"] = None  # 它没等到 scrollback 就走了，别把大包发给死连接
+                    group["await_output"] = None
                 if not group["clients"]:
                     del _terminal_routes[term_id]
                     was_last = True
-        if was_last:
-            # 最后一个客户端走了才 detach：shell 留着（执行端置 detached，输出只进 scrollback，TTL 后回收）。
-            # 中间某个客户端断开时 group 还有别人，不发 term_detach，其它客户端不受影响。
-            await _terminal_send_to_executor(user_id, device_id, {"type": "term_detach", "term_id": term_id})
+        if was_last and was_authorized:
+            await _terminal_send_to_executor(
+                user_id,
+                device_id,
+                {
+                    "type": "term_detach",
+                    "term_id": term_id,
+                    "shared_dispatch": bool(term_ref.shared),
+                    "actor_user_id": user_id,
+                },
+            )
         try:
             await websocket.close()
         except Exception:
@@ -16931,8 +17137,20 @@ async def _send_run_tool_and_wait_stream(
     if ephemeral:
         extra["delivery"] = "ephemeral"
         _executor_link_mark_ephemeral(task_id)
-    if tool_name in {"local_codex_agent", "local_claude_agent", "local_cursor_agent", "local_agy_agent"}:
+    if tool_name in {
+        "local_codex_agent",
+        "local_claude_agent",
+        "local_cursor_agent",
+        "local_agy_agent",
+        "local_terminal_open",
+        "local_terminal_close",
+        "local_terminal_read",
+        "local_terminal_send",
+        "local_terminal_list",
+    }:
         extra["owner_dispatched"] = not ref.shared and user_id == ref.owner
+    if tool_name.startswith("local_terminal_"):
+        extra["actor_user_id"] = user_id
     if conversation_id:
         extra["conversation_id"] = str(conversation_id).strip()
     if run_id:
