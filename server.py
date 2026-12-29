@@ -3831,10 +3831,12 @@ from agent.memory_system import api as _r_dream
 from subsystems.asr_system import remote_mic as _r_remote_mic
 from subsystems.presence_system import api as _r_beacon
 from subsystems.cobrowser_proxy_system import router as _r_cobrowser_proxy_router
+from subsystems.passkey_system import router as _r_passkey_router
 from subsystems import external_wait_system as _external_wait
 from agent.tools.github import api as _r_github
 app.include_router(_r_user_prefs.router)
 app.include_router(_r_cobrowser_proxy_router)
+app.include_router(_r_passkey_router)
 app.include_router(_external_wait.router)
 app.include_router(_r_agentf.router)
 app.include_router(_r_models.router)
