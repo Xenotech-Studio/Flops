@@ -14,9 +14,15 @@ from agent.tools.tool_defs import (
 from flops_agent.tools import DEFAULT_REGISTRY, ROUTE_EXECUTOR
 
 
-EXPECTED_COMPUTER_USE_TOOLS = {
-    "local_computer_screen_info",
-    "local_computer_screenshot",
+EXPECTED_WINDOW_DIRECT_UI_TOOLS = {
+    "local_computer_list_windows",
+    "local_computer_bind_window",
+    "local_computer_unbind_window",
+    "local_computer_window_observe",
+    "local_computer_window_action",
+}
+
+EXPECTED_SHARED_HARDWARE_INPUT_TOOLS = {
     "local_computer_mouse_move",
     "local_computer_mouse_click",
     "local_computer_mouse_drag",
@@ -24,6 +30,14 @@ EXPECTED_COMPUTER_USE_TOOLS = {
     "local_computer_type",
     "local_computer_press_key",
 }
+
+EXPECTED_LEGACY_COMPUTER_USE_TOOLS = {
+    "local_computer_screen_info",
+    "local_computer_screenshot",
+    *EXPECTED_SHARED_HARDWARE_INPUT_TOOLS,
+}
+
+EXPECTED_COMPUTER_USE_TOOLS = EXPECTED_LEGACY_COMPUTER_USE_TOOLS | EXPECTED_WINDOW_DIRECT_UI_TOOLS
 
 
 def test_computer_use_package_and_tools_registered():
@@ -37,11 +51,12 @@ def test_computer_use_package_and_tools_registered():
     assert COMPUTER_USE_TOOL_NAMES == frozenset(EXPECTED_COMPUTER_USE_TOOLS)
 
     for name in EXPECTED_COMPUTER_USE_TOOLS:
-        expected_caps = (
-            ["executor.computer_use", "executor.computer_use.v2"]
-            if name == "local_computer_mouse_drag"
-            else ["executor.computer_use"]
-        )
+        if name == "local_computer_mouse_drag":
+            expected_caps = ["executor.computer_use", "executor.computer_use.v2"]
+        elif name in EXPECTED_WINDOW_DIRECT_UI_TOOLS:
+            expected_caps = ["executor.computer_use", "executor.computer_use.window_direct_ui.v1"]
+        else:
+            expected_caps = ["executor.computer_use"]
         assert LOCAL_TOOL_CAPABILITY_REQUIREMENTS[name] == expected_caps
         assert DEFAULT_REGISTRY.route_of(name) == ROUTE_EXECUTOR
         assert DEFAULT_REGISTRY.domain_of(name) == "/tools/on_executor/computer_use"
@@ -56,7 +71,7 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     cli_names = {t["function"]["name"] for t in visible_cli}
     assert cli_names.isdisjoint(EXPECTED_COMPUTER_USE_TOOLS)
 
-    # v1-only Desktop executor MUST NOT see v2-gated local_computer_mouse_drag
+    # v1-only Desktop executor MUST NOT see v2-gated drag or window_direct_ui tools
     v1_executor = [
         {
             "device_id": "mac-v1",
@@ -70,33 +85,65 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
 
     visible_v1_open = build_available_tools_for_chat(["/tools/on_executor/computer_use"], v1_executor)
     v1_open_names = {t["function"]["name"] for t in visible_v1_open}
-    assert (EXPECTED_COMPUTER_USE_TOOLS - {"local_computer_mouse_drag"}).issubset(v1_open_names)
+    assert (EXPECTED_LEGACY_COMPUTER_USE_TOOLS - {"local_computer_mouse_drag"}).issubset(v1_open_names)
     assert "local_computer_mouse_drag" not in v1_open_names
+    assert EXPECTED_WINDOW_DIRECT_UI_TOOLS.isdisjoint(v1_open_names)
 
-    # v2 Desktop executor sees all Computer Use tools including local_computer_mouse_drag
+    # v2-only Desktop executor sees drag, still hides window_direct_ui until advertised
+    v2_executor = [
+        {
+            "device_id": "win-v2",
+            "device_name": "Windows Box",
+            "online": True,
+            "capabilities": ["executor.computer_use", "executor.computer_use.v1", "executor.computer_use.v2"],
+        }
+    ]
+    visible_v2_open = build_available_tools_for_chat(["/tools/on_executor/computer_use"], v2_executor)
+    v2_open_names = {t["function"]["name"] for t in visible_v2_open}
+    assert EXPECTED_LEGACY_COMPUTER_USE_TOOLS.issubset(v2_open_names)
+    assert EXPECTED_WINDOW_DIRECT_UI_TOOLS.isdisjoint(v2_open_names)
+
+    # Full Mac Desktop executor advertising window_direct_ui.v1 sees all 13 Computer Use tools
     desktop_executor = [
         {
             "device_id": "mac-1",
             "device_name": "Steven Mac",
             "online": True,
-            "capabilities": ["executor.computer_use", "executor.computer_use.v1", "executor.computer_use.v2"],
+            "capabilities": [
+                "executor.computer_use",
+                "executor.computer_use.v1",
+                "executor.computer_use.v2",
+                "executor.computer_use.window_direct_ui.v1",
+            ],
         }
     ]
     visible_open = build_available_tools_for_chat(["/tools/on_executor/computer_use"], desktop_executor)
     open_names = {t["function"]["name"] for t in visible_open}
     assert EXPECTED_COMPUTER_USE_TOOLS.issubset(open_names)
 
-    # Backward compatibility: v2 guard fields must remain optional on existing tools
+    # All 6 shared-hardware input tools MUST require explicit control_mode='shared_hardware' (NO silent fallback!)
     by_name = {t["function"]["name"]: t["function"] for t in visible_open}
-    for name in ("local_computer_mouse_move", "local_computer_mouse_click", "local_computer_mouse_scroll", "local_computer_type", "local_computer_press_key"):
+    for name in EXPECTED_SHARED_HARDWARE_INPUT_TOOLS:
         params = by_name[name]["parameters"]
+        assert "control_mode" in params["properties"]
+        assert params["properties"]["control_mode"]["enum"] == ["shared_hardware"]
+        assert "control_mode" in params.get("required", [])
         assert "expected_frame_generation" in params["properties"]
         assert "expected_foreground_pid" in params["properties"]
         assert "expected_frame_generation" not in params.get("required", [])
         assert "expected_foreground_pid" not in params.get("required", [])
     drag_params = by_name["local_computer_mouse_drag"]["parameters"]
-    assert set(drag_params["required"]) == {"from_x", "from_y", "to_x", "to_y"}
+    assert set(drag_params["required"]) == {"control_mode", "from_x", "from_y", "to_x", "to_y"}
     assert "restore_cursor" in drag_params["properties"]
+
+    # Independent window action schema supports window-local coordinate click/drag, keyboard type/press_key, and AX semantic actions
+    act_params = by_name["local_computer_window_action"]["parameters"]
+    assert set(act_params["required"]) == {"binding_id", "expected_session_frame_generation", "action"}
+    act_enum = act_params["properties"].get("action", {}).get("enum", [])
+    assert {"press", "set_checkbox", "set_value", "click", "double_click", "right_click", "drag", "type", "press_key"}.issubset(set(act_enum))
+    for prop in ("element_ref", "x", "y", "from_x", "from_y", "to_x", "to_y", "duration_ms", "steps", "text", "key", "modifiers"):
+        assert prop in act_params["properties"]
+    assert "shared_hardware" not in act_enum
 
 
 def test_computer_use_requires_explicit_device_id_and_blocks_shared_devices():

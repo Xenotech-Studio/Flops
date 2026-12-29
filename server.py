@@ -13137,6 +13137,22 @@ async def _send_browser_visual_control(user_id: str, device_id: str, payload: Di
 
 from agent.tools.browser_visual_lifecycle import bind_sender as _bind_browser_visual_sender
 _bind_browser_visual_sender(_send_browser_visual_control)
+
+
+async def _send_computer_use_visual_control(user_id: str, device_id: str, payload: Dict[str, Any]) -> bool:
+    async with _executor_ws_lock:
+        ws = _executor_ws_connections.get((user_id, device_id))
+    if ws is None:
+        return False
+    try:
+        await ws.send_json(payload)
+        return True
+    except Exception:
+        return False
+
+
+from agent.tools.computer_use_visual_lifecycle import bind_sender as _bind_computer_use_visual_sender
+_bind_computer_use_visual_sender(_send_computer_use_visual_control)
 # 派发 / 等结果 / 去重 / 暂存 / ack 都在框架 ExecutorLink（agent.tools.executor_link.link）：
 # ws_executor 把每条回传交 link.receive，_send_run_tool_and_wait_stream 经 link.dispatch 派发。
 # request_id -> asyncio.Future（等待 set_device_name_ack）
@@ -15060,6 +15076,12 @@ def _receive_executor_protocol_message(
             from agent.tools.browser_visual_lifecycle import acknowledge
             acknowledge(user_id, device_id, clear_id)
         return None
+    if data.get("type") == "computer_use_visual_clear_ack":
+        clear_id = str(data.get("clear_id") or "").strip()
+        if clear_id and data.get("ok") is True:
+            from agent.tools.computer_use_visual_lifecycle import acknowledge as acknowledge_computer_use_visual
+            acknowledge_computer_use_visual(user_id, device_id, clear_id)
+        return None
     return _executor_link.receive(data)
 
 
@@ -15203,6 +15225,8 @@ async def ws_executor(websocket: WebSocket):
         _log_executor_ws("auth_ok", conn_id, started, device_id=authed_device_id)
         from agent.tools.browser_visual_lifecycle import flush_device
         await flush_device(user_id, device_id)
+        from agent.tools.computer_use_visual_lifecycle import flush_device as flush_computer_use_visual_device
+        await flush_computer_use_visual_device(user_id, device_id)
 
         while _executor_ws_connections.get(key) is websocket:
             raw = await websocket.receive_text()
@@ -16906,6 +16930,26 @@ async def _send_run_tool_and_wait_stream(
     if tool_name.startswith("local_browser_") and run_id and conversation_id and not resume:
         from agent.tools.browser_visual_lifecycle import note_target
         note_target(user_id, str(run_id).strip(), str(conversation_id).strip(), ref.device_id)
+    if (
+        tool_name in COMPUTER_USE_TOOL_NAMES
+        and not ref.shared
+        and user_id == ref.owner
+        and not resume
+        and not ephemeral
+        and ws is not None
+        and run_id
+        and conversation_id
+    ):
+        from agent.tools.computer_use_visual_lifecycle import resolve_or_start_segment
+        _cu_visual_id = resolve_or_start_segment(
+            user_id,
+            str(run_id).strip(),
+            str(conversation_id).strip(),
+            ref.device_id,
+            tool_name,
+        )
+        if _cu_visual_id:
+            extra["computer_use_visual_id"] = _cu_visual_id
     if ref.shared:
         # 执行端只认得自己的原始 device_id；组合 id 不外泄给执行端。
         if isinstance(arguments, dict) and str(arguments.get("device_id") or "").strip() == ref.public_id:  # pyright: ignore[reportUnnecessaryIsInstance] —— 调用方传入的参数是外部数据，运行时防御
@@ -21867,6 +21911,10 @@ async def cancel_conversation(
 
     _aborted_run_id = str(abort_result.get("run_id") or "").strip()
     if _aborted_run_id:
+        from agent.tools.computer_use_visual_lifecycle import clear_run as clear_computer_use_visual_run
+        await clear_computer_use_visual_run(
+            user_id, _aborted_run_id, "run_cancelled", conversation_id=conversation_id,
+        )
         _cleared_cancel = await asyncio.to_thread(
             _clear_inflight_awaiting, redis_client_user, user_id, conversation_id, run_id=_aborted_run_id,
         )

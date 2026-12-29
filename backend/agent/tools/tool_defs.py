@@ -1245,6 +1245,150 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "local_computer_list_windows",
+            "description": (
+                "【默认独立模式 · 只读】列出目标桌面端上可绑定的普通应用窗口最小脱敏元数据（window_id、pid、app_name、bundle_id、title、display_id、bounds）。"
+                "自动过滤锁屏、安全授权、钥匙串与密码管理器等敏感窗口；不截屏、不移动真人鼠标、不改变窗口焦点。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_windows": {"type": "integer", "minimum": 1, "maximum": 64, "default": 48, "description": "可选。最多返回的窗口数量（1..64，默认 48）。"},
+                    "include_offscreen": {"type": "boolean", "default": False, "description": "可选。是否包含未显示在当前屏幕上的普通窗口（默认 false）。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_bind_window",
+            "description": (
+                "【默认独立模式】将指定普通应用窗口（pid + window_id，来自 local_computer_list_windows）独占绑定给当前对话，返回 binding_id 与 session_frame_generation。"
+                "不同对话可并发绑定不同窗口互不干扰；同窗口已被另一对话绑定或属于受保护敏感窗口时拒绝。不动真人鼠标、不激活窗口。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pid": {"type": "integer", "description": "必填。目标窗口所属进程 PID（来自 local_computer_list_windows）。"},
+                    "window_id": {"type": "integer", "description": "必填。目标窗口系统 ID（macOS CGWindowID，来自 local_computer_list_windows）。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["pid", "window_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_unbind_window",
+            "description": (
+                "【默认独立模式】解除当前对话对已绑定窗口（binding_id）的独占绑定并中止该绑定上的在途独立操作。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "binding_id": {"type": "string", "description": "必填。由 local_computer_bind_window 返回的 binding_id。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["binding_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_window_observe",
+            "description": (
+                "【默认独立模式 · 只读观察】对当前对话已绑定的窗口（binding_id）执行单窗后台截图（ScreenCaptureKit，可看被遮挡/后台窗口）与有界脱敏辅助功能控件树采集（自动跳过密码框读值）。"
+                "返回最新 session_frame_generation 及本帧临时有效的 element_ref 与 supported_actions；不移动真人鼠标、不抢焦点、不隐藏提示框。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "binding_id": {"type": "string", "description": "必填。由 local_computer_bind_window 返回的 binding_id。"},
+                    "include_screenshot": {"type": "boolean", "default": True, "description": "可选。是否同时返回该绑定窗口的独立截图（默认 true）。"},
+                    "include_ui_tree": {"type": "boolean", "default": True, "description": "可选。是否同时采集该窗口的有界 AX 控件树与 element_ref（默认 true）。"},
+                    "max_depth": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5, "description": "可选。AX 树最大遍历深度（1..8，默认 5）。"},
+                    "max_nodes": {"type": "integer", "minimum": 1, "maximum": 250, "default": 120, "description": "可选。AX 树最大返回节点数（1..250，默认 120）。"},
+                    "timeout_ms": {"type": "integer", "minimum": 200, "maximum": 3000, "default": 1500, "description": "可选。单次观察超时毫秒数（200..3000）。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["binding_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "local_computer_window_action",
+            "description": (
+                "【默认独立模式 · 后台窗口通用操作（窗口局部坐标点击/拖拽 + 窗口键盘输入/按键 + AX 辅助动作）】"
+                "对已绑定窗口执行独立操作，全程不移动真人鼠标、不抢前台焦点、支持多对话异窗并发、绝不静默退回共享真人键鼠。"
+                "主路径为「截图 + 窗口局部坐标 + 独立键盘」：① 窗口局部坐标（click / double_click / right_click 传 x,y；drag 传 from_x,from_y,to_x,to_y，坐标取自该窗口最新 local_computer_window_observe 截图的 window_logical 顶左坐标系）；"
+                "② 独立键盘（type 传 text，支持 ASCII 与中文 Unicode，可附带可选定位点击 x,y；press_key 传 key 与可选 modifiers 与可选定位点击 x,y，自动成对释放按键与修饰键），通过公开 macOS NSEvent→CGEventPostToPid 定向投递，无需输入框暴露 AX。"
+                "辅助路径：③ AX 语义动作（press / set_checkbox / set_value / increment / decrement / confirm / cancel / scroll_to_visible），须传 element_ref，支持读回验证。"
+                "诚实限制：这不是系统第二硬件鼠标/键盘；坐标动作返回 outcome_state='dispatched_coord'、键盘动作返回 outcome_state='dispatched_keyboard' 仅表示事件已定向派发，必须重新调用 local_computer_window_observe 验证画面变化；"
+                "部分视图（如 acceptsFirstMouse=false 自定义视图、SwiftUI 手势/投屏视图、默认 NSScrollView 内 NSTextView）后台可能忽略点击；直接 Unicode 输入不驱动拼音 IME 候选框；Cmd+ 快捷键依赖目标应用具备标准 Edit 菜单；"
+                "同一进程（PID）多窗并行绑定时因 macOS 键盘按进程路由会被安全拒绝（same_pid_keyboard_window_ambiguous）；密码框（AXSecureTextField）与系统安全输入态（Secure Event Input）一律拒绝。真人操作同一窗口时按窗口让权；派发后 outcome_unknown 禁止盲目重试。必须显式传 device_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "binding_id": {"type": "string", "description": "必填。已绑定的窗口 binding_id。"},
+                    "expected_session_frame_generation": {"type": "string", "description": "必填。来自最近一次 local_computer_window_observe 的 session_frame_generation；过期即拒。"},
+                    "element_ref": {"type": "string", "description": "仅 AX 语义动作必填（来自最近一次 local_computer_window_observe 的控件引用）；坐标动作（click/double_click/right_click/drag）与键盘动作（type/press_key）不传。"},
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "press",
+                            "set_checkbox",
+                            "set_value",
+                            "increment",
+                            "decrement",
+                            "confirm",
+                            "cancel",
+                            "scroll_to_visible",
+                            "click",
+                            "double_click",
+                            "right_click",
+                            "drag",
+                            "type",
+                            "press_key",
+                        ],
+                        "description": "必填。主路径：窗口局部坐标动作（click/double_click/right_click/drag）与窗口独立键盘动作（type/press_key）；辅助路径：AX 语义动作（需 element_ref）。",
+                    },
+                    "x": {"type": "number", "minimum": 0, "description": "click/double_click/right_click 必填；type/press_key 可选（与 y 成对传入时先后台点击定位再输入，遇密码框自动中止）。窗口局部逻辑横坐标（0 <= x < logical_width）。"},
+                    "y": {"type": "number", "minimum": 0, "description": "click/double_click/right_click 必填；type/press_key 可选（与 x 成对传入）。窗口局部逻辑纵坐标（0 <= y < logical_height）。"},
+                    "from_x": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽起点窗口局部逻辑横坐标。"},
+                    "from_y": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽起点窗口局部逻辑纵坐标。"},
+                    "to_x": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽终点窗口局部逻辑横坐标。"},
+                    "to_y": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽终点窗口局部逻辑纵坐标。"},
+                    "duration_ms": {"type": "integer", "minimum": 80, "maximum": 3000, "default": 320, "description": "可选（action='drag'）。拖拽总耗时毫秒数（80..3000，默认 320）。"},
+                    "steps": {"type": "integer", "minimum": 2, "maximum": 30, "default": 8, "description": "可选（action='drag'）。拖拽插值步数（2..30，默认 8）。"},
+                    "text": {"type": "string", "description": "当 action='type' 时必填。要定向输入到绑定窗口的文本（支持 ASCII、中文等 Unicode、换行与制表符，最长 2000 字符；严禁用于密码框）。"},
+                    "key": {"type": "string", "description": "当 action='press_key' 时必填。按键名，如 'enter'、'tab'、'escape'、'backspace'、'delete'、'space'、'up'/'down'/'left'/'right'、'a'..'z'、'0'..'9'、'f1'..'f12'。"},
+                    "modifiers": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["primary", "cmd", "meta", "ctrl", "alt", "shift"]},
+                        "description": "可选（action='press_key'）。组合修饰键列表，例如 ['primary']（macOS 自动映射 Command）或 ['shift']；自动成对释放。",
+                    },
+                    "target_checked": {"type": "boolean", "description": "当 action='set_checkbox' 时必填。目标勾选状态（true/false）。"},
+                    "expected_checked": {"type": "boolean", "description": "可选（action='set_checkbox'）。观测到的旧状态；不符即拒。"},
+                    "value": {"description": "当 action='set_value' 时必填。要写入非密码输入框的字符串或有限数值。"},
+                    "expected_value": {"type": "string", "description": "可选（action='set_value'）。观测到的旧字符串值；不符即拒。"},
+                    "timeout_ms": {"type": "integer", "minimum": 200, "maximum": 5000, "default": 2500, "description": "可选。单次派发与读回超时毫秒数（200..5000，默认 2500）。"},
+                    "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
+                },
+                "required": ["binding_id", "expected_session_frame_generation", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "local_computer_screenshot",
             "description": (
                 "在用户已开启桌面控制授权的前提下，截取指定显示器（默认主屏）的当前桌面画面，并返回精确的逻辑坐标尺寸"
@@ -1266,12 +1410,14 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_mouse_move",
             "description": (
-                "将鼠标光标移动到目标显示器逻辑坐标 (x, y)（原点 (0,0) 为目标显示器左上角，单位 DIP，与 local_computer_screenshot 返回的 logical_width/logical_height 一致）。"
-                "必须显式传 device_id。"
+                "【显式共享硬件模式】将系统真实鼠标光标移动到目标显示器逻辑坐标 (x, y)（原点 (0,0) 为目标显示器左上角，单位 DIP）。"
+                "仅当窗口独立模式无法完成且确有必要时使用，必须显式传 control_mode='shared_hardware' 与 device_id，绝不静默接管真人鼠标。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "control_mode": {"type": "string", "enum": ["shared_hardware"], "description": "必填特殊参数：必须显式传 'shared_hardware' 才允许共享/移动真人鼠标。"},
+                    "shared_reason": {"type": "string", "description": "可选。说明为何该任务无法通过独立窗口模式完成。"},
                     "x": {"type": "number", "description": "目标显示器内逻辑 X 坐标（0 <= x < logical_width）。"},
                     "y": {"type": "number", "description": "目标显示器内逻辑 Y 坐标（0 <= y < logical_height）。"},
                     "display_id": {"type": "string", "description": "可选。目标显示器 ID；省略时使用主显示器。"},
@@ -1279,7 +1425,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "expected_foreground_pid": {"type": "integer", "description": "可选。期望当前前台应用 PID；若用户已切换窗口则拒绝执行。"},
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
-                "required": ["x", "y"],
+                "required": ["control_mode", "x", "y"],
             },
         },
     },
@@ -1288,12 +1434,14 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_mouse_click",
             "description": (
-                "在目标显示器逻辑坐标 (x, y) 执行鼠标点击（支持单击/双击/三击、左/右/中键与修饰键）。"
-                "坐标单位为目标显示器逻辑 DIP（与 local_computer_screenshot 返回一致）。必须显式传 device_id。"
+                "【显式共享硬件模式】在目标显示器逻辑坐标 (x, y) 使用系统真实鼠标执行点击（支持单击/双击/三击、左/右/中键与修饰键）。"
+                "仅当窗口独立模式（local_computer_window_action）不支持时使用，必须显式传 control_mode='shared_hardware' 与 device_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "control_mode": {"type": "string", "enum": ["shared_hardware"], "description": "必填特殊参数：必须显式传 'shared_hardware' 才允许共享/使用真人鼠标。"},
+                    "shared_reason": {"type": "string", "description": "可选。说明为何该任务无法通过独立窗口模式完成。"},
                     "x": {"type": "number", "description": "目标显示器内逻辑 X 坐标。"},
                     "y": {"type": "number", "description": "目标显示器内逻辑 Y 坐标。"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left", "description": "鼠标按键：left（默认）/ right / middle。"},
@@ -1309,7 +1457,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "expected_foreground_pid": {"type": "integer", "description": "可选。期望当前前台应用 PID；窗口切换时拒绝点击。"},
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
-                "required": ["x", "y"],
+                "required": ["control_mode", "x", "y"],
             },
         },
     },
@@ -1318,12 +1466,14 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_mouse_drag",
             "description": (
-                "在目标显示器逻辑坐标 (from_x, from_y) 到 (to_x, to_y) 执行原子分段拖拽（含自动抬键保护，避免断连或用户抢占导致鼠标卡死按下）。"
-                "若拖拽中途检测到用户物理键鼠介入或取消，会立即中止并释放鼠标按键与修饰键。必须显式传 device_id。"
+                "【显式共享硬件模式】在目标显示器逻辑坐标 (from_x, from_y) 到 (to_x, to_y) 使用系统真实鼠标执行原子分段拖拽（含自动抬键保护）。"
+                "必须显式传 control_mode='shared_hardware' 与 device_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "control_mode": {"type": "string", "enum": ["shared_hardware"], "description": "必填特殊参数：必须显式传 'shared_hardware' 才允许共享/使用真人鼠标拖拽。"},
+                    "shared_reason": {"type": "string", "description": "可选。说明为何该任务确需共享真实鼠标拖拽。"},
                     "from_x": {"type": "number", "description": "拖拽起点逻辑 X 坐标。"},
                     "from_y": {"type": "number", "description": "拖拽起点逻辑 Y 坐标。"},
                     "to_x": {"type": "number", "description": "拖拽终点逻辑 X 坐标。"},
@@ -1341,7 +1491,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "expected_foreground_pid": {"type": "integer", "description": "可选。期望当前前台应用 PID；不符则拒绝。"},
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
-                "required": ["from_x", "from_y", "to_x", "to_y"],
+                "required": ["control_mode", "from_x", "from_y", "to_x", "to_y"],
             },
         },
     },
@@ -1350,12 +1500,14 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_mouse_scroll",
             "description": (
-                "在目标显示器逻辑坐标 (x, y) 发送鼠标滚轮事件。统一跨平台方向：delta_y > 0 向下滚动（页面内容上移），"
-                "delta_y < 0 向上滚动；delta_x > 0 向右滚动，delta_x < 0 向左滚动。单位为近似滚动步进像素/增量。必须显式传 device_id。"
+                "【显式共享硬件模式】在目标显示器逻辑坐标 (x, y) 发送真实鼠标滚轮事件。统一跨平台方向：delta_y > 0 向下滚动，delta_y < 0 向上滚动。"
+                "必须显式传 control_mode='shared_hardware' 与 device_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "control_mode": {"type": "string", "enum": ["shared_hardware"], "description": "必填特殊参数：必须显式传 'shared_hardware' 才允许共享/使用真人鼠标滚动。"},
+                    "shared_reason": {"type": "string", "description": "可选。说明为何该任务确需共享真实鼠标滚动。"},
                     "x": {"type": "number", "description": "滚动位置的目标显示器逻辑 X 坐标。"},
                     "y": {"type": "number", "description": "滚动位置的目标显示器逻辑 Y 坐标。"},
                     "delta_x": {"type": "number", "default": 0, "description": "水平滚动量（>0 向右，<0 向左），默认 0。"},
@@ -1366,7 +1518,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "expected_foreground_pid": {"type": "integer", "description": "可选。期望当前前台应用 PID；不符则拒绝。"},
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
-                "required": ["x", "y"],
+                "required": ["control_mode", "x", "y"],
             },
         },
     },
@@ -1375,18 +1527,20 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_type",
             "description": (
-                "向当前桌面焦点输入 Unicode 文本字符串（支持中英文、数字与常见符号；按需先点击目标输入框获得焦点）。"
-                "单次最多 2000 字符；特殊功能键或组合快捷键请用 local_computer_press_key。必须显式传 device_id。"
+                "【显式共享硬件模式】向当前桌面系统焦点发送真实键盘 Unicode 文本输入（上限 2000 字符）。"
+                "日常优先使用 local_computer_window_action(action='set_value')；确需真实键盘输入时必须显式传 control_mode='shared_hardware' 与 device_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "control_mode": {"type": "string", "enum": ["shared_hardware"], "description": "必填特殊参数：必须显式传 'shared_hardware' 才允许使用系统真实键盘焦点输入。"},
+                    "shared_reason": {"type": "string", "description": "可选。说明为何该任务无法通过独立窗口 set_value 完成。"},
                     "text": {"type": "string", "description": "要输入的非空文本（上限 2000 字符）。"},
                     "expected_frame_generation": {"type": "string", "description": "可选。来自最近一次截图的 frame_generation；过期则拒绝。"},
                     "expected_foreground_pid": {"type": "integer", "description": "可选。期望当前前台应用 PID；窗口切换时防误打字。"},
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
-                "required": ["text"],
+                "required": ["control_mode", "text"],
             },
         },
     },
@@ -1395,12 +1549,14 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_press_key",
             "description": (
-                "向当前桌面焦点发送单个功能键或快捷键组合（如 enter、tab、escape、backspace、up/down/left/right、f1..f12、a..z、0..9）。"
-                "modifiers 支持跨平台 primary（macOS→cmd，Windows→ctrl）以及 cmd/meta/ctrl/alt/shift。必须显式传 device_id。"
+                "【显式共享硬件模式】向当前桌面系统焦点发送单个功能键或快捷键组合。"
+                "必须显式传 control_mode='shared_hardware' 与 device_id。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "control_mode": {"type": "string", "enum": ["shared_hardware"], "description": "必填特殊参数：必须显式传 'shared_hardware' 才允许发送系统真实键盘按键。"},
+                    "shared_reason": {"type": "string", "description": "可选。说明为何该任务确需共享真实键盘按键。"},
                     "key": {"type": "string", "description": "按键名，例如 enter、tab、escape、backspace、delete、space、up、down、left、right、home、end、page_up、page_down、f1..f12、a..z、0..9。"},
                     "modifiers": {
                         "type": "array",
@@ -1411,7 +1567,7 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "expected_foreground_pid": {"type": "integer", "description": "可选。期望当前前台应用 PID；窗口切换时防误触快捷键。"},
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
-                "required": ["key"],
+                "required": ["control_mode", "key"],
             },
         },
     },
@@ -1484,6 +1640,11 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     "local_browser_relay": ["executor.browser"],
     # 桌面控制（Computer Use，macOS / Windows）——仅运行 FlopsDesktop 且暴露桌面桥的桌面执行端可用
     "local_computer_screen_info": ["executor.computer_use"],
+    "local_computer_list_windows": ["executor.computer_use", "executor.computer_use.window_direct_ui.v1"],
+    "local_computer_bind_window": ["executor.computer_use", "executor.computer_use.window_direct_ui.v1"],
+    "local_computer_unbind_window": ["executor.computer_use", "executor.computer_use.window_direct_ui.v1"],
+    "local_computer_window_observe": ["executor.computer_use", "executor.computer_use.window_direct_ui.v1"],
+    "local_computer_window_action": ["executor.computer_use", "executor.computer_use.window_direct_ui.v1"],
     "local_computer_screenshot": ["executor.computer_use"],
     "local_computer_mouse_move": ["executor.computer_use"],
     "local_computer_mouse_click": ["executor.computer_use"],
@@ -1574,6 +1735,11 @@ LOCAL_EXECUTOR_TOOLS_BY_DOMAIN = {
     # 桌面控制工具包（虚拟包：工具由桌面执行端 Electron 主进程经回环桥提供，服务端无 handler）。
     "/tools/on_executor/computer_use": [
         "local_computer_screen_info",
+        "local_computer_list_windows",
+        "local_computer_bind_window",
+        "local_computer_unbind_window",
+        "local_computer_window_observe",
+        "local_computer_window_action",
         "local_computer_screenshot",
         "local_computer_mouse_move",
         "local_computer_mouse_click",

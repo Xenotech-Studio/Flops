@@ -1058,6 +1058,13 @@ class FlopsRunner(Runner):
         上下文撤销、TTS 收尾（放在框架 run.finish 之前，确保即便 finish 抛也已通知合成器）、
         完成推送（只在 super().loop() 正常返回时推，含挂起 —— 与历史一致）。
         finish 之后的释放（密钥登记）在 on_run_end。"""
+        from agent.tools.computer_use_visual_lifecycle import clear_run as clear_computer_use_visual_run
+        await clear_computer_use_visual_run(
+            self.user_id,
+            self.chat_run_id or "",
+            f"run_{status.name.lower()}",
+            conversation_id=self.conversation_id,
+        )
         from agent.tools.browser_visual_lifecycle import clear_run
         await clear_run(self.user_id, self.chat_run_id or "", f"run_{status.name.lower()}")
         await self._stop_prefill_progress()
@@ -4863,6 +4870,17 @@ class FlopsRunner(Runner):
     async def on_tool_executing(self, call: Any, index: int) -> None:
         """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
         tool_name = call.function.name
+        from agent.tools.computer_use_visual_lifecycle import (
+            clear_run as clear_computer_use_visual_run,
+            is_computer_use_tool,
+        )
+        if not is_computer_use_tool(tool_name):
+            await clear_computer_use_visual_run(
+                self.user_id,
+                self.chat_run_id or "",
+                "other_tool",
+                conversation_id=self.conversation_id,
+            )
         if not str(tool_name).startswith("local_browser_"):
             from agent.tools.browser_visual_lifecycle import clear_run
             await clear_run(self.user_id, self.chat_run_id or "", "other_tool")
@@ -5253,6 +5271,18 @@ class FlopsRunner(Runner):
             _td: Dict[str, Any] = tcd[i] if i < len(tcd) else {"function": {}}
             _dt_fn: Dict[str, Any] = _td.get("function") or {}
             _name = _dt_fn.get("name") or ""
+            from agent.tools.computer_use_visual_lifecycle import (
+                clear_run as clear_computer_use_visual_run,
+                is_computer_use_tool,
+            )
+            _denied_tool_name = _name or getattr(getattr(call, "function", None), "name", "")
+            if not is_computer_use_tool(_denied_tool_name):
+                await clear_computer_use_visual_run(
+                    self.user_id,
+                    self.chat_run_id or "",
+                    "other_tool",
+                    conversation_id=self.conversation_id,
+                )
             _args = _dt_fn.get("arguments")
             _args_text = _args if isinstance(_args, str) else json.dumps(_args, ensure_ascii=False)
             await self.emit(_ev.ToolCallReady(i, _name, _args_text))

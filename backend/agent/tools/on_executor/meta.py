@@ -194,30 +194,36 @@ PACKAGES = [
         "path": "/tools/on_executor/computer_use",
         "name": "桌面控制工具包（Computer Use · macOS / Windows）",
         "description": (
-            "跨平台桌面控制（macOS / Windows）：查看显示器尺寸、共享控制状态与授权就绪状态（local_computer_screen_info）、"
-            "截取桌面画面并附带逻辑坐标系尺寸与 frame_generation（local_computer_screenshot）、鼠标移动/点击/原子拖拽/滚动"
-            "（local_computer_mouse_move / local_computer_mouse_click / local_computer_mouse_drag / local_computer_mouse_scroll）、"
-            "Unicode 文本输入与按键/快捷键（local_computer_type / local_computer_press_key）。"
-            "仅当在线桌面端具备 executor.computer_use 能力、打开本包、且显式指定 device_id 时可用；"
-            "目标桌面端还须由用户显式开启 Computer Use 开关（macOS 另须授予屏幕录制/辅助功能权限），操作期间桌面可见 AI 指示光标与顶部状态条，用户任意键鼠操作会立即中断并接管。"
+            "跨平台桌面控制（macOS / Windows）：默认采用窗口绑定独立模式（local_computer_list_windows / bind_window / "
+            "window_observe / window_action / unbind_window），以「截图 + 窗口局部坐标点击/拖拽 + 窗口键盘输入/按键」为主路径、AX 控件树为辅助，"
+            "全程不移动真人鼠标、不抢焦点、支持多对话异窗并发，绝不静默降级到真实鼠标；"
+            "仅在独立模式无法完成且确有必要时，才可显式传 control_mode='shared_hardware' 调用共享真实键鼠工具"
+            "（local_computer_mouse_* / local_computer_type / local_computer_press_key）。"
+            "仅当在线桌面端具备 executor.computer_use 能力、打开本包、且显式指定 device_id 时可用；网页任务优先使用 CoBrowser。"
         ),
         "system_prompt": """## 桌面控制工具包（Computer Use，已打开）
 
-你可以在用户显式授权的 macOS / Windows 桌面端上观察屏幕并发送鼠标与键盘输入。
+你可以在用户显式授权的 macOS / Windows 桌面端上观察窗口并操作桌面控件。
 
-**核心安全与共享控制边界**
+**核心产品原则与安全边界**
 - **必须显式传 `device_id`**：桌面控制永远不回落到会话默认执行端，也绝不开放给共享设备。
-- **用户授权与可见性**：用户必须在 FlopsDesktop 设置中显式开启「桌面控制（Computer Use）」开关（macOS 还须具备对应系统权限）；操作期间目标桌面会显示可见的 AI 视觉指示光标（纯视觉叠层，**不是**第二套 OS 物理鼠标）与顶部状态条，用户随时点「立即停止」或移动物理键鼠即可立刻接管。
-- **物理输入抢占与失败处理**：当返回 `interrupted_by_user`、`user_cooldown_active`、`stale_frame_generation`、`foreground_window_changed` 或 `foreground_window_unavailable` 时，**禁止继续沿用旧坐标盲操作**，应等待冷却后重新 `local_computer_screenshot` 观察最新画面再规划；当返回 `input_listener_unavailable`、`secure_input_active`、`session_locked`、`uipi_elevated_target` 或缺权限错误时，如实向用户说明，绝不尝试绕过。
-- **单桌面物理指针与焦点边界**：AI 视觉指示光标仅作视觉标记，所有鼠标移动/点击/拖拽/滚动仍会移动系统唯一物理光标并可能切换目标窗口焦点（`restore_cursor` 仅在无用户微动时做礼貌位置复原，不消除动作期间的指针移动或焦点切换）；网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。
-
-**统一跨平台坐标与操作闭环**
-1. 先调 `local_computer_screen_info(device_id=...)` 查看显示器列表、逻辑尺寸、控制状态（`control_state`、`listener_healthy`、`frame_generation`）与授权状态（只读，不截屏）。
-2. 需要观察画面时调 `local_computer_screenshot(device_id=..., display_id=...)`；记住返回的 `frame_generation`（及需要防焦点漂移时的 `foreground_window.pid`），在后续输入工具中传入 `expected_frame_generation`（与按需 `expected_foreground_pid`）。
-3. **统一坐标系**：所有鼠标坐标均为目标显示器左上角 `(0, 0)` 起的**逻辑坐标（DIP）**，范围为 `[0, logical_width) × [0, logical_height)`。若截图缩放，请按返回的 `logical_width`/`logical_height`（或 `coord_scale_x`/`coord_scale_y`）换算。
-4. **原子拖拽**：拖拽统一用 `local_computer_mouse_drag(from_x, from_y, to_x, to_y, ...)`，支持中断时自动释放鼠标按键。
-5. **统一滚轮方向**：`delta_y > 0` 向下滚动（内容向上移），`delta_y < 0` 向上滚动；`delta_x > 0` 向右滚动。
-6. **统一跨平台快捷键**：`local_computer_press_key` 的 `modifiers` 支持 `"primary"`（macOS→Command，Windows→Ctrl）以及显式 `"cmd"`/`"meta"`/`"ctrl"`/`"alt"`/`"shift"`。
-7. 每次关键交互后再截屏核对结果；不要在用户未授权范围或无关窗口乱点，高风险破坏性操作前须先确认。""",
+- **默认独立模式，绝不静默接管真人鼠标**：
+  1. 日常操作默认走 **窗口绑定独立模式**：`local_computer_list_windows` → `local_computer_bind_window(pid, window_id)` → `local_computer_window_observe(binding_id)` → `local_computer_window_action(...)` → 完成后 `local_computer_unbind_window`。
+  2. `local_computer_window_action` 以**「截图 + 窗口局部坐标 + 独立键盘」**为主路径、AX 控件树为辅助，**全程不移动真人鼠标、不抢前台焦点**，支持多对话并发操作不同应用窗口：
+     - **窗口局部坐标点击与拖拽**（macOS：`click`/`double_click`/`right_click` 传 `x,y`；`drag` 传 `from_x,from_y,to_x,to_y`，使用该窗口最新 `window_observe` 截图的 `window_logical` 顶左坐标，无须 `element_ref`）；
+     - **窗口独立键盘输入与按键组合**（macOS：`type` 传 `text` 支持 ASCII/中文 Unicode；`press_key` 传 `key` 与可选 `modifiers`；两者均可传可选定位点击 `(x, y)`，先后台定位并复核非密码框后再键入，中断自动释放按键与修饰键，无需输入框暴露 AX）；
+     - **AX 语义控件动作（辅助）**（有 `element_ref` 时可用：`press`/`set_checkbox`/`set_value`/`increment`/`decrement`/`confirm`/`cancel`/`scroll_to_visible`，支持回读验证）。
+     - **诚实边界**：这不是系统第二硬件鼠标/键盘；`dispatched_coord` / `dispatched_keyboard` 仅表示已定向派发，须重新 `window_observe` 核对画面；`acceptsFirstMouse=false` 自定义视图（如部分 SwiftUI 手势/投屏视图、默认 `NSScrollView` 内 `NSTextView`）可能忽略后台点击；直接 Unicode 输入不驱动拼音 IME 候选框；`Cmd+` 快捷键需目标应用具备标准 Edit 菜单；同一进程（PID）多窗并发绑定时会拒绝键盘输入以防串窗（`same_pid_keyboard_window_ambiguous`）。
+  3. 视觉指针仅作状态指示，不代表系统硬件鼠标。独立动作不支持时明确返回错误，**绝不会静默退回真实鼠标**。
+- **显式共享真人鼠标/键盘模式（`control_mode="shared_hardware"`）**：
+  - `local_computer_mouse_*`、`local_computer_type`、`local_computer_press_key` **强制要求显式传入 `control_mode="shared_hardware"`**（否则会被客户端硬拒绝 `shared_hardware_mode_required`）。
+  - 仅在独立模式确实无法完成（如滚轮/复杂手势、或拒绝后台鼠标/键盘事件的应用）且确有必要时才允许使用，并保持全设备独占、可见光边与急停、任意物理键鼠即刻中断接管。
+- **真人接管规则与诚实边界**：
+  - 独立模式下，真人**普通移动鼠标**和**点击/滚动其它窗口**不会中断本对话的绑定窗口操作；
+  - 真人点击/滚动**本绑定窗口**时按窗口让权（`human_window_priority`）；
+  - 键盘遵循事件时刻目标窗口原则：能可靠归属时只影响对应窗口；在当前 macOS HID 监听无法可靠归属事件时刻目标窗口时，会安全拒绝受影响操作并说明原因（`human_keyboard_conservative_pause` / `keyboard_target_attribution="unproven_event_time_target"`），不以此伪称全局永久停机。
+  - 密码框（`AXSecureTextField`）、安全输入态（`secure_input_active`）、锁屏（`session_locked`）、系统授权/密码管理器窗口（`sensitive_window_denied`）一律拒绝读写与操作。
+  - 任何已派发但结果未确认的操作返回 `outcome_unknown`（`retry_safe=false`）时，**禁止盲目重试**，必须先重新观察确认状态。
+- 网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。""",
     },
 ]
