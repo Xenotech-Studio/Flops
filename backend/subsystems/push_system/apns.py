@@ -15,6 +15,7 @@ TestFlight / App Store 装的只能发 production。所以登记时必须随附 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -370,6 +371,13 @@ def _write_prefs(r: "SyncRedisLike", user_id: str, prefs: Dict[str, Any]) -> Dic
 
 # ----------------------------- 高层推送：push_event -----------------------------
 
+def _increment_push_rate(r: "SyncRedisLike", key: str) -> int:
+    count = int(r.incr(key) or 0)
+    if count == 1:
+        r.expire(key, 60)
+    return count
+
+
 async def push_event(
     redis_client: "Optional[SyncRedisLike]",
     user_id: str,
@@ -411,9 +419,9 @@ async def push_event(
 
     # presence 先于 pref 读：pref 管的是「APNs 打扰」，而 foreground 信号还要供调用方
     # 决定应用内通道，不该被通知偏好一起关掉。foreground 语义 = 该用户有在线 iOS 设备。
-    foreground = _has_online_ios_device(redis_client, user_id)
+    foreground = await asyncio.to_thread(_has_online_ios_device, redis_client, user_id)
 
-    prefs = _read_prefs(redis_client, user_id)
+    prefs = await asyncio.to_thread(_read_prefs, redis_client, user_id)
     if not prefs.get(kind, False):
         return {"sent": 0, "skipped": "pref_off", "results": [], "foreground": foreground}
 
@@ -422,22 +430,20 @@ async def push_event(
 
     dkey = _dedup_key(user_id, dedup_scope or conversation_id or "", kind)
     try:
-        if not redis_client.set(dkey, "1", nx=True, ex=max(5, int(dedup_ttl))):
+        if not await asyncio.to_thread(redis_client.set, dkey, "1", nx=True, ex=max(5, int(dedup_ttl))):
             return {"sent": 0, "skipped": "deduped", "results": [], "foreground": foreground}
     except Exception as e:
         logger.warning("[apns] dedup setnx failed user=%s kind=%s: %s", user_id, kind, e)
 
     rkey = _rate_key(user_id)
     try:
-        cnt = int(redis_client.incr(rkey) or 0)
-        if cnt == 1:
-            redis_client.expire(rkey, 60)
+        cnt = await asyncio.to_thread(_increment_push_rate, redis_client, rkey)
         if cnt > _RATE_LIMIT_PER_MIN:
             return {"sent": 0, "skipped": "rate_limited", "results": [], "foreground": foreground}
     except Exception as e:
         logger.warning("[apns] rate limit incr failed user=%s: %s", user_id, e)
 
-    items = _list_user_tokens(redis_client, user_id)
+    items = await asyncio.to_thread(_list_user_tokens, redis_client, user_id)
     if only_device_token is not None:
         items = [(t, m) for t, m in items if t == only_device_token]
     if not items:
@@ -468,7 +474,7 @@ async def push_event(
             apns_topic=meta.get("topic"),
         )
         if r_send.get("status") == 410 or (r_send.get("reason") or "").lower() == "unregistered":
-            _delete_user_token(redis_client, user_id, token_hex)
+            await asyncio.to_thread(_delete_user_token, redis_client, user_id, token_hex)
             r_send["auto_removed"] = True
         if r_send.get("ok"):
             sent += 1
@@ -512,8 +518,8 @@ def register_push_apns_routes(
             raise HTTPException(status_code=400, detail="env must be 'sandbox' or 'production'")
 
         r = _redis(app)
-        meta = _save_user_token(
-            r, user_id,
+        meta = await asyncio.to_thread(
+            _save_user_token, r, user_id,
             device_token=device_token, env=env,
             device_name=device_name, ua=ua, topic=topic,
             identifier_for_vendor=identifier_for_vendor,
@@ -527,7 +533,7 @@ def register_push_apns_routes(
         user_id: str = Depends(get_current_user_id),
     ) -> Dict[str, Any]:
         r = _redis(app)
-        items = _list_user_tokens(r, user_id)
+        items = await asyncio.to_thread(_list_user_tokens, r, user_id)
         return {
             "tokens": [
                 {
@@ -544,7 +550,7 @@ def register_push_apns_routes(
         user_id: str = Depends(get_current_user_id),
     ) -> Dict[str, Any]:
         r = _redis(app)
-        return {"prefs": _read_prefs(r, user_id)}
+        return {"prefs": await asyncio.to_thread(_read_prefs, r, user_id)}
 
     @app.put("/api/push/apns/prefs")
     async def api_apns_prefs_put(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
@@ -555,7 +561,7 @@ def register_push_apns_routes(
         prefs_in: Any = body.get("prefs") if isinstance(body, dict) else None  # pyright: ignore[reportUnnecessaryIsInstance] —— 运行时防御：请求体形状由客户端决定
         if not isinstance(prefs_in, dict):
             raise HTTPException(status_code=400, detail="body.prefs must be an object")
-        return {"prefs": _write_prefs(r, user_id, cast(Dict[str, Any], prefs_in))}
+        return {"prefs": await asyncio.to_thread(_write_prefs, r, user_id, cast(Dict[str, Any], prefs_in))}
 
     @app.delete("/api/push/apns/tokens/{token}")
     async def api_apns_delete_token(  # pyright: ignore[reportUnusedFunction] —— FastAPI 靠装饰器副作用注册，非直接调用
@@ -563,7 +569,7 @@ def register_push_apns_routes(
         user_id: str = Depends(get_current_user_id),
     ) -> Dict[str, Any]:
         r = _redis(app)
-        n = _delete_user_token(r, user_id, token)
+        n = await asyncio.to_thread(_delete_user_token, r, user_id, token)
         return {"ok": True, "removed": n}
 
     @app.post("/api/push/apns/debug")
@@ -576,7 +582,7 @@ def register_push_apns_routes(
         text: str = (body.get("body") or "调试推送 · 后台/锁屏应可见").strip()
 
         r = _redis(app)
-        items = _list_user_tokens(r, user_id)
+        items = await asyncio.to_thread(_list_user_tokens, r, user_id)
         if not items:
             return JSONResponse(
                 status_code=200,
@@ -607,7 +613,7 @@ def register_push_apns_routes(
             )
             # 410 Unregistered → 自动清理失效 token，调用方下次登记可以发新 token
             if r_send.get("status") == 410 or (r_send.get("reason") or "").lower() == "unregistered":
-                _delete_user_token(r, user_id, token_hex)
+                await asyncio.to_thread(_delete_user_token, r, user_id, token_hex)
                 r_send["auto_removed"] = True
             results.append({
                 "token_short": (token_hex[:8] + "…" + token_hex[-6:]),

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -15,7 +17,44 @@ from fastapi import FastAPI
 from infra import redis_clients
 from subsystems.auth_system.current_user import get_current_user_id
 from subsystems.resource_node_system import api as rn_api
+from subsystems.resource_node_system import events as rn_events
 from subsystems.resource_node_system import manager as rn_manager
+
+
+def test_watch_resync_loads_off_loop_and_reuses_conversation_lookup(monkeypatch: Any) -> None:
+    loop_thread = threading.get_ident()
+    redis_user = object()
+    conn = SimpleNamespace(user_id="test-user", node_id="test-node")
+    lookups: list[tuple[str, str]] = []
+    sent: list[dict[str, Any]] = []
+
+    def list_watches(client: Any, user_id: str, *, node_id: str) -> list[dict[str, Any]]:
+        assert threading.get_ident() != loop_thread
+        assert (client, user_id, node_id) == (redis_user, conn.user_id, conn.node_id)
+        return [
+            {"watch_id": "first", "conversation_id": "test-conversation"},
+            {"watch_id": "second", "conversation_id": "test-conversation", "read_body": False},
+        ]
+
+    def load_blobs(user_id: str, conversation_id: str) -> tuple[str, str]:
+        assert threading.get_ident() != loop_thread
+        lookups.append((user_id, conversation_id))
+        return "conversation-blob", "agent-blob"
+
+    async def invoke(node: Any, *, capability: str, action: str, args: Any, timeout_sec: float) -> dict[str, Any]:
+        assert threading.get_ident() == loop_thread
+        assert (node, capability, action, timeout_sec) == (conn, "resource.wechat", "sync_watches", 30.0)
+        sent.extend(args["watches"])
+        return {}
+
+    monkeypatch.setattr(rn_events, "list_watches", list_watches)
+    monkeypatch.setattr(rn_events, "_key_blob_provider", load_blobs)
+    monkeypatch.setattr(rn_manager, "invoke_via_resource_node", invoke)
+    asyncio.run(rn_events.resync_node_watches(conn, redis_user))
+
+    assert lookups == [(conn.user_id, "test-conversation")]
+    assert [(row["watch_id"], row["read_body"]) for row in sent] == [("first", True), ("second", False)]
+    assert [(row["k_conv_blob"], row["k_agent_blob"]) for row in sent] == [("conversation-blob", "agent-blob")] * 2
 
 
 def _legacy_list_user_resource_nodes(redis_user: Any, user_id: str) -> List[Dict[str, Any]]:

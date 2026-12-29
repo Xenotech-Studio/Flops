@@ -339,6 +339,35 @@ async def handle_event_frame(conn: Any, msg: Dict[str, Any], redis_user: Any) ->
     return _ack("accepted", ok=True, watch_id=watch_id)
 
 
+def _load_resync_watches(redis_user: Any, user_id: str, node_id: str) -> List[Dict[str, Any]]:
+    rows = list_watches(redis_user, user_id, node_id=node_id)
+    # 重连对账要把 blob 一并重下发：节点侧 BlobStore 不落盘，重启后是空的，
+    # 不补发就再也算不出 wire，加密对话会静默退化成"不唤醒"。
+    blob_provider = _key_blob_provider
+    blobs_by_conversation: Dict[str, tuple[Optional[str], Optional[str]]] = {}
+    watches: List[Dict[str, Any]] = []
+    for r in rows:
+        row: Dict[str, Any] = {
+            "watch_id": r["watch_id"],
+            "target_name": r.get("target_name"),
+            "read_body": bool(r.get("read_body", True)),
+        }
+        if blob_provider is not None:
+            try:
+                conversation_id = str(r.get("conversation_id") or "")
+                if conversation_id not in blobs_by_conversation:
+                    blobs_by_conversation[conversation_id] = blob_provider(user_id, conversation_id)
+                kcb, kab = blobs_by_conversation[conversation_id]
+                if kcb:
+                    row["k_conv_blob"] = kcb
+                if kab:
+                    row["k_agent_blob"] = kab
+            except Exception:  # noqa: BLE001
+                pass
+        watches.append(row)
+    return watches
+
+
 async def resync_node_watches(conn: Any, redis_user: Any) -> None:
     """节点重连后把该节点的全量委托下发过去（契约 §9.4）。
 
@@ -351,34 +380,14 @@ async def resync_node_watches(conn: Any, redis_user: Any) -> None:
     node_id = getattr(conn, "node_id", "") or ""
     if not user_id or not node_id or redis_user is None:
         return
-    rows = list_watches(redis_user, user_id, node_id=node_id)
-    if not rows:
+    watches = await asyncio.to_thread(_load_resync_watches, redis_user, user_id, node_id)
+    if not watches:
         return
-    # 重连对账要把 blob 一并重下发：节点侧 BlobStore 不落盘，重启后是空的，
-    # 不补发就再也算不出 wire，加密对话会静默退化成"不唤醒"。
-    blob_provider = _key_blob_provider
-    watches: List[Dict[str, Any]] = []
-    for r in rows:
-        row: Dict[str, Any] = {
-            "watch_id": r["watch_id"],
-            "target_name": r.get("target_name"),
-            "read_body": bool(r.get("read_body", True)),
-        }
-        if blob_provider is not None:
-            try:
-                kcb, kab = blob_provider(user_id, str(r.get("conversation_id") or ""))
-                if kcb:
-                    row["k_conv_blob"] = kcb
-                if kab:
-                    row["k_agent_blob"] = kab
-            except Exception:  # noqa: BLE001
-                pass
-        watches.append(row)
     args = {"watches": watches}
     try:
         out = await invoke_via_resource_node(
             conn, capability="resource.wechat", action="sync_watches", args=args, timeout_sec=30.0
         )
-        logger.info("[wechat-watch] resync node=%s watches=%d -> %s", node_id, len(rows), out)
+        logger.info("[wechat-watch] resync node=%s watches=%d -> %s", node_id, len(watches), out)
     except Exception as e:  # noqa: BLE001
         logger.warning("[wechat-watch] resync failed node=%s: %s", node_id, e)
