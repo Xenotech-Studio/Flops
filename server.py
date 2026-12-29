@@ -7128,7 +7128,7 @@ async def _startup_chatv2_recovery_sweep() -> None:  # pyright: ignore[reportUnu
                 from agent.conversation_system.data import completions
                 await asyncio.to_thread(completions.route_pending)
                 for uid, cid in await asyncio.to_thread(_inbound.ready_conversations):
-                    pending = _inbound.pending(uid, cid)
+                    pending = await asyncio.to_thread(_inbound.pending, uid, cid)
                     completion = next((p["_completion_ref"] for p in pending if p.get("_completion_ref")), None)
                     if completion:
                         await _wake_spawner_for_subagent(uid, cid, stash_handle=completion["conversation_id"])
@@ -22566,7 +22566,7 @@ async def _spawn_send_queue_drain_run_unlocked(
     if not redis_client_user or not user_id or not conversation_id:
         return
     try:
-        if send_queue_count(user_id, conversation_id) <= 0:
+        if await asyncio.to_thread(send_queue_count, user_id, conversation_id) <= 0:
             _bg_trigger_log.info("SKIP(待发队列空) conv=%s", conversation_id)
             return
         active_id = runtime.active_run(conversation_id, owner_id=user_id)
@@ -22583,7 +22583,7 @@ async def _spawn_send_queue_drain_run_unlocked(
         # 挂起中的会话不自动续：用户还没拍板那个确认/提问，待发条目留在队列里等
         # 续起后按序发（「挂起本就不该自动续」）。撤标后复查会把穿插残留扫进待发
         # 队列，所以这道门禁必须在这里、而不是只在收束点。
-        pending_inputs = _inbound.pending(user_id, conversation_id)
+        pending_inputs = await asyncio.to_thread(_inbound.pending, user_id, conversation_id)
         head: Optional[Dict[str, Any]] = None
         while pending_inputs:
             candidate = pending_inputs[0]
@@ -22726,7 +22726,8 @@ async def get_send_queue(conversation_id: str, user_id: str = Depends(get_curren
     """列出待发队列（content_ciphertext，由客户端用自己的 K_conv 解密显示）。"""
     if not redis_client_user:
         return {"ok": True, "items": []}
-    return {"ok": True, "protocol": 2, "items": list_send_queue_items(redis_client_user, user_id, conversation_id)}
+    items = await asyncio.to_thread(list_send_queue_items, redis_client_user, user_id, conversation_id)
+    return {"ok": True, "protocol": 2, "items": items}
 
 
 @app.delete("/api/conversations/{conversation_id}/send_queue/{item_id}")
