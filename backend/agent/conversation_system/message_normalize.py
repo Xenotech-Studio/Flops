@@ -12,6 +12,7 @@ Server-local deps are late-bound (injected by server.py at startup):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import mimetypes
 import os
@@ -228,23 +229,162 @@ def _format_flops_attachment_is_meta_content(items: List[Dict[str, Any]]) -> str
     return "\n".join(lines)
 
 
+AGENT_VISION_TOOL_NAMES: frozenset[str] = frozenset({
+    "local_read_file",
+    "local_browser_screenshot",
+    "local_computer_screenshot",
+    "local_computer_window_observe",
+    "local_computer_window_action",
+    "fetch_url",
+    "get_canvas_screenshot",
+    "resource_node_wechat_resolve_image",
+})
+
+_DIRECT_IMAGE_RESULT_TOOL_NAMES: frozenset[str] = frozenset({
+    "local_browser_screenshot",
+    "local_computer_screenshot",
+    "get_canvas_screenshot",
+    "resource_node_wechat_resolve_image",
+})
+
+_IMAGE_FORMAT_TO_MIME: Dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
+def _safe_vision_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value == value else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _is_valid_agent_vision_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u:
+        return False
+    low = u.lower()
+    return low.startswith("https://") or low.startswith("http://") or low.startswith("data:image/")
+
+
+def _extract_image_url_field(raw: Dict[str, Any]) -> str:
+    for key in ("url", "attachment_url", "image_url"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if key == "image_url" and isinstance(val, dict):
+            nested = cast(Dict[str, Any], val).get("url")
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+    return ""
+
+
+def _infer_vision_filename(raw: Dict[str, Any], url: str) -> str:
+    fn = str(raw.get("filename") or "").strip()
+    if fn:
+        return fn
+    path_val = str(raw.get("path") or "").strip()
+    if path_val:
+        base = os.path.basename(path_val.rstrip("/\\"))
+        if base:
+            return base
+    if url and not url.lower().startswith("data:"):
+        url_path = unquote(urlsplit(url).path or "")
+        base = os.path.basename(url_path.rstrip("/"))
+        if base:
+            return base
+    return ""
+
+
+def _infer_vision_mime_type(raw: Dict[str, Any]) -> str:
+    mt = str(raw.get("mime_type") or raw.get("content_type") or "").strip()
+    if mt:
+        return mt
+    fmt = str(raw.get("format") or "").strip().lower().lstrip(".")
+    return _IMAGE_FORMAT_TO_MIME.get(fmt, "")
+
+
+def _normalize_agent_vision_image_dict(
+    raw: Any,
+    *,
+    require_kind_image: bool,
+) -> Optional[Dict[str, Any]]:
+    """将单个工具结果或嵌套截图对象归一化为视觉注入条目；非法/失败形态返回 None。"""
+    if not isinstance(raw, dict):
+        return None
+    d = cast(Dict[str, Any], raw)
+    if d.get("ok") is False or d.get("success") is False:
+        return None
+    if require_kind_image and d.get("kind") != "image":
+        return None
+    if not require_kind_image and d.get("error") and d.get("ok") is not True and d.get("success") is not True:
+        return None
+    url = _extract_image_url_field(d)
+    if not _is_valid_agent_vision_url(url):
+        return None
+    width = _safe_vision_int(d.get("width") if d.get("width") is not None else d.get("image_width"))
+    height = _safe_vision_int(d.get("height") if d.get("height") is not None else d.get("image_height"))
+    displayed_bytes = _safe_vision_int(
+        d.get("displayed_bytes")
+        if d.get("displayed_bytes") is not None
+        else (d.get("size_bytes") if d.get("size_bytes") is not None else d.get("bytes"))
+    )
+    return {
+        "url": url,
+        "path": str(d.get("path") or d.get("source_url") or ""),
+        "filename": _infer_vision_filename(d, url),
+        "mime_type": _infer_vision_mime_type(d),
+        "width": width,
+        "height": height,
+        "displayed_bytes": displayed_bytes,
+        "resized": bool(d.get("resized")),
+        "original_width": _safe_vision_int(d.get("original_width")),
+        "original_height": _safe_vision_int(d.get("original_height")),
+    }
+
+
 def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict[str, Any]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py / server.py 引用
     """把 agent 本轮工具取到的图片打包成一条 isMeta user,携带 image_url part。
 
-    来源不止 local_read_file(还有 local_browser_screenshot 截图、fetch_url 抓网上的图),
+    来源包括 local_read_file、local_browser_screenshot、local_computer_screenshot、
+    local_computer_window_observe、fetch_url、get_canvas_screenshot 等，
     故文案不写死具体工具名。"""
+    deduped: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for it in items:
+        url = str(it.get("url") or "").strip()
+        if not _is_valid_agent_vision_url(url) or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        deduped.append(it)
     header = "[系统元信息 · 非用户原话] agent 上一步通过工具取到了以下图片,以下是图像内容(下条 image_url 由系统直传 LLM 视觉通道,非用户上传):"
     summary_lines = [header]
-    for i, it in enumerate(items, 1):
+    for i, it in enumerate(deduped, 1):
         fn = it.get("filename") or it.get("path") or "image"
         dims = ""
-        if it.get("width") and it.get("height"):
-            dims = f"{int(it['width'])}x{int(it['height'])}"
-            if it.get("resized") and it.get("original_width") and it.get("original_height"):
-                dims = f"{int(it['original_width'])}x{int(it['original_height'])} → {dims}(已缩)"
+        w = _safe_vision_int(it.get("width"))
+        h = _safe_vision_int(it.get("height"))
+        if w and h:
+            dims = f"{w}x{h}"
+            ow = _safe_vision_int(it.get("original_width"))
+            oh = _safe_vision_int(it.get("original_height"))
+            if it.get("resized") and ow and oh:
+                dims = f"{ow}x{oh} → {dims}(已缩)"
         size_kb = ""
-        if isinstance(it.get("displayed_bytes"), int):
-            size_kb = f"{it['displayed_bytes'] // 1024}KB"
+        db = _safe_vision_int(it.get("displayed_bytes"))
+        if db is not None:
+            size_kb = f"{db // 1024}KB"
         extras = " ".join(s for s in [dims, size_kb] if s)
         line = f"{i}. {fn}"
         if extras:
@@ -253,7 +393,7 @@ def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict
     parts: List[Dict[str, Any]] = [
         {"type": "text", "text": "\n".join(summary_lines)},
     ]
-    for it in items:
+    for it in deduped:
         url = str(it.get("url") or "").strip()
         if not url:
             continue
@@ -261,52 +401,122 @@ def _build_agent_vision_inject_user_message(items: List[Dict[str, Any]]) -> Dict
     return {"role": "user", "content": parts, "isMeta": True}
 
 
-def _extract_agent_vision_attachment_from_local_read_file_result(
+def _extract_agent_vision_attachment_from_local_read_file_result(  # pyright: ignore[reportUnusedFunction] —— 供外部与回归测试调用的兼容 helper
     result: Any,
 ) -> Optional[Dict[str, Any]]:
-    """识别单个图片形态结果。仅当 kind=='image' 且 url 非空时返回归一化字段,否则 None。"""
-    if not isinstance(result, dict):
-        return None
-    result = cast(Dict[str, Any], result)
-    if result.get("kind") != "image":
-        return None
-    url = str(result.get("url") or "").strip()
-    if not url:
-        return None
-    return {
-        "url": url,
-        "path": result.get("path") or result.get("source_url") or "",
-        "filename": result.get("filename") or "",
-        "mime_type": result.get("mime_type") or "",
-        "width": result.get("width"),
-        "height": result.get("height"),
-        "displayed_bytes": result.get("displayed_bytes"),
-        "resized": bool(result.get("resized")),
-        "original_width": result.get("original_width"),
-        "original_height": result.get("original_height"),
-    }
+    """识别单个图片形态结果。仅当 kind=='image' 且 url 合法非空时返回归一化字段,否则 None。"""
+    return _normalize_agent_vision_image_dict(result, require_kind_image=True)
 
 
-def _extract_agent_vision_attachments_from_tool_result(result: Any) -> List[Dict[str, Any]]:  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py 引用
+def _extract_agent_vision_attachments_from_tool_result(  # pyright: ignore[reportUnusedFunction] —— 跨模块共用的私有 helper，被 conversation_system/flops_runner.py 引用
+    result: Any,
+    *,
+    tool_name: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """从工具结果里收集所有图片形态条目,供 agent 视觉注入。
 
-    两种形态:结果本身就是图片(local_read_file / local_browser_screenshot / 单条 fetch_url),
-    或结果带 results 映射、其中若干条是图片(fetch_url 批量取多个 URL)。"""
-    one = _extract_agent_vision_attachment_from_local_read_file_result(result)
-    if one is not None:
-        return [one]
-    if not isinstance(result, dict):
+    支持：
+    1. 严格通用协议（任意工具）：顶层 / nested `screenshot` / nested `image` / `results` 映射 /
+       `screenshots` / `images` 列表中带 `kind=='image'` 与合法图片 URL 的条目；
+    2. 已知视觉/截图工具（`AGENT_VISION_TOOL_NAMES`）的兼容形态：
+       - `local_computer_window_observe` / `local_computer_window_action` 等返回的嵌套
+         `screenshot` / `image` dict 或顶层 `screenshot_url`（即使未重复声明 `kind=='image'`）；
+       - `local_computer_screenshot` / `local_browser_screenshot` / `get_canvas_screenshot` /
+         `resource_node_wechat_resolve_image` 的顶层或 `data` 图片结果。
+    绝不将 `fetch_url` 的普通网页 URL、`local_file_to_attachment_url` 或非视觉工具的任意 URL 误判为图片。
+    """
+    parsed: Any = result
+    if isinstance(parsed, str):
+        stripped = parsed.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return []
+        else:
+            return []
+    if not isinstance(parsed, dict):
         return []
-    result = cast(Dict[str, Any], result)
-    rows = result.get("results")
-    if not isinstance(rows, dict):
+    d = cast(Dict[str, Any], parsed)
+
+    rows_raw = d.get("results")
+    has_results_map = isinstance(rows_raw, dict)
+    if (d.get("ok") is False or d.get("success") is False) and not has_results_map:
         return []
-    rows = cast(Dict[str, Any], rows)
+
     out: List[Dict[str, Any]] = []
-    for row in rows.values():
-        item = _extract_agent_vision_attachment_from_local_read_file_result(row)
-        if item is not None:
-            out.append(item)
+    seen_urls: set[str] = set()
+
+    def _add(item: Optional[Dict[str, Any]]) -> None:
+        if item is None:
+            return
+        u = str(item.get("url") or "").strip()
+        if not u or u in seen_urls:
+            return
+        seen_urls.add(u)
+        out.append(item)
+
+    is_known_vision_tool = tool_name is None or tool_name in AGENT_VISION_TOOL_NAMES
+    is_direct_image_tool = tool_name in _DIRECT_IMAGE_RESULT_TOOL_NAMES
+
+    # 1. 顶层结果：任意工具遵循 kind=='image'；纯截图/看图工具额外兼容缺省 kind 的合法图片结果
+    _add(_normalize_agent_vision_image_dict(d, require_kind_image=True))
+    if is_direct_image_tool and not out:
+        _add(_normalize_agent_vision_image_dict(d, require_kind_image=False))
+        nested_data = d.get("data")
+        if isinstance(nested_data, dict):
+            _add(_normalize_agent_vision_image_dict(nested_data, require_kind_image=False))
+
+    # 2. 嵌套单图字段（如 local_computer_window_observe 的 result["screenshot"]）
+    for nested_key in ("screenshot", "image"):
+        nested_val = d.get(nested_key)
+        if isinstance(nested_val, dict):
+            _add(
+                _normalize_agent_vision_image_dict(
+                    nested_val,
+                    require_kind_image=not is_known_vision_tool,
+                )
+            )
+
+    # 3. 已知看图/截图工具的扁平 screenshot_url 字段
+    if is_known_vision_tool:
+        flat_shot_url = d.get("screenshot_url")
+        if isinstance(flat_shot_url, str) and _is_valid_agent_vision_url(flat_shot_url):
+            _add(
+                _normalize_agent_vision_image_dict(
+                    {
+                        "ok": True,
+                        "url": flat_shot_url.strip(),
+                        "filename": d.get("screenshot_filename") or d.get("filename") or "",
+                        "mime_type": d.get("screenshot_mime_type") or d.get("mime_type") or "",
+                        "width": d.get("screenshot_width") if d.get("screenshot_width") is not None else (d.get("image_width") if d.get("image_width") is not None else d.get("width")),
+                        "height": d.get("screenshot_height") if d.get("screenshot_height") is not None else (d.get("image_height") if d.get("image_height") is not None else d.get("height")),
+                        "displayed_bytes": d.get("displayed_bytes"),
+                        "resized": d.get("resized"),
+                        "original_width": d.get("original_width"),
+                        "original_height": d.get("original_height"),
+                    },
+                    require_kind_image=False,
+                )
+            )
+
+    # 4. 列表形态（screenshots / images）
+    for list_key in ("screenshots", "images"):
+        list_val = d.get(list_key)
+        if isinstance(list_val, list):
+            for entry in cast(List[Any], list_val):
+                _add(
+                    _normalize_agent_vision_image_dict(
+                        entry,
+                        require_kind_image=not is_known_vision_tool,
+                    )
+                )
+
+    # 5. 批量映射形态（fetch_url 的 results 映射：仅严格匹配 kind=='image'，避免普通网页 URL 误注入）
+    if has_results_map:
+        for row in cast(Dict[str, Any], rows_raw).values():
+            _add(_normalize_agent_vision_image_dict(row, require_kind_image=True))
+
     return out
 
 

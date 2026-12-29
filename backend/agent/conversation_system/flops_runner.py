@@ -2028,11 +2028,11 @@ class FlopsRunner(Runner):
             _meta_user = {"role": "user", "content": _skill_inj, "isMeta": True}
             self.chat_messages.append(_meta_user)
         if self.pending_agent_vision_attachments:
+            _pending_vision, self.pending_agent_vision_attachments = self.pending_agent_vision_attachments, []
             try:
-                _vmsg = _build_agent_vision_inject_user_message(
-                    self.pending_agent_vision_attachments
-                )
-                self.chat_messages.append(_vmsg)
+                _vmsg = _build_agent_vision_inject_user_message(_pending_vision)
+                if any(isinstance(p, dict) and cast(Dict[str, Any], p).get("type") == "image_url" for p in cast(List[Any], _vmsg.get("content") or [])):
+                    self.chat_messages.append(_vmsg)
             except Exception as _vision_inj_err:
                 logger.warning(
                     f"[{self.request_id}] {_time_offset(self.request_start_time)} "
@@ -5705,13 +5705,20 @@ class FlopsRunner(Runner):
                         user_id=self.user_id, conversation_id=self.conversation_id,
                         url=_att_url, filename=_att_name, mime_type=_att_mime,
                     )
-        if tool_name in ("local_read_file", "local_browser_screenshot", "local_computer_screenshot", "fetch_url", "get_canvas_screenshot"):
-            # local_browser_screenshot / local_computer_screenshot / fetch_url 都复用 local_read_file 的图片形态结果
-            # （kind=="image" + COS url），走同一条 agent 视觉注入路径，让下一轮 LLM 直接看到图。
-            # fetch_url 批量时图片在 results 映射里，故用复数版收集。
-            self.pending_agent_vision_attachments.extend(
-                _extract_agent_vision_attachments_from_tool_result(result)
-            )
+        _vision_items = _extract_agent_vision_attachments_from_tool_result(
+            result, tool_name=tool_name
+        )
+        if _vision_items:
+            _seen_vision_urls = {
+                str(cast(Dict[str, Any], it).get("url") or "").strip()
+                for it in self.pending_agent_vision_attachments
+                if isinstance(it, dict)
+            }
+            for _vi in _vision_items:
+                _vurl = str(_vi.get("url") or "").strip()
+                if _vurl and _vurl not in _seen_vision_urls:
+                    _seen_vision_urls.add(_vurl)
+                    self.pending_agent_vision_attachments.append(_vi)
         if (
             tool_name in ("invoke_skill", "invoke_skill_on_executor")
             and isinstance(result, dict)
