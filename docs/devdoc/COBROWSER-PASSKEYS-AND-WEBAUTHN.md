@@ -27,11 +27,22 @@
 
 ### Apple `com.apple.developer.web-browser.public-key-credential` 申请前置清单（供人工在 Apple Developer Portal 操作）
 
+#### 已落地的本地产品侧浏览器适配（申请前必需项）
+1. **macOS 正式包 `Info.plist` 声明 `http` / `https`**：`FlopsDesktop/package.json` 的 `build.mac.extendInfo.CFBundleURLTypes` 已声明 `http` 与 `https` scheme（仅 macOS，不改 Windows 协议注册，不调用 `setAsDefaultProtocolClient`，不自动设为默认浏览器或修改系统关联）。
+2. **macOS 正常模式冷/热启动 `open-url` 直接导航与渲染**：
+   - 主进程 [`FlopsDesktop/main/macosBrowserOpenUrl.js`](../../FlopsDesktop/main/macosBrowserOpenUrl.js) 仅在 `darwin && !IS_TRAY_STARTUP_MODE` 下接管有效 `http:`/`https:` 链接（冷启动先入队、渲染层就绪后原子排空；热启动直接拉起主窗并投递；拒绝 `javascript:`/`file:`/`data:`/`flops:` 等非 HTTP(S) 协议；不记录 URL 日志；不转为 AI 指令、不进对话、不跨设备同步；保护托盘模式与非 Mac 行为）。
+   - 主进程 `app:openExternal` 增加 macOS 自循环防护：仅当用户主动把 FlopsDesktop 设为系统默认 HTTP(S) 处理器时（`app.isDefaultProtocolClient`），才回落到本地 CoBrowser 避免 `shell.openExternal` 自循环；默认浏览器为 Safari/Chrome 等时行为不变。
+3. **启动即可用的 URL / 搜索入口与本地独立浏览视图**：
+   - [`FlopsDesktop/src/components/StandaloneCobrowserPane.jsx`](../../FlopsDesktop/src/components/StandaloneCobrowserPane.jsx) 复用既有 `browserView.js`（`GLOBAL_GROUP = "__global__"` + `localOnly: true`、`persist:flopsbrowser`、既有地址栏/搜索归一化、JS 对话框、权限与 WebAuthn 管理器），在登录后顶栏提供「浏览器」标签，在未登录的 `LoginForm` 底部也提供本机独立网址/搜索输入入口（不绕过 Flops 账号鉴权、对话与云端功能）。
+4. **Electron 45 原生网页 WebAuthn 实测基线（本地隔离 `http://localhost` 安全上下文，无虚拟认证器、无篡改 `navigator.credentials`、未触发本人生物识别）**：
+   - `window.isSecureContext === true`、`PublicKeyCredential` 与 `navigator.credentials.create/get` 均为 `[native code]`；`AbortSignal` 预中止返回标准 `AbortError`。
+   - `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable() === false`（`getClientCapabilities().userVerifyingPlatformAuthenticator === false`）；携带 `authenticatorAttachment: 'platform'` 的 `create()` 与 `get()` 在未配置受管权限与 `app.configureWebAuthn` 时均挂起等待认证器直至 `AbortSignal` 超时（`TimeoutError`），**证实当前尚未打通 macOS 原生平台/iCloud 钥匙串端到端注册与登录**。
+
+#### 仍需人工在 Apple Developer Portal 与后续打包层完成的步骤
 1. 使用组织账号 **Account Holder** 身份向 Apple 提交 **Web Browser Public Key Credential Requests** 受管权限申请，绑定显式 App ID `studio.xenotech.flopsdesktop`（Team ID `9WLTK2DC27`）。
-2. 确保应用 `Info.plist` 声明 `http` / `https` URL schemes，且具备标准浏览器地址栏、导航与网页渲染能力。
-3. 在 Apple Developer Portal 为 App ID 启用 **Keychain Sharing**（含 `9WLTK2DC27.studio.xenotech.flopsdesktop.webauthn`）与获批后的浏览器通行密钥受管权限，下载新的 **Developer ID Provisioning Profile**。
-4. 打包时将该描述文件嵌入 `Contents/embedded.provisionprofile`，并在签名 entitlements 中补齐 `com.apple.application-identifier`、`keychain-access-groups` 与 `com.apple.developer.web-browser.public-key-credential`（未获批前勿改动默认签名文件，以免 AMFI 拒绝启动）。
-5. 第三方站点 Apple 密码还需在 Electron/Chromium 层接线 `device::fido::mac::icloud_keychain`（替代仅支持关联域名的 `ElectronPlatformPasskeysAuthenticator`）。
+2. 在 Apple Developer Portal 获批后，为 App ID 启用 **Keychain Sharing**（含 `9WLTK2DC27.studio.xenotech.flopsdesktop.webauthn`）与获批后的浏览器通行密钥受管权限，下载新的 **Developer ID Provisioning Profile**。
+3. 打包时将该描述文件嵌入 `Contents/embedded.provisionprofile`，并在签名 entitlements 中补齐 `com.apple.application-identifier`、`keychain-access-groups` 与 `com.apple.developer.web-browser.public-key-credential`（未获批前勿改动默认签名文件，以免 AMFI 拒绝启动）。
+4. 第三方站点 Apple 密码还需在 Electron/Chromium 层接线 `device::fido::mac::icloud_keychain`（替代仅支持关联域名的 `ElectronPlatformPasskeysAuthenticator`）。
 
 ## 3. Flops Passkeys（路径 2）加密与信任模型
 
