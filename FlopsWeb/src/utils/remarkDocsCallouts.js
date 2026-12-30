@@ -1,10 +1,12 @@
 const KINDS = { tip: 'tip', note: 'note', info: 'note', warning: 'warning', danger: 'danger', important: 'important', details: 'note' };
 const TITLES = { tip: '提示', note: '说明', warning: '注意', danger: '警告', important: '重要' };
 
-// 将文档的 ::: 容器转换为引用块；代码围栏里的示例保持原样。
+// 将文档的 ::: 容器转换为引用块；代码围栏里的示例与 :::: tabs 区块保持原样。
 export function normalizeDocsContainers(markdown) {
   let fence = null;
   let inCallout = false;
+  let inTabs = false;
+  let inTabItem = false;
   const quote = (line) => inCallout ? (line ? `> ${line}` : '>') : line;
 
   return markdown.split('\n').map((line) => {
@@ -18,6 +20,24 @@ export function normalizeDocsContainers(markdown) {
     if (marker) {
       fence = marker[1];
       return quote(line);
+    }
+
+    if (!inCallout && !inTabs && /^::::\s*tabs(?:\s+.*)?$/.test(line)) {
+      inTabs = true;
+      return line;
+    }
+    if (!inCallout && inTabs && /^::::\s*$/.test(line)) {
+      inTabs = false;
+      inTabItem = false;
+      return line;
+    }
+    if (!inCallout && inTabs && !inTabItem && /^:::\s*tab\s+.+$/.test(line)) {
+      inTabItem = true;
+      return line;
+    }
+    if (!inCallout && inTabs && inTabItem && /^:::\s*$/.test(line)) {
+      inTabItem = false;
+      return line;
     }
 
     const open = /^:::\s*([A-Za-z]+)\s*(.*)$/.exec(line);

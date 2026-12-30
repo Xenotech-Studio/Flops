@@ -85,6 +85,8 @@ def _detect_thinking_profile(model_id: str) -> str:
         return "siwc_catalog"
     if mid.startswith("codex/"):
         return "codex_catalog"
+    if mid.startswith("xingchiapi/"):
+        return "xingchiapi_catalog"
     # 用 "." 统一 "-" "_" 以便简单匹配 4.6 / 4.7 等版本号
     norm = mid.replace("_", ".").replace("-", ".")
 
@@ -401,9 +403,15 @@ def _thinking_kwargs(model_id: str, intent: str) -> Dict[str, Any]:
     profile = _detect_thinking_profile(model_id)
     mid = market_id_of(str(model_id or "").strip()).lower()
 
-    if profile in ("siwc_catalog", "codex_catalog"):
-        from agent.llm_system import siwc_tokens, codex_catalog
-        catalog = codex_catalog if profile == "codex_catalog" else siwc_tokens
+    if profile in ("siwc_catalog", "codex_catalog", "xingchiapi_catalog"):
+        from agent.llm_system import siwc_tokens, codex_catalog, xingchiapi_responses
+        catalog = (
+            codex_catalog
+            if profile == "codex_catalog"
+            else xingchiapi_responses
+            if profile == "xingchiapi_catalog"
+            else siwc_tokens
+        )
 
         efforts = catalog.model_reasoning_efforts(model_id)
         effort = "none" if intent == "off" else intent.removeprefix("effort:")
@@ -636,6 +644,12 @@ def default_thinking_strength_for_model(
     profile = _detect_thinking_profile(model_id)
     if profile in ("no_thinking_support", "always_on_no_knob", "unverified_no_knob"):
         return None
+    if profile == "xingchiapi_catalog":
+        from agent.llm_system import xingchiapi_responses
+        default = xingchiapi_responses.default_reasoning_effort(model_id)
+        if isinstance(default, str):
+            return "disabled" if default == "none" else default
+        return None
     if profile in ("siwc_catalog", "codex_catalog"):
         from agent.llm_system import siwc_tokens, codex_catalog
         catalog = codex_catalog if profile == "codex_catalog" else siwc_tokens
@@ -741,9 +755,15 @@ def supported_strengths_for_model(model_id: str) -> list[str]:
 
     mid = market_id_of(str(model_id or "").strip()).lower()
     profile = _detect_thinking_profile(model_id)
-    if profile in ("siwc_catalog", "codex_catalog"):
-        from agent.llm_system import siwc_tokens, codex_catalog
-        catalog = codex_catalog if profile == "codex_catalog" else siwc_tokens
+    if profile in ("siwc_catalog", "codex_catalog", "xingchiapi_catalog"):
+        from agent.llm_system import siwc_tokens, codex_catalog, xingchiapi_responses
+        catalog = (
+            codex_catalog
+            if profile == "codex_catalog"
+            else xingchiapi_responses
+            if profile == "xingchiapi_catalog"
+            else siwc_tokens
+        )
 
         return ["disabled" if e == "none" else e for e in catalog.model_reasoning_efforts(model_id)]
     if mid.startswith("openrouter/"):

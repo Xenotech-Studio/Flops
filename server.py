@@ -1143,12 +1143,622 @@ async def _enrich_subagent_model_failure(
     )
 
 
+AGY_HANDOFF_LEASE_SECONDS: float = 30.0
+
+
+class _AgyTaskDeferredError(RuntimeError):
+    """Raised when another worker holds a live lease or our lease was fenced/lost.
+
+    ``_receive_agy_task_finished`` catches this cleanly and withholds both
+    ``task_finished_dedup`` and ``task_event_ack`` so neither premature ACKs nor
+    duplicate side effects can occur.
+    """
+
+
+def _agy_handoff_hint_key(user_id: str, task_id: str) -> str:
+    return f"subagent_handoff_hint:{user_id}:{task_id}"
+
+
+def _agy_handoff_state_key(
+    user_id: str,
+    session_or_task_id: str,
+    old_spawner: str,
+) -> str:
+    return f"subagent_handoff_state:{user_id}:{session_or_task_id}:{old_spawner}"
+
+
+def _agy_done_state_key(user_id: str, task_id: str) -> str:
+    return f"subagent_done_state:{user_id}:{task_id}"
+
+
+def _agy_handoff_notification_id(
+    session_id: str,
+    old_spawner: str,
+    owner_task_id: str,
+) -> str:
+    """Stable, privacy-safe notification_id bound to old_spawner's winning handoff task (never peer IDs)."""
+    import hashlib
+    digest = hashlib.sha256(
+        f"{session_id}:{old_spawner}:{owner_task_id}".encode("utf-8")
+    ).hexdigest()[:16]
+    return f"subagent-handoff:{digest}"
+
+
+def _resolve_agy_task_owner_epoch(
+    r: Any,
+    user_id: str,
+    session_id: str,
+    old_spawner: str,
+    task_id: str,
+    task_seq: Optional[int],
+    saved: Dict[str, Any],
+) -> Optional[int]:
+    """Resolve the ownership-cycle epoch for ``old_spawner``'s task (works even with None turn_sequence)."""
+    saved_ep = saved.get("owner_epoch")
+    if isinstance(saved_ep, int) and not isinstance(saved_ep, bool) and saved_ep > 0:
+        return saved_ep
+    if r is None or not session_id or not old_spawner:
+        return None
+    from agent.conversation_system.store import get_subagent_owner_epoch
+    ep_rec = get_subagent_owner_epoch(r, user_id, session_id, old_spawner)
+    if not isinstance(ep_rec, dict):
+        return None
+    ep_val = ep_rec.get("epoch")
+    if not isinstance(ep_val, int) or isinstance(ep_val, bool) or ep_val <= 0:
+        return None
+    raw_tids = ep_rec.get("task_ids")
+    tids: List[str] = (
+        [str(x) for x in cast(List[Any], raw_tids) if x]
+        if isinstance(raw_tids, list)
+        else []
+    )
+    start_tid = str(ep_rec.get("start_task_id") or "").strip()
+    if task_id and (task_id == start_tid or task_id in tids):
+        return ep_val
+    start_seq = ep_rec.get("start_seq")
+    if isinstance(task_seq, int) and isinstance(start_seq, int) and task_seq >= start_seq:
+        return ep_val
+    return None
+
+
+def _parse_redis_json_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="ignore")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return cast(Dict[str, Any], parsed) if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _claim_agy_lease_state(
+    r: Any,
+    state_key: str,
+    *,
+    task_id: str,
+    claim_id: str,
+    lease_seconds: float,
+    fresh: Dict[str, Any],
+    on_other_owner: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Atomic Redis WATCH/MULTI lease claim shared by AGY handoff and ordinary done delivery."""
+    if r is None:
+        return ("claimed", fresh)
+    from redis.exceptions import WatchError
+    with r.pipeline() as pipe:
+        while True:
+            try:
+                now = time.time()
+                fresh["lease_until"] = now + lease_seconds
+                pipe.watch(state_key)
+                existing = _parse_redis_json_dict(pipe.get(state_key))
+                to_write = fresh
+                if existing is not None:
+                    owner_tid = str(existing.get("owner_task_id") or "").strip()
+                    if owner_tid == task_id or on_other_owner is None:
+                        if existing.get("notified") and existing.get("woken"):
+                            pipe.unwatch()
+                            return ("already_done", existing)
+                        if float(existing.get("lease_until") or 0.0) > now:
+                            pipe.unwatch()
+                            return ("in_flight", existing)
+                        to_write = {**existing, "claim_id": claim_id, "lease_until": now + lease_seconds}
+                    else:
+                        reclaimed = on_other_owner(existing, fresh)
+                        if reclaimed is None:
+                            pipe.unwatch()
+                            return ("suppressed", existing)
+                        to_write = reclaimed
+                pipe.multi()
+                pipe.set(state_key, json.dumps(to_write, ensure_ascii=False), ex=604800)
+                pipe.execute()
+                return ("claimed", to_write)
+            except WatchError:
+                continue
+
+
+def _claim_agy_handoff_state(
+    r: Any,
+    state_key: str,
+    *,
+    task_id: str,
+    task_seq: Optional[int],
+    task_epoch: Optional[int],
+    handoff_seq: Optional[int],
+    handoff_by_task_id: str,
+    notification_id: str,
+    claim_id: str,
+    lease_seconds: float,
+) -> Tuple[str, Dict[str, Any]]:
+    """Atomically claim or inspect ``old_spawner``'s per-ownership-cycle AGY handoff state with lease fencing.
+
+    Returns ``("claimed"|"already_done"|"in_flight"|"suppressed", state)``.
+    """
+    fresh: Dict[str, Any] = {
+        "owner_task_id": task_id,
+        "owner_task_seq": task_seq,
+        "owner_epoch": task_epoch if isinstance(task_epoch, int) else 0,
+        "handoff_seq": handoff_seq,
+        "handoff_by_task_id": handoff_by_task_id,
+        "notification_id": notification_id,
+        "claim_id": claim_id,
+        "lease_until": time.time() + lease_seconds,
+        "notified": False,
+        "woken": False,
+    }
+
+    def _check_reclaim(existing: Dict[str, Any], base_fresh: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        prev_epoch = existing.get("owner_epoch")
+        prev_epoch_int = prev_epoch if isinstance(prev_epoch, int) and not isinstance(prev_epoch, bool) else 0
+        prev_seq = existing.get("handoff_seq")
+        prev_by_tid = str(existing.get("handoff_by_task_id") or "").strip()
+        if not isinstance(prev_seq, int) and prev_by_tid:
+            try:
+                _prev_by_assoc = get_subagent_task_assoc(r, state_key.split(":", 2)[1], prev_by_tid)
+                _pseq = (_prev_by_assoc or {}).get("turn_sequence")
+                if isinstance(_pseq, int) and not isinstance(_pseq, bool) and _pseq > 0:
+                    prev_seq = _pseq
+            except Exception:
+                pass
+        # Same superseding task UUID is mathematically the same handoff event.
+        if handoff_by_task_id and prev_by_tid and handoff_by_task_id == prev_by_tid:
+            return None
+        # When both turn_sequence values exist, task_seq > prev_seq is authoritative and
+        # cannot be overridden by task_epoch > prev_epoch_int (prevents duplicate handoff
+        # under out-of-order upserts or rolling-upgrade old/new worker mixes).
+        if isinstance(task_seq, int) and isinstance(prev_seq, int):
+            reclaimed_cycle = task_seq > prev_seq
+        else:
+            reclaimed_cycle = isinstance(task_epoch, int) and task_epoch > prev_epoch_int
+        if not reclaimed_cycle:
+            return None
+        next_fresh = dict(base_fresh)
+        next_fresh["owner_epoch"] = max(prev_epoch_int, task_epoch if isinstance(task_epoch, int) else 0)
+        return next_fresh
+
+    return _claim_agy_lease_state(
+        r, state_key, task_id=task_id, claim_id=claim_id,
+        lease_seconds=lease_seconds, fresh=fresh, on_other_owner=_check_reclaim,
+    )
+
+
+def _update_agy_handoff_state(
+    r: Any,
+    state_key: str,
+    owner_task_id: str,
+    *,
+    claim_id: str,
+    notified: Optional[bool] = None,
+    woken: Optional[bool] = None,
+    renew_lease_seconds: Optional[float] = None,
+    require_live_lease: bool = False,
+    delete_if_unnotified: bool = False,
+) -> bool:
+    """Fenced atomic update/rollback of ``state_key``: succeeds ONLY if ``claim_id`` still owns it."""
+    if r is None:
+        return True
+    from redis.exceptions import WatchError
+    with r.pipeline() as pipe:
+        while True:
+            try:
+                now = time.time()
+                pipe.watch(state_key)
+                st = _parse_redis_json_dict(pipe.get(state_key))
+                if (
+                    st is None
+                    or str(st.get("owner_task_id") or "").strip() != owner_task_id
+                    or str(st.get("claim_id") or "").strip() != claim_id
+                ):
+                    pipe.unwatch()
+                    return False
+                if require_live_lease and float(st.get("lease_until") or 0.0) <= now:
+                    pipe.unwatch()
+                    return False
+                if delete_if_unnotified:
+                    if st.get("notified"):
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.delete(state_key)
+                    pipe.execute()
+                    return True
+                if notified is not None:
+                    st["notified"] = notified
+                if woken is not None:
+                    st["woken"] = woken
+                if renew_lease_seconds is not None:
+                    st["lease_until"] = now + renew_lease_seconds
+                pipe.multi()
+                pipe.set(state_key, json.dumps(st, ensure_ascii=False), ex=604800)
+                pipe.execute()
+                return True
+            except WatchError:
+                continue
+
+
+def _claim_agy_done_state(
+    r: Any,
+    state_key: str,
+    *,
+    task_id: str,
+    claim_id: str,
+    lease_seconds: float,
+) -> Tuple[str, Dict[str, Any]]:
+    """Per-task fenced lease for ordinary AGY ``subagent_done`` delivery across workers."""
+    fresh: Dict[str, Any] = {
+        "owner_task_id": task_id,
+        "claim_id": claim_id,
+        "lease_until": time.time() + lease_seconds,
+        "notified": False,
+        "woken": False,
+    }
+    return _claim_agy_lease_state(
+        r, state_key, task_id=task_id, claim_id=claim_id,
+        lease_seconds=lease_seconds, fresh=fresh, on_other_owner=None,
+    )
+
+
+def _task_event_persisted_in_sqlite(conversation_id: str, notification_id: str) -> bool:
+    if not conversation_id or not notification_id:
+        return False
+    try:
+        from agent.conversation_system.data import message as _msg_data
+        return _msg_data.get_message(conversation_id, f"task-event-{notification_id}") is not None
+    except Exception:
+        return False
+
+
+async def _run_fenced_agy_delivery(
+    *,
+    state_key: str,
+    task_id: str,
+    claim_id: str,
+    lease_seconds: float,
+    spawner: str,
+    notification_id: str,
+    already_notified: bool,
+    state_notified: bool,
+    already_woken: bool,
+    push_fn: Callable[[], None],
+    should_wake_fn: Callable[[], bool],
+    wake_fn: Callable[[], Any],
+    on_notified: Optional[Callable[[], None]] = None,
+    on_woken: Optional[Callable[[], None]] = None,
+    on_non_wake: Optional[Callable[[], None]] = None,
+    label: str = "agy",
+    raise_on_enqueue_error: bool = False,
+) -> bool:
+    """Single shared fenced delivery state machine for AGY ``subagent_handoff`` and ``subagent_done``.
+
+    Guarantees identical lease-fencing before push, rollback on push failure, post-push
+    commit, pre-wake fence, immediate lease release on wake exception, and final fenced
+    ``woken=True`` commit on both wake and non-wake completion paths.
+    """
+    def _fence(stage: str, **kwargs: Any) -> bool:
+        if not state_key:
+            return True
+        if _update_agy_handoff_state(
+            redis_client_user, state_key, task_id, claim_id=claim_id, **kwargs,
+        ):
+            return True
+        if raise_on_enqueue_error:
+            raise _AgyTaskDeferredError(f"{label} lease lost {stage} task={task_id}")
+        return False
+
+    if not already_notified and notification_id and spawner and _task_event_persisted_in_sqlite(spawner, notification_id):
+        if not _fence("before sqlite fast-path", notified=True, renew_lease_seconds=lease_seconds, require_live_lease=True):
+            return False
+        already_notified = True
+        state_notified = True
+        if on_notified is not None:
+            on_notified()
+
+    if not already_notified:
+        if not _fence("before push", renew_lease_seconds=lease_seconds, require_live_lease=True):
+            return False
+        try:
+            push_fn()
+        except Exception:
+            if state_key:
+                try:
+                    _update_agy_handoff_state(
+                        redis_client_user, state_key, task_id,
+                        claim_id=claim_id, delete_if_unnotified=True,
+                    )
+                except Exception:
+                    pass
+            if raise_on_enqueue_error:
+                raise
+            return False
+        if not _fence("after push", notified=True, renew_lease_seconds=lease_seconds, require_live_lease=True):
+            return False
+        state_notified = True
+        if on_notified is not None:
+            on_notified()
+    elif not state_notified:
+        if not _fence("syncing notified state", notified=True, renew_lease_seconds=lease_seconds, require_live_lease=True):
+            return False
+        if on_notified is not None:
+            on_notified()
+
+    if not already_woken:
+        if should_wake_fn():
+            if not _fence("before wake", renew_lease_seconds=lease_seconds, require_live_lease=True):
+                return False
+            try:
+                await wake_fn()
+            except BaseException:
+                if state_key:
+                    try:
+                        _update_agy_handoff_state(
+                            redis_client_user, state_key, task_id,
+                            claim_id=claim_id, renew_lease_seconds=0.0,
+                        )
+                    except Exception:
+                        pass
+                raise
+            if not _fence("during wake", woken=True):
+                return False
+            if on_woken is not None:
+                on_woken()
+        else:
+            if not _fence("on non-wake completion", woken=True):
+                return False
+            if on_non_wake is not None:
+                on_non_wake()
+    return True
+
+
+async def _handle_agy_superseded_task_finish(
+    user_id: str,
+    task_id: str,
+    assoc: Dict[str, Any],
+    session_rec: Optional[Dict[str, Any]],
+    data: Dict[str, Any],
+    *,
+    can_wake: Optional[Callable[[], bool]] = None,
+    raise_on_enqueue_error: bool = False,
+) -> None:
+    """Persist superseded AGY task state and notify original spawner once per ownership cycle."""
+    from agent.tools.subagent.api import (
+        agy_handoff_superseded_at_seq,
+        is_cross_conversation_agy_supersede,
+    )
+
+    current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+    session_id = str(
+        assoc.get("session_id")
+        or current.get("session_id")
+        or data.get("session_id")
+        or ""
+    ).strip()
+    saved: Dict[str, Any] = {
+        **current,
+        **{k: v for k, v in assoc.items() if v is not None},
+        **({"session_id": session_id} if session_id else {}),
+        "completed": True,
+        "superseded": True,
+        "execution_status": "superseded",
+        "completion_status": "superseded",
+    }
+    set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+
+    old_spawner = str(saved.get("spawner_conversation_id") or "").strip()
+    track = str(saved.get("track") or "").strip()
+
+    superseding_assoc: Optional[Dict[str, Any]] = None
+    superseding_tid = str(data.get("superseded_by_task_id") or "").strip()
+    if superseding_tid and superseding_tid != task_id:
+        try:
+            superseding_assoc = get_subagent_task_assoc(redis_client_user, user_id, superseding_tid)
+        except Exception:
+            superseding_assoc = None
+
+    hint_key = _agy_handoff_hint_key(user_id, task_id)
+    pending_handoff = _parse_redis_json_dict(redis_client_user.get(hint_key)) if redis_client_user is not None else None
+
+    if superseding_assoc is None and isinstance(pending_handoff, dict):
+        hint_new_tid = str(pending_handoff.get("new_task_id") or "").strip()
+        if hint_new_tid and hint_new_tid != task_id:
+            try:
+                superseding_assoc = get_subagent_task_assoc(redis_client_user, user_id, hint_new_tid)
+            except Exception:
+                superseding_assoc = None
+            if not superseding_tid:
+                superseding_tid = hint_new_tid
+
+    if not superseding_tid and isinstance(session_rec, dict):
+        _rec_tid = str(session_rec.get("task_id") or "").strip()
+        _rec_spawner = str(session_rec.get("spawner_conversation_id") or "").strip()
+        if _rec_tid and _rec_tid != task_id and _rec_spawner and _rec_spawner != old_spawner:
+            superseding_tid = _rec_tid
+
+    # Preserve previously confirmed cross-conv determination on crash replay even if hint expired.
+    is_cross_conv = bool(saved.get("handoff_cross_conv")) or is_cross_conversation_agy_supersede(
+        task_id,
+        old_spawner,
+        session_rec,
+        data,
+        superseding_assoc=superseding_assoc,
+        pending_handoff=pending_handoff,
+    )
+    if not is_cross_conv or not old_spawner or track != "notify":
+        if redis_client_user is not None:
+            try:
+                redis_client_user.delete(hint_key)
+            except Exception:
+                pass
+        _evict_spawner_keys_for_subagent(task_id)
+        return
+
+    raw_task_seq = data.get("turn_sequence", saved.get("turn_sequence"))
+    task_seq = (
+        raw_task_seq
+        if isinstance(raw_task_seq, int) and not isinstance(raw_task_seq, bool) and raw_task_seq > 0
+        else None
+    )
+    task_epoch = _resolve_agy_task_owner_epoch(
+        redis_client_user, user_id, session_id, old_spawner, task_id, task_seq, saved,
+    )
+    handoff_seq = agy_handoff_superseded_at_seq(
+        old_spawner, session_rec, data, superseding_assoc=superseding_assoc,
+    )
+    state_key = _agy_handoff_state_key(user_id, session_id or task_id, old_spawner)
+    default_nid = str(saved.get("handoff_notification_id") or "").strip() or _agy_handoff_notification_id(
+        session_id, old_spawner, task_id,
+    )
+    my_claim_id = uuid.uuid4().hex
+    lease_secs = float(AGY_HANDOFF_LEASE_SECONDS)
+
+    claim_status, st = _claim_agy_handoff_state(
+        redis_client_user,
+        state_key,
+        task_id=task_id,
+        task_seq=task_seq,
+        task_epoch=task_epoch,
+        handoff_seq=handoff_seq,
+        handoff_by_task_id=superseding_tid,
+        notification_id=default_nid,
+        claim_id=my_claim_id,
+        lease_seconds=lease_secs,
+    )
+    if claim_status == "in_flight":
+        if raise_on_enqueue_error:
+            raise _AgyTaskDeferredError(f"handoff task={task_id} in_flight on another worker")
+        return
+    if claim_status in ("already_done", "suppressed"):
+        if redis_client_user is not None:
+            try:
+                redis_client_user.delete(hint_key)
+            except Exception:
+                pass
+        if claim_status == "suppressed":
+            _evict_spawner_keys_for_subagent(task_id)
+        return
+
+    nid = str(st.get("notification_id") or default_nid)
+    saved["handoff_cross_conv"] = True
+    saved["handoff_notification_id"] = nid
+    if isinstance(task_epoch, int) and task_epoch > 0:
+        saved["owner_epoch"] = task_epoch
+    set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+
+    def _push_handoff() -> None:
+        _spawner_enc = bool(saved.get("spawner_encrypted")) or _is_conversation_encrypted(user_id, old_spawner)
+        _quiet_wake = saved.get("wake_on_done") is False or data.get("subagent_wake_on_done") is False
+        _handoff_device_id = str(
+            saved.get("device_id")
+            or (session_rec.get("device_id") if isinstance(session_rec, dict) else "")
+            or data.get("device_id")
+            or ""
+        ).strip()
+        # Privacy-safe handover notice: never leaks peer ID/title/prompt/task_id,
+        # and never impersonates completion (distinct kind, no agent_ok=True, no exit_code=0).
+        payload: Dict[str, Any] = {
+            "kind": "subagent_handoff",
+            "notification_id": nid,
+            "subagent_kind": "agy",
+            "session_id": session_id,
+            **({"device_id": _handoff_device_id} if _handoff_device_id else {}),
+            "task_id": task_id,
+            **({"wake": False} if _quiet_wake else {}),
+            "origin_attribution": task_origin(
+                user_id, old_spawner, task_id, saved.get("origin_device_id", data.get("origin_device_id")),
+            ),
+            "status": "superseded",
+            "execution_status": "superseded",
+            "superseded": True,
+            "handoff_reason": "continued_by_other_conversation",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if _spawner_enc:
+            payload["encrypted_content_only"] = True
+        try:
+            _push_once = globals().get("push_pending_task_event_once")
+            if callable(_push_once) and hasattr(redis_client_user, "eval"):
+                _push_once(redis_client_user, user_id, old_spawner, payload)
+            else:
+                push_pending_task_event(redis_client_user, user_id, old_spawner, payload)
+            logger.info(
+                "[subagent-cli] task=%s session=%s 跨对话续接接管 → 通知原 spawner=%s",
+                task_id, session_id, old_spawner,
+            )
+        except Exception:
+            logger.exception("[subagent-cli] push subagent_handoff 失败 task=%s spawner=%s", task_id, old_spawner)
+            raise
+
+    def _mark_handoff_notified() -> None:
+        saved["handoff_notified"] = True
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+
+    def _mark_handoff_woken() -> None:
+        saved["handoff_woken"] = True
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+
+    completed = await _run_fenced_agy_delivery(
+        state_key=state_key,
+        task_id=task_id,
+        claim_id=my_claim_id,
+        lease_seconds=lease_secs,
+        spawner=old_spawner,
+        notification_id=nid,
+        already_notified=bool(st.get("notified")) or bool(saved.get("handoff_notified")),
+        state_notified=bool(st.get("notified")),
+        already_woken=bool(st.get("woken")) or bool(saved.get("handoff_woken")),
+        push_fn=_push_handoff,
+        should_wake_fn=lambda: can_wake is None or can_wake(),
+        wake_fn=lambda: _wake_spawner_for_subagent(
+            user_id, old_spawner, stash_handle=task_id,
+            k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"),
+        ),
+        on_notified=_mark_handoff_notified,
+        on_woken=_mark_handoff_woken,
+        on_non_wake=lambda: _evict_spawner_keys_for_subagent(task_id),
+        label="handoff",
+        raise_on_enqueue_error=raise_on_enqueue_error,
+    )
+    # Delete hint_key ONLY after fenced handoff notification & wake have durably completed.
+    if completed and redis_client_user is not None:
+        try:
+            redis_client_user.delete(hint_key)
+        except Exception:
+            pass
+
+
 async def _subagent_cli_task_finished_with_models(
     user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any],
     *, can_wake: Optional[Callable[[], bool]] = None,
+    raise_on_enqueue_error: bool = False,
 ) -> None:
     """Run outside the websocket receive loop so its model-list reply can arrive."""
-    from agent.tools.subagent.api import failure_fields, is_agy_superseded_task_finish, normalize_agy_task_finished
+    from agent.tools.subagent.api import (
+        failure_fields,
+        is_agy_superseded_task_finish,
+        is_agy_unknown_outcome,
+        normalize_agy_task_finished,
+    )
     kind = str(assoc.get("kind") or data.get("subagent_kind") or "")
     session_id = str(assoc.get("session_id") or data.get("session_id") or "").strip()
     session_rec: Optional[Dict[str, Any]] = None
@@ -1158,17 +1768,10 @@ async def _subagent_cli_task_finished_with_models(
         except Exception:
             session_rec = None
     if is_agy_superseded_task_finish(task_id, session_rec, data, kind=kind):
-        current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
-        saved = {
-            **current,
-            **{k: v for k, v in assoc.items() if v is not None},
-            "completed": True,
-            "superseded": True,
-            "execution_status": "superseded",
-            "completion_status": "superseded",
-        }
-        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
-        _evict_spawner_keys_for_subagent(task_id)
+        await _handle_agy_superseded_task_finish(
+            user_id, task_id, assoc, session_rec, data,
+            can_wake=can_wake, raise_on_enqueue_error=raise_on_enqueue_error,
+        )
         return
     normalized = normalize_agy_task_finished(data, kind=kind)
     enriched = await _enrich_subagent_model_failure(
@@ -1182,21 +1785,16 @@ async def _subagent_cli_task_finished_with_models(
         except Exception:
             session_rec = None
         if is_agy_superseded_task_finish(task_id, session_rec, enriched, kind=kind):
-            current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
-            saved = {
-                **current,
-                **{k: v for k, v in assoc.items() if v is not None},
-                "completed": True,
-                "superseded": True,
-                "execution_status": "superseded",
-                "completion_status": "superseded",
-            }
-            set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
-            _evict_spawner_keys_for_subagent(task_id)
+            await _handle_agy_superseded_task_finish(
+                user_id, task_id, assoc, session_rec, enriched,
+                can_wake=can_wake, raise_on_enqueue_error=raise_on_enqueue_error,
+            )
             return
     # Keep the per-task result until the existing association TTL expires. Session
     # records alone are insufficient when a later continue overwrites that session.
     current = get_subagent_task_assoc(redis_client_user, user_id, task_id) or {}
+    if not session_id:
+        session_id = str(current.get("session_id") or enriched.get("session_id") or "").strip()
     spawner = str(assoc.get("spawner_conversation_id") or "")
     _spawner_enc = (
         bool(current.get("spawner_encrypted"))
@@ -1204,8 +1802,12 @@ async def _subagent_cli_task_finished_with_models(
         or (bool(spawner) and _is_conversation_encrypted(user_id, spawner))
     )
     partial = enriched.get("partial") is True
-    failed = not partial and (enriched.get("agent_ok") is False or enriched.get("exit_code") not in (None, 0)
-                              or enriched.get("status") not in (None, "exited", "success", "done"))
+    unknown_outcome = is_agy_unknown_outcome(enriched, kind=kind)
+    failed = not partial and not unknown_outcome and (
+        enriched.get("agent_ok") is False
+        or enriched.get("exit_code") not in (None, 0)
+        or enriched.get("status") not in (None, "exited", "success", "done")
+    )
     done_model = enriched.get("model")
     model_field: Dict[str, Any] = (
         {"model": done_model.strip()}
@@ -1213,24 +1815,82 @@ async def _subagent_cli_task_finished_with_models(
         else {}
     )
     _redis_failure: Dict[str, Any] = {} if _spawner_enc else failure_fields(enriched)
-    saved = {**current, **{k: v for k, v in assoc.items() if v is not None}, **_redis_failure,
-             **model_field, "completed": True, "exit_code": enriched.get("exit_code"),
-             "completion_status": "partial" if partial else "failed" if failed else "done"}
+    saved = {**current, **{k: v for k, v in assoc.items() if v is not None},
+             **({"session_id": session_id} if session_id else {}),
+             **_redis_failure, **model_field, "completed": True, "exit_code": enriched.get("exit_code"),
+             "completion_status": "partial" if partial else "unknown" if unknown_outcome else "failed" if failed else "done"}
     if _spawner_enc:
         saved["spawner_encrypted"] = True
         for _sk in ("terminal_error", "denied_actions", "model_discovery", "prompt_preview",
                     "result_summary", "title", "title_source", "pending_question"):
             saved.pop(_sk, None)
-    _subagent_cli_task_finished_push(user_id, task_id, saved, enriched)
-    set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
-    if (assoc.get("track") == "notify" and spawner
-            and (can_wake is None or can_wake())):
-        await _wake_spawner_for_subagent(
+
+    _done_nid = f"subagent-done:{task_id}" if (kind == "agy" and task_id) else ""
+    _done_state_key = _agy_done_state_key(user_id, task_id) if _done_nid else ""
+    def _should_wake_done() -> bool:
+        return bool(assoc.get("track") == "notify" and spawner and (can_wake is None or can_wake()))
+    if not _done_state_key:
+        _subagent_cli_task_finished_push(
+            user_id, task_id, saved, enriched, raise_on_enqueue_error=raise_on_enqueue_error,
+        )
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+        if _should_wake_done():
+            await _wake_spawner_for_subagent(
+                user_id, spawner, stash_handle=task_id,
+                k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"),
+            )
+        else:
+            _evict_spawner_keys_for_subagent(task_id)
+        return
+
+    _done_claim_id = uuid.uuid4().hex
+    _done_lease = float(AGY_HANDOFF_LEASE_SECONDS)
+    _done_st: Dict[str, Any] = {}
+    if redis_client_user is not None:
+        _ds_status, _done_st = _claim_agy_done_state(
+            redis_client_user, _done_state_key,
+            task_id=task_id, claim_id=_done_claim_id, lease_seconds=_done_lease,
+        )
+        if _ds_status == "in_flight":
+            if raise_on_enqueue_error:
+                raise _AgyTaskDeferredError(f"done task={task_id} in_flight on another worker")
+            return
+        if _ds_status == "already_done":
+            return
+
+    def _mark_done_notified() -> None:
+        if assoc.get("track") == "notify" and spawner:
+            saved["done_notified"] = True
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+
+    def _mark_done_woken() -> None:
+        saved["done_woken"] = True
+        set_subagent_task_assoc(redis_client_user, user_id, task_id, saved)
+
+    await _run_fenced_agy_delivery(
+        state_key=_done_state_key,
+        task_id=task_id,
+        claim_id=_done_claim_id,
+        lease_seconds=_done_lease,
+        spawner=spawner,
+        notification_id=_done_nid,
+        already_notified=bool(_done_st.get("notified")) or bool(current.get("done_notified")),
+        state_notified=bool(_done_st.get("notified")),
+        already_woken=bool(_done_st.get("woken")) or bool(current.get("done_woken")),
+        push_fn=lambda: _subagent_cli_task_finished_push(
+            user_id, task_id, saved, enriched, raise_on_enqueue_error=raise_on_enqueue_error,
+        ),
+        should_wake_fn=_should_wake_done,
+        wake_fn=lambda: _wake_spawner_for_subagent(
             user_id, spawner, stash_handle=task_id,
             k_conv_wire=data.get("k_conv_wire"), k_agent_wire=data.get("k_agent_wire"),
-        )
-    else:
-        _evict_spawner_keys_for_subagent(task_id)
+        ),
+        on_notified=_mark_done_notified,
+        on_woken=_mark_done_woken,
+        on_non_wake=lambda: _evict_spawner_keys_for_subagent(task_id),
+        label="done",
+        raise_on_enqueue_error=raise_on_enqueue_error,
+    )
 
 
 def _subagent_saved_failure(user_id: str, *, task_id: str = "", session_id: str = "") -> Dict[str, Any]:
@@ -2256,11 +2916,15 @@ async def _execute_via_executor_inner(
                             function_name in ("subagent_start", "subagent_continue") and
                             _CLAUDE_STEER_CAP in executor_caps)
         _claude_legacy_busy = False
+        _agy_prev_live_tid = ""
+        _agy_prev_live_spawner = ""
         # 同一 CLI 会话的并发续接门禁：上一轮异步 task 仍在跑（注册表 running + task 仍在 spawner
         # 运行集）就拒绝，不再开第二个进程。只拦「新派发」——热重载续派在上方 resume 分支已 return，
         # 不会走到这里被自己上一轮的 running 挡住。force=true 由模型在确认会话已停后显式顶替。
-        if function_name == "subagent_continue" and (not bool(args.get("force")) or _subagent_agent_type(args) == "codex"
-                                                     or _subagent_agent_type(args) == "claude"):
+        if function_name == "subagent_continue" and (
+            not bool(args.get("force"))
+            or _subagent_agent_type(args) in ("codex", "claude", "agy")
+        ):
             _busy_sid = str(args.get("session_id") or "").strip()
             _busy_rec = get_subagent_session(redis_client_user, user_id, _busy_sid) if _busy_sid else None
             if _busy_rec:
@@ -2276,6 +2940,11 @@ async def _execute_via_executor_inner(
                 _live_tid = subagent_session_live_task(
                     session_rec=_busy_rec, running_task_ids=_busy_running
                 )
+                if _subagent_agent_type(args) == "agy":
+                    _agy_prev_live_tid = _live_tid or (
+                        _busy_tid if str(_busy_rec.get("status") or "").strip().lower() == "running" else ""
+                    )
+                    _agy_prev_live_spawner = _busy_conv if _agy_prev_live_tid else ""
                 if _live_tid:
                     logger.info(
                         "[subagent] continue 检查：会话 %s 的 task %s 仍在运行（spawner=%s）",
@@ -2286,7 +2955,7 @@ async def _execute_via_executor_inner(
                             return old_executor_busy(_busy_sid, _live_tid)
                         _codex_legacy_busy = not bool(_busy_rec.get("codex_control"))
                     elif _subagent_agent_type(args) == "agy":
-                        if not _agy_dispatch:
+                        if not _agy_dispatch and not bool(args.get("force")):
                             return old_agy_busy(_busy_sid, _live_tid)
                         _agy_legacy_busy = not bool(_busy_rec.get("agy_control"))
                     elif _claude_dispatch:
@@ -2343,6 +3012,55 @@ async def _execute_via_executor_inner(
                 )
             except Exception:
                 pass
+        _agy_pre_dispatch_assoc_written = False
+        _agy_handoff_hint_written = False
+        if _agy_dispatch and function_name == "subagent_continue":
+            # Pre-persist new task ownership and cross-conversation handoff hint BEFORE
+            # network dispatch (only for continue where session_id is already known, never
+            # for start where session_id is empty) so an ultra-fast superseded task_finished
+            # for the prior turn never races ahead of this RPC reply.
+            _pre_sid = str(args.get("session_id") or "").strip()
+            if not _direct_quiet_dispatch and _pre_sid:
+                try:
+                    if not get_subagent_task_assoc(redis_client_user, user_id, task_id):
+                        set_subagent_task_assoc(
+                            redis_client_user,
+                            user_id,
+                            task_id,
+                            {
+                                "task_id": task_id,
+                                "session_id": _pre_sid,
+                                "kind": "agy",
+                                "track": _subagent_track(args),
+                                "wake_on_done": True,
+                                "spawner_encrypted": _spawner_encrypted,
+                                "spawner_conversation_id": conversation_id,
+                                "device_id": active_device_id,
+                                "cwd": "" if (_spawner_encrypted and not shared_subagent) else str(exec_args.get("cwd") or args.get("cwd") or ""),
+                                "agy_control": True,
+                                "pre_dispatch": True,
+                                "origin_device_id": current_origin_device_id(),
+                                "run_id": ctx.run_id if ctx else None,
+                            },
+                        )
+                        _agy_pre_dispatch_assoc_written = True
+                except Exception:
+                    pass
+            if (
+                _agy_prev_live_tid
+                and _agy_prev_live_spawner
+                and _agy_prev_live_spawner != conversation_id
+                and redis_client_user is not None
+            ):
+                try:
+                    redis_client_user.set(
+                        _agy_handoff_hint_key(user_id, _agy_prev_live_tid),
+                        json.dumps({"new_task_id": task_id, "new_spawner": conversation_id}, ensure_ascii=False),
+                        ex=600,
+                    )
+                    _agy_handoff_hint_written = True
+                except Exception:
+                    pass
         if (
             _spawner_encrypted
             and not shared_subagent
@@ -2358,9 +3076,31 @@ async def _execute_via_executor_inner(
             and _subagent_track(args) == "notify"
             and _xshare.SUBAGENT_KEY_ESCROW_CAPABILITY in executor_caps else None
         )
-        result = await dispatch(exec_tool, exec_args, **(
-            {"k_conv_escrow": subagent_escrow} if subagent_escrow else {}
-        ))
+        def _cleanup_agy_pre_dispatch() -> None:
+            if _agy_handoff_hint_written and _agy_prev_live_tid and redis_client_user is not None:
+                try:
+                    _hk = _agy_handoff_hint_key(user_id, _agy_prev_live_tid)
+                    _raw_h = redis_client_user.get(_hk)
+                    if isinstance(_raw_h, str) and json.loads(_raw_h).get("new_task_id") == task_id:
+                        redis_client_user.delete(_hk)
+                except Exception:
+                    pass
+            if _agy_pre_dispatch_assoc_written and redis_client_user is not None:
+                try:
+                    _cur_pre = get_subagent_task_assoc(redis_client_user, user_id, task_id)
+                    if isinstance(_cur_pre, dict) and _cur_pre.get("pre_dispatch") and not _cur_pre.get("completed"):
+                        redis_client_user.delete(f"subagent_task:{user_id}:{task_id}")
+                except Exception:
+                    pass
+        try:
+            result = await dispatch(exec_tool, exec_args, **(
+                {"k_conv_escrow": subagent_escrow} if subagent_escrow else {}
+            ))
+        except BaseException:
+            _cleanup_agy_pre_dispatch()
+            raise
+        if isinstance(result, dict) and is_failed_result(result):  # pyright: ignore[reportUnnecessaryIsInstance] —— 执行端回包为外部边界，运行时防御
+            _cleanup_agy_pre_dispatch()
         if function_name in ("subagent_start", "subagent_continue"):
             result = await _enrich_subagent_model_failure(result, args, user_id, conversation_id, active_device_id)
         elif function_name == "subagent_get_session":
@@ -2468,6 +3208,7 @@ async def _execute_via_executor_inner(
             _sa_async = bool(_sa_tid) and _sa_track in ("notify", "none")
             _sa_finished = (get_subagent_task_assoc(redis_client_user, user_id, _sa_tid) or {}) if _sa_async else {}
             _sa_stale_launch = False
+            _sa_existing_sess: Optional[Dict[str, Any]] = None
             if _sa_kind == "agy":
                 from agent.tools.subagent.api import is_agy_stale_launch_result
                 _sa_existing_sess = get_subagent_session(redis_client_user, user_id, _sa_sid) if _sa_sid else None
@@ -2495,8 +3236,13 @@ async def _execute_via_executor_inner(
                     except Exception:
                         pass
                 return result
+            _upserted_sess: Optional[Dict[str, Any]] = None
             if _sa_sid:
                 try:
+                    from agent.tools.subagent.api import is_agy_unknown_outcome as _is_agy_unknown_launch
+                    _sa_already_finished = bool(_sa_finished.get("completed"))
+                    _sa_sync_status = "unknown" if _is_agy_unknown_launch(result, kind=_sa_kind) else "done"
+                    _sa_session_status = _sa_finished.get("completion_status") or ("running" if _sa_async else _sa_sync_status)
                     _sa_session_fields: Dict[str, Any] = {
                         "kind": _sa_kind,
                         # 空 track 不回写（None 被 upsert 过滤）：避免同步续接把 start 存的 notify 清成 ""，
@@ -2506,12 +3252,21 @@ async def _execute_via_executor_inner(
                         "spawner_encrypted": _spawner_encrypted,
                         "device_id": active_device_id,
                         "cwd": None if (_spawner_encrypted and not shared_subagent) else (str(result.get("cwd") or exec_args.get("cwd") or args.get("cwd") or "") or None),
-                        # 异步在飞=running；否则（同步/旧执行端同步返回）到这里已结束=done
-                        "terminal_error": {}, "model_discovery": {},
-                        **({} if _spawner_encrypted else _subagent_saved_failure(user_id, task_id=_sa_tid)),
-                        "status": _sa_finished.get("completion_status") or ("running" if _sa_async else "done"),
+                        # 异步在飞=running；若 task_finished 已抢先落地（_sa_already_finished），
+                        # 绝不用 launch 回包里的 execution_status="running" 或空 terminal_error 覆盖终态。
+                        **({} if _sa_already_finished else {"terminal_error": {}, "model_discovery": {}}),
+                        **({} if (_spawner_encrypted or _sa_already_finished) else _subagent_saved_failure(user_id, task_id=_sa_tid)),
+                        "status": _sa_session_status,
+                        **({"execution_status": str(result.get("execution_status") or "running")}
+                           if _sa_kind == "agy" and not _sa_already_finished and _sa_session_status == "running"
+                           else ({"execution_status": "unknown"}
+                                 if _sa_kind == "agy" and not _sa_already_finished and _sa_session_status == "unknown"
+                                 else {})),
+                        **({"delivery": result["delivery"]}
+                           if _sa_kind == "agy" and isinstance(result.get("delivery"), dict) and not _sa_already_finished
+                           else {}),
                         **({"background_tools_pending": bool(result.get("background_tools_pending"))}
-                           if _sa_kind == "agy" and not _sa_finished.get("completed")
+                           if _sa_kind == "agy" and not _sa_already_finished
                            else {}),
                         **{k: result[k] for k in ("model", "agy_control", "turn_sequence") if k in result},
                         **({"subscription_quota": result["subscription_quota"]}
@@ -2524,7 +3279,7 @@ async def _execute_via_executor_inner(
                         for _tk in ("title", "title_source"):
                             if _tk in result:
                                 _sa_session_fields[_tk] = result[_tk]
-                    upsert_subagent_session(
+                    _upserted_sess = upsert_subagent_session(
                         redis_client_user, user_id, _sa_sid, _sa_session_fields,
                     )
                 except Exception:
@@ -2533,6 +3288,7 @@ async def _execute_via_executor_inner(
             # 并寄存 spawner K_conv（加密 spawner 唤醒；此刻仍在 spawner 活跃 run 上下文里）。
             if _sa_async and not _sa_finished.get("completed"):
                 try:
+                    _upserted_ep = _upserted_sess.get("owner_epoch") if isinstance(_upserted_sess, dict) else None
                     set_subagent_task_assoc(
                         redis_client_user, user_id, _sa_tid,
                         {
@@ -2546,6 +3302,7 @@ async def _execute_via_executor_inner(
                             "requested_model": args.get("model"),
                             "cwd": "" if (_spawner_encrypted and not shared_subagent) else (result.get("cwd") or args.get("cwd")),
                             **{k: result[k] for k in ("agy_control", "turn_sequence") if k in result},
+                            **({"owner_epoch": _upserted_ep} if isinstance(_upserted_ep, int) and not isinstance(_upserted_ep, bool) and _upserted_ep > 0 else {}),
                             **({} if _spawner_encrypted else _subagent_saved_failure(user_id, task_id=_sa_tid)),
                             "origin_device_id": current_origin_device_id(),
                             "run_id": ctx.run_id if ctx else None,
@@ -6603,7 +7360,8 @@ async def _receive_codex_task_event(
 
 
 def _subagent_cli_task_finished_push(
-    user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any]
+    user_id: str, task_id: str, assoc: Dict[str, Any], data: Dict[str, Any],
+    *, raise_on_enqueue_error: bool = False,
 ) -> None:
     """S3B：异步 CLI subagent 完成 → 更新注册表 + （track=notify）把 subagent_done 推给 spawner。
 
@@ -6615,12 +7373,17 @@ def _subagent_cli_task_finished_push(
     from typing import cast
 
     log = logging.getLogger(__name__)
-    session_id = str(assoc.get("session_id") or "").strip()
+    session_id = str(assoc.get("session_id") or data.get("session_id") or "").strip()
     track = str(assoc.get("track") or "").strip()
     spawner = str(assoc.get("spawner_conversation_id") or "").strip()
     status = str(data.get("status") or "exited")
     exit_code = data.get("exit_code")
-    from agent.tools.subagent.api import failure_fields, is_agy_superseded_task_finish, normalize_agy_task_finished
+    from agent.tools.subagent.api import (
+        failure_fields,
+        is_agy_superseded_task_finish,
+        is_agy_unknown_outcome,
+        normalize_agy_task_finished,
+    )
     subagent_kind = str(assoc.get("kind") or data.get("subagent_kind") or "claude")
     rec: Optional[Dict[str, Any]] = None
     if session_id:
@@ -6639,10 +7402,11 @@ def _subagent_cli_task_finished_push(
                         and cast(Dict[str, Any], terminal_error).get("code") == "user_interrupted")
     log_tail = str(data.get("log_tail") or "").strip()
     partial = data.get("partial") is True
-    ok = (not partial and status in ("exited", "success", "done") and exit_code in (0, None)
+    unknown_outcome = is_agy_unknown_outcome(data, kind=subagent_kind)
+    ok = (not partial and not unknown_outcome and status in ("exited", "success", "done") and exit_code in (0, None)
           and data.get("agent_ok") is not False
           and not (isinstance(terminal_error, dict) and bool(cast(Dict[str, Any], terminal_error))))
-    new_status = "partial" if partial else "done" if ok else "failed"
+    new_status = "partial" if partial else "unknown" if unknown_outcome else "done" if ok else "failed"
     result_text = str(data.get("result_text") or "").strip()
     if subagent_kind == "agy":
         summary = result_text
@@ -6739,6 +7503,7 @@ def _subagent_cli_task_finished_push(
     _quiet_wake = assoc.get("wake_on_done") is False or data.get("subagent_wake_on_done") is False
     payload: Dict[str, Any] = {
         "kind": "subagent_done",
+        **({"notification_id": f"subagent-done:{task_id}"} if subagent_kind == "agy" and task_id else {}),
         "subagent_kind": subagent_kind,
         "session_id": session_id,
         **({"device_id": _done_device_id} if _done_device_id else {}),
@@ -6753,9 +7518,9 @@ def _subagent_cli_task_finished_push(
         "status": new_status,
         **({"partial": True} if partial else {}),
         "exit_code": exit_code,
-        # agent_ok：三端卡失败态的规范字段（false=没跑成）。此前只发 status/exit_code，
-        # 卡虽也据此判红，但 agent_ok 是注释里写明的 CLI 失败字段，补齐三信号一致。
-        "agent_ok": bool(ok),
+        # agent_ok：三端卡失败态的规范字段（false=没跑成）。回执未知（unknown）不强置 false，
+        # 避免把未知执行结果误判成已证实失败。
+        **({} if unknown_outcome else {"agent_ok": bool(ok)}),
         "observed_at": datetime.now(timezone.utc).isoformat(),
     }
     if _spawner_enc:
@@ -6796,10 +7561,16 @@ def _subagent_cli_task_finished_push(
             payload["device_name"] = _done_dev_name
         payload.update(rich_failure)
     try:
-        push_pending_task_event(redis_client_user, user_id, spawner, payload)
+        _push_once = globals().get("push_pending_task_event_once")
+        if payload.get("notification_id") and callable(_push_once) and hasattr(redis_client_user, "eval"):
+            _push_once(redis_client_user, user_id, spawner, payload)
+        else:
+            push_pending_task_event(redis_client_user, user_id, spawner, payload)
         log.info("[subagent-cli] task=%s → notify spawner=%s status=%s", task_id, spawner, new_status)
     except Exception:
         log.exception("[subagent-cli] push subagent_done 失败 task=%s spawner=%s", task_id, spawner)
+        if raise_on_enqueue_error:
+            raise
 
 
 # ============================================================================
@@ -15144,7 +15915,13 @@ def _resolve_fast_finish_subagent_assoc(
     shared: bool = False,
 ) -> Optional[Dict[str, Any]]:
     if existing_assoc is not None:
-        return existing_assoc
+        _merged = dict(existing_assoc)
+        _data_sid = str(data.get("session_id") or "").strip()
+        if not str(_merged.get("session_id") or "").strip() and _data_sid:
+            _merged["session_id"] = _data_sid
+        if not str(_merged.get("device_id") or "").strip() and device_id:
+            _merged["device_id"] = device_id
+        return _merged
     if data.get("kind") != "subagent" or data.get("subagent_track") not in ("notify", "none"):
         return None
     enc = _is_conversation_encrypted(user_id, conv_id)
@@ -15161,6 +15938,131 @@ def _resolve_fast_finish_subagent_assoc(
     }
 
 
+_agy_task_finish_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_agy_task_finishing: Dict[Tuple[str, str], int] = {}
+
+
+async def _receive_agy_task_finished(
+    websocket: Any,
+    ev_uid: str,
+    ev_did: str,
+    data: Dict[str, Any],
+    *,
+    shared: bool = False,
+    finishing_registered: bool = False,
+) -> None:
+    """Commit AGY task_finished durably (session/assoc/pending-event + wake) BEFORE dedup & ACK.
+
+    Mirrors ``_receive_codex_task_event``: if Redis enqueue or persistence fails or the process
+    restarts mid-flight, no ``task_finished_dedup`` or ``task_event_ack`` is emitted so the
+    executor's durable outbox replays cleanly on reconnect without losing notifications.
+    """
+    bg_tid = (data.get("task_id") or "").strip()
+    conv_id_from_event = (data.get("conversation_id") or "").strip()
+    f_key = (ev_uid, bg_tid)
+    if not finishing_registered and bg_tid:
+        _agy_task_finishing[f_key] = _agy_task_finishing.get(f_key, 0) + 1
+        finishing_registered = True
+    try:
+        if not bg_tid or not conv_id_from_event or not redis_client_user:
+            if bg_tid:
+                logger.warning(f"agy task_finished missing routing fields, dropped: task_id={bg_tid}")
+            return
+        lock = _agy_task_finish_locks.setdefault(f"{ev_uid}:{bg_tid}", asyncio.Lock())
+        async with lock:
+            try:
+                remember_subagent_background(
+                    redis_client_user, ev_uid, bg_tid, ev_did, conv_id_from_event,
+                    data.get("subagent_kind"), data.get("session_id"),
+                )
+            except Exception:
+                logger.warning("Unable to reconcile agy subagent finish task=%s", bg_tid, exc_info=True)
+            try:
+                remove_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
+                remove_running_bg_task_device_index(
+                    redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
+                )
+            except Exception as _e:
+                logger.warning(f"remove_running_bg_task(idempotent) failed task={bg_tid}: {_e}")
+
+            _evt_phase = str(data.get("phase") or "").strip()
+            dedup_key = f"task_finished_dedup:{bg_tid}" + (f":{_evt_phase}" if _evt_phase else "")
+            try:
+                if redis_client_user.exists(dedup_key):
+                    await websocket.send_json(
+                        {"type": "task_event_ack", "task_id": bg_tid, "event": "finished"}
+                    )
+                    return
+            except Exception as _e:
+                logger.warning(f"agy task_finished dedup check failed task={bg_tid}: {_e}")
+
+            _sa_assoc = None
+            try:
+                _sa_assoc = get_subagent_task_assoc(redis_client_user, ev_uid, bg_tid)
+            except Exception:
+                _sa_assoc = None
+            _sa_assoc = _resolve_fast_finish_subagent_assoc(
+                ev_uid, ev_did, conv_id_from_event, data, _sa_assoc, shared=shared,
+            )
+            _is_superseded_evt = (
+                data.get("superseded") is True
+                or str(data.get("execution_status") or "").strip().lower() == "superseded"
+            )
+            try:
+                await _inbox_sse_notify_executor_task(
+                    ev_uid,
+                    conversation_id=conv_id_from_event,
+                    task_id=bg_tid,
+                    status=("superseded" if _is_superseded_evt else (data.get("status") or "exited")),
+                    device_id=ev_did,
+                    description=_executor_inbox_description(
+                        ev_uid, conv_id_from_event, str(data.get("description") or ""), _sa_assoc,
+                    ),
+                    exit_code=(None if _is_superseded_evt else data.get("exit_code")),
+                    clear_legacy_id=True,
+                )
+            except Exception as _e:
+                logger.warning(f"notify agy task_status(final) failed task={bg_tid}: {_e}")
+
+            try:
+                if _sa_assoc:
+                    _can_wake: Optional[Callable[[], bool]] = None
+                    if shared:
+                        from functools import partial
+                        _sa_assoc = {**_sa_assoc, "device_id": ev_did, "spawner_conversation_id": conv_id_from_event}
+                        _can_wake = partial(_executor_event_can_wake, ev_uid, ev_did, bg_tid)
+                    await _subagent_cli_task_finished_with_models(
+                        ev_uid, bg_tid, dict(_sa_assoc), dict(data),
+                        can_wake=_can_wake, raise_on_enqueue_error=True,
+                    )
+                redis_client_user.set(dedup_key, "1", ex=604800)
+                # Post-dedup idempotent SREM: guarantees any cross-worker interleaved
+                # task_started that raced before dedup_key was set can never leave a zombie.
+                try:
+                    remove_running_bg_task(redis_client_user, ev_uid, conv_id_from_event, bg_tid)
+                    remove_running_bg_task_device_index(
+                        redis_client_user, ev_uid, ev_did, conv_id_from_event, bg_tid
+                    )
+                except Exception:
+                    pass
+                await websocket.send_json(
+                    {"type": "task_event_ack", "task_id": bg_tid, "event": "finished"}
+                )
+            except _AgyTaskDeferredError as _def_e:
+                # Another worker holds a live lease or our lease was fenced/lost: do NOT set dedup or ACK.
+                logger.info("AGY task_finished deferred (lease/fencing) task=%s: %s", bg_tid, _def_e)
+            except Exception:
+                # No dedup / no ACK: executor's durable outbox will replay on reconnect.
+                logger.exception("AGY task_finished deferred task=%s", bg_tid)
+    finally:
+        if finishing_registered and bg_tid:
+            rem = _agy_task_finishing.get(f_key, 0) - 1
+            if rem <= 0:
+                _agy_task_finishing.pop(f_key, None)
+            else:
+                _agy_task_finishing[f_key] = rem
+
+
 async def _handle_ws_executor_task_started(
     websocket: WebSocket,
     ev_uid: str,
@@ -15171,6 +16073,12 @@ async def _handle_ws_executor_task_started(
     bg_tid = (data.get("task_id") or "").strip()
     conv_id_from_event = (data.get("conversation_id") or "").strip()
     if not bg_tid or not conv_id_from_event or not redis_client_user:
+        return
+    if (ev_uid, bg_tid) in _agy_task_finishing:
+        try:
+            await websocket.send_json({"type": "task_event_ack", "task_id": bg_tid, "event": "started"})
+        except Exception:
+            pass
         return
     if data.get("kind") == "subagent":
         try:
@@ -15341,6 +16249,23 @@ async def ws_executor(websocket: WebSocket):
                     websocket, ev_uid, ev_did, dict(data), shared=bool(ev_route is not None and ev_route.shared),
                 ))
                 continue
+            if (
+                data.get("type") == "task_finished"
+                and data.get("kind") == "subagent"
+                and str(data.get("subagent_kind") or "").strip().lower() == "agy"
+            ):
+                _agy_tid = (data.get("task_id") or "").strip()
+                _f_reg = False
+                if _agy_tid:
+                    _f_key = (ev_uid, _agy_tid)
+                    _agy_task_finishing[_f_key] = _agy_task_finishing.get(_f_key, 0) + 1
+                    _f_reg = True
+                asyncio.create_task(_receive_agy_task_finished(
+                    websocket, ev_uid, ev_did, dict(data),
+                    shared=bool(ev_route is not None and ev_route.shared),
+                    finishing_registered=_f_reg,
+                ))
+                continue
             if data.get("type") == "task_started":
                 # 执行端后台任务*启动*的异步推送：维护会话级「运行中后台任务」集合 + 实时广播 task_status。
                 # 覆盖「agent 未跑但后台任务在跑」——tab ⏳ / pill 脉冲的数据源。SADD 幂等；执行端重连时
@@ -15455,17 +16380,21 @@ async def ws_executor(websocket: WebSocket):
                     except Exception as _e:
                         logger.warning(f"push_pending_task_event failed task={bg_tid}: {_e}")
                 # Publish terminal task state before any wake can start producing output.
+                _is_superseded_evt = (
+                    data.get("superseded") is True
+                    or str(data.get("execution_status") or "").strip().lower() == "superseded"
+                )
                 try:
                     await _inbox_sse_notify_executor_task(
                         ev_uid,
                         conversation_id=conv_id_from_event,
                         task_id=bg_tid,
-                        status=(data.get("status") or "exited"),
+                        status=("superseded" if _is_superseded_evt else (data.get("status") or "exited")),
                         device_id=ev_did,
                         description=_executor_inbox_description(
                             ev_uid, conv_id_from_event, str(data.get("description") or ""), _sa_assoc,
                         ),
-                        exit_code=data.get("exit_code"),
+                        exit_code=(None if _is_superseded_evt else data.get("exit_code")),
                         clear_legacy_id=True,
                     )
                 except Exception as _e:
@@ -17861,6 +18790,7 @@ def _resolve_direct_subagent_at_admission(
     *,
     k_conv: Optional[bytes] = None,
     prior_messages: Optional[List[Dict[str, Any]]] = None,
+    prior_messages_loader: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     check_pending_queue: bool = False,
     client_msg_id: str = "",
     has_active_run: bool = False,
@@ -17953,11 +18883,14 @@ def _resolve_direct_subagent_at_admission(
                         "当前回复尚未结束，无法预先确定上一轮可续接的会话；请显式指定 @设备 与 @会话/@new，或等待本轮结束后再续接。",
                         "active_run_blocks_auto_resume",
                     )
+        resolved_prior = prior_messages
+        if resolved_prior is None and prior_messages_loader is not None:
+            resolved_prior = prior_messages_loader()
         prev_msgs, load_err = _load_previous_turn_messages_for_direct_resume(
             user_id,
             conversation_id,
             k_conv=k_conv,
-            prior_messages=prior_messages,
+            prior_messages=resolved_prior,
         )
         if load_err == "conversation_locked":
             raise _direct_subagent_http_error(
@@ -24262,25 +25195,67 @@ async def _chat_stream(
             )
             if _regen_edited_text:
                 def _slice_prior_messages_before_regen_turn() -> List[Dict[str, Any]]:
-                    msgs = list(session.messages)
+                    from agent.conversation_system.message_list import MessageList as _MessageList
+                    from agent.tools.direct_subagent import is_direct_subagent_turn_boundary
+
+                    def _prior_turn_before(upper: int) -> List[Dict[str, Any]]:
+                        if upper <= 0:
+                            return []
+                        collected_rev: List[Dict[str, Any]] = []
+                        seen_subagent_done_boundary = False
+                        it = (
+                            session.messages.iter_reversed_before(upper, batch_size=16)
+                            if isinstance(session.messages, _MessageList)
+                            else ((i, session.messages[i]) for i in range(upper - 1, -1, -1))
+                        )
+                        for _idx, m in it:
+                            raw_te = m.get("task_event")
+                            is_sd_trigger = (
+                                m.get("role") == "user"
+                                and bool(m.get("isMeta"))
+                                and m.get("kind") == "task_event"
+                                and m.get("arrival") != "injection"
+                                and isinstance(raw_te, dict)
+                                and cast(Dict[str, Any], raw_te).get("kind") == "subagent_done"
+                            )
+                            if seen_subagent_done_boundary:
+                                if not is_sd_trigger:
+                                    break
+                                collected_rev.append(m)
+                                continue
+                            collected_rev.append(m)
+                            if is_direct_subagent_turn_boundary(m):
+                                if is_sd_trigger:
+                                    seen_subagent_done_boundary = True
+                                else:
+                                    break
+                        collected_rev.reverse()
+                        return collected_rev
+
                     try:
                         if _req.regenerate_user_message_id:
                             cut = session.index_of(_req.regenerate_user_message_id)
-                            return msgs[:cut]
+                            return _prior_turn_before(cut)
                         if _req.regenerate_reply_message_id:
                             r_idx = session.index_of(_req.regenerate_reply_message_id)
-                            for i in range(r_idx - 1, -1, -1):
-                                if session.is_user_turn(msgs[i]):
-                                    return msgs[:i]
+                            it_reply = (
+                                session.messages.iter_reversed_before(r_idx, batch_size=16)
+                                if isinstance(session.messages, _MessageList)
+                                else ((i, session.messages[i]) for i in range(r_idx - 1, -1, -1))
+                            )
+                            for i, m in it_reply:
+                                if session.is_user_turn(m):
+                                    return _prior_turn_before(i)
                             return []
                         turns = session.user_turns()
                         if not turns:
                             return []
                         aui = _req.after_user_index
                         target_pos = turns[aui] if (aui is not None and 0 <= aui < len(turns)) else turns[-1]
-                        return msgs[:target_pos]
+                        return _prior_turn_before(target_pos)
                     except Exception:
-                        return msgs
+                        return _prior_turn_before(len(session.messages))
+
                 _regen_direct_spec = await asyncio.to_thread(
                     _resolve_direct_subagent_at_admission,
                     _req.body,
@@ -24288,7 +25263,7 @@ async def _chat_stream(
                     list(_req.attachments or []),
                     user_id,
                     conversation_id,
-                    prior_messages=_slice_prior_messages_before_regen_turn(),
+                    prior_messages_loader=_slice_prior_messages_before_regen_turn,
                 )
                 if _regen_direct_spec is None and _req.body.get("slash_skill") is not None:
                     _regen_slash_skill_spec = await asyncio.to_thread(
@@ -24351,60 +25326,75 @@ async def _chat_stream(
             rewind_anchor_id = session.rewind_anchor_id
             if not rewind_anchor_id:
                 raise HTTPException(409, "Regeneration anchor unavailable")
-            _run_start_exclusive_end = await asyncio.to_thread(session.index_of, rewind_anchor_id)
-            if session.messages:
-                anchor = session.messages[-1]
-                task_event = anchor.get("task_event")
-                if isinstance(task_event, dict) and cast(Dict[str, Any], task_event).get("kind") == "external_wait":
-                    _req.background_event_anchor = str(anchor.get("_msg_id") or "")
+
+            def _resolve_rewind_anchor_tail() -> Tuple[int, str]:
+                idx = session.index_of(rewind_anchor_id)
+                bg_anchor = ""
+                if session.messages:
+                    anchor = session.messages[-1]
+                    task_event = anchor.get("task_event")
+                    if isinstance(task_event, dict) and cast(Dict[str, Any], task_event).get("kind") == "external_wait":
+                        bg_anchor = str(anchor.get("_msg_id") or "")
+                return idx, bg_anchor
+
+            _run_start_exclusive_end, _bg_anchor = await asyncio.to_thread(_resolve_rewind_anchor_tail)
+            if _bg_anchor:
+                _req.background_event_anchor = _bg_anchor
             agent_run_crypto = await plan_agent_run_crypto()
-            _prefix_len = await asyncio.to_thread(
-                lambda: apply_regenerate_edit(
+
+            def _apply_edit_and_routing_meta() -> Optional[int]:
+                prefix_len = apply_regenerate_edit(
                     _req, session=session, meta=session.meta,
                     log=logger, log_prefix=_cenv["log_prefix"],
                     redis_client=redis_client_user,
                 )
-            )
-            if _regen_edited_text and session.messages:
-                from agent.tools.direct_subagent import (
-                    DIRECT_SUBAGENT_CIPHERTEXT_KEY,
-                    DIRECT_SUBAGENT_KIND_KEY,
-                    DIRECT_SUBAGENT_METADATA_KEY,
-                    DIRECT_SUBAGENT_SOURCE,
-                )
-                _anchor_idx: Optional[int] = None
-                for _i in range(len(session.messages) - 1, -1, -1):
-                    _m = session.messages[_i]
-                    if str(_m.get("_msg_id") or "") == str(rewind_anchor_id):
-                        _anchor_idx = _i
-                        break
-                if _anchor_idx is None:
-                    for _i in range(len(session.messages) - 1, -1, -1):
-                        _m = session.messages[_i]
-                        if _m.get("role") == "user" and not _m.get("isMeta"):
-                            _anchor_idx = _i
-                            break
-                if _anchor_idx is not None:
-                    _edited_anchor = session.messages[_anchor_idx]
-                    _em = dict(cast(Dict[str, Any], _edited_anchor.get("metadata"))) if isinstance(_edited_anchor.get("metadata"), dict) else {}
-                    if _regen_direct_spec is not None:
-                        _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
-                        _em[DIRECT_SUBAGENT_METADATA_KEY] = _regen_direct_spec
-                        _em[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
-                    else:
-                        _em.pop(DIRECT_SUBAGENT_METADATA_KEY, None)
-                        _em.pop(DIRECT_SUBAGENT_KIND_KEY, None)
-                        _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
-                    from agent.tools.slash_skill import SLASH_SKILL_CIPHERTEXT_KEY, SLASH_SKILL_METADATA_KEY
-                    if _regen_slash_skill_spec is not None and _regen_direct_spec is None:
-                        _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
-                        _em[SLASH_SKILL_METADATA_KEY] = _regen_slash_skill_spec
-                    else:
-                        _em.pop(SLASH_SKILL_METADATA_KEY, None)
-                        _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
-                    _edited_anchor["metadata"] = _em
-                    if _prefix_len is not None:
-                        _prefix_len = min(_prefix_len, _anchor_idx)
+                if _regen_edited_text and session.messages:
+                    from agent.tools.direct_subagent import (
+                        DIRECT_SUBAGENT_CIPHERTEXT_KEY,
+                        DIRECT_SUBAGENT_KIND_KEY,
+                        DIRECT_SUBAGENT_METADATA_KEY,
+                        DIRECT_SUBAGENT_SOURCE,
+                    )
+                    _anchor_idx: Optional[int] = None
+                    try:
+                        resolved_idx = session.index_of(rewind_anchor_id)
+                        if 0 <= resolved_idx < len(session.messages):
+                            _anchor_idx = resolved_idx
+                    except MessageNotFound:
+                        _anchor_idx = None
+                    if _anchor_idx is None:
+                        if prefix_len is not None and 0 <= prefix_len < len(session.messages):
+                            _anchor_idx = prefix_len
+                        else:
+                            _anchor_idx = session.last_user_turn_index()
+                    if _anchor_idx is not None:
+                        _edited_anchor = session.messages[_anchor_idx]
+                        _em = (
+                            dict(cast(Dict[str, Any], _edited_anchor.get("metadata")))
+                            if isinstance(_edited_anchor.get("metadata"), dict)
+                            else {}
+                        )
+                        if _regen_direct_spec is not None:
+                            _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                            _em[DIRECT_SUBAGENT_METADATA_KEY] = _regen_direct_spec
+                            _em[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
+                        else:
+                            _em.pop(DIRECT_SUBAGENT_METADATA_KEY, None)
+                            _em.pop(DIRECT_SUBAGENT_KIND_KEY, None)
+                            _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                        from agent.tools.slash_skill import SLASH_SKILL_CIPHERTEXT_KEY, SLASH_SKILL_METADATA_KEY
+                        if _regen_slash_skill_spec is not None and _regen_direct_spec is None:
+                            _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
+                            _em[SLASH_SKILL_METADATA_KEY] = _regen_slash_skill_spec
+                        else:
+                            _em.pop(SLASH_SKILL_METADATA_KEY, None)
+                            _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
+                        _edited_anchor["metadata"] = _em
+                        if prefix_len is not None:
+                            prefix_len = min(prefix_len, _anchor_idx)
+                return prefix_len
+
+            _prefix_len = await asyncio.to_thread(_apply_edit_and_routing_meta)
             await asyncio.to_thread(
                 lambda: persist_rewound_history(
                     session, session.meta, store=_conversation_store,

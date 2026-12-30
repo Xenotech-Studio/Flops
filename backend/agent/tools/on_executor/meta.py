@@ -228,6 +228,6 @@ PACKAGES = [
     - 用户选择保持暂停时，保持绑定并等待用户后续指示；用户选择停止时立即 `local_computer_unbind_window`。
   - **严禁盲目重试（已派发/结果未知边界）**：若中断或失败时 `dispatched=true`、`interrupted_dispatched=true`、`previous_interrupted_dispatched=true` 或 `outcome_unknown`（`retry_safe=false`），**绝对禁止盲目重放**原点击/输入；必须先通过新的 `window_observe` 核对实际界面状态，再决定下一步；即使派发前被拒（`dispatched=false`），也必须在重新观察最新画面并确认目标与控件未变后再继续。
   - 密码框（`AXSecureTextField`）、安全输入态（`secure_input_active`）、锁屏（`session_locked`）、系统授权/密码管理器窗口（`sensitive_window_denied`）一律拒绝读写与操作。
-- 网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。""",
+- 网页任务优先使用 `/tools/on_executor/cobrowser`（CoBrowser）。""",
     },
 ]

@@ -1080,7 +1080,7 @@ def _execute_memory_steward_tool(
             )
         body = new_full
         try:
-            set_agentf_text(r, uid, path, body)
+            set_agentf_text(r, uid, path, body, expected_text=current)
             applied.add(label)
             return json.dumps(
                 {

@@ -159,8 +159,8 @@ def encrypt_message_for_storage(
             content = msg.get("content")
             if isinstance(content, str):
                 msg["content"] = content.partition(EXTERNAL_WAIT_SITE_DATA_PREFIX)[0]
-        elif receipt.get("kind") == "subagent_done":
-            # Encrypted conversations MUST NOT persist completion summary/title/errors in plaintext task_event_json.
+        elif receipt.get("kind") in ("subagent_done", "subagent_handoff"):
+            # Encrypted conversations MUST NOT persist completion/handoff summary/title/errors in plaintext task_event_json.
             # Sensitive text lives solely in encrypted `content_ciphertext` (aligned with cloud completion_delivery).
             cleaned = {k: v for k, v in receipt.items() if k not in SUBAGENT_DONE_SENSITIVE_EVENT_FIELDS}
             cleaned["encrypted_content_only"] = True

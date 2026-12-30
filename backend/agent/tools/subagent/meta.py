@@ -8,28 +8,19 @@ PACKAGES = [
         "path": '/tools/subagent',
         "name": "Subagent 工具包",
         "description": "子 agent（claude / cursor / codex / agy / flops 云端对话）能力包。agent_type：claude=Claude Code CLI、cursor=Cursor CLI、codex=OpenAI Codex CLI、agy=Antigravity CLI（均在执行端本地跑，需对应 executor capability）、flops=另开一个 Flops 云端对话。agy 只读取目标设备 ~/.gemini/antigravity-cli/flops-agy-use-settings.json 的本地代理配置，按次注入子进程，不读取或修改 AGY settings.json。track：sync/notify/none。",
-        "system_prompt": """## Subagent 工具包（已打开）— 统一子 agent 语义
-- **模型目录**：用 `subagent_list_models(agent_type, device_id?, cwd?, refresh?)` 查询目标执行端/当前用户渠道的目录，把 `models[].id` 原样放进 start/continue 的 model。目录不是账号调用权限保证；模型终止错误会附 `terminal_error` 和 `model_discovery`，不得自动换模型、重试任务或新开会话。查询失败看 discovery_error，不猜模型别名。
-- **一套工具、多种 agent_type**：用 subagent_start 新开、subagent_continue 续接、subagent_find_sessions 查找。每次都用 agent_type 选类型——`claude`（Claude Code CLI）/ `cursor`（Cursor CLI）/ `codex`（OpenAI Codex CLI）在执行端本地跑、适合代码级/项目级任务；`flops`=另开一个 Flops 云端对话作为子 agent（服务端跑、无需执行端、适合把一段独立委托丢给另一个 Flops agent 去完成）。用户点名（「用 Claude Code / claude」「用 Cursor」「用 Codex」「另开个 Flops 对话去做」）就用对应类型；代码/项目类没点名默认 claude，仅当执行端只上报 executor.cursor.agent / executor.codex.agent 而无 executor.claude.agent 时用对应那个已上报的类型。
-- **显式标题**：start 必须提供非空白 `title`，与任务正文 `prompt` 分开；continue 禁止 `title`，可随必填消息提供非空白 `update_title`，省略沿用原名。不提供独立改名工具，不允许只改名不发消息。title 与 update_title 建议中文≤15字、英文≤30字母，简洁干练概括内容，并与其他任务保持区分度；不要把机器名、路径或整段 brief 当标题。这只是写作建议，不是工具长度限制，超长非空标题仍完整保存。
-- **track 必填（subagent_start）— 每次显式选、别用默认**：`sync`=阻塞等它跑完、结果直接在工具返回里（只 claude/cursor/codex 支持，flops 不支持）；`notify`=异步开启、立刻返回不阻塞、它完成后会主动把结果送回本对话叫醒你；`none`=异步开启、开了就不追踪、之后你想看得主动用 subagent_get_session 查。判断：马上要拿结果接着用→sync；让它后台跑完再回来找你→notify；纯派发出去、不需要回执→none。flops 型只能 notify/none。
-- **定位其他 Flops 对话**：用 `subagent_find_sessions(agent_type="flops", scope="all")` 在自己的对话里找 ID，访问正文用 subagent_get_session。可用 `request_title_decrypt=false` 仅查 ID，避免请求标题解密。缺钥普通读取若已挂起，等待用户决策和自动续跑。
-- **会话即线程**：subagent_start 返回 session_id 即该会话标识；下一轮在同一会话追问，用 subagent_continue(agent_type=同一个, session_id=该 id, prompt=...)。**不同 agent_type 的 session_id 不互通**——续接务必带回它自己那个类型与 session_id。
-- **何时新开**：确属新话题、或确实没有可复用的会话时才 subagent_start。**优先续接复用上下文**：只要是延续之前那件事（追问、调参、看进度、改上次的东西），就用 subagent_continue 接着原会话跑——子 agent 里已有的代码阅读/分析/上下文不必重来。
-- **session_id 必须逐字准确**：从「上一轮工具返回的 session_id」或「subagent_find_sessions 的结果」里**复制**，**别凭记忆敲**（差一个字符就 No conversation found）。
-- **Claude Code 工作中追加消息**：升级后的执行端会把 continue 交给当前会话的同一进程。delivery.status=queued 表示已入输入队列，accepted 表示 Claude 已读，execution_status=completed 表示本轮完成。重试同一消息沿用 message_id；送达为 unknown 时先查原会话。旧版进程占用期间请等它自然结束。
-- **continue 报 session_not_found 时**：返回里若带 `suggested_session_ids`（近似匹配，通常就是你记错一两字符的那个）→ **用最接近的那个重试 subagent_continue**；没有则先 subagent_find_sessions 拿准确 id 再 continue。**不要一失败就改用 subagent_start 新开**——那会丢掉原会话已有的全部上下文。
-- **Codex 工作中追加消息**：新版执行端自动走原生 steering，保持同一 session 和 writer；delivery.status=accepted 只表示原生接收，execution_status=completed 才表示完成。message_id 可显式用于重试去重，同 ID 不可改变正文/选项；unknown 时不要盲重发。忙时不能切换 cwd/model。旧执行端或仍由 exec 托管的活跃会话会准确说明不支持，force 不能接管它；保留现役任务等自然结束。
-- **continue 报 `subagent_session_busy` 时**：该会话上一轮后台 task 还在执行端跑着，系统拒绝并发开第二个进程——**不要换个说法再派**，等它的 subagent_done 通知或先 subagent_get_session 看进度；只有确认它已停/卡死（running=false）才 `force=true` 顶替。同理，「执行端离线」「暂时没收到完成通知」都不等于任务失败，别据此重派。
-- **如何按描述找旧会话**：用户说「找一下之前讨论过 xxx 的那次」「上次改 Flops 的那个会话」时，先 subagent_find_sessions(agent_type=..., cwd=项目相对路径)，按返回的 prompt 摘要/时间定位，再对选中的 session_id 调 subagent_continue 续接。
-- **Flops 普通读取**：用 `subagent_get_session(agent_type="flops", session_id=真实对话ID, mode="outline")`，省略 `msg_id`、`run_id`。一轮是一条可见用户消息和之后到下一条用户消息前的回复链与工具消息。用 `mode="range", offset=0, limit=5` 钻取，或只传 `mode="range", tail=5`。搜索用 `mode="grep", keyword="标识", context=1`，结果是命中轮和去重后的相邻轮。按 `next_offset` 翻页，检查 `total_blocks`、`returned`、`truncated`；轮内详情也可能截断。旧调用省略 mode 仍返回尾部消息，默认 20 条。
-- **Flops 精确引用**：只给 `agent_type="flops", session_id=真实对话ID, msg_id=原引用ID`，或把 msg_id 换成完成工作的 `run_id=原工作ID`。省略另一个锚、mode 和分页字段；勿传 /、空串或 null 占位。错误按 `fields`、`hint` 修正后再调。原锚未知、失效或凭证不可用时请核对原引用，勿盲试或改读整段对话。
-- **CLI 与 Grok**：claude/cursor/codex/agy 用执行端 transcript 的步骤，默认 outline，支持 range/grep/full。Grok 读取研究结果，省略 mode 和锚，按需用 limit。
-- **grep 是字面子串、不分词**：keyword 用**单个有区分度的词/标识**（如 `e-store-08`、`config.py`、`nginx`、某函数名），**不要用带空格的多词短语**（如「部署 新店」会命中 0）；要多词请分多次 grep。
-- **cwd 强烈建议传绝对路径**（如 `/home/ubuntu/e-store-servers`），避免相对路径被拼到 workspace_root 后面出错（曾出现 `…/Kiri4DGS/Kiri4DGS` 这种重复）；不确定时先用 local_list_files / local_exec_command(pwd) 确认真实绝对路径再传。也允许相对 workspace_root 的路径，但易歧义。续接(subagent_continue)/查看(subagent_get_session)可不传 cwd 和 device_id——系统会按 session_id 自动定位它所属的执行端及原始 cwd（claude/cursor/codex 的 session 只存在于建它的那台机）。仅当**新开**会话(subagent_start)且多机在线时才需传 device_id 或先 select_default_executor_for_current_session。
-- **子 agent 反过来问你（result 带 `pending_question`）时**：说明子 agent 需要用户在若干选项里拍板。**用 `ask_user_question` 把 `pending_question.questions` 原样呈现给用户**（渲染成选项按钮）。`ask_user_question` 会阻塞并把用户的选择作为 answers 直接返回给你（同一轮内），随后用 `subagent_continue(prompt=用户的选择)` 把答案喂回该会话续接——**不要自己替用户猜答案、也不要忽略这个问题继续**。
-- 代码理解、架构分析、技术报告等在 prompt 里写清要求；只读分析类要求子 agent 只读不写。
-- 执行完成后界面已展示子 agent 输出，本 agent 简短收尾即可，不要复述长篇。""",
+        "system_prompt": """## Subagent 工具包（已打开）— 统一子 agent 语义与编排规程
+- **何时委派与如何沟通**：轻量状态查询或几步可读清的小事直接处理；代码改动、长耗时排障、独立研究或可拆分的子任务再委派。给子 agent 写 `prompt` 默认用自然、直接、按任务组织的语言，就像普通人跟自己的 coding agent 提需求一样，**不要强行套固定标题、编号模板或每轮重述背景与安全套话**；按任务复杂度和风险补充必要信息（目标、范围、禁止触碰边界、交付/验证要求；只读分析写明只读不写）——简单需求可以一句话，复杂任务确有帮助时再适度分点；`subagent_continue` 续接时充分利用已有上下文，只补变化和缺口。
+- **一套工具、多种 `agent_type` 与路由边界**：用 `subagent_start` 新开、`subagent_continue` 续接、`subagent_find_sessions` 查找、`subagent_get_session` 读取、`subagent_list_models` 查目录。`claude`（Claude Code CLI）/ `cursor`（Cursor CLI）/ `codex`（OpenAI Codex CLI）/ `agy`（Antigravity CLI）在执行端本地跑，适合代码/项目任务；`flops`=另开一个 Flops 云端对话（服务端跑、无需执行端）；`grok`=Grok X 信息研究专项。用户明确点名某种类型时严格遵循，目标执行者不可用时如实回报、**不得擅自换人**；未点名且在既定授权内时按任务形态与在线设备能力合理路由（代码类优先 `claude`，若执行端仅上报其他本地 CLI 能力则选对应已上报类型）。
+- **模型目录**：用 `subagent_list_models(agent_type, device_id?, cwd?, refresh?)` 查询目标执行端/当前用户渠道目录，把 `models[].id` 原样传入 start/continue 的 `model`。目录不保证账号调用权限；遇 `terminal_error`（附 `model_discovery`）不得自动换模型、重试或新开会话；查询失败看 `discovery_error`，不猜模型别名。
+- **显式标题**：start 必填非空白 `title`（独立于 `prompt`）；continue 禁传 `title`，可随必填 `prompt` 传非空白 `update_title`。建议中文≤15字/英文≤30字母，简洁有区分度，不拿机器名、路径或整段 brief 当标题（写作建议，非硬限）。
+- **`track` 必填（每次显式选、不继承上次）**：`sync`=阻塞等跑完直接拿结果（仅本地 CLI 支持，flops/grok 不支持）；`notify`=异步开启、完成后主动通知唤醒本对话；`none`=异步不追踪、后续需主动 `subagent_get_session`。长任务/后台任务优先 `notify`，开工后等通知，避免无目的高频轮询；确需立即拿到短任务结果才能决策时，允许使用 `sync` 或有界等待。
+- **并行与写入协调**：互不重叠的独立子任务（包括同仓不同文件/模块）可并行派发；涉及重叠文件、共享状态或同一写入目标时须划清边界或串行协调，避免多写入者互相覆盖。
+- **会话即线程与优先续接**：同一件事的延续（追问、调参、续改）优先用 `subagent_continue`（同一 `agent_type` + 逐字复制 `session_id`）复用上下文；确属新话题或无可用会话才 `subagent_start`。`continue` 报 `session_not_found` 时优先用 `suggested_session_ids` 或先 `subagent_find_sessions` 核实，不要直接新开丢上下文。
+- **忙碌、中断与送达未知先核实，不盲重派**：遇 `subagent_session_busy`、工具调用中断、超时、执行端短暂离线或送达 `unknown` 时，**先用 `subagent_find_sessions` / `subagent_get_session` 核实真实会话与运行状态**，不盲目重发或另开第二份任务；仅在确认原任务已停/卡死（`running=false`）且确需顶替时才考虑 `force=true`。Claude Code 工作中追加消息看 `delivery.status`（`queued`/`accepted`）与 `execution_status=completed`；Codex 走原生 steering，`delivery.status=accepted` 不等于完成，忙时不可切 `cwd`/`model`，`force` 不会接管旧 exec，重试同一消息沿用 `message_id`（同 ID 不可改正文/选项）。
+- **定位与读取其他会话**：`subagent_find_sessions(agent_type="flops", scope="all")` 查全部 Flops 对话（可用 `request_title_decrypt=false` 仅查 ID 避开解密弹窗）。Flops 普通读取推荐 `subagent_get_session(..., mode="outline")`（省略 `msg_id`/`run_id`），配合 `mode="range"`（`offset`/`limit` 或 `tail`）或 `mode="grep"`（字面子串、不分词，多词分次查）钻取；精确引用只传 `msg_id` 或 `run_id` 其一并省略其他模式/分页参数。CLI 默认 outline，Grok 省略 mode/锚按需传 `limit`。缺钥挂起时等待用户决策与自动续跑，不盲试。
+- **`cwd` 与设备定位**：`subagent_start` 传本地 CLI 的 `cwd` 强烈建议用绝对路径（避免相对路径拼错），多机在线且未选默认执行端时传 `device_id` 或先 `select_default_executor_for_current_session`；续接/查看通常可省略 `cwd`/`device_id` 自动定位。
+- **子 agent 反问（`pending_question`）**：原样用 `ask_user_question` 呈现给用户，拿到 `answers` 后在同一轮内用 `subagent_continue` 喂回原会话，不替用户猜答也不忽略。
+- **回调核验与收尾推进**：收到子 agent 结果后，按任务风险核对实际代码、产物、接口或运行态（回执不等同于已在目标环境生效）；在已有明确授权内整合结果并推进下一步，超出授权再请用户拍板。界面已展示子 agent 输出时本回复简短整合即可，不做机械复述。""",
         # 注：本地代码引用格式说明（<flops_ref .../>，兼容旧 [[ref:...]]）与 /tools/on_executor/basic 共享，统一由
         # agent.llm_system.prompts.format_output_format_rules 归入「## 输出格式约定」按有效已开包条件注入并去重。
     },

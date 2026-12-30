@@ -2,6 +2,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSlug from 'rehype-slug';
 import remarkDocsCallouts, { normalizeDocsContainers } from '../src/utils/remarkDocsCallouts.js';
+import { splitDocsTabs } from '../src/utils/docsTabs.js';
 
 function textOf(node) {
   if (node.type === 'text') return node.value;
@@ -10,7 +11,8 @@ function textOf(node) {
 
 // 复用 Docs.jsx 已有的渲染依赖与插件顺序，不用正则猜测 Markdown 标题或锚点。
 export function describeMarkdown(source) {
-  const markdown = normalizeDocsContainers(source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'));
+  const cleanSource = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const markdown = normalizeDocsContainers(cleanSource);
   const headings = [];
   let paragraph = '';
   function collectMetadata() {
@@ -27,11 +29,14 @@ export function describeMarkdown(source) {
       node.children?.forEach(visit);
     };
   }
-  ReactMarkdown({
-    children: markdown,
-    remarkPlugins: [remarkGfm, remarkDocsCallouts],
-    rehypePlugins: [[rehypeSlug, { prefix: 'docs-' }], collectMetadata],
-  });
+  for (const segment of splitDocsTabs(cleanSource)) {
+    if (segment.type !== 'markdown') continue;
+    ReactMarkdown({
+      children: normalizeDocsContainers(segment.content),
+      remarkPlugins: [remarkGfm, remarkDocsCallouts],
+      rehypePlugins: [[rehypeSlug, { prefix: 'docs-' }], collectMetadata],
+    });
+  }
   const characters = Array.from(paragraph);
   const summary = characters.slice(0, 200).join('') + (characters.length > 200 ? '…' : '');
   return { markdown, summary, headings };

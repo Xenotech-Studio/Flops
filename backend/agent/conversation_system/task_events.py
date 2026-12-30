@@ -361,6 +361,37 @@ def _format_subagent_done_as_meta_user_content(event: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_subagent_handoff_as_meta_user_content(event: Dict[str, Any]) -> str:
+    """跨对话续接接管（superseded）→ 原发起对话的 isMeta 正文。
+
+    仅告知原发起对话控制权已交接、后续结果将发往新对话；不冒充任务完成，
+    绝不携带接管方对话的 ID、标题、正文或任何私密信息。"""
+    sid = str(event.get("session_id") or "").strip()
+    kind = str(event.get("subagent_kind") or "agy").strip() or "agy"
+    observed_at = str(event.get("observed_at") or "").strip()
+    _kind_label = {
+        "flops": "Flops 对话",
+        "claude": "Claude Code",
+        "cursor": "Cursor",
+        "codex": "Codex CLI",
+        "agy": "Antigravity CLI",
+    }.get(kind, kind)
+
+    lines: List[str] = [f"【子 agent 已由其他对话续接 · {_kind_label}】"]
+    if sid:
+        lines.append(f"- session_id: {sid}  (agent_type={kind})")
+    lines.append("- 状态: superseded（已由其他对话续接，不代表任务已完成）")
+    if observed_at:
+        lines.append(f"- 交接时间: {observed_at}")
+    lines.append("")
+    lines.append("已由其他对话续接，后续结果将发往新对话；本对话不会再收到该回合的自动完成通知。")
+    lines.append(
+        f"本事件仅表示续接交接，不代表任务已完成。如需查看该会话当前状态："
+        f"subagent_get_session(agent_type=\"{kind}\", session_id=\"" + (sid or "…") + "\")。"
+    )
+    return "\n".join(lines)
+
+
 def _format_conversation_activity_as_meta_user_content(event: Dict[str, Any]) -> str:
     """被订阅的对话跑完一轮 → isMeta 正文（多对多订阅 fan-out）。
 
@@ -603,6 +634,8 @@ def _format_task_event_as_meta_user_content(event: Dict[str, Any]) -> Any:
         return _format_wechat_message_as_meta_user_content(event)
     if _kind == "subagent_done":
         return _format_subagent_done_as_meta_user_content(event)
+    if _kind == "subagent_handoff":
+        return _format_subagent_handoff_as_meta_user_content(event)
     if _kind == "conversation_activity":
         return _format_conversation_activity_as_meta_user_content(event)
     if _kind == "conversation_access_result":

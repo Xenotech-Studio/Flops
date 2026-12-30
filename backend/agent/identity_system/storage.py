@@ -43,6 +43,236 @@ CONVERSATION_MEMORY_IMPRESSION_SEGMENTS_MAX = 80
 
 AGENT_RECORD_VERSION = 1
 
+_AGENT_RECORD_CAS_MAX_RETRIES = 8
+
+
+class AgentRecordConflictError(RuntimeError):
+    """乐观并发写冲突：目标 agent 记录或目标字段在读改写期间已被其他写入者更新。"""
+
+
+def _field_text_sha256(text: str) -> str:
+    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _parse_agent_record_raw(raw: Any) -> Optional[Dict[str, Any]]:
+    """仅解析 Redis 中 agent JSON 原始结构，不解密任何密文字段。"""
+    if raw is None:
+        return None
+    s = _decode_redis_str(raw)
+    if not s.strip():
+        return None
+    try:
+        d = json.loads(s)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    return cast(Dict[str, Any], d)
+
+
+def _read_plain_field_from_raw(raw_rec: Dict[str, Any], plain_key: str, ct_key: str) -> Any:
+    """从原始记录读取单个受保护字段的明文（仅按需解密该字段，不触碰其他密文字段）。"""
+    if ct_key in raw_rec:
+        from agent.crypto_system.crypto_context import get_active_kagent
+        from agent.identity_system.crypto import decrypt_agent_record_for_use
+
+        k_agent = get_active_kagent()
+        if k_agent is None:
+            raise RuntimeError(
+                "write to encrypted agent requires active K_agent in contextvar "
+                "(set via set_active_kagent() before updating encrypted fields)"
+            )
+        sub = decrypt_agent_record_for_use({ct_key: raw_rec[ct_key]}, k_agent)
+        val: Any = sub.get(plain_key)
+        if isinstance(val, str) and val.startswith(f"[encrypted {plain_key} — decrypt failed:"):
+            raise RuntimeError(val)
+        if isinstance(val, dict):
+            val_dict = cast(Dict[str, Any], val)
+            if "_decrypt_failed" in val_dict:
+                raise RuntimeError(f"decrypt failed for {plain_key}")
+            return val_dict
+        return val
+    return raw_rec.get(plain_key)
+
+
+def _write_field_into_raw(raw_rec: Dict[str, Any], plain_key: str, ct_key: str, value: Any) -> None:
+    """只更新原始记录中的单个目标字段；加密记录仅重加密该字段，其他密文字段原字节保留。"""
+    is_enc = bool(raw_rec.get("encrypted"))
+    k_agent: Optional[bytes] = None
+    if is_enc:
+        from agent.crypto_system.crypto_context import get_active_kagent
+
+        k_agent = get_active_kagent()
+        if k_agent is None:
+            raise RuntimeError(
+                "write to encrypted agent requires active K_agent in contextvar "
+                "(set via set_active_kagent() before _save_agent_record)"
+            )
+    raw_rec.pop(plain_key, None)
+    raw_rec.pop(ct_key, None)
+    if value is None or value == "" or value == {}:
+        return
+    if is_enc:
+        from agent.identity_system.crypto import encrypt_agent_record_for_storage
+
+        assert k_agent is not None
+        enc = encrypt_agent_record_for_storage({plain_key: value}, k_agent)
+        raw_rec[ct_key] = enc[ct_key]
+    else:
+        raw_rec[plain_key] = value
+
+
+def _redis_watch_error_type() -> Tuple[type[BaseException], ...]:
+    try:
+        from redis.exceptions import WatchError
+
+        return (WatchError,)
+    except Exception:
+        return ()
+
+
+def _update_agent_record_atomic(
+    r: "SyncRedisLike",
+    user_id: str,
+    agent_id: str,
+    mutator: Callable[[Optional[Dict[str, Any]]], Dict[str, Any]],
+    *,
+    expected_updated_at: Optional[str] = None,
+    require_atomic: bool = False,
+    max_retries: int = _AGENT_RECORD_CAS_MAX_RETRIES,
+) -> Dict[str, Any]:
+    """使用 Redis WATCH/MULTI/EXEC 原子更新 agent 记录，防止并发读写互相覆盖。
+
+    - mutator 接收当前原始 JSON dict（或 None），只原地/拷贝修改目标字段，不重加密未触碰字段；
+    - 若提供 expected_updated_at，发现版本变化即抛 AgentRecordConflictError，不强行覆盖；
+    - 并发冲突（WatchError）时，在未指定 expected_updated_at 的情况下基于最新记录重试，
+      由 mutator 内的目标字段期望校验决定是安全合并（改不同字段）还是拒绝冲突（改同一字段）；
+    - 当 require_atomic=True 或提供 expected_updated_at 时，若 Redis 客户端不支持
+      pipeline(WATCH/MULTI/EXEC)，直接抛 RuntimeError，绝不静默降级为非原子读写。
+    """
+    uid = (user_id or "").strip()
+    aid = (agent_id or "").strip()
+    if not uid or not aid:
+        raise ValueError("user_id and agent_id are required")
+    key = _agent_record_key(uid, aid)
+    set_key = _user_agents_set_key(uid)
+    watch_errors = _redis_watch_error_type()
+    pipeline_fn = getattr(r, "pipeline", None)
+    has_pipeline = callable(pipeline_fn)
+    must_be_atomic = require_atomic or (expected_updated_at is not None)
+
+    def _apply_on_raw(raw_bytes: Any) -> Dict[str, Any]:
+        raw_rec = _parse_agent_record_raw(raw_bytes)
+        if expected_updated_at is not None:
+            cur_ts = str((raw_rec or {}).get("updated_at") or "")
+            if cur_ts != expected_updated_at:
+                raise AgentRecordConflictError(
+                    f"agent record updated_at mismatch for {uid}/{aid}: "
+                    f"expected={expected_updated_at!r}, actual={cur_ts!r}"
+                )
+        updated = dict(mutator(dict(raw_rec) if raw_rec is not None else None))
+        updated.setdefault("version", AGENT_RECORD_VERSION)
+        updated["agent_id"] = aid
+        now = utc_iso()
+        updated.setdefault("created_at", now)
+        updated["updated_at"] = now
+        return updated
+
+    if not has_pipeline:
+        if must_be_atomic:
+            raise RuntimeError(
+                "atomic agent record update requires Redis client supporting pipeline(WATCH/MULTI/EXEC)"
+            )
+        updated = _apply_on_raw(r.get(key))
+        r.set(key, json.dumps(updated, ensure_ascii=False))
+        r.sadd(set_key, aid)
+        return updated
+
+    for _attempt in range(max(1, int(max_retries))):
+        pipe = r.pipeline(transaction=True)
+        if not (
+            callable(getattr(pipe, "watch", None))
+            and callable(getattr(pipe, "multi", None))
+            and callable(getattr(pipe, "execute", None))
+        ):
+            if must_be_atomic:
+                raise RuntimeError(
+                    "atomic agent record update requires pipeline supporting watch/multi/execute"
+                )
+            updated = _apply_on_raw(r.get(key))
+            r.set(key, json.dumps(updated, ensure_ascii=False))
+            r.sadd(set_key, aid)
+            return updated
+        try:
+            pipe.watch(key)
+            updated = _apply_on_raw(pipe.get(key))
+            payload = json.dumps(updated, ensure_ascii=False)
+            pipe.multi()
+            pipe.set(key, payload)
+            pipe.sadd(set_key, aid)
+            pipe.execute()
+            return updated
+        except watch_errors:
+            if expected_updated_at is not None:
+                raise AgentRecordConflictError(
+                    f"agent record modified concurrently for {uid}/{aid}"
+                ) from None
+            continue
+        finally:
+            try:
+                pipe.reset()
+            except Exception:
+                pass
+
+    raise AgentRecordConflictError(
+        f"agent record concurrent update retries exhausted for {uid}/{aid}"
+    )
+
+
+def get_agentf_snapshot(
+    r: "Optional[SyncRedisLike]", user_id: str, relpath: str
+) -> Tuple[str, str, str]:
+    """读取目标逻辑文件的一致性快照：(正文, record.updated_at, 正文 sha256)。
+
+    对正常 ``agent:{uid}:{aid}`` 记录字段仅执行一次 Redis GET，确保返回的 ``updated_at`` 与正文
+    严格来自同一版本，不会因两次读取之间的并发写入而产生版本与正文错配。
+    仅当目标是 ``SOUL.md`` 且记录内 ``soul`` 为空时，才会额外只读回退旧键
+    ``agentf:{uid}/{aid}/SOUL.md``（旧键无独立版本号，写回时依赖 ``expected_text`` /
+    ``expected_field_sha256`` 校验；``_write_agent_soul`` 具备一致的旧键回退校验）。
+    """
+    if not r:
+        return "", "", _field_text_sha256("")
+    rel = normalize_agentf_file_param(relpath)
+    kind, agent_id, day_key = validate_agentf_relpath(rel)
+    uid = (user_id or "").strip()
+    if not _is_valid_agent_id_token(agent_id):
+        return "", "", _field_text_sha256("")
+
+    raw_rec = _parse_agent_record_raw(r.get(_agent_record_key(uid, agent_id)))
+    updated_at = str((raw_rec or {}).get("updated_at") or "")
+    text = ""
+    if raw_rec is not None:
+        if kind == "memory_long":
+            v = _read_plain_field_from_raw(raw_rec, "memory", "memory_ciphertext")
+            text = v.strip() if isinstance(v, str) else ""
+        elif kind == "memory_recent":
+            v = _read_plain_field_from_raw(raw_rec, "memory_recent", "memory_recent_ciphertext")
+            text = v.strip() if isinstance(v, str) else ""
+        elif kind == "memory_day":
+            v = _read_plain_field_from_raw(raw_rec, "memory_days", "memory_days_ciphertext")
+            if isinstance(v, dict):
+                dv = cast(Dict[Any, Any], v).get(day_key or "", "")
+                text = dv.strip() if isinstance(dv, str) else ""
+        elif kind == "soul":
+            v = _read_plain_field_from_raw(raw_rec, "soul", "soul_ciphertext")
+            text = v.strip() if isinstance(v, str) else ""
+    if kind == "soul" and not text:
+        leg = _read_legacy_agentf_soul_file(r, uid, agent_id)
+        if leg.strip():
+            text = leg.strip()
+    return text, updated_at, _field_text_sha256(text)
+
 # agent_id 为单段安全标识（与 SOUL 路径一致）
 _AGENTF_SOUL_PATH_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})/SOUL\.md$")
 _AGENTF_MEMORY_PATH_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})/MEMORY\.md$")
@@ -586,7 +816,7 @@ def read_agent_memory_text_by_recall_source(
     return ""
 
 
-def _save_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str, rec: Dict[str, Any]) -> None:
+def _save_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str, rec: Dict[str, Any]) -> None:  # pyright: ignore[reportUnusedFunction] —— 兼容历史直调保留，常规写路径已统一走 _update_agent_record_atomic
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
     if not uid or not aid:
@@ -615,7 +845,16 @@ def _save_agent_record(r: "SyncRedisLike", user_id: str, agent_id: str, rec: Dic
     r.sadd(_user_agents_set_key(uid), aid)
 
 
-def _write_agent_soul(r: "SyncRedisLike", user_id: str, agent_id: str, soul: str) -> None:
+def _write_agent_soul(
+    r: "SyncRedisLike",
+    user_id: str,
+    agent_id: str,
+    soul: str,
+    *,
+    expected_text: Optional[str] = None,
+    expected_field_sha256: Optional[str] = None,
+    expected_updated_at: Optional[str] = None,
+) -> None:
     """soul 已为 strip 后正文；空串表示删除 agent 记录并从 SET 移除。"""
     uid = (user_id or "").strip()
     aid = (agent_id or "").strip()
@@ -623,7 +862,21 @@ def _write_agent_soul(r: "SyncRedisLike", user_id: str, agent_id: str, soul: str
         raise ValueError("user_id and agent_id are required")
     set_key = _user_agents_set_key(uid)
     rec_key = _agent_record_key(uid, aid)
+    want_sha = expected_field_sha256
+    if want_sha is None and expected_text is not None:
+        want_sha = _field_text_sha256(expected_text)
     if not soul:
+        if expected_updated_at is not None or want_sha is not None:
+            raw_rec = _parse_agent_record_raw(r.get(rec_key))
+            if expected_updated_at is not None and str((raw_rec or {}).get("updated_at") or "") != expected_updated_at:
+                raise AgentRecordConflictError(f"soul delete updated_at conflict for {uid}/{aid}")
+            if want_sha is not None:
+                cur_soul = _read_plain_field_from_raw(raw_rec, "soul", "soul_ciphertext") if raw_rec else ""
+                cur_str = cur_soul.strip() if isinstance(cur_soul, str) else ""
+                if not cur_str:
+                    cur_str = _read_legacy_agentf_soul_file(r, uid, aid)
+                if _field_text_sha256(cur_str) != want_sha:
+                    raise AgentRecordConflictError(f"soul delete content conflict for {uid}/{aid}")
         r.delete(rec_key)
         r.srem(set_key, aid)
         try:
@@ -633,23 +886,27 @@ def _write_agent_soul(r: "SyncRedisLike", user_id: str, agent_id: str, soul: str
         if aid == "default":
             r.delete(f"agentf:{uid}/{_LEGACY_SOUL_REDIS_SUFFIX}")
         return
-    existing = _load_agent_record(r, uid, aid)
-    if existing:
-        existing["soul"] = soul
-        _save_agent_record(r, uid, aid, existing)
-    else:
-        now = utc_iso()
-        _save_agent_record(
-            r,
-            uid,
-            aid,
-            {
-                "version": AGENT_RECORD_VERSION,
-                "soul": soul,
-                "created_at": now,
-                "updated_at": now,
-            },
-        )
+
+    def _mutate(raw_rec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        rec = dict(raw_rec) if raw_rec is not None else {"version": AGENT_RECORD_VERSION}
+        if want_sha is not None:
+            cur_val = _read_plain_field_from_raw(rec, "soul", "soul_ciphertext") if raw_rec is not None else ""
+            cur_str = cur_val.strip() if isinstance(cur_val, str) else ""
+            if not cur_str:
+                cur_str = _read_legacy_agentf_soul_file(r, uid, aid)
+            if _field_text_sha256(cur_str) != want_sha:
+                raise AgentRecordConflictError(f"soul modified concurrently for {uid}/{aid}")
+        _write_field_into_raw(rec, "soul", "soul_ciphertext", soul)
+        return rec
+
+    _update_agent_record_atomic(
+        r,
+        uid,
+        aid,
+        _mutate,
+        expected_updated_at=expected_updated_at,
+        require_atomic=(want_sha is not None or expected_updated_at is not None),
+    )
 
 
 def _read_legacy_agentf_soul_file(r: "SyncRedisLike", user_id: str, agent_id: str) -> str:
@@ -871,10 +1128,22 @@ def get_agentf_text(r: "Optional[SyncRedisLike]", user_id: str, relpath: str) ->
     return ""
 
 
-def set_agentf_text(r: "SyncRedisLike", user_id: str, relpath: str, text: str) -> str:
+def set_agentf_text(
+    r: "SyncRedisLike",
+    user_id: str,
+    relpath: str,
+    text: str,
+    *,
+    expected_text: Optional[str] = None,
+    expected_field_sha256: Optional[str] = None,
+    expected_updated_at: Optional[str] = None,
+) -> str:
     """
-    写入逻辑文件。SOUL：超长抛 ValueError；仅空白则删除该 agent 记录并从 SET 移除。
+    写入逻辑文件（经 Redis WATCH/MULTI/EXEC 原子字段级合并，保留非目标密文字段不变）。
+    SOUL：超长抛 ValueError；仅空白则删除该 agent 记录并从 SET 移除。
     MEMORY / MEMORY_RECENT / 按日文件：空白则清除对应字段；按日写入时会裁剪为最近 7 个日历日。
+    传入 expected_text / expected_field_sha256 / expected_updated_at 时开启乐观并发冲突检查，
+    目标字段被他人并发修改时抛 AgentRecordConflictError，绝不覆盖他人新写入。
     """
     if not isinstance(text, str):  # pyright: ignore[reportUnnecessaryIsInstance] —— 类型标注是契约，运行时防误传非法类型
         raise ValueError("content must be a string")
@@ -886,9 +1155,19 @@ def set_agentf_text(r: "SyncRedisLike", user_id: str, relpath: str, text: str) -
         raise ValueError(f"content exceeds max length ({limit} characters)")
     stripped = normalized.strip()
     uid = (user_id or "").strip()
+    want_sha = expected_field_sha256
+    if want_sha is None and expected_text is not None:
+        want_sha = _field_text_sha256(expected_text)
 
     if kind == "soul":
-        _write_agent_soul(r, uid, agent_id, stripped)
+        _write_agent_soul(
+            r,
+            uid,
+            agent_id,
+            stripped,
+            expected_field_sha256=want_sha,
+            expected_updated_at=expected_updated_at,
+        )
         try:
             r.delete(agentf_redis_key(uid, rel))
         except ValueError:
@@ -898,41 +1177,58 @@ def set_agentf_text(r: "SyncRedisLike", user_id: str, relpath: str, text: str) -
         return stripped
 
     ensure_agent_soul_file_exists(r, uid, agent_id)
-    rec = _load_agent_record(r, uid, agent_id)
-    if not rec:
-        raise ValueError("agent record missing")
 
-    if kind == "memory_long":
-        if stripped:
-            rec["memory"] = stripped
+    def _mutate(raw_rec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not raw_rec:
+            raise ValueError("agent record missing")
+        rec = dict(raw_rec)
+        if kind == "memory_long":
+            if want_sha is not None:
+                cur_val = _read_plain_field_from_raw(rec, "memory", "memory_ciphertext")
+                cur_str = cur_val if isinstance(cur_val, str) else ""
+                if _field_text_sha256(cur_str) != want_sha:
+                    raise AgentRecordConflictError(f"memory modified concurrently for {uid}/{agent_id}")
+            _write_field_into_raw(rec, "memory", "memory_ciphertext", stripped or None)
+        elif kind == "memory_recent":
+            if want_sha is not None:
+                cur_val = _read_plain_field_from_raw(rec, "memory_recent", "memory_recent_ciphertext")
+                cur_str = cur_val if isinstance(cur_val, str) else ""
+                if _field_text_sha256(cur_str) != want_sha:
+                    raise AgentRecordConflictError(f"memory_recent modified concurrently for {uid}/{agent_id}")
+            _write_field_into_raw(rec, "memory_recent", "memory_recent_ciphertext", stripped or None)
+        elif kind == "memory_day":
+            raw_md = _read_plain_field_from_raw(rec, "memory_days", "memory_days_ciphertext")
+            md: Dict[str, str] = {}
+            if isinstance(raw_md, dict):
+                for k_raw, v_raw in cast(Dict[Any, Any], raw_md).items():
+                    if isinstance(v_raw, str):
+                        md[str(k_raw)] = v_raw
+            dk = day_key or ""
+            if want_sha is not None:
+                cur_day = md.get(dk, "")
+                if _field_text_sha256(cur_day) != want_sha:
+                    raise AgentRecordConflictError(f"memory_days[{dk}] modified concurrently for {uid}/{agent_id}")
+            if stripped:
+                md[dk] = stripped
+            else:
+                md.pop(dk, None)
+            tmp_rec: Dict[str, Any] = {"memory_days": md}
+            _prune_memory_days_in_record(tmp_rec, keep_last=7)
+            pruned_md = tmp_rec.get("memory_days")
+            _write_field_into_raw(rec, "memory_days", "memory_days_ciphertext", pruned_md if pruned_md else None)
+            rec.pop("memory_day_conv_snippets", None)
         else:
-            rec.pop("memory", None)
-    elif kind == "memory_recent":
-        if stripped:
-            rec["memory_recent"] = stripped
-        else:
-            rec.pop("memory_recent", None)
-    elif kind == "memory_day":
-        md = _memory_days_from_record(rec)
-        dk = day_key or ""
-        if stripped:
-            md[dk] = stripped
-        else:
-            md.pop(dk, None)
-        md_clean: Dict[str, str] = {}
-        for k, v in md.items():
-            t = (v or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-            if t:
-                md_clean[k] = t
-        if md_clean:
-            rec["memory_days"] = md_clean
-        else:
-            rec.pop("memory_days", None)
-        _prune_memory_days_in_record(rec, keep_last=7)
-    else:
-        raise ValueError("unsupported agentf path kind")
+            raise ValueError("unsupported agentf path kind")
+        return rec
 
-    _save_agent_record(r, uid, agent_id, rec)
+    _update_agent_record_atomic(
+        r,
+        uid,
+        agent_id,
+        _mutate,
+        expected_updated_at=expected_updated_at,
+        require_atomic=(want_sha is not None or expected_updated_at is not None),
+    )
     return stripped
 
 
@@ -1064,24 +1360,34 @@ def set_agent_profile(
         return get_agent_profile(r, uid, aid)
 
     ensure_agent_soul_file_exists(r, uid, aid)
-    rec = _load_agent_record(r, uid, aid)
-    if not rec:
-        raise ValueError("agent record missing after ensure")
+    dn_clean = (
+        _normalize_agent_profile_field(display_name, AGENT_DISPLAY_NAME_MAX_CHARS, "display_name")
+        if display_name is not None
+        else None
+    )
+    cn_clean = (
+        _normalize_agent_profile_field(call_name, AGENT_CALL_NAME_MAX_CHARS, "call_name")
+        if call_name is not None
+        else None
+    )
 
-    if display_name is not None:
-        dn = _normalize_agent_profile_field(display_name, AGENT_DISPLAY_NAME_MAX_CHARS, "display_name")
-        if dn:
-            rec["display_name"] = dn
-        else:
-            rec.pop("display_name", None)
-    if call_name is not None:
-        cn = _normalize_agent_profile_field(call_name, AGENT_CALL_NAME_MAX_CHARS, "call_name")
-        if cn:
-            rec["call_name"] = cn
-        else:
-            rec.pop("call_name", None)
+    def _mutate(raw_rec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not raw_rec:
+            raise ValueError("agent record missing after ensure")
+        rec = dict(raw_rec)
+        if dn_clean is not None:
+            if dn_clean:
+                rec["display_name"] = dn_clean
+            else:
+                rec.pop("display_name", None)
+        if cn_clean is not None:
+            if cn_clean:
+                rec["call_name"] = cn_clean
+            else:
+                rec.pop("call_name", None)
+        return rec
 
-    _save_agent_record(r, uid, aid, rec)
+    _update_agent_record_atomic(r, uid, aid, _mutate)
     return get_agent_profile(r, uid, aid)
 
 
@@ -1224,7 +1530,7 @@ def get_agent_memory_system_section_text(
     按窗口等比上限裁注入版本；存储原文不动。0 表示不限（run 外预览/诊断路径的旧行为）。
     """
     from agent.llm_system.prompts import (
-        clip_injection_middle,
+        clip_memory_with_pinned_blocks,
         format_agent_memory_system_section,
         identity_injection_limits,
         memory_injection_retrieval_hint,
@@ -1256,7 +1562,7 @@ def get_agent_memory_system_section_text(
 
         def clip_memory_layer(layer: str, text: str) -> str:
             cap, original, file_name = layers[layer]
-            return clip_injection_middle(
+            return clip_memory_with_pinned_blocks(
                 text,
                 cap,
                 original_chars=original,

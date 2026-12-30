@@ -215,15 +215,45 @@ def dream_snapshot_meta(r: Any, uid: str, aid: str, ts: str) -> Optional[Dict[st
     return out
 
 
-def restore_dream_snapshot(r: Any, uid: str, aid: str, ts: str) -> Dict[str, Any]:
-    """把某份快照的记忆密文字段写回 agent record（**回滚**）。
+def restore_dream_snapshot(
+    r: Any,
+    uid: str,
+    aid: str,
+    ts: str,
+    *,
+    expected_updated_at: Optional[str] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """把某份快照的记忆密文字段经原子 WATCH/MULTI/EXEC 写回 agent record（**回滚**）。
 
     直接搬密文、**不需 K_agent、不经 _save_agent_record 的重加密**——快照里就是已加密态，
     原样写回即可。只覆盖 _DREAM_SNAPSHOT_CIPHERTEXT_FIELDS 中快照实际含有的字段；
     不动 encrypted / k_agent_blob / 其它元数据（仅刷新 updated_at）。
 
+    安全边界：
+    - 默认走**条件回滚**：必须提供当前 live record 的 ``expected_updated_at``，缺失或过期一律拒绝，
+      防止把快照之后的新写入无条件回滚覆盖；
+    - 仅当管理员确需紧急无条件覆盖时才允许显式传 ``force=True``；
+    - 无论是否 ``force``，一律强制 ``require_atomic=True``（WATCH/MULTI/EXEC 原子写，不静默退化）。
+
     返回 {ok, restored: [字段名], note}。
     """
+    from agent.identity_system.storage import (
+        AgentRecordConflictError,
+        _update_agent_record_atomic,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    want_updated_at: Optional[str] = (
+        expected_updated_at.strip()
+        if isinstance(expected_updated_at, str) and expected_updated_at.strip()
+        else None
+    )
+    if not force and want_updated_at is None:
+        return {
+            "ok": False,
+            "note": "条件回滚必须提供 expected_updated_at（避免覆盖快照后的新写入；若确需无条件回滚请显式传 force=True）",
+        }
+
     snap_key = _dream_snapshot_key(uid, aid, ts)
     try:
         raw_snap = r.get(snap_key)
@@ -238,22 +268,38 @@ def restore_dream_snapshot(r: Any, uid: str, aid: str, ts: str) -> Dict[str, Any
     except Exception as e:
         return {"ok": False, "note": f"快照解析失败: {e}"}
 
-    rec = _load_raw_agent_record(r, uid, aid)
-    if not rec:
-        return {"ok": False, "note": "agent record 不存在"}
-
-    restored: List[str] = []
-    for f in _DREAM_SNAPSHOT_CIPHERTEXT_FIELDS:
-        if isinstance(snap.get(f), str):
-            rec[f] = snap[f]
-            restored.append(f)
-    if not restored:
+    fields_to_restore: Dict[str, str] = {
+        f: snap[f]
+        for f in _DREAM_SNAPSHOT_CIPHERTEXT_FIELDS
+        if isinstance(snap.get(f), str)
+    }
+    if not fields_to_restore:
         return {"ok": False, "note": "快照里没有可回滚的记忆密文字段"}
-    rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+    def _mutate_restore(raw_rec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not raw_rec:
+            raise KeyError("agent record 不存在")
+        rec = dict(raw_rec)
+        for f, ct in fields_to_restore.items():
+            rec[f] = ct
+        return rec
+
     try:
-        r.set(_agent_record_key(uid, aid), json.dumps(rec, ensure_ascii=False))
+        _update_agent_record_atomic(
+            r,
+            uid,
+            aid,
+            _mutate_restore,
+            expected_updated_at=want_updated_at,
+            require_atomic=True,
+        )
+    except KeyError:
+        return {"ok": False, "note": "agent record 不存在"}
+    except AgentRecordConflictError as e:
+        return {"ok": False, "note": f"回滚并发冲突（已取消，未覆盖新写入）: {e}"}
     except Exception as e:
         return {"ok": False, "note": f"写回 record 失败: {e}"}
+    restored = list(fields_to_restore.keys())
     return {"ok": True, "restored": restored, "note": f"已从 {ts} 回滚 {len(restored)} 个字段"}
 
 
@@ -425,7 +471,7 @@ def _execute_dream_tool(
             backup_state["key"] = snap_key
             _log_line(log_f, f"lazy-backup -> {snap_key}")
         try:
-            set_agentf_text(r, uid, path, new_full)
+            set_agentf_text(r, uid, path, new_full, expected_text=current)
             applied.add(label)
             return json.dumps(
                 {

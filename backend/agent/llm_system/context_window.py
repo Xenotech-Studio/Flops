@@ -13,7 +13,7 @@ try:
 except ImportError:
     _flops_config = None
 
-WindowSource = Literal["provider", "node", "admin", "platform_query", "manual", "litellm", "default"]
+WindowSource = Literal["provider", "third_party_catalog", "node", "admin", "platform_query", "manual", "litellm", "default"]
 
 
 class ContextWindowInfo(TypedDict):
@@ -24,7 +24,7 @@ class ContextWindowInfo(TypedDict):
 
 
 def window_info(tokens: int, source: WindowSource) -> ContextWindowInfo:
-    return {"tokens": tokens, "source": source, "is_fallback": source in ("platform_query", "manual", "litellm", "default")}
+    return {"tokens": tokens, "source": source, "is_fallback": source in ("third_party_catalog", "platform_query", "manual", "litellm", "default")}
 
 
 def default_context_window_info() -> ContextWindowInfo:
@@ -66,13 +66,13 @@ def model_context_window_info(
             admin = None
     if admin:
         return window_info(admin, "admin")
-    cacheable = not market.startswith(("flops/", "siwc/", "codex/"))
+    cacheable = not market.startswith(("flops/", "siwc/", "codex/", "xingchiapi/"))
     try:
         from agent.llm_system.model_config import manual_context_window_info
         resolved = manual_context_window_info(mid, runtime_params_map=runtime_params_map)
     except Exception:
         resolved = None
-    if resolved is not None and resolved["source"] in ("admin", "provider", "node"):
+    if resolved is not None and resolved["source"] in ("admin", "provider", "third_party_catalog", "node"):
         return resolved
     # Shared directory records are checked before the static cache, on every read.
     # They never substitute another owner's live catalog or grant model access.

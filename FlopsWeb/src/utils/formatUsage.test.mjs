@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { formatUsdCnyHeaderMoney } from './usageDisplay.js';
+import { formatUsdCnyHeaderMoney, formatUsageSummaryCost } from './usageDisplay.js';
 import {
   formatAssistantUsageDisplay,
   formatConversationHeaderUsageDisplay,
@@ -212,4 +212,71 @@ test('VirtualMessageList last-assistant-only + memoized strategy preserves visib
   assert.deepEqual(lastNewRendered, lastLegacyRendered);
   assert.equal(legacyCalls, 2000);
   assert.equal(newCalls, 1);
+});
+
+test('unknown-price third-party models never display 免费 in hover detail', () => {
+  const unknownOnly = {
+    prompt_tokens: 1000,
+    completion_tokens: 500,
+    total_tokens: 1500,
+    estimated_cost_usd: null,
+    price_unknown: true,
+    by_model: {
+      'alice:xingchiapi/gpt-6.1-sol': {
+        prompt_tokens: 1000,
+        completion_tokens: 500,
+        estimated_cost_usd: null,
+        price_unknown: true,
+      },
+    },
+  };
+  const detail = formatUsageHoverDetail(unknownOnly, { scope: 'segment', modelPriceReference: {} });
+  assert.ok(detail.includes('本段参考费: 未知（未收录价目）'));
+  assert.ok(detail.includes('参考: 未知（未收录价目）'));
+  assert.ok(!detail.includes('免费'));
+
+  const mixed = {
+    prompt_tokens: 2000,
+    completion_tokens: 700,
+    total_tokens: 2700,
+    estimated_cost_usd: 0.015,
+    price_unknown: true,
+    by_model: {
+      'alice:openai/gpt-6.2-sol': { prompt_tokens: 1000, completion_tokens: 200, estimated_cost_usd: 0.015 },
+      'alice:xingchiapi/gpt-6.1-sol': {
+        prompt_tokens: 1000,
+        completion_tokens: 500,
+        estimated_cost_usd: null,
+        price_unknown: true,
+      },
+    },
+  };
+  const mixedDetail = formatUsageHoverDetail(mixed, { scope: 'conversation', modelPriceReference: {} });
+  assert.ok(mixedDetail.includes('（含未收录价目模型）'));
+  assert.ok(mixedDetail.includes('参考: 未知（未收录价目）'));
+  assert.ok(!mixedDetail.includes('免费'));
+});
+
+test('account-level formatUsageSummaryCost distinguishes unknown-price, mixed, known-paid, and empty rows', () => {
+  assert.equal(
+    formatUsageSummaryCost({ prompt_tokens: 40000, completion_tokens: 20000, estimated_cost_usd: null, price_unknown: true }),
+    '未知（未收录价目）',
+  );
+  assert.equal(
+    formatUsageSummaryCost({ prompt_tokens: 40000, completion_tokens: 20000, estimated_cost_usd: 0, price_unknown: true }),
+    '未知（未收录价目）',
+  );
+  const mixed = formatUsageSummaryCost(
+    { prompt_tokens: 50000, completion_tokens: 25000, estimated_cost_usd: 0.04, price_unknown: true },
+    'usd',
+  );
+  assert.equal(mixed, '~$0.0400（含未收录价目模型）');
+  assert.equal(
+    formatUsageSummaryCost({ prompt_tokens: 1000, completion_tokens: 500, estimated_cost_usd: 0.04 }, 'usd'),
+    '~$0.0400',
+  );
+  assert.equal(
+    formatUsageSummaryCost({ prompt_tokens: 0, completion_tokens: 0, estimated_cost_usd: 0 }, 'both'),
+    '—',
+  );
 });

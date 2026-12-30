@@ -71,11 +71,17 @@ def _accumulate_stored_usage_in_place(
     if tt:
         target["total_tokens"] += tt if type(tt) is int else int(tt)
     ec = dget("estimated_cost_usd")
+    delta_unknown = bool(dget("price_unknown")) or ("estimated_cost_usd" in delta and ec is None)
+    if delta_unknown:
+        target["price_unknown"] = True
     base_cost = target["estimated_cost_usd"]
-    total_cost = (base_cost if type(base_cost) is float else float(base_cost)) + (
-        ec if (ec and type(ec) is float) else float(ec or 0)
-    )
-    target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
+    base_num = 0.0 if base_cost is None else (base_cost if type(base_cost) is float else float(base_cost))
+    ec_num = 0.0 if ec is None else (ec if (ec and type(ec) is float) else float(ec or 0))
+    total_cost = base_num + ec_num
+    if target.get("price_unknown") and total_cost == 0.0:
+        target["estimated_cost_usd"] = None
+    else:
+        target["estimated_cost_usd"] = round(total_cost, 8) if round_step else total_cost
     by_model: Optional[Dict[Any, Optional[_JsonDict]]] = dget("by_model")
     if not isinstance(by_model, dict):
         return
@@ -85,7 +91,7 @@ def _accumulate_stored_usage_in_place(
         if not isinstance(model_usage, dict):
             continue
         key = model_id if type(model_id) is str else str(model_id)
-        model = tbm_get(key)
+        model: Optional[Dict[str, Any]] = tbm_get(key)
         if model is None:
             model = {"prompt_tokens": 0, "completion_tokens": 0, "estimated_cost_usd": 0.0}
             target_by_model[key] = model
@@ -97,11 +103,17 @@ def _accumulate_stored_usage_in_place(
         if mct:
             model["completion_tokens"] += mct if type(mct) is int else int(mct)
         mec = mget("estimated_cost_usd")
+        model_unknown = bool(mget("price_unknown")) or ("estimated_cost_usd" in model_usage and mec is None)
+        if model_unknown:
+            model["price_unknown"] = True
         m_base = model["estimated_cost_usd"]
-        model_cost = (m_base if type(m_base) is float else float(m_base)) + (
-            mec if (mec and type(mec) is float) else float(mec or 0)
-        )
-        model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
+        m_base_num = 0.0 if m_base is None else (m_base if type(m_base) is float else float(m_base))
+        m_ec_num = 0.0 if mec is None else (mec if (mec and type(mec) is float) else float(mec or 0))
+        model_cost = m_base_num + m_ec_num
+        if model.get("price_unknown") and model_cost == 0.0:
+            model["estimated_cost_usd"] = None
+        else:
+            model["estimated_cost_usd"] = round(model_cost, 8) if round_step else model_cost
 
 
 def _mget_legacy_days(redis_client: "SyncRedisLike", keys: List[str]) -> List[Any]:
@@ -245,7 +257,7 @@ def fetch_user_usage_summary(
     monthly_map: Dict[str, Dict[str, Any]] = {}
     for row in daily:
         m = str(row["date"])[:7]
-        entry = monthly_map.get(m)
+        entry: Optional[Dict[str, Any]] = monthly_map.get(m)
         if entry is None:
             entry = {
                 "month": m,
@@ -255,14 +267,21 @@ def fetch_user_usage_summary(
                 "estimated_cost_usd": 0.0,
             }
             monthly_map[m] = entry
-        entry["prompt_tokens"] += row["prompt_tokens"]
-        entry["completion_tokens"] += row["completion_tokens"]
-        entry["total_tokens"] += row["total_tokens"]
-        entry["estimated_cost_usd"] += row["estimated_cost_usd"]
+        entry["prompt_tokens"] = int(entry["prompt_tokens"]) + int(row["prompt_tokens"])
+        entry["completion_tokens"] = int(entry["completion_tokens"]) + int(row["completion_tokens"])
+        entry["total_tokens"] = int(entry["total_tokens"]) + int(row["total_tokens"])
+        row_cost = row.get("estimated_cost_usd")
+        if row.get("price_unknown") or (row.get("has_data") and row_cost is None):
+            entry["price_unknown"] = True
+        if row_cost is not None:
+            entry["estimated_cost_usd"] = float(entry["estimated_cost_usd"]) + float(row_cost)
 
     monthly_totals = sorted(monthly_map.values(), key=lambda x: x["month"])
     for row in monthly_totals:
-        row["estimated_cost_usd"] = round(row["estimated_cost_usd"], 8)
+        if row.get("price_unknown") and float(row["estimated_cost_usd"]) == 0.0:
+            row["estimated_cost_usd"] = None
+        else:
+            row["estimated_cost_usd"] = round(row["estimated_cost_usd"], 8)
 
     return {
         "time_zone": time_zone,

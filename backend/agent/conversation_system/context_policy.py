@@ -744,10 +744,14 @@ def project(conversation: dict[str, Any], *, fixed_overhead_tokens: int, format_
     if active is not None and state.get("history_digest_version") not in stable.VERIFIED_DIGEST_VERSIONS:
         raise stable.ProjectionFailure("context_boundary_unverifiable")
     messages, prepare = _projection_input(conversation, state)
-    return stable.project(context_policy_config()[0], messages, active,
-                          state, format_metadata=format_metadata,
-                          fixed_overhead_tokens=fixed_overhead_tokens, prepare_message=prepare,
-                          prefix_verified=_is_local_prefix_verified(messages, state))
+    projected = stable.project(context_policy_config()[0], messages, active,
+                               state, format_metadata=format_metadata,
+                               fixed_overhead_tokens=fixed_overhead_tokens, prepare_message=prepare,
+                               prefix_verified=_is_local_prefix_verified(messages, state))
+    history = conversation.get("messages")
+    if isinstance(history, MessageList) and history.window_start > projected.tail_start:
+        history.expand_window_to(projected.tail_start)
+    return projected
 
 
 def project_regenerate(

@@ -728,10 +728,14 @@ def _is_subagent_done_failed_or_unconfirmed(te: Dict[str, Any]) -> bool:
     undelivered, delivery-unknown, or session-not-found outcomes (including encrypted rows where
     ``terminal_error`` was stripped from ``task_event`` while ``agent_ok=False``/``status='failed'`` remain)."""
     done_status = str(te.get("status") or "").strip().lower()
+    exec_status = str(te.get("execution_status") or "").strip().lower()
+    result_state = str(te.get("result_state") or "").strip().lower()
     if (
         te.get("agent_ok") is False
         or te.get("ok") is False
-        or done_status in ("failed", "error", "errored", "cancelled", "canceled", "aborted", "interrupted", "partial")
+        or done_status in ("failed", "error", "errored", "cancelled", "canceled", "aborted", "interrupted", "partial", "unknown", "superseded")
+        or exec_status in ("failed", "error", "interrupted", "cancelled", "canceled", "partial", "unknown", "superseded")
+        or result_state == "receipt_unknown"
     ):
         return True
     delivery_raw = te.get("delivery")

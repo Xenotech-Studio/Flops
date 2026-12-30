@@ -33,6 +33,7 @@ from agent.llm_system import (
     siwc_stream,
     siwc_tokens,
     user_provider_keys,
+    xingchiapi_responses,
     zhipu_responses,
 )
 
@@ -243,7 +244,7 @@ def _server_config_key_for_market(market_id: str) -> str:
         return _SUANLI_API_KEY or ""
     if mid.startswith("compshare/"):
         return _COMPSHARE_API_KEY or ""
-    if mid.startswith(("openai/", "gemini/", "anthropic/")):
+    if mid.startswith(("openai/", "gemini/", "anthropic/", "xingchiapi/")):
         # 纯 BYOK：默认不设后台共享 key，且严禁回落到 _LITELLM_OPENROUTER_API_KEY。
         return ""
     return _LITELLM_OPENROUTER_API_KEY or ""
@@ -346,6 +347,8 @@ def get_provider_from_model(model_id: str) -> str:
         return "gemini"
     if mid.startswith("anthropic/"):
         return "anthropic"
+    if mid.startswith("xingchiapi/"):
+        return "xingchiapi"
     if mid.startswith("minimax/"):
         return "minimax"
     if mid.startswith("dashscope/"):
@@ -498,6 +501,12 @@ def get_litellm_model_and_kwargs(model_id: str, *, byok_fallback_user_id: str = 
             "api_base": anthropic_messages.ANTHROPIC_API_BASE,
             responses_backend.FLOPS_BACKEND_KWARG: anthropic_messages.ANTHROPIC_BACKEND,
         })
+    if xingchiapi_responses.is_xingchiapi_market_id(mid):
+        return (mid, {
+            "api_key": api_key,
+            "api_base": xingchiapi_responses.XINGCHIAPI_API_BASE,
+            responses_backend.FLOPS_BACKEND_KWARG: xingchiapi_responses.XINGCHIAPI_BACKEND,
+        })
     return (mid, {"api_key": api_key})
 
 
@@ -507,6 +516,7 @@ def uses_custom_backend_for_auxiliary(model_id: str) -> bool:
         openai_responses.is_openai_market_id(model_id)
         or gemini_native.is_gemini_market_id(model_id)
         or anthropic_messages.is_anthropic_market_id(model_id)
+        or xingchiapi_responses.is_xingchiapi_market_id(model_id)
     )
 
 
@@ -556,6 +566,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return GEMINI_AUXILIARY_MODEL
         if provider == "anthropic":
             return ANTHROPIC_AUXILIARY_MODEL
+        if provider == "xingchiapi":
+            return mid
         return mid
     if purpose == "recall":
         # 与 title 一致：轻量补全模型，用于从问句产出 JSON 关键词列表
@@ -583,6 +595,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
             return GEMINI_AUXILIARY_MODEL
         if provider == "anthropic":
             return ANTHROPIC_AUXILIARY_MODEL
+        if provider == "xingchiapi":
+            return mid
         if provider == "openrouter":
             return _TITLE_AGENT_MODEL
         return _TITLE_AGENT_MODEL
@@ -610,6 +624,8 @@ def get_auxiliary_model_id(main_model_id: str, purpose: AuxiliaryPurpose) -> str
         return GEMINI_AUXILIARY_MODEL
     if provider == "anthropic":
         return ANTHROPIC_AUXILIARY_MODEL
+    if provider == "xingchiapi":
+        return mid
     if provider == "openrouter":
         return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
     return _TITLE_AGENT_MODEL if purpose == "title" else _SENSITIVE_REVIEW_MODEL
@@ -771,6 +787,7 @@ _PROVIDER_TEST_MODEL = {
     "compshare": "compshare/glm-5.3-flash",
     "suanli-guochan": "suanli-guochan/deepseek/deepseek-v4-flash-0731-free",
     "suanli": "suanli/z-ai/glm-5.3-flash",  # default 广场价 0.8/2.8 元/M，低成本探活
+    "xingchiapi": xingchiapi_responses.XINGCHIAPI_DEFAULT_MARKET_ID,
 }
 
 
@@ -783,6 +800,8 @@ def test_provider_api_key(provider: str, api_key: str, timeout: int = 20) -> tup
         return (False, f"不支持的供应商: {p}")
     if not key:
         return (False, "API Key 为空")
+    if p == "xingchiapi":
+        return xingchiapi_responses.probe_api_key(key, timeout=float(timeout))
     market = _PROVIDER_TEST_MODEL[p]
     litellm_model, kwargs = get_litellm_model_and_kwargs(market)  # bare → 含 api_base / 模型改写
     kwargs = dict(kwargs)

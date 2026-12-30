@@ -166,6 +166,9 @@ LLM_DIRECT_PREFIXES = (
     #             出网由自身 httpx 显式带 proxy=get_proxy_url() 且 trust_env=False，不污染进程 env。
     "anthropic/",  # Anthropic Claude 官方 Messages API（纯 BYOK）：固定走 anthropic_messages 原生 REST，
     #                出网由自身 httpx 显式带 proxy=get_proxy_url() 且 trust_env=False，不污染进程 env。
+    "xingchiapi/",  # 星驰 API（第三方中转，纯 BYOK）：固定走 xingchiapi_responses（Responses-only），出网由
+    #                 responses_backend 自己的 httpx 显式按 resolve_use_proxy/get_proxy_url() 且 trust_env=False，
+    #                 避免污染进程级 HTTP(S)_PROXY 环境变量（海外无 PROXY_URL 时自然直连）。
     "flops/",  # Flops 资源节点网关 flops.xenotech.studio（自家域名，经本机 nginx）：直连 200、走 Clash 即 SSL eof，必须直连
 )
 

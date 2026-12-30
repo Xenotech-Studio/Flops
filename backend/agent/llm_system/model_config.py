@@ -24,7 +24,7 @@ from agent.llm_system.model_identity import (
     market_id_of,
     split_owner,
 )
-from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys
+from agent.llm_system import official_subscription, siwc_tokens, codex_catalog, user_provider_keys, xingchiapi_responses
 from agent.llm_system import realtime_config, x_research
 from agent.llm_system.vision_caps import DECLARED_VISION_MARKET_IDS, normalize_vision_caps_stored
 from agent.llm_system.context_window import (
@@ -79,6 +79,10 @@ AVAILABLE_LITELLM_MODEL_MAP: Dict[str, str] = {
     "OpenAI · GPT-6.2 Sol": "openai/gpt-6.2-sol",
     "OpenAI · GPT-6.1 Terra": "openai/gpt-6.1-terra",
     "OpenAI · GPT-6 Luna": "openai/gpt-6-luna",
+    # --- 星驰 API（第三方中转，非 OpenAI 官方；纯 BYOK：用户自配 api.xingchiapi.com API Key，无后台共享 key）---
+    # 未鉴权 GET /v1/models 返回 401 API_KEY_REQUIRED，无法获取公开目录；静态仅保底用户明确指定的 gpt-6.1-sol。
+    # 用户配置个人 key 后自动尝试按 /v1/models 发现该 key 可见目录；价格、视觉与上下文未知均如实处理，不预填。
+    "星驰 API · GPT-6.1 Sol": "xingchiapi/gpt-6.1-sol",
     # --- Google Gemini 官方 API（纯 BYOK：用户自配 Google AI Studio Gemini Developer API Key，后台默认不设共享 key）---
     # 官方文档（ai.google.dev/gemini-api/docs/models，2026-12 核对）：均支持文本/图片多模态输入、
     # 原生 function calling 与 thinkingConfig.thinkingLevel；独立于 OpenRouter 及 Vertex AI。
@@ -745,6 +749,14 @@ def manual_context_window_info(
             from agent.llm_system.model_runtime_params import get_model_num_ctx
             admin = get_model_num_ctx(model_id)
         return window_info(admin, "admin") if admin else siwc_tokens.model_input_window_info(model_id)
+    if xingchiapi_responses.is_xingchiapi_market_id(market_raw):
+        if runtime_params_map is not None:
+            raw_admin = (runtime_params_map.get(market_stripped) or {}).get("num_ctx")
+            admin = raw_admin if isinstance(raw_admin, int) and not isinstance(raw_admin, bool) and raw_admin > 0 else None
+        else:
+            from agent.llm_system.model_runtime_params import get_model_num_ctx
+            admin = get_model_num_ctx(model_id)
+        return window_info(admin, "admin") if admin else xingchiapi_responses.model_window_info(model_id)
     reported = node_reported_context_window(model_id)
     if reported:
         return window_info(reported, "node")
@@ -935,6 +947,24 @@ def build_user_catalog_map(user_id: str) -> Dict[str, str]:
             while label in out:
                 label += " · Codex"
             out[label] = make_model_id(user_id, codex_catalog.MARKET_PREFIX + slug)
+    # 5) 星驰 API 按用户 key 发现的动态目录（仅该用户配置过 xingchiapi key 后有值，跳过已在静态表中的重复 id）
+    existing_ids = set(out.values())
+    for entry in xingchiapi_responses.cached_models(user_id):
+        slug = str(entry.get("slug") or "").strip()
+        if not slug:
+            continue
+        full_id = make_model_id(user_id, xingchiapi_responses.XINGCHIAPI_MARKET_PREFIX + slug)
+        if full_id in existing_ids:
+            continue
+        display = str(entry.get("display_name") or slug).strip() or slug
+        label = f"星驰 API · {display}"
+        base_label = label
+        n = 2
+        while label in out:
+            label = f"{base_label} ({n})"
+            n += 1
+        out[label] = full_id
+        existing_ids.add(full_id)
     return out
 
 
@@ -1023,6 +1053,7 @@ _ALLOWLIST_PROVIDER_CATALOG_RAW = (
     ("compshare", "优云智算 模型 API（按量）"),
     ("suanli", "共绩算力 API（按量）"),
     ("suanli-guochan", "共绩算力 · 免费区"),
+    ("xingchiapi", "星驰 API（第三方中转）"),
     ("siwc", "ChatGPT 订阅（Sign in with ChatGPT）"),
     ("codex", "Codex 订阅"),
     # ("bailianplan", "百炼订阅"),  # 已停用 Token Plan，改用 Qwen 直连 DashScope
@@ -1240,8 +1271,12 @@ def _allowlist_id_valid(full_id: str) -> bool:
         return True
     if m.startswith("flops/") and len(m) > len("flops/"):
         return True
-    # SIWC 模型清单是 per-user 动态的（登录后从 /v1/models 拉），静态表里查不到
-    return (siwc_tokens.is_siwc_market_id(m) and len(m) > len(siwc_tokens.SIWC_MARKET_PREFIX)) or (codex_catalog.is_codex_market_id(m) and len(m) > len(codex_catalog.MARKET_PREFIX))
+    # SIWC / Codex / 星驰 API 均支持按用户发现的动态模型清单，静态表里不一定列出
+    return (
+        (siwc_tokens.is_siwc_market_id(m) and len(m) > len(siwc_tokens.SIWC_MARKET_PREFIX))
+        or (codex_catalog.is_codex_market_id(m) and len(m) > len(codex_catalog.MARKET_PREFIX))
+        or (xingchiapi_responses.is_xingchiapi_market_id(m) and len(m) > len(xingchiapi_responses.XINGCHIAPI_MARKET_PREFIX))
+    )
 
 
 def _get_saved_user_allowlist_ids(user_id: str) -> Optional[List[str]]:
@@ -1421,7 +1456,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
             continue
         try:
             thinking_strengths_map[_m] = _supported_thinking_strengths(
-                _mid if _m.startswith(("siwc/", "codex/")) else _m
+                _mid if _m.startswith(("siwc/", "codex/", "xingchiapi/")) else _m
             )
         except Exception:
             thinking_strengths_map[_m] = []
@@ -1514,6 +1549,12 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
     if default_model:
         provider_map_source_ids.append(default_model)
     model_provider_keys_map = build_model_provider_keys_map(provider_map_source_ids)
+    xc_catalog_status = xingchiapi_responses.catalog_status(user_id)
+    provider_catalog_status: Dict[str, Any] = (
+        {xingchiapi_responses.XINGCHIAPI_PROVIDER_KEY: xc_catalog_status}
+        if xc_catalog_status
+        else {}
+    )
     return {
         "available_models": enabled_map,
         "all_models": catalog,
@@ -1522,6 +1563,7 @@ def get_model_config_payload(user_id: str) -> Dict[str, Any]:
         "allowlist_provider_keys": provider_allowlist,
         "allowlist_provider_catalog": user_provider_catalog,
         "provider_key_status": provider_key_status,
+        "provider_catalog_status": provider_catalog_status,
         "specialist_configs": {"x_research": x_research.get_config(user_id)},
         "realtime_config": realtime_config.get_realtime_config(user_id, key_status=provider_key_status),
         "siwc": siwc_status,

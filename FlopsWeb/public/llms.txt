@@ -28,6 +28,7 @@ Documentation pages contain full HTML without JavaScript. Agents can fetch raw M
 - [许可证与贡献](https://flops.xenotech.studio/cn/docs/license)
 - [开发者](https://flops.xenotech.studio/cn/docs/build/dev-overview)
 - [架构说明](https://flops.xenotech.studio/cn/docs/contribute/architecture)
+- [开始开发](https://flops.xenotech.studio/cn/docs/contribute/getting-started)
 - [设备与身份](https://flops.xenotech.studio/cn/docs/contribute/device-identity)
 - [初识 Cobrowser Web API](https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api)
 - [API：跳转到本地文件](https://flops.xenotech.studio/cn/docs/build/cobrowser-web-api/show-document)
@@ -59,6 +60,7 @@ Documentation pages contain full HTML without JavaScript. Agents can fetch raw M
 - [许可证与贡献 (Chinese; translation pending)](https://flops.xenotech.studio/docs/license)
 - [开发者 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/dev-overview)
 - [架构说明 (Chinese; translation pending)](https://flops.xenotech.studio/docs/contribute/architecture)
+- [开始开发 (Chinese; translation pending)](https://flops.xenotech.studio/docs/contribute/getting-started)
 - [设备与身份 (Chinese; translation pending)](https://flops.xenotech.studio/docs/contribute/device-identity)
 - [初识 Cobrowser Web API (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/cobrowser-web-api)
 - [API：跳转到本地文件 (Chinese; translation pending)](https://flops.xenotech.studio/docs/build/cobrowser-web-api/show-document)
@@ -91,6 +93,7 @@ Documentation pages contain full HTML without JavaScript. Agents can fetch raw M
 - [中文: 许可证与贡献 (Markdown)](https://flops.xenotech.studio/docs-source/license.md): Full source text.
 - [中文: 开发者 (Markdown)](https://flops.xenotech.studio/docs-source/dev-overview.md): Full source text.
 - [中文: 架构说明 (Markdown)](https://flops.xenotech.studio/docs-source/architecture.md): Full source text.
+- [中文: 开始开发 (Markdown)](https://flops.xenotech.studio/docs-source/getting-started.md): Full source text.
 - [中文: 设备与身份 (Markdown)](https://flops.xenotech.studio/docs-source/device-identity.md): Full source text.
 - [中文: 初识 Cobrowser Web API (Markdown)](https://flops.xenotech.studio/docs-source/cobrowser-web-api.md): Full source text.
 - [中文: API：跳转到本地文件 (Markdown)](https://flops.xenotech.studio/docs-source/cobrowser-web-api/show-document.md): Full source text.

@@ -23,7 +23,7 @@ from agent.llm_system.model_config import (
     set_user_allowlist,
     set_user_provider_allowlist,
 )
-from agent.llm_system import realtime_config, user_provider_keys, x_research, xai_auth
+from agent.llm_system import realtime_config, user_provider_keys, x_research, xai_auth, xingchiapi_responses
 from agent.llm_system.auxiliary_model import test_provider_api_key
 
 from .request_capture_api import router as request_capture_router
@@ -109,6 +109,8 @@ async def set_provider_key(request: Dict[str, Any], user_id: str = Depends(get_c
         raise HTTPException(status_code=400, detail="api_key must be a string")
     if provider == "xai" and request.get("purpose", "x_research") != "x_research":
         raise HTTPException(400, "该配置仅用于 X 信息研究。")
+    if provider == "xingchiapi" and not xingchiapi_responses.is_valid_api_key_format(api_key):
+        raise HTTPException(400, "API Key 格式无效（仅允许可打印 ASCII 字符且不超过 4096 字符）。")
     if provider in ("xai", "openai", "gemini", "anthropic") and (len(api_key) > 4096 or any(c in api_key for c in "\r\n")):
         raise HTTPException(400, "API Key 格式无效。")
     was_configured = user_provider_keys.has_user_provider_key(user_id, provider)
@@ -116,12 +118,20 @@ async def set_provider_key(request: Dict[str, Any], user_id: str = Depends(get_c
         user_provider_keys.set_user_provider_key(user_id, provider, api_key)
     except Exception:
         raise HTTPException(503, "保存供应商密钥失败，请稍后重试。") from None
+    # 星驰 API 支持按个人 key 自动发现 /v1/models（短超时尽力拉取，失败不阻断保存，静态保底 gpt-6.1-sol 仍可用）。
+    discovery_result: Dict[str, Any] | None = None
+    if provider == "xingchiapi" and api_key.strip():
+        discovery_result = await asyncio.to_thread(
+            xingchiapi_responses.refresh_user_models_best_effort, user_id, api_key.strip()
+        )
     # 首次绑定一个聊天 BYOK 供应商时，若用户此前保存过自定义 allowlist / provider_allowlist，
     # 顺手把该供应商及其模型补进白名单（与 SIWC 连接语义一致），避免老用户刚绑好 key 却看到 0 个可用模型；
     # 仅在从无到有时补进，避免更换已有 key 时覆盖用户主动取消勾选的模型。
     if api_key.strip() and not was_configured and provider != "xai":
         ensure_byok_provider_allowlisted(user_id, provider)
     payload = get_model_config_payload(user_id)
+    if discovery_result is not None:
+        payload["catalog_discovery"] = discovery_result
     payload["message"] = (
         f"Cleared API key for {provider}" if not api_key.strip() else f"Saved API key for {provider}"
     )
@@ -146,10 +156,37 @@ async def test_provider_key(request: Dict[str, Any], user_id: str = Depends(get_
         if request.get("mode", "auth_only") != "auth_only" or len(key) > 4096 or any(c in key for c in "\r\n"):
             raise HTTPException(400, "xAI 仅支持 auth_only 密钥检查，请检查输入。")
         return await xai_auth.check_api_key(key)
+    if provider == "xingchiapi" and not xingchiapi_responses.is_valid_api_key_format(key):
+        raise HTTPException(400, "API Key 格式无效（仅允许可打印 ASCII 字符且不超过 4096 字符）。")
     if provider in ("openai", "gemini", "anthropic") and (len(key) > 4096 or any(c in key for c in "\r\n")):
         raise HTTPException(400, "API Key 格式无效。")
     ok, message = await asyncio.to_thread(test_provider_api_key, provider, key)
     return {"ok": ok, "message": message}
+
+
+@router.post("/api/models/provider_models/refresh")
+async def refresh_provider_models(request: Dict[str, Any], user_id: str = Depends(get_current_user_id)) -> Dict[str, Any]:
+    """按用户已保存的个人 API Key 刷新支持目录发现的 BYOK 供应商模型列表（如 xingchiapi /v1/models）。
+
+    注意：绝不透传上游 401，避免与 Flops 登录态失效 401 语义冲突（缺 Key → 400，上游鉴权拒绝 → 422）。
+    """
+    provider = str(request.get("provider") or "").strip()
+    if provider != xingchiapi_responses.XINGCHIAPI_PROVIDER_KEY:
+        raise HTTPException(status_code=400, detail=f"provider '{provider}' does not support model discovery refresh")
+    try:
+        refreshed = await asyncio.to_thread(xingchiapi_responses.refresh_user_models, user_id)
+    except xingchiapi_responses.XingchiCatalogError as exc:
+        status = 422 if exc.status == 401 else exc.status
+        raise HTTPException(status_code=status, detail=exc.code) from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="catalog_unavailable") from None
+    payload = get_model_config_payload(user_id)
+    payload["refreshed_provider"] = provider
+    payload["discovered_model_count"] = len(cast(List[Any], refreshed.get("models") or []))
+    payload["models_at"] = refreshed.get("queried_at")
+    payload["source_format"] = refreshed.get("source_format")
+    payload["message"] = f"Refreshed {provider} model catalog ({payload['discovered_model_count']} models)"
+    return payload
 
 
 @router.post("/api/models/specialist_config")

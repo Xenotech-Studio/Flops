@@ -337,6 +337,23 @@ def extract_context_cache_stats_from_stream_chunk(chunk: Any) -> Dict[str, Any]:
     return extract_context_cache_stats_from_usage(u)
 
 
+def has_known_price(model_price_reference: Dict[str, Any], logical_model_id: str) -> bool:
+    """该模型在本地价表（或本地穿透 flops/ 免费约定）中是否具备已知参考价。
+    未收录价目的第三方模型返回 False，避免在用量统计与前端详情中被误标为「免费」。"""
+    from agent.llm_system.model_identity import market_id_of
+
+    if logical_model_id in model_price_reference:
+        ref = model_price_reference[logical_model_id]
+        return ref == 0 or isinstance(ref, dict)
+    market = market_id_of(logical_model_id)
+    if market in model_price_reference:
+        ref = model_price_reference[market]
+        return ref == 0 or isinstance(ref, dict)
+    if market.startswith(("flops/", "flopslocal/")):
+        return True
+    return False
+
+
 def estimate_reference_cost_usd(
     model_price_reference: Dict[str, Any],
     logical_model_id: str,
@@ -390,15 +407,30 @@ def merge_usage_stats(
             )
             bm["prompt_tokens"] += int(m.get("prompt_tokens") or 0)
             bm["completion_tokens"] += int(m.get("completion_tokens") or 0)
-    # 重算每模型与总价（避免重复累计 estimated）
+    # 重算每模型与总价（避免重复累计 estimated）；区分已知免费(0.0)与未收录价目(None + price_unknown)
     total_cost = 0.0
+    known_models = 0
+    unknown_models = 0
     for mid, bm in out["by_model"].items():
         pt = int(bm.get("prompt_tokens") or 0)
         ct = int(bm.get("completion_tokens") or 0)
-        cost = estimate_reference_cost_usd(model_price_reference, mid, pt, ct)
-        bm["estimated_cost_usd"] = round(cost, 8)
-        total_cost += cost
-    out["estimated_cost_usd"] = round(total_cost, 8)
+        if has_known_price(model_price_reference, mid):
+            cost = estimate_reference_cost_usd(model_price_reference, mid, pt, ct)
+            bm["estimated_cost_usd"] = round(cost, 8)
+            bm.pop("price_unknown", None)
+            total_cost += cost
+            known_models += 1
+        else:
+            bm["estimated_cost_usd"] = None
+            bm["price_unknown"] = True
+            unknown_models += 1
+    if unknown_models > 0 and known_models == 0:
+        out["estimated_cost_usd"] = None
+        out["price_unknown"] = True
+    else:
+        out["estimated_cost_usd"] = round(total_cost, 8)
+        if unknown_models > 0:
+            out["price_unknown"] = True
     return out
 
 
@@ -463,16 +495,30 @@ class ConversationUsageTracker:
             "by_model": {mid: dict(bm) for mid, bm in self._by_model.items()},
         }
         total_cost = 0.0
+        known_models = 0
+        unknown_models = 0
         for mid, bm in out["by_model"].items():
-            cost = estimate_reference_cost_usd(
-                self._ref,
-                mid,
-                int(bm.get("prompt_tokens") or 0),
-                int(bm.get("completion_tokens") or 0),
-            )
-            bm["estimated_cost_usd"] = round(cost, 8)
-            total_cost += cost
-        out["estimated_cost_usd"] = round(total_cost, 8)
+            if has_known_price(self._ref, mid):
+                cost = estimate_reference_cost_usd(
+                    self._ref,
+                    mid,
+                    int(bm.get("prompt_tokens") or 0),
+                    int(bm.get("completion_tokens") or 0),
+                )
+                bm["estimated_cost_usd"] = round(cost, 8)
+                total_cost += cost
+                known_models += 1
+            else:
+                bm["estimated_cost_usd"] = None
+                bm["price_unknown"] = True
+                unknown_models += 1
+        if unknown_models > 0 and known_models == 0:
+            out["estimated_cost_usd"] = None
+            out["price_unknown"] = True
+        else:
+            out["estimated_cost_usd"] = round(total_cost, 8)
+            if unknown_models > 0:
+                out["price_unknown"] = True
         return out
 
 
@@ -483,6 +529,7 @@ __all__ = [
     "extract_context_cache_stats_from_stream_chunk",
     "extract_context_cache_stats_from_usage",
     "get_conversation_usage_tracker",
+    "has_known_price",
     "merge_usage_stats",
     "parse_usage_from_chunk_or_response",
     "parse_usage_mapping",

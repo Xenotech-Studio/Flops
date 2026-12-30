@@ -464,6 +464,81 @@ html[data-theme="dark"] .docs-page .docs-outline > a.docs-outline-expanded {
   font-weight: var(--font-weight-semibold);
 }
 
+.docs-tabs {
+  margin: 24px 0;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg);
+  overflow: hidden;
+}
+
+.docs-tabs-list {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-bg-muted);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.docs-tabs-tab {
+  position: relative;
+  flex-shrink: 0;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: transparent;
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.docs-tabs-tab:hover {
+  color: var(--color-text-strong);
+  background: var(--color-bg-subtle);
+}
+
+.docs-tabs-tab[aria-selected="true"] {
+  border-bottom-color: var(--color-accent);
+  background: var(--color-bg);
+  color: var(--color-text-strong);
+  font-weight: var(--font-weight-semibold);
+}
+
+.docs-tabs-tab:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+.docs-tabs-panel {
+  min-width: 0;
+  padding: 20px 22px;
+}
+
+.docs-tabs-panel[hidden] {
+  display: none;
+}
+
+.docs-tabs-panel > :first-child {
+  margin-top: 0;
+}
+
+.docs-tabs-panel > :last-child {
+  margin-bottom: 0;
+}
+
+.docs-tabs-panel pre {
+  margin: 14px 0;
+}
+
 .docs-pagination {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -661,6 +736,7 @@ html[data-theme="dark"] .docs-page .docs-outline > a.docs-outline-expanded {
   }
 
   .docs-page .docs-nav-link { min-height: 44px; }
+  .docs-tabs-tab { min-height: 44px; padding: 10px 12px; }
 
   .docs-drawer-sections {
     display: grid;
@@ -735,12 +811,14 @@ html[data-theme="dark"] .docs-page .docs-outline > a.docs-outline-expanded {
   .docs-pagination > span:empty { display: none; }
   .docs-pagination a { min-height: 64px; overflow-wrap: anywhere; }
   .docs-markdown pre { padding: 16px; }
+  .docs-tabs-panel { padding: 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .docs-sidebar,
   .docs-outline,
-  .docs-area-bar {
+  .docs-area-bar,
+  .docs-tabs-tab {
     transition: none;
   }
 }

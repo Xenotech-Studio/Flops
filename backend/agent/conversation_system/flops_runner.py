@@ -1421,7 +1421,7 @@ class FlopsRunner(Runner):
         """SIWC / Codex / OpenAI Responses 的 reasoning 通道仅为可展示摘要，覆盖正常收尾与打断快照。"""
         from agent.llm_system.model_identity import market_id_of
 
-        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/", "openai/", "gemini/", "anthropic/")):
+        if message.get("reasoning_content") and market_id_of(self.model_for_user or "").startswith(("siwc/", "codex/", "openai/", "gemini/", "anthropic/", "xingchiapi/")):
             message.setdefault("metadata", {})["reasoning_kind"] = "summary"
 
     def _assistant_with_reasoning(self, content: str, reasoning: str = "") -> Dict[str, Any]:
@@ -3216,7 +3216,7 @@ class FlopsRunner(Runner):
         if not isinstance(content, str) or self.runtime.llm is None:
             request = None
         answer: dict[str, Any] = {"role": "assistant", "content": content if isinstance(content, str) else ""}
-        if request and request.get("flops_backend") in ("codex", "openai"):
+        if request and request.get("flops_backend") in ("codex", "openai", "xingchiapi"):
             try:
                 native = await asyncio.to_thread(
                     responses_metadata.unpack_history, final, user_id=self.user_id,
@@ -3811,7 +3811,7 @@ class FlopsRunner(Runner):
         if anchor is not None:
             self._regenerate_wire_user_count = sum(m.get("role") == "user" for m in projected)
         projected = responses_metadata.add_projection_markers(projected, history[projection.tail_start:], self.model_for_user)
-        if any(channel in (self.model_for_user or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/")):
+        if any(channel in (self.model_for_user or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/", ":xingchiapi/")):
             from agent.llm_system.model_identity import owner_of
             if owner_of(self.model_for_user) != self.user_id:
                 raise ValueError("Responses native history model owner mismatch")
@@ -4251,7 +4251,7 @@ class FlopsRunner(Runner):
             await self._publish_context_usage(wire=call_messages, tools=_tools_for_request, persist=True)
         except Exception as exc:
             logger.debug("[%s] request usage observation skipped: %s", request_id, type(exc).__name__)
-        if any(channel in (model_for_user or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/")):
+        if any(channel in (model_for_user or "") for channel in (":codex/", ":openai/", ":gemini/", ":anthropic/", ":xingchiapi/")):
             from agent.llm_system.model_identity import owner_of
             if owner_of(model_for_user) != self.user_id:
                 raise ValueError("Responses native history model owner mismatch")

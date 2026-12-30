@@ -14,6 +14,19 @@ Flops 是一个**会动手的对话助手**：用自然语言聊天，它会按�
 
 ## How to run
 
+> **完整源码开发入门**（子模块、Windows / macOS 原生编译工具检查、`yarn dev` 的 `prestart` 构建时机、缺工具行为、Python 依赖与验证清单）：
+> 见仓库文档 [开始开发](docs/userdoc/getting-started.md)，或在线阅读 [开源贡献 · 开始开发](https://flops.xenotech.studio/docs/contribute/getting-started)（中文路径 `/cn/docs/contribute/getting-started`）。
+
+### 开发环境与编译工具（速览）
+
+- **子模块（必做）**：首次 clone 后在仓库根目录运行 `git submodule update --init --recursive`。
+- **基础运行时与包管理器**：Node.js（`FlopsMobile` 要求 `>= 22.11.0`）、Python 3（后端 CI 基准 3.10，macOS/Linux 可执行 `bash scripts/setup_local_ci.sh` 一键初始化隔离 venv、`pyright` 与临时开发密钥）、Redis（本地服务端及 POSIX 隔离测试所需）。保持各目录既有包管理器不混用：根仓与 `FlopsWeb` 用 `npm`；`FlopsDesktop`、`FlopsMobile`、`FlopsResourceNode` 用 `Yarn 1`。
+- **`FlopsDesktop` 原生编译工具**（在 `yarn dev` → `prestart` 阶段自动编译）：
+  - **Windows x64**：Visual Studio / Build Tools「使用 C++ 的桌面开发」（含 `Microsoft.VisualStudio.Component.VC.Tools.x86.x64`）与 Windows SDK；缺工具时 `prestart` 直接报错中止。
+  - **Windows ARM64**（自 `FlopsDesktop` 提交 `2163938d` 起支持原生 ARM64 构建；更早提交仅支持 `x64`）：勾选 `Microsoft.VisualStudio.Component.VC.Tools.ARM64` 与 Windows SDK；开发态缺工具链时会降级启动主界面，但系统音量压低与桌面控制（Computer Use）两项能力不可用。
+  - **macOS（arm64 / x64）**：Xcode Command Line Tools（`xcode-select --install`）；首次构建经 `node-gyp` 缓存 Electron 头文件，缺工具时 `prestart` 中止。
+- **`FlopsDesktop` Python 依赖**：源码运行 `yarn dev` 时主进程会拉起 `python_core/runtime.py`，需另装 `pip install -r FlopsDesktop/python_core/requirements.txt`（建议用 `PYTHON_EXECUTABLE` 指定同一解释器绝对路径）。检查命令、构建时机与排障见 [开始开发](docs/userdoc/getting-started.md)。
+
 ### Server
 
 
@@ -67,8 +80,9 @@ cd FlopsWeb && npm install && npm run dev
 
 #### 其他端
 
+- **桌面端**：见 [FlopsDesktop](./FlopsDesktop/README.md)（原生编译工具、Python 依赖与 `prestart` 说明另见 [开始开发](docs/userdoc/getting-started.md)）。
 - **移动端**：见 [FlopsMobile](./FlopsMobile/README.md) 目录。**Android 打正式包（Release）前需配置 keystore**，详见该目录 README。
-- **桌面端**：见 FlopsDesktop 目录
+- **资源节点**：见 [FlopsResourceNode](./FlopsResourceNode/README.md)（本地 Ollama 与本机能力网关）。
 
 ### 微信助手
 
