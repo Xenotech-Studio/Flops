@@ -1646,6 +1646,33 @@ def subagent_sessions_index_key(user_id: str) -> str:
     return f"subagent_sessions:{user_id}"
 
 
+_STALE_TERMINAL_SESSION_FIELDS: tuple[str, ...] = (
+    "exit_code",
+    "execution_status",
+    "result_state",
+    "result_text_truncated",
+    "result_text_total_chars",
+    "result_summary",
+    "error_code",
+    "denied_actions",
+    "partial",
+    "background_tools_pending",
+    "delivery",
+    "terminal_error",
+    "model_discovery",
+)
+
+
+def _read_json_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(_decode_redis(raw) or "{}")
+        return cast(Dict[str, Any], parsed) if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 def upsert_subagent_session(
     r: Any, user_id: str, session_id: str, rec: Dict[str, Any], *, terminal_task_id: str = ""
 ) -> Optional[Dict[str, Any]]:
@@ -1673,25 +1700,180 @@ def upsert_subagent_session(
                     sequence = rec.get("turn_sequence")
                     if terminal_task_id and old_task and old_task != terminal_task_id:
                         if not isinstance(sequence, int) or (isinstance(old_sequence, int) and sequence <= old_sequence):
+                            pipe.unwatch()
                             return None
+                    old_spawner = str(merged.get("spawner_conversation_id") or "").strip()
+                    new_spawner = str(rec.get("spawner_conversation_id") or old_spawner or "").strip()
+                    eff_kind = str(rec.get("kind") or merged.get("kind") or "").strip().lower()
+                    eff_tid = str(rec.get("task_id") or merged.get("task_id") or "").strip()
                     if isinstance(sequence, int) and isinstance(old_sequence, int) and sequence < old_sequence:
+                        # Out-of-order active AGY turn (e.g. t3b(seq=4) upserted before t3(seq=3)):
+                        # never overwrite session_rec, but backfill t3 into new_spawner's active
+                        # owner_epoch_key (unless t3 belongs to an already-handed-off earlier cycle).
+                        if eff_kind == "agy" and not terminal_task_id and new_spawner and eff_tid:
+                            _ep_key = subagent_owner_epoch_key(user_id, session_id, new_spawner)
+                            pipe.watch(_ep_key)
+                            cur_ep = _read_json_dict(pipe.get(_ep_key))
+                            cur_ep_val = cur_ep.get("epoch") if cur_ep else None
+                            if (
+                                cur_ep is not None
+                                and isinstance(cur_ep_val, int)
+                                and not isinstance(cur_ep_val, bool)
+                                and cur_ep_val > 0
+                            ):
+                                _hs = _read_json_dict(
+                                    pipe.get(f"subagent_handoff_state:{user_id}:{session_id}:{new_spawner}")
+                                )
+                                _hs_seq = _hs.get("handoff_seq") if _hs else None
+                                _hs_ep = _hs.get("owner_epoch") if _hs else None
+                                _is_prior_cycle = bool(_hs) and (
+                                    (isinstance(_hs_seq, int) and not isinstance(_hs_seq, bool) and sequence <= _hs_seq)
+                                    or str(_hs.get("owner_task_id") or "").strip() == eff_tid
+                                    or (
+                                        bool(_hs.get("notified"))
+                                        and bool(_hs.get("woken"))
+                                        and isinstance(_hs_ep, int)
+                                        and not isinstance(_hs_ep, bool)
+                                        and _hs_ep >= cur_ep_val
+                                    )
+                                )
+                                if not _is_prior_cycle:
+                                    _raw_tids = cur_ep.get("task_ids")
+                                    cur_tids: List[str] = (
+                                        [str(x) for x in cast(List[Any], _raw_tids) if x]
+                                        if isinstance(_raw_tids, list)
+                                        else []
+                                    )
+                                    if eff_tid not in cur_tids:
+                                        cur_tids = (cur_tids + [eff_tid])[-20:]
+                                    _cur_sseq = cur_ep.get("start_seq")
+                                    _next_sseq = (
+                                        min(_cur_sseq, sequence)
+                                        if isinstance(_cur_sseq, int) and not isinstance(_cur_sseq, bool)
+                                        else sequence
+                                    )
+                                    updated_ep = {
+                                        "epoch": cur_ep_val,
+                                        "start_task_id": str(cur_ep.get("start_task_id") or eff_tid),
+                                        "task_ids": cur_tids,
+                                        "start_seq": _next_sseq,
+                                    }
+                                    pipe.multi()
+                                    pipe.set(_ep_key, json.dumps(updated_ep, ensure_ascii=False), ex=SUBAGENT_SESSION_TTL_SECONDS)
+                                    pipe.execute()
+                                    return None
+                        pipe.unwatch()
                         return None
                     if (not terminal_task_id and rec.get("status") == "running"
                             and rec.get("task_id") and rec.get("task_id") == old_task
                             and merged.get("status") in TERMINAL_SUBAGENT_STATUSES):
+                        pipe.unwatch()
                         return None
+                    # Starting a newer active turn MUST clear stale terminal fields from
+                    # prior turns (e.g. previous exit_code/execution_status/result_state)
+                    # so a running turn never masquerades as completed/unknown/failed.
+                    new_status = rec.get("status")
+                    is_new_active_turn = (
+                        not terminal_task_id
+                        and isinstance(new_status, str)
+                        and new_status in RUNNING_SUBAGENT_STATUSES
+                        and (
+                            merged.get("status") in TERMINAL_SUBAGENT_STATUSES
+                            or (bool(rec.get("task_id")) and rec.get("task_id") != old_task)
+                            or (isinstance(sequence, int) and isinstance(old_sequence, int) and sequence > old_sequence)
+                        )
+                    )
+                    if is_new_active_turn:
+                        for stale_key in _STALE_TERMINAL_SESSION_FIELDS:
+                            merged.pop(stale_key, None)
+                    elif isinstance(new_status, str) and new_status in ("done", "unknown"):
+                        # Clean terminal transitions drop stale per-turn fields from older turns.
+                        for stale_key in (
+                            ("error_code", "denied_actions", "partial", "terminal_error", "model_discovery")
+                            if new_status == "done"
+                            else ("result_summary", "result_text_truncated", "result_text_total_chars", "partial")
+                        ):
+                            if stale_key not in rec:
+                                merged.pop(stale_key, None)
+                    owner_epoch_key = ""
+                    owner_epoch_payload: Optional[Dict[str, Any]] = None
+                    if eff_kind == "agy" and new_spawner and not terminal_task_id:
+                        prev_epoch_raw = merged.get("owner_epoch")
+                        prev_epoch = prev_epoch_raw if isinstance(prev_epoch_raw, int) and not isinstance(prev_epoch_raw, bool) and prev_epoch_raw > 0 else 0
+                        owner_epoch_key = subagent_owner_epoch_key(user_id, session_id, new_spawner)
+                        _prev_handoff_completed = False
+                        if old_spawner == new_spawner and is_new_active_turn and prev_epoch > 0:
+                            _hs = _read_json_dict(
+                                pipe.get(f"subagent_handoff_state:{user_id}:{session_id}:{new_spawner}")
+                            )
+                            if _hs is not None:
+                                _hs_ep_raw = _hs.get("owner_epoch")
+                                _hs_ep = (
+                                    _hs_ep_raw
+                                    if isinstance(_hs_ep_raw, int) and not isinstance(_hs_ep_raw, bool)
+                                    else 0
+                                )
+                                _hs_tid = str(_hs.get("owner_task_id") or "").strip()
+                                if _hs.get("notified") and _hs.get("woken") and (
+                                    _hs_ep >= prev_epoch
+                                    or (_hs_ep == 0 and bool(_hs_tid) and _hs_tid == str(old_task or "").strip())
+                                ):
+                                    _prev_handoff_completed = True
+                        if old_spawner != new_spawner or prev_epoch <= 0 or _prev_handoff_completed:
+                            new_epoch = prev_epoch + 1
+                            merged["owner_epoch"] = new_epoch
+                            owner_epoch_payload = {
+                                "epoch": new_epoch,
+                                "start_task_id": eff_tid,
+                                "task_ids": [eff_tid] if eff_tid else [],
+                                "start_seq": sequence if isinstance(sequence, int) and not isinstance(sequence, bool) and sequence > 0 else None,
+                            }
+                        else:
+                            # Same spawner appending in the same ownership cycle: preserve epoch and track task_id.
+                            cur_ep = _read_json_dict(pipe.get(owner_epoch_key)) or {}
+                            _raw_tids = cur_ep.get("task_ids")
+                            cur_tids = (
+                                [str(x) for x in cast(List[Any], _raw_tids) if x]
+                                if isinstance(_raw_tids, list)
+                                else []
+                            )
+                            if eff_tid and eff_tid not in cur_tids:
+                                cur_tids = (cur_tids + [eff_tid])[-20:]
+                            owner_epoch_payload = {
+                                "epoch": prev_epoch,
+                                "start_task_id": str(cur_ep.get("start_task_id") or eff_tid),
+                                "task_ids": cur_tids,
+                                "start_seq": cur_ep.get("start_seq"),
+                            }
                     merged.update({k: v for k, v in rec.items() if v is not None})
                     merged["session_id"] = session_id
                     merged.setdefault("created_at", now)
                     merged["updated_at"] = now
                     pipe.multi()
                     pipe.set(key, json.dumps(merged, ensure_ascii=False), ex=SUBAGENT_SESSION_TTL_SECONDS)
+                    if owner_epoch_key and owner_epoch_payload is not None:
+                        pipe.set(owner_epoch_key, json.dumps(owner_epoch_payload, ensure_ascii=False), ex=SUBAGENT_SESSION_TTL_SECONDS)
                     pipe.sadd(idx, session_id)
                     pipe.expire(idx, SUBAGENT_SESSION_TTL_SECONDS)
                     pipe.execute()
                     return merged
                 except WatchError:
                     continue
+    except Exception:
+        return None
+
+
+def subagent_owner_epoch_key(user_id: str, session_id: str, spawner_conversation_id: str) -> str:
+    return f"subagent_owner_epoch:{user_id}:{session_id}:{spawner_conversation_id}"
+
+
+def get_subagent_owner_epoch(
+    r: Any, user_id: str, session_id: str, spawner_conversation_id: str,
+) -> Optional[Dict[str, Any]]:
+    if r is None or not user_id or not session_id or not spawner_conversation_id:
+        return None
+    try:
+        return _read_json_dict(r.get(subagent_owner_epoch_key(user_id, session_id, spawner_conversation_id)))
     except Exception:
         return None
 
@@ -1710,7 +1892,7 @@ def get_subagent_session(r: Any, user_id: str, session_id: str) -> Optional[Dict
 KNOWN_SUBAGENT_KINDS: frozenset[str] = frozenset({"flops", "grok", "claude", "cursor", "codex", "agy"})
 RUNNING_SUBAGENT_STATUSES: frozenset[str] = frozenset({"spawned", "running", "awaiting_input"})
 TERMINAL_SUBAGENT_STATUSES: frozenset[str] = frozenset({
-    "done", "completed", "failed", "partial", "cancelled", "canceled",
+    "done", "completed", "failed", "partial", "unknown", "cancelled", "canceled",
     "interrupted", "stopped", "archived", "killed", "exited", "error", "timeout",
 })
 KNOWN_SUBAGENT_STATUSES: frozenset[str] = RUNNING_SUBAGENT_STATUSES | TERMINAL_SUBAGENT_STATUSES

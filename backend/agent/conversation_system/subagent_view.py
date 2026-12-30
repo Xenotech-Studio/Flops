@@ -211,6 +211,45 @@ def _match_preview(message: dict[str, Any], keyword: str) -> str | None:
     return None
 
 
+_ROUND_CHAR_BUDGET = 4000
+_FINAL_REPLY_PRIORITY_BUDGET = 1500
+_USER_PROMPT_FLOOR_BUDGET = 400
+_MAX_ROUND_MESSAGES = 40
+_TRUNCATED_PLACEHOLDER = "[已截断]"
+
+
+def _allocate_waterfill(demands: list[int], budget: int) -> list[int]:
+    """Max-min fair integer allocation of ``budget`` across ``demands``."""
+    alloc = [0] * len(demands)
+    if budget <= 0 or not demands:
+        return alloc
+    active = [i for i, d in enumerate(demands) if d > 0]
+    rem = budget
+    while active and rem > 0:
+        share = rem // len(active)
+        if share == 0:
+            for i in active:
+                if rem <= 0:
+                    break
+                alloc[i] += 1
+                rem -= 1
+            break
+        next_active: list[int] = []
+        progressed = False
+        for i in active:
+            need = demands[i] - alloc[i]
+            give = min(need, share)
+            alloc[i] += give
+            rem -= give
+            progressed = progressed or give > 0
+            if alloc[i] < demands[i]:
+                next_active.append(i)
+        if not progressed:
+            break
+        active = next_active
+    return alloc
+
+
 def _format_round(
     index: int, messages: list[dict[str, Any]], decrypt: Callable[[dict[str, Any]], dict[str, Any]], *, outline: bool,
 ) -> dict[str, Any]:
@@ -231,30 +270,131 @@ def _format_round(
         record["tool_results"] = sum(message.get("role") == "tool" for message in messages)
         return record
 
+    truncated = len(messages) > _MAX_ROUND_MESSAGES
+    omitted_messages = max(0, len(messages) - _MAX_ROUND_MESSAGES)
+    if len(messages) > _MAX_ROUND_MESSAGES:
+        # Preserve the tail assistant reply even when a round exceeds 40 messages.
+        tail_assistant_idx: int | None = None
+        for idx in range(len(messages) - 1, _MAX_ROUND_MESSAGES - 1, -1):
+            if messages[idx].get("role") == "assistant":
+                tail_assistant_idx = idx
+                break
+        if tail_assistant_idx is not None:
+            selected_raw = [*messages[:_MAX_ROUND_MESSAGES - 1], messages[tail_assistant_idx]]
+        else:
+            selected_raw = list(messages[:_MAX_ROUND_MESSAGES])
+    else:
+        selected_raw = list(messages)
+
+    decrypted: list[dict[str, Any]] = [decrypt(raw) for raw in selected_raw]
+    contents: list[str] = [_extract_text_from_message_content(m.get("content")) for m in decrypted]
+    extracted_calls: list[list[tuple[str, str, str]]] = []
+    calls_truncated_flags: list[bool] = []
+    for m in decrypted:
+        raw_tcs = _tool_calls(m)
+        calls_truncated_flags.append(len(raw_tcs) > 20)
+        truncated |= len(raw_tcs) > 20
+        parsed_tcs: list[tuple[str, str, str]] = []
+        for call, function in raw_tcs[:20]:
+            args = function.get("arguments")
+            args_str = args if isinstance(args, str) else ("" if args is None else json.dumps(args, ensure_ascii=False))
+            parsed_tcs.append((
+                str(call.get("id") or "")[:256],
+                str(function.get("name") or "")[:256],
+                args_str,
+            ))
+        extracted_calls.append(parsed_tcs)
+
+    # Identify priority slots: final non-empty assistant reply and leading user message.
+    final_reply_idx: int | None = None
+    for idx in range(len(decrypted) - 1, -1, -1):
+        if decrypted[idx].get("role") == "assistant" and contents[idx]:
+            final_reply_idx = idx
+            break
+    first_user_idx: int | None = 0 if (decrypted and decrypted[0].get("role") == "user" and contents[0]) else None
+
+    # Build flat list of text slots: ("content", msg_idx) or ("arg", msg_idx, call_idx).
+    # Structural identifiers (tool_calls[].id, tool_calls[].name) are NEVER budgeted/clipped.
+    slot_keys: list[tuple[str, int, int]] = []
+    slot_lengths: list[int] = []
+    for msg_idx, text in enumerate(contents):
+        slot_keys.append(("content", msg_idx, -1))
+        slot_lengths.append(len(text))
+        for call_idx, (_, _, args_str) in enumerate(extracted_calls[msg_idx]):
+            slot_keys.append(("arg", msg_idx, call_idx))
+            slot_lengths.append(len(args_str))
+
+    slot_index = {key: i for i, key in enumerate(slot_keys)}
+    budgets = [0] * len(slot_keys)
+    remaining = _ROUND_CHAR_BUDGET
+
+    # 1) Guarantee priority budget for the final assistant reply.
+    if final_reply_idx is not None:
+        fi = slot_index[("content", final_reply_idx, -1)]
+        give = min(slot_lengths[fi], _FINAL_REPLY_PRIORITY_BUDGET, remaining)
+        budgets[fi] = give
+        remaining -= give
+
+    # 2) Guarantee floor for the opening user message.
+    if first_user_idx is not None and first_user_idx != final_reply_idx:
+        ui = slot_index[("content", first_user_idx, -1)]
+        give = min(slot_lengths[ui], _USER_PROMPT_FLOOR_BUDGET, remaining)
+        budgets[ui] = give
+        remaining -= give
+
+    # 3) Max-min fair allocation across all remaining unsatisfied text slots.
+    #    Short tool arguments and tool results stay intact while oversized tool outputs
+    #    absorb truncation without starving subsequent messages or the final reply.
+    unmet = [max(0, length - budgets[i]) for i, length in enumerate(slot_lengths)]
+    extra = _allocate_waterfill(unmet, remaining)
+    for i, inc in enumerate(extra):
+        budgets[i] += inc
+
+    def _clip_with_budget(text: str, limit: int) -> tuple[str, bool]:
+        nonlocal truncated
+        if not text:
+            return "", False
+        if len(text) <= limit:
+            return text, False
+        truncated = True
+        if limit <= 0:
+            return _TRUNCATED_PLACEHOLDER, True
+        return text[:limit], True
+
     visible: list[dict[str, Any]] = []
-    remaining = 4000
-    truncated = len(messages) > 40
-
-    def clip(value: str) -> str:
-        nonlocal remaining, truncated
-        clipped = value[:remaining]
-        remaining -= len(clipped)
-        truncated |= len(clipped) < len(value)
-        return clipped
-
-    for raw in messages[:40]:
-        message = decrypt(raw)
-        item = {field: message[field] for field in ("role", "_msg_id", "run_id", "tool_call_id")
-                if message.get(field) is not None}
-        item["content"] = clip(_extract_text_from_message_content(message.get("content")))
-        tool_calls = _tool_calls(message)
-        if tool_calls:
-            calls: list[dict[str, str]] = []
-            for call, function in tool_calls[:20]:
-                args = function.get("arguments")
-                calls.append({"id": str(call.get("id") or "")[:256], "name": clip(str(function.get("name") or "")),
-                              "arguments": clip(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))})
+    for msg_idx, message in enumerate(decrypted):
+        item: dict[str, Any] = {
+            field: message[field]
+            for field in ("role", "_msg_id", "run_id", "tool_call_id")
+            if message.get(field) is not None
+        }
+        ci = slot_index[("content", msg_idx, -1)]
+        clipped_content, was_content_cut = _clip_with_budget(contents[msg_idx], budgets[ci])
+        item["content"] = clipped_content
+        if was_content_cut:
+            item["content_truncated"] = True
+            item["content_chars"] = len(contents[msg_idx])
+        parsed_tcs = extracted_calls[msg_idx]
+        if parsed_tcs:
+            calls: list[dict[str, Any]] = []
+            for call_idx, (cid, cname, args_str) in enumerate(parsed_tcs):
+                ai = slot_index[("arg", msg_idx, call_idx)]
+                clipped_args, was_args_cut = _clip_with_budget(args_str, budgets[ai])
+                call_item: dict[str, Any] = {
+                    "id": cid,
+                    "name": cname,
+                    "arguments": clipped_args,
+                }
+                if was_args_cut:
+                    call_item["arguments_truncated"] = True
+                    call_item["arguments_chars"] = len(args_str)
+                calls.append(call_item)
             item["tool_calls"] = calls
-            truncated |= len(tool_calls) > len(calls)
+            if calls_truncated_flags[msg_idx]:
+                item["tool_calls_truncated"] = True
         visible.append(item)
-    return {**record, "messages": visible, "truncated": truncated}
+
+    result: dict[str, Any] = {**record, "messages": visible, "truncated": truncated}
+    if omitted_messages > 0:
+        result["omitted_messages"] = omitted_messages
+    return result

@@ -294,6 +294,76 @@ def _positive_turn_sequence(value: Any) -> int | None:
     return None
 
 
+_AGY_UNKNOWN_ERROR_CODES: frozenset[str] = frozenset({
+    "agy_delivery_unknown",
+    "agy_controller_restarted",
+    "agy_connection_closed",
+})
+
+
+def is_agy_unknown_outcome(data: dict[str, Any], *, kind: str = "") -> bool:
+    """Return True when an AGY terminal event has an unconfirmed/unknown outcome rather than a proven failure."""
+    subagent_kind = (kind or str(data.get("subagent_kind") or data.get("agent_type") or "")).strip().lower()
+    if subagent_kind != "agy":
+        return False
+    if data.get("partial") is True or data.get("superseded") is True:
+        return False
+    exec_status = str(data.get("execution_status") or "").strip().lower()
+    if exec_status == "superseded":
+        return False
+    if exec_status == "unknown":
+        return True
+    if str(data.get("result_state") or "").strip().lower() == "receipt_unknown":
+        return True
+    te = data.get("terminal_error")
+    te_code = str(cast(dict[str, Any], te).get("code") or "").strip().lower() if isinstance(te, dict) else ""
+    if te_code in _AGY_UNKNOWN_ERROR_CODES:
+        return True
+    return False
+
+
+def _has_agy_positive_completion(data: dict[str, Any]) -> bool:
+    """Return True when an AGY task_finished carries a positive, non-superseded completion."""
+    exec_status = str(data.get("execution_status") or "").strip().lower()
+    if data.get("superseded") is True or exec_status in ("superseded", "unknown", "interrupted", "failed"):
+        return False
+    if data.get("agent_ok") is False or data.get("exit_code") not in (None, 0):
+        return False
+    te = data.get("terminal_error")
+    if isinstance(te, dict) and te:
+        return False
+    if exec_status == "completed":
+        return True
+    if str(data.get("result_text") or "").strip() or str(data.get("response") or "").strip():
+        return True
+    return False
+
+
+def _is_agy_ambiguous_finish(data: dict[str, Any]) -> bool:
+    """Return True only when an AGY finish lacks a confirmed completion/partial/failure outcome.
+
+    Explicitly confirmed outcomes (positive completion, explicit partial, or a confirmed
+    non-unknown failure/interruption such as ``model_not_found`` / ``user_interrupted`` /
+    ``permission_denied_partial``) must NEVER be silently reclassified as ``superseded``
+    when the executor did not set ``superseded=True``.
+    """
+    exec_status = str(data.get("execution_status") or "").strip().lower()
+    if data.get("superseded") is True or exec_status == "superseded":
+        return True
+    if is_agy_unknown_outcome(data, kind="agy"):
+        return True
+    if _has_agy_positive_completion(data):
+        return False
+    if data.get("partial") is True or exec_status == "partial":
+        return False
+    if exec_status in ("failed", "interrupted", "cancelled", "canceled", "error"):
+        return False
+    te = data.get("terminal_error")
+    if isinstance(te, dict) and te:
+        return False
+    return True
+
+
 def is_agy_superseded_task_finish(
     task_id: str,
     session_rec: dict[str, Any] | None,
@@ -306,6 +376,13 @@ def is_agy_superseded_task_finish(
     An older AGY prompt superseded by a consecutive append must never overwrite
     the session's newer active/completed state, reap the newer running task, or
     wake the spawner with a false ``agy_delivery_unknown`` failure.
+
+    If an older turn reached a confirmed outcome *before* a newer turn started
+    (no ``superseded`` flag: positive completion, explicit partial, or confirmed
+    non-unknown failure such as ``model_not_found`` / ``user_interrupted``),
+    return False so the original spawner still receives its real outcome while
+    ``upsert_subagent_session(..., terminal_task_id=task_id)`` protects the newer
+    session state from being overwritten.
     """
     subagent_kind = (kind or str(data.get("subagent_kind") or "")).strip().lower()
     if subagent_kind != "agy":
@@ -323,25 +400,93 @@ def is_agy_superseded_task_finish(
     data_seq = _positive_turn_sequence(data.get("turn_sequence"))
     if rec_seq is not None and data_seq is not None:
         if data_seq < rec_seq:
-            return True
+            return _is_agy_ambiguous_finish(data)
         if data_seq > rec_seq:
             return False
     rec_status = str(session_rec.get("status") or "").strip().lower()
     # A sequenced ACP turn arriving on a pre-sequence (legacy/pre-upgrade) completed
     # session is a newer turn whose fast terminal event beat the launch reply.
     if rec_seq is None and data_seq is not None and (
-        rec_status in ("done", "partial", "failed") or not session_rec.get("agy_control")
+        rec_status in ("done", "partial", "failed", "unknown") or not session_rec.get("agy_control")
     ):
         return False
-    if rec_status == "running":
-        return True
-    te = data.get("terminal_error")
-    te_code = str(cast(dict[str, Any], te).get("code") or "") if isinstance(te, dict) else ""
-    if rec_status in ("done", "partial") and (
-        exec_status == "unknown" or data.get("agent_ok") is False or te_code == "agy_delivery_unknown"
-    ):
-        return True
+    if rec_status in ("running", "done", "partial"):
+        return _is_agy_ambiguous_finish(data)
     return False
+
+
+def agy_handoff_superseded_at_seq(
+    old_spawner_conversation_id: str,
+    session_rec: dict[str, Any] | None,
+    data: dict[str, Any],
+    *,
+    superseding_assoc: dict[str, Any] | None = None,
+) -> int | None:
+    """Return the turn sequence at which ``old_spawner`` lost ownership, if known.
+
+    Used alongside per-spawner ``owner_epoch`` to scope cross-conversation handoff
+    deduplication to the original spawner's ownership cycle rather than the superseding
+    task ID, so ``A:T1 -> A:T2 -> B:T3 -> B:T4`` notifies ``A`` once while a later
+    ``A:T5 -> C:T6`` notifies ``A`` again.
+    """
+    sup_seq = _positive_turn_sequence(data.get("superseded_by_sequence"))
+    if sup_seq is not None:
+        return sup_seq
+    old_conv = str(old_spawner_conversation_id or "").strip()
+    if isinstance(superseding_assoc, dict):
+        sup_conv = str(superseding_assoc.get("spawner_conversation_id") or "").strip()
+        if sup_conv and sup_conv != old_conv:
+            assoc_seq = _positive_turn_sequence(superseding_assoc.get("turn_sequence"))
+            if assoc_seq is not None:
+                return assoc_seq
+    if isinstance(session_rec, dict):
+        rec_conv = str(session_rec.get("spawner_conversation_id") or "").strip()
+        if rec_conv and rec_conv != old_conv:
+            return _positive_turn_sequence(session_rec.get("turn_sequence"))
+    return None
+
+
+def is_cross_conversation_agy_supersede(
+    task_id: str,
+    old_spawner_conversation_id: str,
+    session_rec: dict[str, Any] | None,
+    data: dict[str, Any],
+    *,
+    superseding_assoc: dict[str, Any] | None = None,
+    pending_handoff: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when a superseded AGY task was taken over by a *different* conversation.
+
+    Same-conversation consecutive appends return False so they stay silent.
+    Cross-conversation takeovers return True so the original spawner receives a
+    one-time handover notice (without exposing any private details of the other
+    conversation). If the original spawner has already reclaimed a newer turn on
+    the same session, suppress the stale handover notice.
+    """
+    old_conv = str(old_spawner_conversation_id or "").strip()
+    if not old_conv:
+        return False
+    tid = str(task_id or "").strip()
+    rec = session_rec if isinstance(session_rec, dict) else None
+    rec_tid = str(rec.get("task_id") or "").strip() if rec else ""
+    rec_conv = str(rec.get("spawner_conversation_id") or "").strip() if rec else ""
+    rec_seq = _positive_turn_sequence(rec.get("turn_sequence")) if rec else None
+    sup_seq = _positive_turn_sequence(data.get("superseded_by_sequence"))
+
+    # If the original conversation already owns a strictly newer turn than the
+    # superseding turn, do not emit a stale handover warning back to it.
+    if rec and rec_conv == old_conv and rec_tid and rec_tid != tid:
+        if sup_seq is not None and rec_seq is not None and rec_seq > sup_seq:
+            return False
+
+    new_conv = ""
+    if isinstance(superseding_assoc, dict):
+        new_conv = str(superseding_assoc.get("spawner_conversation_id") or "").strip()
+    if not new_conv and isinstance(pending_handoff, dict):
+        new_conv = str(pending_handoff.get("new_spawner") or "").strip()
+    if not new_conv and rec and rec_tid and rec_tid != tid:
+        new_conv = rec_conv
+    return bool(new_conv and new_conv != old_conv)
 
 
 def is_agy_stale_launch_result(
