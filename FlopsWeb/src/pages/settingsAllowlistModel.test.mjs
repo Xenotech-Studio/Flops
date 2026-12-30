@@ -462,3 +462,45 @@ test('Web Settings providerKeysFromConfigResponse & computeNextProviderAllowlist
     ['openai'],
   );
 });
+
+test('XingChi third-party BYOK groups under xingchiapi, strictly isolated from openai/openrouter/siwc/codex/official', () => {
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:xingchiapi/gpt-6.1-sol'), 'xingchiapi');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:openai/gpt-6.2-sol'), 'openai');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:openrouter/openai/gpt-5.4'), 'openrouter');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:siwc/gpt-6.1-sol'), 'siwc');
+  assert.equal(getAllowlistProviderKeyFromModelId('alice:codex/gpt-6.1-sol'), 'codex');
+  assert.equal(getAllowlistProviderKeyFromModelId(`${OFFICIAL_OWNER}:xingchiapi/gpt-6.1-sol`), 'official');
+
+  const baseCfg = {
+    all_models: {
+      '星驰 API · GPT-6.1 Sol': 'alice:xingchiapi/gpt-6.1-sol',
+      '星驰 API · Discovered Extra': 'alice:xingchiapi/extra-model',
+      'OpenAI · GPT-6.2 Sol': 'alice:openai/gpt-6.2-sol',
+    },
+    allowlist_provider_catalog: [
+      { key: 'official', label: '订阅' },
+      { key: 'openai', label: 'OpenAI 官方 API' },
+      { key: 'xingchiapi', label: '星驰 API（第三方中转）' },
+      { key: 'other', label: '其他' },
+    ],
+    model_provider_keys: {
+      'alice:xingchiapi/gpt-6.1-sol': 'xingchiapi',
+      'alice:xingchiapi/extra-model': 'xingchiapi',
+      'alice:openai/gpt-6.2-sol': 'openai',
+    },
+  };
+
+  const unconfigured = buildAllowlistCatalogModel({ ...baseCfg, provider_key_status: {} });
+  assert.ok(unconfigured.addableProviders.includes('xingchiapi'));
+  assert.ok(!unconfigured.visibleKeys.includes('xingchiapi'));
+  assert.equal(unconfigured.providerLabelsByKey.get('xingchiapi'), '星驰 API（第三方中转）');
+
+  const configured = buildAllowlistCatalogModel({
+    ...baseCfg,
+    provider_key_status: { xingchiapi: { configured: true, hint: '••••9876' } },
+  });
+  assert.ok(!configured.addableProviders.includes('xingchiapi'));
+  assert.ok(configured.visibleKeys.includes('xingchiapi'));
+  assert.ok(!configured.visibleKeys.includes('openai'));
+  assert.equal(configured.groups.xingchiapi.length, 2);
+});

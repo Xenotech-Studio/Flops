@@ -55,6 +55,7 @@ const KNOWN_MARKET_PROVIDERS = new Set([
   'compshare',
   'suanli',
   'suanli-guochan',
+  'xingchiapi',
   'codex',
   'siwc',
 ]);

@@ -28,6 +28,7 @@ function formatContextQueryTime(queriedAt, timeZone) {
 function contextWindowSourceText(info, timeZone) {
   if (info.source === 'platform_query') return `平台查询 · ${formatContextQueryTime(info.queried_at, timeZone)}\n供应商目录 · 共享回退值`;
   if (info.source === 'provider') return `官方查询 · ${formatContextQueryTime(info.queried_at, timeZone)}`;
+  if (info.source === 'third_party_catalog') return `第三方目录申报 · ${formatContextQueryTime(info.queried_at, timeZone)}`;
   if (info.source === 'admin' || info.source === 'node') return SOURCE_LABELS[info.source];
   return `估算 · ${SOURCE_LABELS[info.source] || '来源未记录'}`;
 }

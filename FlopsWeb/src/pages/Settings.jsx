@@ -16,6 +16,7 @@ import {
   Info,
   Monitor,
   Plus,
+  RefreshCw,
   SlidersHorizontal,
   X,
   Zap,
@@ -126,6 +127,7 @@ const API_MODELS_ALLOWLIST = '/api/models/allowlist';
 const API_MODELS_PROVIDER_ALLOWLIST = '/api/models/provider_allowlist';
 const API_MODELS_PROVIDER_KEY = '/api/models/provider_key';
 const API_MODELS_PROVIDER_KEY_TEST = '/api/models/provider_key/test';
+const API_MODELS_PROVIDER_MODELS_REFRESH = '/api/models/provider_models/refresh';
 const API_PUSH_PREFS = '/api/push/apns/prefs';
 
 /** 与 backend/common/push_apns.py 的 _PREFS_DEFAULTS 同步；服务端默认全开。 */
@@ -446,6 +448,7 @@ export default function Settings({ onClose }) {
   // BYOK：每供应商 API key 输入草稿 + 保存中状态
   const [providerKeyDrafts, setProviderKeyDrafts] = useState(() => ({}));
   const [providerKeySaving, setProviderKeySaving] = useState(() => ({}));
+  const [providerModelsRefreshing, setProviderModelsRefreshing] = useState(() => ({}));
   // BYOK「添加订阅」：两步弹窗。step='pick'(选供应商,带搜索) → 'config'(填 token+测试+创建)；''=关闭
   const [addProviderStep, setAddProviderStep] = useState('');
   const [addProviderSearch, setAddProviderSearch] = useState('');
@@ -1039,6 +1042,11 @@ export default function Settings({ onClose }) {
         const prov = providerKeysFromConfigResponse(res);
         if (prov) setAllowlistProviderKeys(prov);
         setProviderKeyDrafts((prev) => ({ ...prev, [providerKey]: '' }));
+        if (res?.catalog_discovery?.status === 'failed') {
+          setAllowlistSaveError(
+            `已保存 API Key，但自动拉取模型目录失败（${res.catalog_discovery.error || 'catalog_unavailable'}），当前保底模型仍可用，可点击「刷新模型」重试。`,
+          );
+        }
         notifyModelsConfigChanged();
         return true;
       } catch (e) {
@@ -1051,6 +1059,35 @@ export default function Settings({ onClose }) {
         return false;
       } finally {
         setProviderKeySaving((prev) => ({ ...prev, [providerKey]: false }));
+      }
+    },
+    [getAuthHeaders],
+  );
+
+  // 刷新支持按个人 key 发现目录的 BYOK 供应商模型列表（如 xingchiapi /v1/models）
+  const handleRefreshProviderModels = useCallback(
+    async (providerKey) => {
+      setProviderModelsRefreshing((prev) => ({ ...prev, [providerKey]: true }));
+      setAllowlistSaveError('');
+      try {
+        const r = await fetch(API_MODELS_PROVIDER_MODELS_REFRESH, {
+          method: 'POST',
+          headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: providerKey }),
+        });
+        const res = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          throw new Error(res?.detail || `HTTP ${r.status}`);
+        }
+        setModelConfigForSettings(res);
+        if (Array.isArray(res?.allowlist_ids)) setAllowlistSelectedIds(res.allowlist_ids);
+        const prov = providerKeysFromConfigResponse(res);
+        if (prov) setAllowlistProviderKeys(prov);
+        notifyModelsConfigChanged();
+      } catch (e) {
+        setAllowlistSaveError(`刷新模型目录失败：${e?.message || String(e)}`);
+      } finally {
+        setProviderModelsRefreshing((prev) => ({ ...prev, [providerKey]: false }));
       }
     },
     [getAuthHeaders],
@@ -2471,6 +2508,17 @@ export default function Settings({ onClose }) {
                                 ) : null}
                                 <span className="allowlist-provider-count">{entries.length}</span>
                               </button>
+                              {providerKey === 'xingchiapi' ? (
+                                <button
+                                  type="button"
+                                  className="allowlist-provider-config-btn"
+                                  disabled={Boolean(providerModelsRefreshing[providerKey])}
+                                  onClick={() => void handleRefreshProviderModels(providerKey)}
+                                  title="使用已保存的个人 API Key 刷新 /v1/models 目录"
+                                >
+                                  <RefreshCw size={13} /> {providerModelsRefreshing[providerKey] ? '刷新中…' : '刷新模型'}
+                                </button>
+                              ) : null}
                               {byokProviderKeySet.has(providerKey) ? (
                                 <button
                                   type="button"
@@ -2509,6 +2557,14 @@ export default function Settings({ onClose }) {
                                     {siwcInfo.needs_reauth
                                       ? 'ChatGPT 授权已失效，点右上角“账号”重新授权。'
                                       : `已连接 ChatGPT 账号 ${siwcInfo.email || ''}，用你自己的订阅额度。`}
+                                  </p>
+                                ) : null}
+                                {providerKey === 'xingchiapi' ? (
+                                  <p className="settings-card-desc allowlist-provider-byok-note">
+                                    第三方中转服务（非 OpenAI 官方），使用你自行配置的 API Key；上下文与思考档位仅采信目录显式声明，未收录价目按未知处理。
+                                    {modelConfigForSettings.provider_catalog_status?.xingchiapi?.error
+                                      ? `（最近一次目录发现失败：${modelConfigForSettings.provider_catalog_status.xingchiapi.error}，可点右上角「刷新模型」重试）`
+                                      : ''}
                                   </p>
                                 ) : null}
                                 {connectedSubscription && entries.length === 0 ? (

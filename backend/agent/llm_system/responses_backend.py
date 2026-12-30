@@ -48,6 +48,7 @@ from agent.llm_system.wire_prep import (
 
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -208,6 +209,31 @@ def get_backend(name: str) -> Optional[ResponsesBackendConfig]:
     return _BACKENDS.get(str(name or "").strip())
 
 
+_SAFE_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,96}$")
+_SAFE_MEDIA_TYPE_RE = re.compile(r"^[a-z0-9.+/-]{1,64}$")
+
+
+def _sanitized_response_meta(headers: Any) -> Dict[str, Any]:
+    """提取脱敏上游响应元信息（仅 MIME 类型与严格字符集关联 ID，绝不含正文/密钥/敏感头）。"""
+    if headers is None or not hasattr(headers, "get"):
+        return {}
+    meta: Dict[str, Any] = {}
+    raw_ct = str(headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if raw_ct and _SAFE_MEDIA_TYPE_RE.fullmatch(raw_ct):
+        meta["content_type"] = raw_ct
+    for hdr in ("x-request-id", "request-id", "openai-request-id", "x-trace-id"):
+        val = str(headers.get(hdr) or "").strip()
+        if val and _SAFE_CORRELATION_ID_RE.fullmatch(val):
+            meta["request_id"] = val
+            break
+    cf_ray = str(headers.get("cf-ray") or "").strip()
+    if cf_ray and _SAFE_CORRELATION_ID_RE.fullmatch(cf_ray):
+        meta["cf_ray"] = cf_ray
+    if str(headers.get("cf-mitigated") or "").strip():
+        meta["cf_mitigated"] = True
+    return meta
+
+
 class ResponsesUpstreamError(RuntimeError):
     """上游 HTTP / 业务错误或 Responses 流失败。
 
@@ -215,12 +241,20 @@ class ResponsesUpstreamError(RuntimeError):
     （429 / 5xx 退避重试、401 立即上抛）。
     """
 
-    def __init__(self, status_code: int, body: str, *, retryable: Optional[bool] = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        body: str,
+        *,
+        retryable: Optional[bool] = None,
+        response_meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
         super().__init__(f"HTTP {status_code}: {body[:_ERROR_BODY_LIMIT]}")
         self.status_code = status_code
         # HTTP auth/validation failures cannot turn transient through text hints.
         self.retryable = False if status_code in (400, 401, 403, 404, 422) else retryable
         self.response_diagnostics: Dict[str, Any] = {}
+        self.response_meta: Dict[str, Any] = dict(response_meta) if response_meta else {}
         self.body = body[:_ERROR_BODY_LIMIT]
 
 
@@ -641,7 +675,12 @@ async def iter_responses_events(
                             retryable = False
                     except ValueError:
                         pass
-                raise ResponsesUpstreamError(resp.status_code, safe_error(raw), retryable=retryable)
+                raise ResponsesUpstreamError(
+                    resp.status_code,
+                    safe_error(raw),
+                    retryable=retryable,
+                    response_meta=_sanitized_response_meta(resp.headers),
+                )
             if "application/json" in resp.headers.get("content-type", "").lower():
                 raw = (await resp.aread()).decode("utf-8", "replace")
                 try:
@@ -649,9 +688,10 @@ async def iter_responses_events(
                 except ValueError:
                     obj = {}
                 # 业务码不是 HTTP 状态；保留供应商 code/msg/message。
+                resp_meta = _sanitized_response_meta(resp.headers)
                 if obj.get("success") is False or obj.get("error"):
-                    raise ResponsesUpstreamError(400, safe_error(raw))
-                raise ResponsesUpstreamError(502, f"预期 SSE，收到 JSON: {safe_error(raw)}")
+                    raise ResponsesUpstreamError(400, safe_error(raw), response_meta=resp_meta)
+                raise ResponsesUpstreamError(502, f"预期 SSE，收到 JSON: {safe_error(raw)}", response_meta=resp_meta)
             async for line in resp.aiter_lines():
                 if line.lstrip().startswith("{"):
                     try:

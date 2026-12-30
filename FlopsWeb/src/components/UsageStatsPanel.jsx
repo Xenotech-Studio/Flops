@@ -1,5 +1,5 @@
 import { useDisplaySettings } from '../context/DisplaySettingsContext.jsx';
-import { formatUsdCnyEstimate } from '../utils/usageDisplay.js';
+import { formatUsageSummaryCost } from '../utils/usageDisplay.js';
 
 /**
  * 用量列表（按月 / 按日），与账户菜单、设置页共用。
@@ -41,7 +41,7 @@ export default function UsageStatsPanel({
                     <span className={monthClassName}>{m.month}</span>
                     <span className={numsClassName}>
                       {m.prompt_tokens} in / {m.completion_tokens} out ·{' '}
-                      {formatUsdCnyEstimate(m.estimated_cost_usd, usageCurrencyDisplay)}
+                      {formatUsageSummaryCost(m, usageCurrencyDisplay)}
                     </span>
                   </li>
                 ))
@@ -59,7 +59,7 @@ export default function UsageStatsPanel({
                     <span className={dateClassName}>{d.date}</span>
                     <span className={numsClassName}>
                       {d.prompt_tokens} in / {d.completion_tokens} out ·{' '}
-                      {formatUsdCnyEstimate(d.estimated_cost_usd, usageCurrencyDisplay)}
+                      {formatUsageSummaryCost(d, usageCurrencyDisplay)}
                     </span>
                   </li>
                 ))
