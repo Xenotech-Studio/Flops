@@ -644,15 +644,15 @@ def default_thinking_strength_for_model(
     profile = _detect_thinking_profile(model_id)
     if profile in ("no_thinking_support", "always_on_no_knob", "unverified_no_knob"):
         return None
-    if profile in ("siwc_catalog", "codex_catalog", "xingchiapi_catalog"):
-        from agent.llm_system import siwc_tokens, codex_catalog, xingchiapi_responses
-        catalog = (
-            codex_catalog
-            if profile == "codex_catalog"
-            else xingchiapi_responses
-            if profile == "xingchiapi_catalog"
-            else siwc_tokens
-        )
+    if profile == "xingchiapi_catalog":
+        from agent.llm_system import xingchiapi_responses
+        default = xingchiapi_responses.default_reasoning_effort(model_id)
+        if isinstance(default, str):
+            return "disabled" if default == "none" else default
+        return None
+    if profile in ("siwc_catalog", "codex_catalog"):
+        from agent.llm_system import siwc_tokens, codex_catalog
+        catalog = codex_catalog if profile == "codex_catalog" else siwc_tokens
 
         default = catalog.model_metadata(model_id).get("default_reasoning_level")
         efforts = catalog.model_reasoning_efforts(model_id)

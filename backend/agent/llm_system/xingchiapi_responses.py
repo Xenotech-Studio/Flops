@@ -20,7 +20,8 @@
   删除 key 时同步清理）。
 - **未知项如实处理**：第三方目录声明的上下文窗口标记为 ``source="third_party_catalog"``
   （明确区分于官方查询，不展示「官方查询」）；未声明时走默认估算（``source="default", is_fallback=True``），
-  不套用 OpenAI 官方 922K 或 LiteLLM 静态表；未声明推理档位时返回空列表（不编造思考旋钮）；
+  不套用 OpenAI 官方 922K 或 LiteLLM 静态表；推理档位优先采信上游目录显式声明，当上游返回不含该字段的标准 OpenAI ``data[]``
+  列表（如星驰实测返回）或处于保底态时仅对精确匹配的已知 OpenAI Responses 推理模型开放官方公开档位，其余未知/自定义模型返回空列表；
   不预置视觉能力声明或参考价格。
 - **海外/国内网络适配**：默认 ``api.xingchiapi.com`` 为海外节点，遵循 ``proxy_config.get_proxy_url()``
   （国内部署配置 ``PROXY_URL`` 时走代理，海外部署未配 ``PROXY_URL`` 时自动直连；``httpx`` 恒
@@ -137,6 +138,47 @@ _PROBE_MAX_OUTPUT_TOKENS = 256
 _VALID_REASONING_SUMMARIES = frozenset({"auto", "concise", "detailed"})
 _ALLOWED_EFFORTS: Tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _ALLOWED_EFFORT_SET = frozenset(_ALLOWED_EFFORTS)
+_DATED_SNAPSHOT_RE = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+# 当星驰 /v1/models 返回标准 OpenAI data[] 列表（协议本身不含 supported_reasoning_levels）
+# 或尚未刷新目录处于静态保底态时，仅对精确匹配的已知 OpenAI Responses 推理模型启用其官方公开的
+# reasoning.effort 档位（与 thinking_config._openai_direct_supported_strengths 对齐；
+# 明确排除 gpt-6.1-sol 不支持的 none/minimal 以及需独立多代理协议的 ultra）。
+# 对任何未知/自定义/非 OpenAI slug 一律返回空列表，绝不编造思考旋钮。
+_KNOWN_OPENAI_RESPONSES_EFFORTS: Dict[str, Tuple[str, ...]] = {
+    "gpt-6.3-astra": ("low", "medium", "high", "xhigh", "max"),
+    "gpt-6.2-astra": ("low", "medium", "high", "xhigh", "max"),
+    "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max"),
+    "gpt-6.1-sol": ("low", "medium", "high", "xhigh", "max"),
+    "gpt-6.1-terra": ("none", "low", "medium", "high", "xhigh", "max"),
+    "gpt-6-luna": ("none", "low", "medium", "high", "xhigh", "max"),
+    "gpt-5.4": ("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.4-mini": ("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.4-nano": ("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.2": ("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.2-pro": ("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.2-codex": ("none", "low", "medium", "high", "xhigh"),
+    "gpt-5": ("minimal", "low", "medium", "high"),
+    "gpt-5-mini": ("minimal", "low", "medium", "high"),
+    "gpt-5-nano": ("minimal", "low", "medium", "high"),
+    "o1": ("low", "medium", "high"),
+    "o3": ("low", "medium", "high"),
+    "o3-mini": ("low", "medium", "high"),
+    "o3-pro": ("low", "medium", "high"),
+    "o4-mini": ("low", "medium", "high"),
+}
+
+
+def _known_openai_responses_efforts(slug: str) -> List[str]:
+    norm = (slug or "").strip().lower()
+    if "/" in norm:
+        prefix, tail = norm.rsplit("/", 1)
+        if prefix != "openai":
+            return []
+        norm = tail
+    base = _DATED_SNAPSHOT_RE.sub("", norm)
+    tiers = _KNOWN_OPENAI_RESPONSES_EFFORTS.get(base)
+    return list(tiers) if tiers else []
 
 #: 模型目录拉取上限与超时：保存 Key 路径用更短预算，避免撞客户端超时。
 _CATALOG_CONNECT_TIMEOUT = 5.0
@@ -585,11 +627,12 @@ def parse_models_catalog(payload: Any) -> Tuple[List[Dict[str, Any]], str]:
             if ctx_len is not None:
                 safe["context_window"] = ctx_len
 
-        levels = _parse_reasoning_levels(row.get("supported_reasoning_levels"))
-        if levels:
+        raw_levels = row.get("supported_reasoning_levels")
+        if isinstance(raw_levels, list):
+            levels = _parse_reasoning_levels(raw_levels)
             safe["supported_reasoning_levels"] = levels
             default_lvl = row.get("default_reasoning_level")
-            if isinstance(default_lvl, str) and default_lvl.strip().lower() in levels:
+            if levels and isinstance(default_lvl, str) and default_lvl.strip().lower() in levels:
                 safe["default_reasoning_level"] = default_lvl.strip().lower()
 
         # 第三方网关未显式声明支持 reasoning summary 时一律不默认开启。
@@ -1262,13 +1305,17 @@ def cached_models(user_id: str) -> List[Dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     queried_at = _positive_int(rec.get("models_at"))
+    source_format = rec.get("source_format") if isinstance(rec.get("source_format"), str) else None
     out: List[Dict[str, Any]] = []
     for item in cast(List[Any], raw):
         if isinstance(item, dict) and _is_safe_slug(cast(Dict[str, Any], item).get("slug")):
             entry = dict(cast(Dict[str, Any], item))
             entry.pop("_catalog_queried_at", None)
+            entry.pop("_catalog_source_format", None)
             if queried_at is not None:
                 entry["_catalog_queried_at"] = queried_at
+            if source_format is not None:
+                entry["_catalog_source_format"] = source_format
             out.append(entry)
     return out
 
@@ -1283,9 +1330,37 @@ def model_metadata(model_id: str) -> Dict[str, Any]:
 
 
 def model_reasoning_efforts(model_id: str) -> List[str]:
-    """仅返回该用户目录中显式声明的推理档位；未知时返回空列表（不编造旋钮）。"""
-    raw = model_metadata(model_id).get("supported_reasoning_levels")
-    return _parse_reasoning_levels(raw)
+    """解析星驰模型可用的推理强度档位：
+    1. 上游目录显式声明 ``supported_reasoning_levels``（含显式空列表）时，严格以上游声明为准；
+    2. 上游目录为 Codex 格式（支持该字段）但该条目未声明时，返回空列表（不编造）；
+    3. 上游目录为标准 OpenAI ``data[]`` 列表（该协议不含推理档位字段）或处于静态保底态时，
+       仅对精确匹配的已知 OpenAI Responses 推理模型启用官方公开档位；其余未知模型返回空列表。
+    """
+    _, market = split_owner(str(model_id or "").strip())
+    if not market.startswith(XINGCHIAPI_MARKET_PREFIX):
+        return []
+    slug = market[len(XINGCHIAPI_MARKET_PREFIX):]
+    meta = model_metadata(model_id)
+    if "supported_reasoning_levels" in meta:
+        return _parse_reasoning_levels(meta.get("supported_reasoning_levels"))
+    if meta.get("_catalog_source_format") == "codex":
+        return []
+    return _known_openai_responses_efforts(slug)
+
+
+def default_reasoning_effort(model_id: str) -> Optional[str]:
+    """返回星驰模型默认推理档位：优先上游显式 ``default_reasoning_level``；
+    走已知 OpenAI Responses 推理回退时默认 ``medium``（与 OpenAI Responses 默认及前端一致）。"""
+    efforts = model_reasoning_efforts(model_id)
+    if not efforts:
+        return None
+    meta = model_metadata(model_id)
+    explicit = meta.get("default_reasoning_level")
+    if isinstance(explicit, str) and explicit in efforts:
+        return explicit
+    if "supported_reasoning_levels" not in meta and "medium" in efforts:
+        return "medium"
+    return None
 
 
 def model_window_info(model_id: str) -> ContextWindowInfo:
@@ -1319,6 +1394,7 @@ __all__ = [
     "cached_models",
     "catalog_status",
     "clear_user_models",
+    "default_reasoning_effort",
     "fetch_models",
     "is_valid_api_key_format",
     "is_xingchiapi_market_id",

@@ -117,12 +117,23 @@ def test_xingchiapi_baseline_honest_unknowns_and_routing():
         assert win["is_fallback"] is True
         assert win["tokens"] != 922_000
 
-        # 思考档位未知：目录未声明时不编造旋钮、不发 reasoning_effort
+        # 思考档位：已知 OpenAI Responses 模型 gpt-6.1-sol 开放官方公开档位（不含 none/minimal/ultra），
+        # 未知自定义模型仍返回空列表（绝不编造旋钮）
         assert _detect_thinking_profile(owned) == "xingchiapi_catalog"
-        assert supported_strengths_for_model(owned) == []
-        assert default_thinking_strength_for_model(owned) is None
-        assert thinking_kwargs_smart(owned, user_strength="high") == {}
-        assert thinking_kwargs_smart(owned) == {}
+        assert supported_strengths_for_model(owned) == ["low", "medium", "high", "xhigh", "max"]
+        assert default_thinking_strength_for_model(owned) == "medium"
+        assert thinking_kwargs_smart(owned, user_strength="high") == {"reasoning_effort": "high"}
+        assert thinking_kwargs_smart(owned, user_strength="xhigh") == {"reasoning_effort": "xhigh"}
+        assert thinking_kwargs_smart(owned) == {"reasoning_effort": "medium"}
+        # gpt-6.1-sol 不支持 disabled(none)/minimal/ultra：非法输入回落默认 medium，绝不下发 none/ultra
+        assert thinking_kwargs_smart(owned, user_strength="disabled") == {"reasoning_effort": "medium"}
+        assert thinking_kwargs_smart(owned, user_strength="ultra") == {"reasoning_effort": "medium"}
+
+        unknown_owned = f"{uid}:xingchiapi/unknown-custom-model"
+        assert supported_strengths_for_model(unknown_owned) == []
+        assert default_thinking_strength_for_model(unknown_owned) is None
+        assert thinking_kwargs_smart(unknown_owned, user_strength="high") == {}
+        assert thinking_kwargs_smart(unknown_owned) == {}
 
         # 路由严格绑定 Responses-only，不静默回落 Chat/OpenAI/litellm
         lm_model, kwargs = aux.get_litellm_model_and_kwargs(owned)
@@ -1580,6 +1591,108 @@ def test_xingchiapi_probe_only_direct_flag_is_scoped_and_auto_reverts(
         ]
         assert events2[-1]["proxy_mode"] == "proxy"
         assert events2[-1]["probe_proxy_override"] is None
+
+
+def test_xingchiapi_thinking_strength_end_to_end_openai_catalog_run_thinking_and_wire():
+    """端到端回归：真实星驰 OpenAI data[] 目录（无 supported_reasoning_levels）下的思考强度展示、
+    run_thinking 冻结校验、Responses 线报文下发、未知模型不编造、Codex 显式空声明覆盖与跨租户隔离。"""
+    from agent.conversation_system import run_thinking
+
+    alice = "test-xc-thinking-alice"
+    bob = "test-xc-thinking-bob"
+    user_provider_keys.set_user_provider_key(alice, "xingchiapi", "sk-xc-alice-thinking")
+    user_provider_keys.set_user_provider_key(bob, "xingchiapi", "sk-xc-bob-thinking")
+    try:
+        # 1) 真实星驰 /v1/models 返回形态：OpenAI data[]，不含 supported_reasoning_levels
+        openai_catalog, fmt = xingchiapi_responses.parse_models_catalog({
+            "object": "list",
+            "data": [
+                {"id": "gpt-6.1-sol", "object": "model", "owned_by": "openai", "type": "model", "display_name": "GPT-6.1 Sol"},
+                {"id": "gpt-6.1-terra", "object": "model", "owned_by": "openai", "display_name": "GPT-6.1 Terra"},
+                {"id": "gpt-6.1-sol-fast", "object": "model", "display_name": "Unknown Fast Variant"},
+                {"id": "claude-sonnet-4-6", "object": "model", "display_name": "Claude Sonnet"},
+            ],
+        })
+        assert fmt == "openai"
+        xingchiapi_responses.store_user_models(alice, openai_catalog, source_format=fmt)
+
+        payload = catalog.get_model_config_payload(alice)
+        strengths = payload["model_thinking_strengths"]
+        assert strengths["xingchiapi/gpt-6.1-sol"] == ["low", "medium", "high", "xhigh", "max"]
+        assert strengths["xingchiapi/gpt-6.1-terra"] == ["disabled", "low", "medium", "high", "xhigh", "max"]
+        # 未知自定义变体与非 OpenAI 模型绝不编造档位
+        assert strengths["xingchiapi/gpt-6.1-sol-fast"] == []
+        assert strengths["xingchiapi/claude-sonnet-4-6"] == []
+
+        # 2) run_thinking.capture -> get_litellm_model_and_kwargs -> Responses 线报文全链路（覆盖全部 5 档）
+        sol_id = f"{alice}:xingchiapi/gpt-6.1-sol"
+        sol_lm_model, sol_lm_kw = aux.get_litellm_model_and_kwargs(sol_id)
+        for level in ("low", "medium", "high", "xhigh", "max"):
+            sel = run_thinking.capture(sol_id, {"thinking_strength": level}, user_id=alice)
+            assert sel.kwargs() == {"reasoning_effort": level}
+            req_body, _ = responses_backend.chat_body_from_completion_kwargs(
+                {
+                    "model": sol_lm_model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "temperature": 0.7,
+                    **sol_lm_kw,
+                    **sel.kwargs(),
+                },
+                xingchiapi_responses.XINGCHIAPI_BACKEND_CONFIG,
+            )
+            wire, _ = responses_backend.build_responses_payload(
+                req_body,
+                xingchiapi_responses.XINGCHIAPI_BACKEND_CONFIG,
+            )
+            assert wire["model"] == "gpt-6.1-sol"
+            assert wire["reasoning"] == {"effort": level}
+            assert "reasoning.encrypted_content" in wire["include"]
+            assert "temperature" not in wire
+            assert "summary" not in wire["reasoning"]
+
+        # 3) gpt-6.1-terra 支持 disabled -> reasoning.effort="none" 且允许采样参数
+        terra_id = f"{alice}:xingchiapi/gpt-6.1-terra"
+        terra_lm_model, terra_lm_kw = aux.get_litellm_model_and_kwargs(terra_id)
+        terra_sel = run_thinking.capture(terra_id, {"thinking_strength": "disabled"}, user_id=alice)
+        assert terra_sel.kwargs() == {"reasoning_effort": "none"}
+        terra_body, _ = responses_backend.chat_body_from_completion_kwargs(
+            {
+                "model": terra_lm_model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.3,
+                **terra_lm_kw,
+                **terra_sel.kwargs(),
+            },
+            xingchiapi_responses.XINGCHIAPI_BACKEND_CONFIG,
+        )
+        terra_wire, _ = responses_backend.build_responses_payload(
+            terra_body,
+            xingchiapi_responses.XINGCHIAPI_BACKEND_CONFIG,
+        )
+        assert terra_wire["reasoning"] == {"effort": "none"}
+        assert terra_wire["temperature"] == 0.3
+        assert "include" not in terra_wire
+
+        # 4) Codex 目录显式声明 supported_reasoning_levels=[] 时必须覆盖本地已知回退，且不影响租户 Bob
+        codex_empty_catalog, codex_fmt = xingchiapi_responses.parse_models_catalog({
+            "models": [
+                {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "supported_reasoning_levels": []},
+            ]
+        })
+        assert codex_fmt == "codex"
+        xingchiapi_responses.store_user_models(alice, codex_empty_catalog, source_format=codex_fmt)
+        assert supported_strengths_for_model(sol_id) == []
+        assert default_thinking_strength_for_model(sol_id) is None
+        assert thinking_kwargs_smart(sol_id, user_strength="high") == {}
+
+        # Bob 不受 Alice 私有 Codex 目录影响，仍按自身 OpenAI/保底目录解析 gpt-6.1-sol
+        bob_sol_id = f"{bob}:xingchiapi/gpt-6.1-sol"
+        assert supported_strengths_for_model(bob_sol_id) == ["low", "medium", "high", "xhigh", "max"]
+        assert default_thinking_strength_for_model(bob_sol_id) == "medium"
+    finally:
+        user_provider_keys.delete_user_provider_key(alice, "xingchiapi")
+        user_provider_keys.delete_user_provider_key(bob, "xingchiapi")
+
 
 
 
