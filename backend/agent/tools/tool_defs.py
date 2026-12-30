@@ -1638,6 +1638,8 @@ LOCAL_TOOL_CAPABILITY_REQUIREMENTS = {
     # agent 自建/关闭终端再单列一位：同上，只有带 open_session 的执行端才该看得见这两个。
     "local_terminal_open": ["executor.terminal.open"],
     "local_terminal_close": ["executor.terminal.open"],
+    # 在目标执行端打开系统终端应用（仅 UI /api/cocoder/terminal/open_in_system_app 调用，非模型工具）。
+    "local_terminal_open_in_system_app": ["executor.terminal.system_app.v1"],
     # 内建浏览器（browser use）——桌面执行端专属
     "local_browser_navigate": ["executor.browser"],
     "local_browser_read": ["executor.browser"],

@@ -9666,6 +9666,43 @@ async def cocoder_terminals(
     }
 
 
+@app.post("/api/cocoder/terminal/open_in_system_app")
+async def cocoder_terminal_open_in_system_app(
+    body: Dict[str, Any],
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """在终端所属执行端打开全新的系统终端应用（Mac Terminal / Windows Terminal→PowerShell）。
+
+    body: { "device_id": str, "term_id": str, "cwd"?: str }
+    - 始终路由到 ``device_id`` 对应的执行端（绝不由前端本机代开）。
+    - 共享执行端沿用现有授权与实时撤权机制，执行端按 ``owner_scope`` 与 ``workspace_root`` 严格校验。
+    - 返回 ``{ ok: True, launched: True, cwd, launcher, new_terminal: True }`` 或
+      ``{ ok: False, code: "cwd_confirm_required"|"cwd_required"|"access_denied"|"unsupported_environment"|"launch_failed", ... }``。
+    """
+    device_id = str(body.get("device_id") or "").strip()
+    term_id = str(body.get("term_id") or "").strip()
+    if not term_id or not _TERMINAL_ID_RE.match(term_id):
+        raise HTTPException(status_code=400, detail="valid term_id is required")
+    active_device_id = _cocoder_require_online_executor(
+        user_id, device_id, "local_terminal_open_in_system_app"
+    )
+    arguments: Dict[str, Any] = {
+        "device_id": active_device_id,
+        "term_id": term_id,
+    }
+    raw_cwd = body.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        arguments["cwd"] = raw_cwd.strip()
+    return await _cocoder_run_local_tool(
+        user_id,
+        active_device_id,
+        "local_terminal_open_in_system_app",
+        arguments,
+        cancel_on_disconnect=request,
+    )
+
+
 @app.post("/api/tools/test/stream")
 async def test_tool_stream(
     body: Dict[str, Any],
@@ -17147,6 +17184,7 @@ async def _send_run_tool_and_wait_stream(
         "local_terminal_read",
         "local_terminal_send",
         "local_terminal_list",
+        "local_terminal_open_in_system_app",
     }:
         extra["owner_dispatched"] = not ref.shared and user_id == ref.owner
     if tool_name.startswith("local_terminal_"):
