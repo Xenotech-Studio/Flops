@@ -218,12 +218,16 @@ PACKAGES = [
 - **显式共享真人鼠标/键盘模式（`control_mode="shared_hardware"`）**：
   - `local_computer_mouse_*`、`local_computer_type`、`local_computer_press_key` **强制要求显式传入 `control_mode="shared_hardware"`**（否则会被客户端硬拒绝 `shared_hardware_mode_required`）。
   - 仅在独立模式确实无法完成（如滚轮/复杂手势、或拒绝后台鼠标/键盘事件的应用）且确有必要时才允许使用，并保持全设备独占、可见光边与急停、任意物理键鼠即刻中断接管。
-- **真人接管规则与诚实边界**：
-  - 独立模式下，真人**普通移动鼠标**和**点击/滚动其它窗口**不会中断本对话的绑定窗口操作；
-  - 真人点击/滚动**本绑定窗口**时按窗口让权（`human_window_priority`）；
-  - 键盘遵循事件时刻目标窗口原则：能可靠归属时只影响对应窗口；在当前 macOS HID 监听无法可靠归属事件时刻目标窗口时，会安全拒绝受影响操作并说明原因（`human_keyboard_conservative_pause` / `keyboard_target_attribution="unproven_event_time_target"`），不以此伪称全局永久停机。
+- **真人接管、暂停与同窗协作规则（系统强制执行）**：
+  - **查看窗口 ≠ 真人接管**：独立模式下，真人**普通移动鼠标**、**点击/滚动其它窗口**、或仅**切换回前台查看本绑定窗口**，均不会中断本窗口任务；另请注意部分应用的 AX 动作（如打开弹窗/菜单）可能引发目标应用自激活（会诚实返回 `focus_stolen_by_target=true`），这也不会再被误判为真人接管。
+  - **同窗真实物理输入 → 保留绑定并暂停，交由用户选择**：当真人在**本绑定窗口**上发生真实物理点击/滚动/键入时（或动作在途遇无法排除本窗的 HID 物理键盘输入），系统**不会解绑、也不会直接放弃任务**，而是仅暂停**本窗口**（`human_control_state="paused_for_human"`、边框转为琥珀色「已为你暂停」、其它绑定窗口不受影响），并在获批前由客户端硬拒绝该窗口后续动作（`human_collaboration_required` / `requires_user_choice=true`）。
+  - 此时**必须调用 `ask_user_question`** 向用户提供明确选择（例如：①「允许 AI 在本次绑定内继续协作」②「保持暂停，我先手动操作」③「停止并解绑该窗口」）。**严禁未经用户明确同意擅自传入 `collaboration_decision="allow_for_binding"`**。
+  - **本次绑定生命周期内的同窗协作**：
+    - 用户允许后，调用 `local_computer_window_observe(binding_id=..., collaboration_decision="allow_for_binding", wait_for_human_release=true)` 进入协作态（`collaborating`）。授权**仅限本次 `binding_id` 生命周期**，用户停止/取消、急停、解绑、断连或关闭窗口即自动撤销。
+    - 协作期间若真人再次操作本窗口，AI 会立即让开（`human_input_active_yield` / `requires_user_choice=false`），**不再每次重复弹窗询问**；调用 `local_computer_window_observe(binding_id=..., wait_for_human_release=true)` 等待真人停手并获取最新画面/控件后再继续。
+    - 用户选择保持暂停时，保持绑定并等待用户后续指示；用户选择停止时立即 `local_computer_unbind_window`。
+  - **严禁盲目重试（已派发/结果未知边界）**：若中断或失败时 `dispatched=true`、`interrupted_dispatched=true`、`previous_interrupted_dispatched=true` 或 `outcome_unknown`（`retry_safe=false`），**绝对禁止盲目重放**原点击/输入；必须先通过新的 `window_observe` 核对实际界面状态，再决定下一步；即使派发前被拒（`dispatched=false`），也必须在重新观察最新画面并确认目标与控件未变后再继续。
   - 密码框（`AXSecureTextField`）、安全输入态（`secure_input_active`）、锁屏（`session_locked`）、系统授权/密码管理器窗口（`sensitive_window_denied`）一律拒绝读写与操作。
-  - 任何已派发但结果未确认的操作返回 `outcome_unknown`（`retry_safe=false`）时，**禁止盲目重试**，必须先重新观察确认状态。
 - 网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。""",
     },
 ]

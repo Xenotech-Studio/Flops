@@ -1303,7 +1303,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
             "name": "local_computer_window_observe",
             "description": (
                 "【默认独立模式 · 只读观察】对当前对话已绑定的窗口（binding_id）执行单窗后台截图（ScreenCaptureKit，可看被遮挡/后台窗口）与有界脱敏辅助功能控件树采集（自动跳过密码框读值）。"
-                "返回最新 session_frame_generation 及本帧临时有效的 element_ref 与 supported_actions；不移动真人鼠标、不抢焦点、不隐藏提示框。必须显式传 device_id。"
+                "返回最新 session_frame_generation、human_control_state（active / paused_for_human / collaborating）及本帧临时有效的 element_ref 与 supported_actions；不移动真人鼠标、不抢焦点、不隐藏提示框。"
+                "当真人操作该窗口导致暂停（paused_for_human）并经用户通过 ask_user_question 明确同意继续协作后，可传 collaboration_decision='allow_for_binding' 与 wait_for_human_release=true 等真人停手并重新观察（权限仅限当前 binding_id 生命周期，解绑/停止/断连即撤销）。必须显式传 device_id。"
             ),
             "parameters": {
                 "type": "object",
@@ -1314,6 +1315,23 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "max_depth": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5, "description": "可选。AX 树最大遍历深度（1..8，默认 5）。"},
                     "max_nodes": {"type": "integer", "minimum": 1, "maximum": 250, "default": 120, "description": "可选。AX 树最大返回节点数（1..250，默认 120）。"},
                     "timeout_ms": {"type": "integer", "minimum": 200, "maximum": 3000, "default": 1500, "description": "可选。单次观察超时毫秒数（200..3000）。"},
+                    "collaboration_decision": {
+                        "type": "string",
+                        "enum": ["allow_for_binding", "keep_paused"],
+                        "description": "可选。仅在用户通过 ask_user_question 明确选择后传入：'allow_for_binding' 允许本绑定生命周期内与真人协作操作该窗口（解绑/取消/急停/断连自动撤销）；'keep_paused' 保持暂停。严禁在未获用户明确同意前传入 'allow_for_binding'。",
+                    },
+                    "wait_for_human_release": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "可选。为 true 时先可中断等待真人在本窗口的物理操作停手（默认静置 1.5s），停手后再执行最新截图/控件树观察；超时返回 human_input_still_active。",
+                    },
+                    "wait_timeout_ms": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 15000,
+                        "default": 8000,
+                        "description": "可选（配合 wait_for_human_release=true）。等待真人停手的最大毫秒数（500..15000，默认 8000）。",
+                    },
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
                 "required": ["binding_id"],
@@ -1335,7 +1353,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "click 默认 click_delivery='standard'（保障 Chromium/Electron DOM click 合成），若后台原生/SwiftUI/自定义视图忽略 standard 点击，可显式改用 click_delivery='non_activating'（clickCount=0 按下，无 Command 副作用，但不合成 Chromium/WebKit DOM click）；"
                 "仍不保证对读取全局鼠标位置（NSEvent.mouseLocation）、检查 NSEvent.pressedMouseButtons、要求 isKeyWindow/isActive、依赖 WindowServer NSTrackingArea 悬停或独立子窗口（不同 CGWindowID）的视图生效；独立模式目前不支持通用 macOS 后台 hover/mouse_move（受 WindowServer NSTrackingArea 限制，网页悬停请用 CoBrowser）；直接 Unicode 输入不驱动拼音 IME 候选框；"
                 "组合键方面：primary+a（Cmd+A）在 macOS 后台已通过标准编辑键（Cmd+Up → Cmd+Shift+Down）通用适配各类文本输入框（Chrome/Electron input/textarea/contenteditable、AppKit NSTextField、SwiftUI TextField，但不用于非编辑网页全文选中）；其余绑定在 macOS NSMenu 的 Cmd+ 菜单快捷键（如 Cmd+C/V/X/Z/F/R/L/T/W）在后台因 keyWindow==nil 可能被菜单消费后丢弃（返回 shortcut_background_limitation 提示），应改用 type、标准编辑键（Cmd+Arrow*/Cmd+Backspace/Shift+Arrow*/Ctrl+A/E）、CoBrowser 或显式 shared_hardware；"
-                "同一进程（PID）多窗并行绑定时因 macOS 键盘按进程路由会被安全拒绝（same_pid_keyboard_window_ambiguous）；密码框（AXSecureTextField）与系统安全输入态（Secure Event Input）一律拒绝。真人操作同一窗口时按窗口让权；派发后 outcome_unknown 禁止盲目重试。必须显式传 device_id。"
+                "同一进程（PID）多窗并行绑定时因 macOS 键盘按进程路由会被安全拒绝（same_pid_keyboard_window_ambiguous）；密码框（AXSecureTextField）与系统安全输入态（Secure Event Input）一律拒绝。"
+                "人机边界：仅切回查看该窗口或目标应用自激活（诚实返回 focus_stolen_by_target=true）不视为真人接管；当真人对该窗口发生真实物理点击/滚动/键入时，客户端会保留绑定、暂停本窗口（paused_for_human）并在未获授权前硬拒绝后续动作（human_collaboration_required），须通过 ask_user_question 请用户选择「允许本次绑定继续协作」或「保持暂停/停止解绑」；协作模式下若真人正在输入会自动让开（human_input_active_yield），调用 window_observe(wait_for_human_release=true) 停手重观察后继续，不再重复询问；派发后中断或 outcome_unknown（dispatched=true / retry_safe=false）严禁盲目重试，必须先重观察核对状态。必须显式传 device_id。"
             ),
             "parameters": {
                 "type": "object",

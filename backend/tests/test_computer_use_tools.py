@@ -143,6 +143,24 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
         assert prop in act_params["properties"]
     assert "shared_hardware" not in act_enum
 
+    # Window observe exposes binding-scoped human collaboration controls (no silent auto-approval!)
+    obs_params = by_name["local_computer_window_observe"]["parameters"]
+    assert obs_params["properties"]["collaboration_decision"]["enum"] == ["allow_for_binding", "keep_paused"]
+    assert obs_params["properties"]["wait_for_human_release"]["type"] == "boolean"
+    assert obs_params["properties"]["wait_timeout_ms"]["type"] == "integer"
+    assert "collaboration_decision" not in obs_params.get("required", [])
+
+    # Meta doc enforces ask_user_question choice, binding-scoped collaboration, and no blind retry
+    from agent.tools.on_executor.meta import PACKAGES  # noqa: PLC0415
+
+    cu_meta = next(m for m in PACKAGES if m["path"] == "/tools/on_executor/computer_use")
+    doc = cu_meta["system_prompt"]
+    assert "ask_user_question" in doc
+    assert "allow_for_binding" in doc
+    assert "paused_for_human" in doc
+    assert "focus_stolen_by_target" in doc
+    assert "禁止盲目重放" in doc
+
 
 def test_computer_use_requires_explicit_device_id_and_blocks_shared_devices():
     refusal = computer_use_device_required_refusal(
