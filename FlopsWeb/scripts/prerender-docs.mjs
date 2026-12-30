@@ -5,12 +5,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import rehypeSlug from 'rehype-slug';
-import remarkDocsCallouts from '../src/utils/remarkDocsCallouts.js';
 import { describeMarkdown } from './docs-metadata.mjs';
 import { languagePath } from '../src/utils/publicLanguage.js';
+import { DocsMarkdownArticle } from '../src/pages/docsMarkdownArticle.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const origin = 'https://flops.xenotech.studio';
@@ -60,9 +57,11 @@ for (const page of routes) {
       h('aside', { className: 'docs-sidebar' }, h('nav', { 'aria-label': page.lang === 'en' ? 'Contents' : '文档目录' }, h('ul', null, navigation))),
       h('main', { className: 'docs-main' },
         page.untranslated ? h('div', { className: 'docs-translation-notice', role: 'note', lang: 'en' }, "This page isn't translated yet — showing the Chinese version.") : null,
-        h('article', { className: 'docs-markdown', lang: page.untranslated || page.lang === 'zh' ? 'zh-CN' : 'en' }, h(ReactMarkdown, {
-        skipHtml: true, remarkPlugins: [remarkGfm, remarkDocsCallouts], rehypePlugins: [[rehypeSlug, { prefix: 'docs-' }]], children: page.markdown, components: { a: ({ href, children }) => h('a', { href: /^\/(?:en\/|cn\/)?(?:docs|intro|download|login|register)(?:\/|$)/.test(href || '') ? languagePath(href, page.lang) : href }, children) },
-      }))))));
+        h(DocsMarkdownArticle, {
+          rawMarkdown: page.markdown,
+          articleLang: page.untranslated || page.lang === 'zh' ? 'zh-CN' : 'en',
+          components: { a: ({ href, children }) => h('a', { href: /^\/(?:en\/|cn\/)?(?:docs|intro|download|login|register)(?:\/|$)/.test(href || '') ? languagePath(href, page.lang) : href }, children) },
+        })))));
   const html = template.replace(/<html lang="[^"]*"/, `<html lang="${page.lang === 'en' ? 'en' : 'zh-CN'}"`)
     .replace(/<title>[\s\S]*?<\/title>/, () => `<title>${escape(title)}</title>`)
     .replace(/<meta name="description" content="[^"]*"\s*\/?\s*>/, () => `<meta name="description" content="${escape(page.summary)}" />`)

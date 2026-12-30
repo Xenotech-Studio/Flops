@@ -6,171 +6,199 @@ section: contribute
 ---
 # 开始开发
 
-本页帮助产品贡献者快速拉起 **Flops 产品源码**开发环境。使用指南见 [使用文档](/docs)，网页与资源节点接入见 [开发者区](/docs/build)，独立框架请前往 [flops-agent 文档](https://flops-agent.xenotech.studio)，许可证与贡献边界见 [许可证与贡献](/docs/license)。
+本页帮助贡献者从零拉起 **Flops 产品源码**开发环境。使用产品见 [使用文档](/docs)，网页与资源节点接入见 [开发者区](/docs/build)，独立框架见 [flops-agent 文档](https://flops-agent.xenotech.studio)，许可证与贡献边界见 [许可证与贡献](/docs/license)。
 
 ---
 
-## 1. 克隆与子模块
+## 1. 获取源码与子模块
 
-产品主仓包含后端、`FlopsWeb/` 以及多个 git submodule（`backend/flops_agent`、`backend/subsystems/user_system`、`backend/infra/flow_upload`、`FlopsDesktop`、`FlopsMobile`、`FlopsResourceNode`、`wechat_auto` 与前端共享子模块）。首次克隆后，在**仓库根目录**递归检出：
+克隆主仓后，在**仓库根目录**递归检出全部子模块（后端、`FlopsDesktop`、`FlopsMobile`、`FlopsResourceNode`、`wechat_auto` 与前端共享子模块）：
 
 ```bash
 git submodule update --init --recursive
 ```
 
-- `.gitmodules` 默认使用 GitHub SSH 地址，检出对应子模块需要具备相应仓库的访问权限；具体公开范围与版本状态以实际仓库为准。
-- 四个共享前端模块（`flowdoc-editor-core`、`flops-chat-ui`、`flowtask-core`、`cocoder-ui-core`）同时固定在 `FlopsWeb/src/` 与 `FlopsDesktop/src/`，提交时保持两端指针一致。
-- `FlopsDesktop` 执行 `yarn install` 时会尝试自动补拉其内部子模块，失败时请检查权限并手动执行上述命令。
+- `.gitmodules` 默认使用 GitHub SSH 地址，检出对应子模块需要相应仓库访问权限；公开范围与版本状态以实际仓库为准。
+- 共享前端模块（`flowdoc-editor-core`、`flops-chat-ui`、`flowtask-core`、`cocoder-ui-core`）同时固定在 `FlopsWeb/src/` 与 `FlopsDesktop/src/`，提交时保持两端指针一致。
 
 ---
 
-## 2. 基础依赖与包管理器
+## 2. 基础环境检查和解决
 
-各目录沿用各自现有的包管理器，不要混用：
+以下仅检查与安装**系统层前置环境**（项目具体依赖包在第 3 节统一安装）。按依赖类型切换查看检查命令与缺失时的解决方法：
 
-| 目录 | 包管理器 | 必需运行时 / 工具 | 可选依赖 |
-| --- | --- | --- | --- |
-| 仓库根目录（后端） | `npm`（安装 `pyright`） | Node.js、Python 3（CI 基准 3.10）、Redis（`redis-server`） | Playwright Chromium（网页搜索/阅读工具） |
-| `FlopsWeb/` | `npm` | Node.js | — |
-| `FlopsDesktop/` | `Yarn 1` | Node.js、Python 3、本机 C++/ObjC++ 编译工具（见下节） | Swift 工具链（macOS 原生录音 `voice-capture`） |
-| `FlopsMobile/` | `Yarn 1` | Node.js `>= 22.11.0` | Xcode（iOS）、JDK + Android SDK（Android） |
-| `FlopsResourceNode/` | `Yarn 1` | Node.js、Python 3 | 本地 Ollama（本地模型推理） |
-
-首次克隆建议在根目录启用仓库提交前检查（详细配置与子模块钩子见仓库根 `README.md`）：
+:::: tabs 基础环境检查和解决
+::: tab Git
+**检查**
 
 ```bash
-npm install
-git config core.hooksPath scripts/git-hooks
+git --version
+git submodule status --recursive   # 行首带 - 表示子模块未检出
 ```
 
----
+**缺失或未就绪时解决**
 
-## 3. 桌面端编译工具（Windows 与 macOS）与检查
+- 缺 Git：按系统安装 Git，并配置对 GitHub 仓库的 SSH 访问权限。
+- 有未检出子模块：回到仓库根目录重新执行 `git submodule update --init --recursive`。
+:::
+::: tab Node.js 与包管理器
+**检查**
 
-`FlopsDesktop` 的原生辅助模块位于 `FlopsDesktop/native/`，不随仓库分发编译产物，在本机编译。
+```bash
+node -v
+node -p "process.platform + ' ' + process.arch"
+npm -v
+yarn -v
+```
 
-### Windows（x64 与 ARM64）
+**缺失或版本不符时解决**
 
-安装 **Visual Studio** 或 **Visual Studio Build Tools**，勾选「**使用 C++ 的桌面开发**」工作负载与 **Windows SDK**（Windows 10/11 SDK），并按本机架构勾选对应 MSVC 组件：
+- **Node.js**：安装 Node.js；开发 `FlopsMobile` 需 `>= 22.11.0`。Windows ARM64（自 `FlopsDesktop` 提交 `2163938d` 起）直接使用 ARM64 原生 Node.js。
+- **Yarn 1**：`FlopsDesktop`、`FlopsMobile`、`FlopsResourceNode` 使用 Yarn 1（锁定 `yarn@1.22.22`），可通过 `corepack enable` 或系统方式安装。
+- 根仓与 `FlopsWeb` 用 `npm`，其余端用 `Yarn 1`，不要混用。
+:::
+::: tab Python
+**检查**
 
-- **Windows x64**：`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`（编译 `bin/x64/` 下的 `system-volume.exe` 与 `computer-use.exe`）。
-- **Windows ARM64**（自 `FlopsDesktop` 提交 `2163938d` 起支持原生 ARM64 构建；更早提交仅支持 `x64`）：`Microsoft.VisualStudio.Component.VC.Tools.ARM64`，可直接使用 ARM64 原生 Node.js，编译 `bin/arm64/` 下的原生 ARM64 PE 二进制（脚本自动依次尝试 `vcvarsall.bat` 的 `arm64` / `amd64_arm64` / `x86_arm64`，并做 PE 架构校验）。
+```bash
+python3 --version        # Windows 可用 python --version
+python3 -m pip --version
+```
 
-**Windows 检查命令（PowerShell）：**
+**缺失或多环境冲突时解决**
+
+- 安装 Python 3（后端 CI 基准为 Python 3.10；后端、`FlopsDesktop/python_core` 与 `FlopsResourceNode/frn_kernel` 均依赖 Python 3）。
+- 本机有多个 Python / conda / venv 时，记下目标解释器绝对路径，在第 3 节安装与启动 `FlopsDesktop` 时用 `PYTHON_EXECUTABLE` 指定同一环境。
+:::
+::: tab 原生编译工具
+仅开发 `FlopsDesktop` 需要（Linux 自动跳过原生构建）。
+
+**检查**
 
 ```powershell
-node -v; node -p "process.arch"
-
-# 按本机架构替换为 VC.Tools.x86.x64 或 VC.Tools.ARM64
+# Windows（PowerShell）
+node -p "process.arch"
 $comp = if ((node -p "process.arch") -eq "arm64") { "Microsoft.VisualStudio.Component.VC.Tools.ARM64" } else { "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" }
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires $comp -property installationPath
-$vs
-
-# 在 FlopsDesktop/ 下单步验证两项原生构建
-cd FlopsDesktop
-node scripts/build-system-volume.cjs
-node scripts/build-computer-use.cjs
+& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires $comp -property installationPath
 ```
 
-### macOS（arm64 与 x64）
-
-安装 **Xcode Command Line Tools**（用于 `xcrun clang++`、`node-gyp` 编译四项 `.node` 原生模块，以及 `codesign` 临时签名；首次编译需联网由 `node-gyp` 缓存 Electron 头文件）：
-
 ```bash
-xcode-select --install
-```
-
-**macOS 检查命令：**
-
-```bash
+# macOS
 xcode-select -p
 xcrun clang++ --version
-xcrun swiftc --version   # 可选：调试原生录音（yarn build:voice-capture）时需要
-
-cd FlopsDesktop
-yarn build:native-scroll
-node scripts/build-system-volume.cjs
-yarn build:mac-workspace-keys
-yarn build:computer-use
+xcrun swiftc --version   # 可选：调试 macOS 原生录音 voice-capture 时需要
 ```
 
-### Linux
+**缺失时安装与解决**
 
-`FlopsDesktop` 的四项原生构建脚本在 Linux 上自动跳过；后端、Web 与测试套件可正常开发验证。
+- **Windows x64**：安装 Visual Studio / Build Tools，勾选「使用 C++ 的桌面开发」、**Windows SDK**（Windows 10/11 SDK）与 `Microsoft.VisualStudio.Component.VC.Tools.x86.x64`。
+- **Windows ARM64**（自 `FlopsDesktop` 提交 `2163938d` 起支持原生 ARM64 构建；更早提交仅支持 `x64`）：勾选「使用 C++ 的桌面开发」、**Windows SDK** 与 `Microsoft.VisualStudio.Component.VC.Tools.ARM64`。开发态缺工具链仍可启动主界面，但系统音量压低与桌面控制（Computer Use）两项能力不可用。
+- **macOS（arm64 / x64）**：运行 `xcode-select --install` 安装 Xcode Command Line Tools；首次编译需联网由 `node-gyp` 缓存 Electron 头文件（`https://electronjs.org/headers`）。
+:::
+::: tab Redis 与可选工具
+**检查**
+
+```bash
+redis-server --version   # 后端运行与 POSIX 隔离测试必需
+ollama --version         # 可选：仅 FlopsResourceNode 本地模型推理需要
+```
+
+**缺失时安装与解决**
+
+- **Redis**：macOS 用 `brew install redis`；Linux 装系统 `redis-server`（x86_64 也可在第 3 节运行 `scripts/setup_local_ci.sh` 安装用户态 `redis-server`）；Windows 本地后端需自备 Redis，POSIX 隔离测试需在 WSL / Linux / macOS 运行。
+- **可选工具（按需）**：`FlopsMobile` 需 Xcode（iOS）或 JDK + Android SDK（Android），见 `FlopsMobile/README.md`；`FlopsResourceNode` 本地模型需 Ollama，见 `FlopsResourceNode/README.md`。
+:::
+::::
 
 ---
 
-## 4. Python 依赖
+## 3. 安装依赖包
 
-三个运行组件各有独立依赖范围：
+完成前置环境准备后，按要开发的组件安装项目依赖包：
 
-- **后端与主仓测试（仓库根目录）**：
-  - macOS / Linux 推荐一键初始化（创建隔离 Python 3.10 venv、`pyright`、临时本地密钥及未存在时的 `config.py`，绝不覆盖已有配置）：
-    ```bash
-    bash scripts/setup_local_ci.sh
-    ```
-  - 或手动安装最小后端依赖：`pip install fastapi uvicorn redis litellm httpx cryptography`（内嵌 FlowDoc 代理加 `websockets`；网页搜索/阅读工具另装 `pip install -r requirements-search.txt && playwright install chromium`）。离服本地启动 `server.py` 的环境变量配置见仓库 `docs/devdoc/LOCAL-DEV-BOOT.md`。
-- **`FlopsDesktop` 本地执行端**：`yarn` 不安装 Python 依赖，源码运行需安装 `FlopsDesktop/python_core/requirements.txt`。建议使用绝对路径 `PYTHON_EXECUTABLE` 确保安装与启动命中同一环境，并做导入检查（登录加密为延迟导入，仅跑 `runtime.py --help` 测不出缺失）：
+- **后端与根仓检查工具（仓库根目录）**：macOS / Linux 推荐一键初始化隔离 Python 3.10 venv、`pyright`、本地开发密钥与初始 `config.py`（不覆盖已有配置）：
   ```bash
-  # macOS / Linux（Windows PowerShell 写法见 FlopsDesktop/README.md）
-  cd FlopsDesktop
+  bash scripts/setup_local_ci.sh
+  ```
+  或手动安装：
+  ```bash
+  npm install                                                           # 根仓 pyright 等检查工具
+  pip install fastapi uvicorn redis litellm httpx cryptography          # 后端最小运行依赖
+  pip install websockets                                                # 可选：内嵌 FlowDoc 代理
+  pip install -r requirements-search.txt && playwright install chromium # 可选：网页搜索/阅读
+  ```
+- **`FlopsWeb`**：`cd FlopsWeb && npm install`
+- **`FlopsDesktop`**（`yarn` 不装 Python 依赖；须在同一 Python 环境中安装并用绝对路径设 `PYTHON_EXECUTABLE`，Windows PowerShell 写法见 `FlopsDesktop/README.md`）：
+  ```bash
+  cd FlopsDesktop && yarn install
   export PYTHON_EXECUTABLE="$(python3 -c 'import sys; print(sys.executable)')"
   "$PYTHON_EXECUTABLE" -m pip install -r python_core/requirements.txt
   "$PYTHON_EXECUTABLE" -c "from python_core.client import srp_client; from python_core.shared.service.server import run_server; import websocket"
   ```
-- **`FlopsResourceNode`**：在 `FlopsResourceNode/` 下执行 `pip install -r requirements-core.txt`（可选 CLI 补全：`pip install -r frn_cli/requirements.txt`）。
+- **`FlopsMobile`**：`cd FlopsMobile && yarn install`
+- **`FlopsResourceNode`**：`cd FlopsResourceNode && yarn install && pip install -r requirements-core.txt`（可选 CLI 补全：`pip install -r frn_cli/requirements.txt`）
 
 ---
 
-## 5. 启动开发与 `prestart` 构建时机
+## 4. 配置 Git 提交前检查
 
-| 组件 | 目录 | 安装依赖 | 启动开发 |
-| --- | --- | --- | --- |
-| 后端服务 | 仓库根目录 | `bash scripts/setup_local_ci.sh`（或上节 `pip`） | `uvicorn server:app --host 0.0.0.0 --port 8300 --reload` |
-| `FlopsWeb` | `FlopsWeb/` | `npm install` | `npm run dev`（默认 `http://localhost:5173`） |
-| `FlopsDesktop` | `FlopsDesktop/` | `yarn install` + 安装 `python_core/requirements.txt` | `yarn dev` |
-| `FlopsMobile` | `FlopsMobile/` | `yarn install` | `yarn dev ios` 或 `yarn dev android` |
-| `FlopsResourceNode` | `FlopsResourceNode/` | `yarn install` + `pip install -r requirements-core.txt` | `yarn dev` 或 `python3 -m frn_kernel` |
-
-**`FlopsDesktop` 的 `prestart` 构建时机：**
-
-- `yarn install` **不会**编译原生模块，也**不会**安装 Python 依赖。
-- 执行 `yarn dev` 时，会先通过 `yarn start` 触发 **`prestart`**，按顺序运行 `build-native-scroll.cjs`、`build-system-volume.cjs`、`build-mac-workspace-keys.cjs`、`build-computer-use.cjs`；全部完成后才启动 `webpack serve`（`localhost:4000`）并拉起 Electron 与 `python_core/runtime.py`。
-- 直接跑 `yarn start` / `yarn electron` 也会触发同一组原生构建；打包（`yarn build` / `yarn build quick`）在 `beforePack` 中按目标平台再次构建（macOS 还会额外构建 `flops-voice-capture`）。
-
----
-
-## 6. 缺少工具或依赖时的常见表现
-
-| 场景 | 实际表现与处理 |
-| --- | --- |
-| **Windows x64 缺 MSVC 或 Windows SDK** | 默认严格模式：`prestart` 直接报错中止，不会启动 webpack 与 Electron。补装 `VC.Tools.x86.x64` 与 Windows SDK 后重试。 |
-| **Windows ARM64 缺 MSVC ARM64**（自 `FlopsDesktop` `2163938d` 起） | 开发态默认**诚实降级**：若已有通过 PE 校验的 ARM64 `.exe` 则直接复用；否则打印警告并跳过编译，**`yarn dev` 仍可启动主界面，但两项能力不可用**——录音期间系统音量压低禁用，桌面控制（Computer Use）在设置页显示「不可用 / 原生助手未就绪」且禁止开启、`/health` 返回 `native_helper_missing`。补装 `VC.Tools.ARM64` + Windows SDK 后重跑即可恢复；需要缺工具直接失败时，传 `--strict` 或设 `FLOPS_SYSTEM_VOLUME_STRICT=1` / `FLOPS_COMPUTER_USE_STRICT=1`。若工具链已安装但编译/SDK 本身报错，仍会直接中止。 |
-| **macOS 缺 Xcode CLT 或离线无 Electron 头文件缓存** | `prestart` 在 `node-gyp` 或 `xcrun clang++` 阶段直接报错中止。安装 CLT 并确保首次编译可访问 `https://electronjs.org/headers`。开发期未执行 `yarn build:voice-capture` 仅原生录音报 `helper-not-built`。 |
-| **`FlopsDesktop` 缺 Python 依赖或选错解释器** | Core 启动失败，或在登录 SRP 等延迟导入路径报 `ModuleNotFoundError`。用绝对路径设置 `PYTHON_EXECUTABLE` 并跑上节导入检查。 |
-| **后端测试缺 `redis-server`** | 根 `conftest.py` 直接终止测试（不回退业务 Redis）。macOS 运行 `brew install redis`，Linux x86_64 可由 `scripts/setup_local_ci.sh` 安装用户态 `redis-server`。 |
-
----
-
-## 7. 验证命令与延伸阅读
+完成第 3 节根目录 `npm install` 与 Python 环境准备后，在仓库根目录启用主仓本地钩子（每个 clone 配置一次，不随 clone/pull 自动生效；若执行过 `setup_local_ci.sh` 且此前未设 `core.hooksPath` 则已自动配置）：
 
 ```bash
-# 仓库根目录：测试与质量检查
+git config core.hooksPath scripts/git-hooks
+```
+
+**子模块独立配置（必填）**：`FlopsDesktop`、`FlopsMobile`、`FlopsResourceNode` 等子模块是独立 git 仓库，主仓本地 `core.hooksPath` **不会**自动传播到子仓。每台机器需额外配置一次全局 `commit-msg` 钩子以覆盖子模块（个人钩子叠加 `flops.hooks.extfile` 见仓库根 `README.md`）：
+
+```bash
+mkdir -p ~/.git-hooks-global
+cp scripts/git-hooks/commit-msg ~/.git-hooks-global/commit-msg
+chmod +x ~/.git-hooks-global/commit-msg
+git config --global core.hooksPath ~/.git-hooks-global
+```
+
+**本地 hooks 与远端 CI 的区别**：
+
+- **本地 Git hooks（`scripts/git-hooks/`）**：在提交/推送前即刻检查暂存区。`pre-commit` 运行测试数据库隔离、命中范围时的 `pyright strict`、文档引用、FlowDoc 协议同步、`@override` 与 `backend/` 分层；`commit-msg` 校验 Conventional Commits；`pre-push` 检查变动子模块指针在远端可达。其中**测试数据库隔离仅在本地运行**（Windows 本地跳过），Windows（Git for Windows）需开启系统「开发者模式」以支持暂存区导出软链。
+- **远端 GitHub Actions CI（`.github/workflows/`）**：每次 push / PR 自动复核 `commit-message`、`strict-types`、`doc-refs`、`overrides`、`layers` 与 `submodule-reach`（不跑本地专用的数据库隔离检查）。不要用 `--no-verify` 绕过本地钩子。
+
+---
+
+## 5. 启动开发、排障与验证
+
+| 组件 | 目录 | 启动命令 |
+| --- | --- | --- |
+| 后端服务 | 仓库根目录 | `uvicorn server:app --host 0.0.0.0 --port 8300 --reload`（离服本地启动见 `docs/devdoc/LOCAL-DEV-BOOT.md`） |
+| `FlopsWeb` | `FlopsWeb/` | `npm run dev`（默认 `http://localhost:5173`） |
+| `FlopsDesktop` | `FlopsDesktop/` | `yarn dev` |
+| `FlopsMobile` | `FlopsMobile/` | `yarn dev ios` 或 `yarn dev android` |
+| `FlopsResourceNode` | `FlopsResourceNode/` | `yarn dev` 或 `python3 -m frn_kernel` |
+
+`FlopsDesktop` 的 `yarn install` 不编原生模块；执行 `yarn dev` 时会经 `yarn start` 的 **`prestart`** 编译本机原生辅助模块（macOS 4 项 `.node`，Windows 2 项 `.exe`），通过后才启 webpack 与 Electron。
+
+### 常见故障提示
+
+| 现象 / 缺失项 | 实际行为与处理 |
+| --- | --- |
+| **Windows x64 缺 MSVC / Windows SDK** | 默认严格模式，`prestart` 直接中止。补装 `VC.Tools.x86.x64` 与 Windows SDK 后，可单跑 `node scripts/build-system-volume.cjs` 与 `node scripts/build-computer-use.cjs` 验证。 |
+| **Windows ARM64 缺 MSVC ARM64**（自 `FlopsDesktop` `2163938d` 起） | 开发态降级：复用已有合规 ARM64 `.exe`，否则警告跳过并**仍可启动主界面，但两项能力不可用**——录音系统音量压低禁用、桌面控制（Computer Use）在设置页显示「不可用 / 原生助手未就绪」且禁止开启（`/health` 返回 `native_helper_missing`）。补装 `VC.Tools.ARM64` + Windows SDK 重跑即可；传 `--strict` 或设 `FLOPS_SYSTEM_VOLUME_STRICT=1` / `FLOPS_COMPUTER_USE_STRICT=1` 可改为缺工具即报错。 |
+| **macOS 缺 Xcode CLT 或离线无 Electron 头文件** | `prestart` 在 `node-gyp` 或 `xcrun clang++` 中止。装 CLT 并联网完成首次编译；开发期未跑 `yarn build:voice-capture` 仅原生录音报 `helper-not-built`。 |
+| **`FlopsDesktop` 缺 Python 依赖或错环境** | Core 启动失败或登录延迟导入报 `ModuleNotFoundError`。设置绝对路径 `PYTHON_EXECUTABLE` 并重跑第 3 节导入检查。 |
+| **后端测试缺 `redis-server`** | 根 `conftest.py` 直接终止测试，不回退业务 Redis。按第 2 节补装。 |
+
+### 验证命令与延伸阅读
+
+```bash
+# 仓库根目录：测试与质量门禁
 python -m pytest backend/tests
 python backend/tests/server_golden_harness.py --check
 python backend/tests/steward_golden_harness.py --check
-python scripts/check_doc_refs.py
-python scripts/check_overrides.py
-python scripts/check_layers.py
+python scripts/check_doc_refs.py && python scripts/check_overrides.py && python scripts/check_layers.py
 bash scripts/check_strict_types.sh
 python scripts/check_test_database_isolation.py   # 需 POSIX + redis-server
 
-# FlopsWeb/：改动文档或前端后构建验证
+# FlopsWeb/：文档或前端改动后构建验证
 cd FlopsWeb && npm run build
 ```
 
-**延伸阅读：**
-
-- 同区贡献者文档：侧栏中的《架构说明》《设备与身份》《LLM 调用链路与供应商接入点》。
-- 仓库内详细参考：`README.md`、`docs/devdoc/BACKEND-LAYOUT.md`、`docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md`、`docs/devdoc/TEST-DATABASE-ISOLATION.md`、`docs/devdoc/LOCAL-DEV-BOOT.md`、`FlopsDesktop/README.md`、`FlopsDesktop/docs/build-mac.md`、`FlopsMobile/README.md`、`FlopsResourceNode/README.md`。
-- 许可证与贡献边界：[许可证与贡献](/docs/license)。
+延伸阅读：同侧栏《架构说明》《设备与身份》《LLM 调用链路与供应商接入点》，仓库内 `README.md`、`docs/devdoc/BACKEND-LAYOUT.md`、`docs/devdoc/CHAT-REQUEST-WALKTHROUGH.md`、`docs/devdoc/TEST-DATABASE-ISOLATION.md`、`FlopsDesktop/README.md`、`FlopsDesktop/docs/build-mac.md`、`FlopsMobile/README.md`、`FlopsResourceNode/README.md`，以及 [许可证与贡献](/docs/license)。
