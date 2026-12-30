@@ -1331,7 +1331,8 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "② 独立键盘（type 传 text，支持 ASCII 与中文 Unicode，可附带可选定位点击 x,y；press_key 传 key 与可选 modifiers 与可选定位点击 x,y，自动成对释放按键与修饰键），通过公开 macOS NSEvent→CGEventPostToPid 定向投递，无需输入框暴露 AX。"
                 "辅助路径：③ AX 语义动作（press / set_checkbox / set_value / increment / decrement / confirm / cancel / scroll_to_visible），须传 element_ref，支持读回验证。"
                 "诚实限制：这不是系统第二硬件鼠标/键盘；坐标动作返回 outcome_state='dispatched_coord'、键盘动作返回 outcome_state='dispatched_keyboard' 仅表示事件已定向派发，必须重新调用 local_computer_window_observe 验证画面变化；"
-                "部分视图（如 acceptsFirstMouse=false 自定义视图、SwiftUI 手势/投屏视图、默认 NSScrollView 内 NSTextView）后台可能忽略点击；直接 Unicode 输入不驱动拼音 IME 候选框；Cmd+ 快捷键依赖目标应用具备标准 Edit 菜单；"
+                "部分视图（如 acceptsFirstMouse=false 自定义视图、SwiftUI 手势/投屏视图、默认 NSScrollView 内 NSTextView）后台可能忽略点击；直接 Unicode 输入不驱动拼音 IME 候选框；"
+                "组合键方面：primary+a（Cmd+A）在 macOS 后台已通过标准编辑键（Cmd+Up → Cmd+Shift+Down）通用适配各类文本输入框（Chrome/Electron input/textarea/contenteditable、AppKit NSTextField、SwiftUI TextField，但不用于非编辑网页全文选中）；其余绑定在 macOS NSMenu 的 Cmd+ 菜单快捷键（如 Cmd+C/V/X/Z/F/R/L/T/W）在后台因 keyWindow==nil 可能被菜单消费后丢弃（返回 shortcut_background_limitation 提示），应改用 type、标准编辑键（Cmd+Arrow*/Cmd+Backspace/Shift+Arrow*/Ctrl+A/E）、CoBrowser 或显式 shared_hardware；"
                 "同一进程（PID）多窗并行绑定时因 macOS 键盘按进程路由会被安全拒绝（same_pid_keyboard_window_ambiguous）；密码框（AXSecureTextField）与系统安全输入态（Secure Event Input）一律拒绝。真人操作同一窗口时按窗口让权；派发后 outcome_unknown 禁止盲目重试。必须显式传 device_id。"
             ),
             "parameters": {
