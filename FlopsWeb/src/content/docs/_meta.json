@@ -202,6 +202,21 @@
       ]
     },
     {
+      "title": "开始开发",
+      "section": "contribute",
+      "pages": [
+        {
+          "slug": "getting-started",
+          "section": "contribute",
+          "title": "开始开发",
+          "group": "开始开发",
+          "order": 1,
+          "overview": false,
+          "href": "/docs/contribute/getting-started"
+        }
+      ]
+    },
+    {
       "title": "设备与身份",
       "section": "contribute",
       "pages": [
