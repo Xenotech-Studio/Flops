@@ -1331,7 +1331,9 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "② 独立键盘（type 传 text，支持 ASCII 与中文 Unicode，可附带可选定位点击 x,y；press_key 传 key 与可选 modifiers 与可选定位点击 x,y，自动成对释放按键与修饰键），通过公开 macOS NSEvent→CGEventPostToPid 定向投递，无需输入框暴露 AX。"
                 "辅助路径：③ AX 语义动作（press / set_checkbox / set_value / increment / decrement / confirm / cancel / scroll_to_visible），须传 element_ref，支持读回验证。"
                 "诚实限制：这不是系统第二硬件鼠标/键盘；坐标动作返回 outcome_state='dispatched_coord'、键盘动作返回 outcome_state='dispatched_keyboard' 仅表示事件已定向派发，必须重新调用 local_computer_window_observe 验证画面变化；"
-                "部分视图（如 acceptsFirstMouse=false 自定义视图、SwiftUI 手势/投屏视图、默认 NSScrollView 内 NSTextView）后台可能忽略点击；直接 Unicode 输入不驱动拼音 IME 候选框；"
+                "macOS 后台坐标投递方面：drag 自动采用非激活首击拖拽（clickCount=0 按下 + clickCount=1 拖拽/抬起，无 Command 修饰键、不抢焦点，coord_delivery_profile='first_mouse_drag'），可覆盖多数 acceptsFirstMouse=false 原生/SwiftUI/Metal/AVLayer/WKWebView 画布并保持 Chromium 拖拽；"
+                "click 默认 click_delivery='standard'（保障 Chromium/Electron DOM click 合成），若后台原生/SwiftUI/自定义视图忽略 standard 点击，可显式改用 click_delivery='non_activating'（clickCount=0 按下，无 Command 副作用，但不合成 Chromium/WebKit DOM click）；"
+                "仍不保证对读取全局鼠标位置（NSEvent.mouseLocation）、检查 NSEvent.pressedMouseButtons、要求 isKeyWindow/isActive、依赖 WindowServer NSTrackingArea 悬停或独立子窗口（不同 CGWindowID）的视图生效；独立模式目前不支持通用 macOS 后台 hover/mouse_move（受 WindowServer NSTrackingArea 限制，网页悬停请用 CoBrowser）；直接 Unicode 输入不驱动拼音 IME 候选框；"
                 "组合键方面：primary+a（Cmd+A）在 macOS 后台已通过标准编辑键（Cmd+Up → Cmd+Shift+Down）通用适配各类文本输入框（Chrome/Electron input/textarea/contenteditable、AppKit NSTextField、SwiftUI TextField，但不用于非编辑网页全文选中）；其余绑定在 macOS NSMenu 的 Cmd+ 菜单快捷键（如 Cmd+C/V/X/Z/F/R/L/T/W）在后台因 keyWindow==nil 可能被菜单消费后丢弃（返回 shortcut_background_limitation 提示），应改用 type、标准编辑键（Cmd+Arrow*/Cmd+Backspace/Shift+Arrow*/Ctrl+A/E）、CoBrowser 或显式 shared_hardware；"
                 "同一进程（PID）多窗并行绑定时因 macOS 键盘按进程路由会被安全拒绝（same_pid_keyboard_window_ambiguous）；密码框（AXSecureTextField）与系统安全输入态（Secure Event Input）一律拒绝。真人操作同一窗口时按窗口让权；派发后 outcome_unknown 禁止盲目重试。必须显式传 device_id。"
             ),
@@ -1363,6 +1365,12 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     },
                     "x": {"type": "number", "minimum": 0, "description": "click/double_click/right_click 必填；type/press_key 可选（与 y 成对传入时先后台点击定位再输入，遇密码框自动中止）。窗口局部逻辑横坐标（0 <= x < logical_width）。"},
                     "y": {"type": "number", "minimum": 0, "description": "click/double_click/right_click 必填；type/press_key 可选（与 x 成对传入）。窗口局部逻辑纵坐标（0 <= y < logical_height）。"},
+                    "click_delivery": {
+                        "type": "string",
+                        "enum": ["standard", "non_activating"],
+                        "default": "standard",
+                        "description": "可选（仅 action='click'）。默认 'standard'（clickCount=1，兼容 Chromium/Electron DOM click 与常规控件）；'non_activating' 使用 clickCount=0 按下（无 Command 修饰键、不抢焦点），用于后台 acceptsFirstMouse=false 原生/SwiftUI/Metal/AVLayer 自定义视图（注意：不会在 Chromium/WebKit 中合成 DOM click）。",
+                    },
                     "from_x": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽起点窗口局部逻辑横坐标。"},
                     "from_y": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽起点窗口局部逻辑纵坐标。"},
                     "to_x": {"type": "number", "minimum": 0, "description": "当 action='drag' 时必填。拖拽终点窗口局部逻辑横坐标。"},
