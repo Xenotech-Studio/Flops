@@ -224,6 +224,6 @@ PACKAGES = [
   - 键盘遵循事件时刻目标窗口原则：能可靠归属时只影响对应窗口；在当前 macOS HID 监听无法可靠归属事件时刻目标窗口时，会安全拒绝受影响操作并说明原因（`human_keyboard_conservative_pause` / `keyboard_target_attribution="unproven_event_time_target"`），不以此伪称全局永久停机。
   - 密码框（`AXSecureTextField`）、安全输入态（`secure_input_active`）、锁屏（`session_locked`）、系统授权/密码管理器窗口（`sensitive_window_denied`）一律拒绝读写与操作。
   - 任何已派发但结果未确认的操作返回 `outcome_unknown`（`retry_safe=false`）时，**禁止盲目重试**，必须先重新观察确认状态。
-- 网页任务优先使用 `/tools/on_executor/browser`（CoBrowser）。""",
+- 网页任务优先使用 `/tools/on_executor/cobrowser`（CoBrowser）。""",
     },
 ]

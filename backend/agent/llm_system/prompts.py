@@ -371,9 +371,7 @@ def format_platform_rules(
 
 ## 技能（Skills）
 
-技能是执行端 workspace 下 **.flops/skills/**（新默认；仍兼容旧路径 **skills/**）中的说明型资产（常见为 **SKILL.md**），用来沉淀可复用的流程、规范与领域约定，而不是普通数据文件。「全部可用技能」目录见下方块与运行时简报中的摘要，**正文不会在这里展开**。若任务与技能相关，请先 **open_tool_packages** 打开路径 **/tools/skills** 的工具包，具体能力与操作以该包内工具说明为准。
-
-**`invoke_skill_on_executor` 成功**只表示 **SKILL.md 与系统可见性段**已作为提示注入，**不**表示辅件里细节都已进上下文。对**强依赖**设定/规程/台本、且主文明显只是索引的技能（如角色表演、多步 SOP），**建议默认**在尚能发工具时：用技能根**工作区相对路径**先 **local_list_files**（可加大 `max_depth`），再按正文指名或目录结构，用 **local_read_file** 读 **1～数份**关键辅件，再回应用户；**不必**也不强求读完仓库里每一份文件。若你暂时**完全未**用 local_* 查看技能目录/辅文，**避免**用「已就绪、可以开始、静默待机、想读再告诉我」等**单独一句**收束，以免用户以为设定已加载。
+技能是执行端 workspace 下 **.flops/skills/**（新默认；仍兼容旧路径 **skills/**）中的说明型资产（常见为 **SKILL.md**），用来沉淀可复用的流程、规范与领域约定，而不是普通数据文件。「全部可用技能」目录见下方块与运行时简报中的摘要，**正文不会在这里展开**。若任务与技能相关，请先 **open_tool_packages** 打开路径 **/tools/skills** 的工具包，具体能力与操作以该包内工具说明为准；`invoke_skill_on_executor` 成功仅表示主文已注入，对强依赖辅件的技能请先用 `local_list_files` / `local_read_file` 补读关键辅件再收束。
 
 """
 
@@ -383,6 +381,8 @@ def format_platform_rules(
 遇歧义或敏感操作前先确认；不代替用户做未明确授权的破坏性操作。
 以事实为准、不凭印象；需核实时通过实践或查资料，查资料时注意来源可靠性，回答力求严谨客观。
 在完美解决任务、尊重事实的前提下，适当节约提示词：减少不必要的执行步骤与阅读量，小问题简单化处理；若选择偷懒或简化，须坦诚说明并询问用户是否需更完善的执行/思考/事实核查。
+
+**直接执行与委派分工**：纯聊天、轻量查询或几步即可查清的小任务直接处理，不要过度委派，也不要为纯对话强加工具动作；面对多文件代码改动、长耗时排障、重度独立调研或可拆分的独立子任务时，结合上下文成本、设备能力与授权边界，考虑打开 **/tools/subagent** 委派给合适的子 agent（本地 Coding Agent 或云端 Flops/Grok 子对话）。无论亲做还是委派，你都承担整体整合、按风险核验结果与面向用户的清晰汇报责任，不做机械传话筒。
 
 **工作区 `tmp/` 目录**：工作区根下的 `tmp/` 子目录（相对路径 `tmp/` 或 `tmp/子路径`）为完全开放的临时目录，`rm`、`mv` 等任何操作**无需安全审核确认**，系统会自动放行。构建产物、缓存、中间文件等临时内容建议放在此目录下，**须保证路径确实在工作区 `tmp/` 内**（传 `cwd=tmp/...`），不要把生产文件放在此处。
 
@@ -566,6 +566,214 @@ def safe_cut_index(text: str, index: int, *, toward_start: bool) -> int:
     while splits(i):
         i = i - 1 if toward_start else i + 1
     return i
+
+
+# 中段裁剪时可从省略区抢救的「稳定偏好/协作规则」区块上限（占 max_chars 的比例）
+_PINNED_MIDDLE_BUDGET_NUMERATOR = 3
+_PINNED_MIDDLE_BUDGET_DENOMINATOR = 10
+_PINNED_MARKER_RE = re.compile(
+    r"<!--\s*flops:pin:start\s*-->([\s\S]*?)<!--\s*flops:pin:end\s*-->",
+    re.IGNORECASE,
+)
+_PINNED_HEADING_RE = re.compile(
+    r"^(#{1,3})\s+.*(?:用户偏好|协作偏好|核心偏好|协作规则|可复用的协作经验|工作偏好|委派(?:规范|规则|原则)?)",
+)
+_PINNED_BULLET_RE = re.compile(
+    r"^[-*]\s+(?:\*\*)?(?:协作偏好|用户偏好|核心偏好|工作偏好|委派（|委派\(|委派[:：]|委派\*\*)",
+)
+
+
+def _find_pinned_spans(body: str) -> List[Tuple[int, int]]:
+    """定位文本中应优先保留的「稳定偏好/协作规则」区间（字符左闭右开，已合并重叠）。
+
+    支持三类零迁移、向后兼容的写法：
+    1) 显式标记 `<!-- flops:pin:start -->...<!-- flops:pin:end -->`；
+    2) 标题为偏好/协作经验/委派规则的 Markdown 节（到下一个同级或更高级标题为止）；
+    3) 顶层偏好/委派要点行（`- 协作偏好...` / `- **委派...`）。
+    """
+    if not body:
+        return []
+    raw_spans: List[Tuple[int, int]] = []
+
+    for m in _PINNED_MARKER_RE.finditer(body):
+        raw_spans.append((m.start(), m.end()))
+
+    lines = body.splitlines(keepends=True)
+    starts: List[int] = []
+    pos = 0
+    for ln in lines:
+        starts.append(pos)
+        pos += len(ln)
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].lstrip()
+        hm = _PINNED_HEADING_RE.match(stripped)
+        if hm:
+            level = len(hm.group(1))
+            sec_start = starts[i]
+            j = i + 1
+            while j < n:
+                nxt = lines[j].lstrip()
+                nh = re.match(r"^(#{1,6})\s+", nxt)
+                if nh and len(nh.group(1)) <= level:
+                    break
+                j += 1
+            sec_end = starts[j] if j < n else len(body)
+            raw_spans.append((sec_start, sec_end))
+            i = j
+            continue
+        if _PINNED_BULLET_RE.match(stripped):
+            raw_spans.append((starts[i], starts[i] + len(lines[i])))
+        i += 1
+
+    if not raw_spans:
+        return []
+    raw_spans.sort()
+    merged: List[Tuple[int, int]] = []
+    for s, e in raw_spans:
+        if e <= s:
+            continue
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def clip_memory_with_pinned_blocks(
+    text: str,
+    max_chars: int,
+    *,
+    original_chars: int,
+    retrieval_hint: str,
+    deduplicated: bool = False,
+) -> str:
+    """在 clip_injection_middle 基础上，于有界预算内保护落入省略中段的稳定偏好/协作规则区块。
+
+    - 正文未超限时与原样返回完全一致；
+    - 省略中段不含偏好/pin 区块时，输出与 clip_injection_middle 完全一致；
+    - 省略中段命中偏好/pin 区块时，最多占用 max_chars 的 30% 预算从省略区保序保留，
+      剩余预算仍由头尾均分，总长严格不超过 max_chars，且省略说明保持准确字数与续读提示。
+    """
+    body = text or ""
+    limit = max(0, int(max_chars))
+    if len(body) <= limit:
+        return body
+
+    spans = _find_pinned_spans(body)
+    if not spans:
+        return clip_injection_middle(
+            body, limit, original_chars=original_chars,
+            retrieval_hint=retrieval_hint, deduplicated=deduplicated,
+        )
+
+    base = clip_injection_middle(
+        body, limit, original_chars=original_chars,
+        retrieval_hint=retrieval_hint, deduplicated=deduplicated,
+    )
+    pin_cap = (limit * _PINNED_MIDDLE_BUDGET_NUMERATOR) // _PINNED_MIDDLE_BUDGET_DENOMINATOR
+    pin_header = "\n\n【中段保留的核心偏好/规则（避免窗口裁剪丢失）】\n"
+    if pin_cap <= len(pin_header) + 32:
+        return base
+
+    # 先按保守头尾半幅筛选所有会触及省略区的 pinned 区间（避免头尾因保留区收缩后产生边界缝隙）
+    approx_half = max(0, (limit - 180) // 2)
+    conservative_half = max(0, (limit - pin_cap - 220) // 2)
+    probe_head = safe_cut_index(body, min(approx_half, conservative_half), toward_start=True)
+    probe_tail = safe_cut_index(body, len(body) - min(approx_half, conservative_half), toward_start=False)
+    if probe_head >= probe_tail:
+        return base
+
+    # 确认在无保留区的基础裁剪下确实有 pinned 区间会被截断
+    base_head_end = safe_cut_index(body, approx_half, toward_start=True)
+    base_tail_start = safe_cut_index(body, len(body) - approx_half, toward_start=False)
+    if not any(e > base_head_end and s < base_tail_start for s, e in spans):
+        return base
+
+    def _collect_selected(h_end: int, t_start: int) -> List[str]:
+        out: List[str] = []
+        used_c = len(pin_header)
+        for s, e in spans:
+            if e <= h_end or s >= t_start:
+                continue
+            cs = max(s, h_end)
+            ce = min(e, t_start)
+            seg = body[cs:ce].strip()
+            if not seg:
+                continue
+            sep = "\n\n" if out else ""
+            avail = pin_cap - used_c - len(sep)
+            if avail < 24:
+                break
+            if len(seg) <= avail:
+                out.append(seg)
+                used_c += len(sep) + len(seg)
+            else:
+                cut = safe_cut_index(seg, avail - 1, toward_start=True)
+                if cut >= 16:
+                    out.append(seg[:cut].rstrip() + "…")
+                    used_c += len(sep) + cut + 1
+                break
+        return out
+
+    dedupe_note = "（已先去掉与上文重复的段落）" if deduplicated else ""
+
+    def marker(kept: int) -> str:
+        omitted = max(0, len(body) - kept)
+        return (
+            f"\n\n……【中段未注入：存储原文 {original_chars} 字符{dedupe_note}，本次注入开头、保留规则和结尾共 "
+            f"{kept} 字符，省略其余 {omitted} 字符。{retrieval_hint}】……\n\n"
+        )
+
+    # 两轮收敛：先估算保留区长度求最终头尾切点，再按最终头尾切点精确提取跨界区间，杜绝边界遗漏
+    selected = _collect_selected(probe_head, probe_tail)
+    if not selected:
+        return base
+
+    head_end = probe_head
+    tail_start = probe_tail
+    for _ in range(2):
+        pinned_block = pin_header + "\n\n".join(selected)
+        pinned_chars = sum(len(x) for x in selected)
+        ht_budget = limit - len(pinned_block) - len(marker(limit))
+        while ht_budget > 0 and ht_budget + len(pinned_block) + len(marker(ht_budget + pinned_chars)) > limit:
+            ht_budget -= 1
+        if ht_budget < 2 * _INJECTION_CLIP_MIN_SIDE_CHARS:
+            return base
+        head_end = safe_cut_index(body, ht_budget // 2, toward_start=True)
+        tail_start = safe_cut_index(body, len(body) - (ht_budget - ht_budget // 2), toward_start=False)
+        next_selected = _collect_selected(head_end, tail_start)
+        if not next_selected:
+            return base
+        if next_selected == selected:
+            break
+        selected = next_selected
+
+    pinned_block = pin_header + "\n\n".join(selected)
+    pinned_chars = sum(len(x) for x in selected)
+    ht_budget = limit - len(pinned_block) - len(marker(limit))
+    while ht_budget > 0 and ht_budget + len(pinned_block) + len(marker(ht_budget + pinned_chars)) > limit:
+        ht_budget -= 1
+    if ht_budget < 2 * _INJECTION_CLIP_MIN_SIDE_CHARS:
+        return base
+
+    head_end = safe_cut_index(body, ht_budget // 2, toward_start=True)
+    tail_start = safe_cut_index(body, len(body) - (ht_budget - ht_budget // 2), toward_start=False)
+    head, tail = body[:head_end], body[tail_start:]
+    kept_total = len(head) + pinned_chars + len(tail)
+    result = head + pinned_block + marker(kept_total) + tail
+    if len(result) > limit:
+        # 极端边界兜底：缩减尾部保证严格 <= limit
+        overflow = len(result) - limit
+        new_tail_start = safe_cut_index(body, tail_start + overflow, toward_start=False)
+        tail = body[new_tail_start:]
+        kept_total = len(head) + pinned_chars + len(tail)
+        result = head + pinned_block + marker(kept_total) + tail
+        if len(result) > limit:
+            return base
+    return result
 
 
 def clip_injection_middle(
@@ -942,12 +1150,27 @@ def format_runtime_context(
         dname = str(ex.get("device_name") or "").strip()
         return (did, dname)
 
-    # 已打开的工具包（/tools 根包始终在列且不可关闭，其余为当前已打开包）
+    # 已打开的工具包（/tools 根包始终在列且不可关闭，其余为当前已打开包；若提供目录则过滤已失效旧路径）
+    known_pkg_paths: Optional[Set[str]] = None
+    tc_raw = runtime_dict.get("tool_catalog")
+    if isinstance(tc_raw, dict):
+        pkgs_raw = cast(Dict[str, Any], tc_raw).get("packages")
+        if isinstance(pkgs_raw, list) and pkgs_raw:
+            known_pkg_paths = {
+                str(cast(Dict[str, Any], p).get("path") or "").strip()
+                for p in cast(List[Any], pkgs_raw)
+                if isinstance(p, dict) and str(cast(Dict[str, Any], p).get("path") or "").strip()
+            }
+
     lines.append("【当前已打开的工具包】")
     lines.append("  /tools（不可关闭）")
     for p in opened:
-        if p and str(p).strip() != "/tools":
-            lines.append(f"  {p}")
+        ps = str(p or "").strip()
+        if not ps or ps == "/tools":
+            continue
+        if known_pkg_paths is not None and ps not in known_pkg_paths:
+            continue
+        lines.append(f"  {ps}")
     lines.append("")
 
     # 已打开工具包的注意事项（注入在简报内）
@@ -1047,9 +1270,10 @@ _LLM_RUNTIME_GLOSSARY: Dict[str, str] = {
     "device_id": "执行端的稳定唯一 ID。用户改设备名（device_name）后它仍然不变；工具参数、跨轮记忆、内部引用一律用它。",
     "device_name": "执行端的人类可读备注，用户可在 Web 设置 → 可用设备页面随时改，不稳定；仅在面向用户的措辞里用更友好，跨轮引用与工具参数请始终用 device_id。",
     "session_default_device_id": "当前对话的默认执行端 device_id（仅当已调用 select_default_executor_for_current_session 设置且该端仍在线时有值）。未设置时简报为未选择；多机在线且未设置时须在工具参数中传 device_id。",
-    "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 local_cursor_agent 工具在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
-    "executor.claude.agent": "执行端已安装 Claude Code CLI（claude 在 PATH），可通过 local_claude_agent 工具在该端运行 Claude Code Agent 完成代码级任务。本系统「支持 Claude Code」即指有在线执行端具备此能力。",
-    "executor.codex.agent": "执行端已安装 Codex CLI（codex 在 PATH），可通过 subagent_start(agent_type=codex) 在该端运行 Codex Agent 完成代码级任务。本系统「支持 Codex」即指有在线执行端具备此能力。",
+    "executor.cursor.agent": "执行端已安装 Cursor CLI（cursor 在 PATH），可通过 subagent_start(agent_type=\"cursor\") 在该端运行 Cursor Agent 完成代码级任务。本系统「支持 Cursor」即指有在线执行端具备此能力。",
+    "executor.claude.agent": "执行端已安装 Claude Code CLI（claude 在 PATH），可通过 subagent_start(agent_type=\"claude\") 在该端运行 Claude Code Agent 完成代码级任务。本系统「支持 Claude Code」即指有在线执行端具备此能力。",
+    "executor.codex.agent": "执行端已安装 Codex CLI（codex 在 PATH），可通过 subagent_start(agent_type=\"codex\") 在该端运行 Codex Agent 完成代码级任务。本系统「支持 Codex」即指有在线执行端具备此能力。",
+    "executor.agy.agent": "执行端已安装 Antigravity CLI（agy 在 PATH），可通过 subagent_start(agent_type=\"agy\") 在该端运行 Antigravity Agent 完成代码级任务。本系统「支持 AGY / Antigravity」即指有在线执行端具备此能力。",
 }
 
 _LLM_EXECUTOR_SELECTION_POLICY: Dict[str, Any] = {

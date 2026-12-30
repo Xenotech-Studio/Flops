@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from agent.identity_system.storage import (
+    AgentRecordConflictError,
     get_agentf_text,
     set_agentf_text,
     get_agent_profile,
@@ -144,6 +145,8 @@ async def put_agentf(
             saved = set_agentf_text(redis_clients.redis_client_user, user_id, rel, payload_text)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        except AgentRecordConflictError as e:
+            raise HTTPException(status_code=409, detail=str(e))
     max_c = max_chars_for_path(rel)
     return {"message": "ok", "content": saved, "file": rel, "max_chars": max_c}
 
@@ -224,27 +227,23 @@ async def upgrade_agent_to_encrypted(
         raise HTTPException(status_code=400, detail="k_agent_blob is required")
     k_agent_envelope = (request.get("k_agent_envelope") or "").strip() or None
 
-    # 直接走 raw Redis 路径写：避免 _save_agent_record 的加密分支需要 K_agent contextvar。
-    # 这是 "agent record upgrade to encrypted" 的特殊 one-time 路径，不走加密滤镜。
-    import json as _json
-    from agent.identity_system.storage import (
-        _agent_record_key,  # pyright: ignore[reportPrivateUsage]
-        _user_agents_set_key,  # pyright: ignore[reportPrivateUsage]
-        _parse_agent_record,  # pyright: ignore[reportPrivateUsage]
-    )
-    key = _agent_record_key(user_id, aid)
-    raw = redis_clients.redis_client_user.get(key)
-    rec = _parse_agent_record(raw) if raw else None
-    if not rec:
-        raise HTTPException(status_code=404, detail="agent not found")
-    # 如果原来 encrypted=True 而 contextvar 没 K_agent，_parse_agent_record 已经把
-    # ciphertext 字段透传留下；我们 in-place 覆盖标志 + blob 并照样落地
-    rec["encrypted"] = True
-    rec["k_agent_blob"] = k_agent_blob
-    if k_agent_envelope:
-        rec["k_agent_envelope"] = k_agent_envelope
-    redis_clients.redis_client_user.set(key, _json.dumps(rec, ensure_ascii=False))
-    redis_clients.redis_client_user.sadd(_user_agents_set_key(user_id), aid)
+    # 经原子 WATCH/MULTI/EXEC 更新，仅写加密标志与密钥包，不触碰其他字段也不覆盖并发记忆写入。
+    from agent.identity_system.storage import _update_agent_record_atomic  # pyright: ignore[reportPrivateUsage]
+
+    def _mutate_upgrade(raw_rec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not raw_rec:
+            raise HTTPException(status_code=404, detail="agent not found")
+        rec = dict(raw_rec)
+        rec["encrypted"] = True
+        rec["k_agent_blob"] = k_agent_blob
+        if k_agent_envelope:
+            rec["k_agent_envelope"] = k_agent_envelope
+        return rec
+
+    try:
+        _update_agent_record_atomic(redis_clients.redis_client_user, user_id, aid, _mutate_upgrade)
+    except AgentRecordConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     from subsystems.inbox_system import emitters
 
     notify = emitters.inbox_sidebar_refresh_emitter

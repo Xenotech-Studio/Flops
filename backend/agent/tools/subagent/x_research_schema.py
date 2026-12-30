@@ -28,6 +28,19 @@ SEARCH_OPTIONS: dict[str, Any] = {
 }
 
 
+_TOOL_GROK_CONTRACT_START_CONTINUE = (
+    "grok（Grok X 信息研究）：使用本人已启用的 xAI BYOK 与服务端 x_search；仅支持 track=notify/none，"
+    "不接受 agent_id/image_urls/force；无需 device_id/cwd；message_id 幂等（同 ID 不可改正文/选项，busy/unknown 先 get_session）。"
+    "未实际检索不得称为最新 X 结果；完整研究规程见已开 /tools/subagent 包说明。"
+)
+_TOOL_GROK_CONTRACT_GET = (
+    "grok（Grok X 信息研究）：读取 X 研究结果，省略 mode/msg_id/run_id，按需传 limit；无需 device_id/cwd。"
+)
+_TOOL_GROK_CONTRACT_LIST = (
+    "grok（Grok X 信息研究）：云端专项（本人 xAI BYOK），无需 device_id/cwd。"
+)
+
+
 def extend_schemas(tools: list[dict[str, Any]]) -> None:
     for tool in tools:
         function: dict[str, Any] = tool.get("function") or {}
@@ -42,7 +55,12 @@ def extend_schemas(tools: list[dict[str, Any]]) -> None:
         for field in ("device_id", "cwd"):
             if field in properties:
                 properties[field]["description"] += " 仅 CLI 执行端类型使用；grok/flops 云端类型可省略，填了也忽略。"
-        function["description"] += "\n\n" + BRIEFING
+        if name in ("subagent_start", "subagent_continue"):
+            function["description"] += "\n\n" + _TOOL_GROK_CONTRACT_START_CONTINUE
+        elif name == "subagent_get_session":
+            function["description"] += "\n\n" + _TOOL_GROK_CONTRACT_GET
+        else:
+            function["description"] += "\n\n" + _TOOL_GROK_CONTRACT_LIST
         if name in ("subagent_start", "subagent_continue"):
             properties["model"]["description"] += " Grok 仅接受 subagent_list_models(agent_type=grok) 返回的本人专项模型 id，通常省略使用绑定模型。"
             properties["search_options"] = SEARCH_OPTIONS
