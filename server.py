@@ -17823,6 +17823,7 @@ def _resolve_direct_subagent_at_admission(
     *,
     k_conv: Optional[bytes] = None,
     prior_messages: Optional[List[Dict[str, Any]]] = None,
+    prior_messages_loader: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     check_pending_queue: bool = False,
     client_msg_id: str = "",
     has_active_run: bool = False,
@@ -17915,11 +17916,14 @@ def _resolve_direct_subagent_at_admission(
                         "当前回复尚未结束，无法预先确定上一轮可续接的会话；请显式指定 @设备 与 @会话/@new，或等待本轮结束后再续接。",
                         "active_run_blocks_auto_resume",
                     )
+        resolved_prior = prior_messages
+        if resolved_prior is None and prior_messages_loader is not None:
+            resolved_prior = prior_messages_loader()
         prev_msgs, load_err = _load_previous_turn_messages_for_direct_resume(
             user_id,
             conversation_id,
             k_conv=k_conv,
-            prior_messages=prior_messages,
+            prior_messages=resolved_prior,
         )
         if load_err == "conversation_locked":
             raise _direct_subagent_http_error(
@@ -24224,25 +24228,67 @@ async def _chat_stream(
             )
             if _regen_edited_text:
                 def _slice_prior_messages_before_regen_turn() -> List[Dict[str, Any]]:
-                    msgs = list(session.messages)
+                    from agent.conversation_system.message_list import MessageList as _MessageList
+                    from agent.tools.direct_subagent import is_direct_subagent_turn_boundary
+
+                    def _prior_turn_before(upper: int) -> List[Dict[str, Any]]:
+                        if upper <= 0:
+                            return []
+                        collected_rev: List[Dict[str, Any]] = []
+                        seen_subagent_done_boundary = False
+                        it = (
+                            session.messages.iter_reversed_before(upper, batch_size=16)
+                            if isinstance(session.messages, _MessageList)
+                            else ((i, session.messages[i]) for i in range(upper - 1, -1, -1))
+                        )
+                        for _idx, m in it:
+                            raw_te = m.get("task_event")
+                            is_sd_trigger = (
+                                m.get("role") == "user"
+                                and bool(m.get("isMeta"))
+                                and m.get("kind") == "task_event"
+                                and m.get("arrival") != "injection"
+                                and isinstance(raw_te, dict)
+                                and cast(Dict[str, Any], raw_te).get("kind") == "subagent_done"
+                            )
+                            if seen_subagent_done_boundary:
+                                if not is_sd_trigger:
+                                    break
+                                collected_rev.append(m)
+                                continue
+                            collected_rev.append(m)
+                            if is_direct_subagent_turn_boundary(m):
+                                if is_sd_trigger:
+                                    seen_subagent_done_boundary = True
+                                else:
+                                    break
+                        collected_rev.reverse()
+                        return collected_rev
+
                     try:
                         if _req.regenerate_user_message_id:
                             cut = session.index_of(_req.regenerate_user_message_id)
-                            return msgs[:cut]
+                            return _prior_turn_before(cut)
                         if _req.regenerate_reply_message_id:
                             r_idx = session.index_of(_req.regenerate_reply_message_id)
-                            for i in range(r_idx - 1, -1, -1):
-                                if session.is_user_turn(msgs[i]):
-                                    return msgs[:i]
+                            it_reply = (
+                                session.messages.iter_reversed_before(r_idx, batch_size=16)
+                                if isinstance(session.messages, _MessageList)
+                                else ((i, session.messages[i]) for i in range(r_idx - 1, -1, -1))
+                            )
+                            for i, m in it_reply:
+                                if session.is_user_turn(m):
+                                    return _prior_turn_before(i)
                             return []
                         turns = session.user_turns()
                         if not turns:
                             return []
                         aui = _req.after_user_index
                         target_pos = turns[aui] if (aui is not None and 0 <= aui < len(turns)) else turns[-1]
-                        return msgs[:target_pos]
+                        return _prior_turn_before(target_pos)
                     except Exception:
-                        return msgs
+                        return _prior_turn_before(len(session.messages))
+
                 _regen_direct_spec = await asyncio.to_thread(
                     _resolve_direct_subagent_at_admission,
                     _req.body,
@@ -24250,7 +24296,7 @@ async def _chat_stream(
                     list(_req.attachments or []),
                     user_id,
                     conversation_id,
-                    prior_messages=_slice_prior_messages_before_regen_turn(),
+                    prior_messages_loader=_slice_prior_messages_before_regen_turn,
                 )
                 if _regen_direct_spec is None and _req.body.get("slash_skill") is not None:
                     _regen_slash_skill_spec = await asyncio.to_thread(
@@ -24313,60 +24359,75 @@ async def _chat_stream(
             rewind_anchor_id = session.rewind_anchor_id
             if not rewind_anchor_id:
                 raise HTTPException(409, "Regeneration anchor unavailable")
-            _run_start_exclusive_end = await asyncio.to_thread(session.index_of, rewind_anchor_id)
-            if session.messages:
-                anchor = session.messages[-1]
-                task_event = anchor.get("task_event")
-                if isinstance(task_event, dict) and cast(Dict[str, Any], task_event).get("kind") == "external_wait":
-                    _req.background_event_anchor = str(anchor.get("_msg_id") or "")
+
+            def _resolve_rewind_anchor_tail() -> Tuple[int, str]:
+                idx = session.index_of(rewind_anchor_id)
+                bg_anchor = ""
+                if session.messages:
+                    anchor = session.messages[-1]
+                    task_event = anchor.get("task_event")
+                    if isinstance(task_event, dict) and cast(Dict[str, Any], task_event).get("kind") == "external_wait":
+                        bg_anchor = str(anchor.get("_msg_id") or "")
+                return idx, bg_anchor
+
+            _run_start_exclusive_end, _bg_anchor = await asyncio.to_thread(_resolve_rewind_anchor_tail)
+            if _bg_anchor:
+                _req.background_event_anchor = _bg_anchor
             agent_run_crypto = await plan_agent_run_crypto()
-            _prefix_len = await asyncio.to_thread(
-                lambda: apply_regenerate_edit(
+
+            def _apply_edit_and_routing_meta() -> Optional[int]:
+                prefix_len = apply_regenerate_edit(
                     _req, session=session, meta=session.meta,
                     log=logger, log_prefix=_cenv["log_prefix"],
                     redis_client=redis_client_user,
                 )
-            )
-            if _regen_edited_text and session.messages:
-                from agent.tools.direct_subagent import (
-                    DIRECT_SUBAGENT_CIPHERTEXT_KEY,
-                    DIRECT_SUBAGENT_KIND_KEY,
-                    DIRECT_SUBAGENT_METADATA_KEY,
-                    DIRECT_SUBAGENT_SOURCE,
-                )
-                _anchor_idx: Optional[int] = None
-                for _i in range(len(session.messages) - 1, -1, -1):
-                    _m = session.messages[_i]
-                    if str(_m.get("_msg_id") or "") == str(rewind_anchor_id):
-                        _anchor_idx = _i
-                        break
-                if _anchor_idx is None:
-                    for _i in range(len(session.messages) - 1, -1, -1):
-                        _m = session.messages[_i]
-                        if _m.get("role") == "user" and not _m.get("isMeta"):
-                            _anchor_idx = _i
-                            break
-                if _anchor_idx is not None:
-                    _edited_anchor = session.messages[_anchor_idx]
-                    _em = dict(cast(Dict[str, Any], _edited_anchor.get("metadata"))) if isinstance(_edited_anchor.get("metadata"), dict) else {}
-                    if _regen_direct_spec is not None:
-                        _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
-                        _em[DIRECT_SUBAGENT_METADATA_KEY] = _regen_direct_spec
-                        _em[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
-                    else:
-                        _em.pop(DIRECT_SUBAGENT_METADATA_KEY, None)
-                        _em.pop(DIRECT_SUBAGENT_KIND_KEY, None)
-                        _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
-                    from agent.tools.slash_skill import SLASH_SKILL_CIPHERTEXT_KEY, SLASH_SKILL_METADATA_KEY
-                    if _regen_slash_skill_spec is not None and _regen_direct_spec is None:
-                        _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
-                        _em[SLASH_SKILL_METADATA_KEY] = _regen_slash_skill_spec
-                    else:
-                        _em.pop(SLASH_SKILL_METADATA_KEY, None)
-                        _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
-                    _edited_anchor["metadata"] = _em
-                    if _prefix_len is not None:
-                        _prefix_len = min(_prefix_len, _anchor_idx)
+                if _regen_edited_text and session.messages:
+                    from agent.tools.direct_subagent import (
+                        DIRECT_SUBAGENT_CIPHERTEXT_KEY,
+                        DIRECT_SUBAGENT_KIND_KEY,
+                        DIRECT_SUBAGENT_METADATA_KEY,
+                        DIRECT_SUBAGENT_SOURCE,
+                    )
+                    _anchor_idx: Optional[int] = None
+                    try:
+                        resolved_idx = session.index_of(rewind_anchor_id)
+                        if 0 <= resolved_idx < len(session.messages):
+                            _anchor_idx = resolved_idx
+                    except MessageNotFound:
+                        _anchor_idx = None
+                    if _anchor_idx is None:
+                        if prefix_len is not None and 0 <= prefix_len < len(session.messages):
+                            _anchor_idx = prefix_len
+                        else:
+                            _anchor_idx = session.last_user_turn_index()
+                    if _anchor_idx is not None:
+                        _edited_anchor = session.messages[_anchor_idx]
+                        _em = (
+                            dict(cast(Dict[str, Any], _edited_anchor.get("metadata")))
+                            if isinstance(_edited_anchor.get("metadata"), dict)
+                            else {}
+                        )
+                        if _regen_direct_spec is not None:
+                            _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                            _em[DIRECT_SUBAGENT_METADATA_KEY] = _regen_direct_spec
+                            _em[DIRECT_SUBAGENT_KIND_KEY] = DIRECT_SUBAGENT_SOURCE
+                        else:
+                            _em.pop(DIRECT_SUBAGENT_METADATA_KEY, None)
+                            _em.pop(DIRECT_SUBAGENT_KIND_KEY, None)
+                            _em.pop(DIRECT_SUBAGENT_CIPHERTEXT_KEY, None)
+                        from agent.tools.slash_skill import SLASH_SKILL_CIPHERTEXT_KEY, SLASH_SKILL_METADATA_KEY
+                        if _regen_slash_skill_spec is not None and _regen_direct_spec is None:
+                            _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
+                            _em[SLASH_SKILL_METADATA_KEY] = _regen_slash_skill_spec
+                        else:
+                            _em.pop(SLASH_SKILL_METADATA_KEY, None)
+                            _em.pop(SLASH_SKILL_CIPHERTEXT_KEY, None)
+                        _edited_anchor["metadata"] = _em
+                        if prefix_len is not None:
+                            prefix_len = min(prefix_len, _anchor_idx)
+                return prefix_len
+
+            _prefix_len = await asyncio.to_thread(_apply_edit_and_routing_meta)
             await asyncio.to_thread(
                 lambda: persist_rewound_history(
                     session, session.meta, store=_conversation_store,
