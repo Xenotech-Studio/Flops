@@ -234,6 +234,8 @@ _INTERACTION_PUBLIC = frozenset({
     "status", "kind", "run_id", "tool_index", "tool_call_id", "tool_name", "review_id",
     "titles_request_id", "access_request_id",
     "created_at", "msg_count_at_suspend", "resolved_at", "resolved_by_device_id", "thinking_selection",
+    "cu_collab_device_id", "cu_collab_binding_id", "cu_collab_interrupted_dispatched",
+    "cu_collab_decision", "cu_collab_source",
 })
 
 

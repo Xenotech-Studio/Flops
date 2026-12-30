@@ -1302,9 +1302,10 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
         "function": {
             "name": "local_computer_window_observe",
             "description": (
-                "【默认独立模式 · 只读观察】对当前对话已绑定的窗口（binding_id）执行单窗后台截图（ScreenCaptureKit，可看被遮挡/后台窗口）与有界脱敏辅助功能控件树采集（自动跳过密码框读值）。"
+                "【默认独立模式 · 主动只读观察（不可替代）】对当前对话已绑定的窗口（binding_id）执行单窗后台截图（ScreenCaptureKit，可看被遮挡/后台窗口）与有界脱敏辅助功能控件树采集（自动跳过密码框读值）。"
+                "适用场景：操作前定位目标坐标/控件、主动复查异步加载或动画后的界面变化、或真人操作后等待停手复核；即使 local_computer_window_action 支持交互后自动看一眼，本工具仍是独立的主动观察入口。"
                 "返回最新 session_frame_generation、human_control_state（active / paused_for_human / collaborating）及本帧临时有效的 element_ref 与 supported_actions；不移动真人鼠标、不抢焦点、不隐藏提示框。"
-                "当真人操作该窗口导致暂停（paused_for_human）并经用户通过 ask_user_question 明确同意继续协作后，可传 collaboration_decision='allow_for_binding' 与 wait_for_human_release=true 等真人停手并重新观察（权限仅限当前 binding_id 生命周期，解绑/停止/断连即撤销）。必须显式传 device_id。"
+                "当真人操作该窗口导致暂停（paused_for_human）并经用户通过 ask_user_question 或直接在目标窗口暂停边框明确同意继续协作后，可传 collaboration_decision='allow_for_binding' 与 wait_for_human_release=true 等真人停手并重新观察（权限仅限当前 binding_id 生命周期，解绑/停止/断连即撤销）。必须显式传 device_id。"
             ),
             "parameters": {
                 "type": "object",
@@ -1348,13 +1349,15 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "主路径为「截图 + 窗口局部坐标 + 独立键盘」：① 窗口局部坐标（click / double_click / right_click 传 x,y；drag 传 from_x,from_y,to_x,to_y，坐标取自该窗口最新 local_computer_window_observe 截图的 window_logical 顶左坐标系）；"
                 "② 独立键盘（type 传 text，支持 ASCII 与中文 Unicode，可附带可选定位点击 x,y；press_key 传 key 与可选 modifiers 与可选定位点击 x,y，自动成对释放按键与修饰键），通过公开 macOS NSEvent→CGEventPostToPid 定向投递，无需输入框暴露 AX。"
                 "辅助路径：③ AX 语义动作（press / set_checkbox / set_value / increment / decrement / confirm / cancel / scroll_to_visible），须传 element_ref，支持读回验证。"
-                "诚实限制：这不是系统第二硬件鼠标/键盘；坐标动作返回 outcome_state='dispatched_coord'、键盘动作返回 outcome_state='dispatched_keyboard' 仅表示事件已定向派发，必须重新调用 local_computer_window_observe 验证画面变化；"
+                "诚实限制：这不是系统第二硬件鼠标/键盘；坐标动作返回 outcome_state='dispatched_coord'、键盘动作返回 outcome_state='dispatched_keyboard' 仅表示事件已定向派发。"
+                "交互后自动被动观察（默认开启，observe_after_ms=500，可调 0..5000，设 0 关闭）：每次成功派发动作后默认非阻塞/可中断等待 500ms 并自动执行一次等效 window_observe，将后继截图直接回注视觉通道并附最新 session_frame_generation / window / ui_tree / human_control_state / post_observe。"
+                "注意语义：这是「交互后被动看一眼」的快捷采样，不是独立 local_computer_window_observe 的替代品，也绝不自动断言业务成功（画面变化需由你结合截图核验；若交互触发长动画/网络加载或操作前定位/主动复查，请显式调用 local_computer_window_observe）；若动作已派发但后续观察失败/被中断，返回中动作与 post_observe 分开报告且 retry_safe=false，严禁盲目重放动作。"
                 "macOS 后台坐标投递方面：drag 自动采用非激活首击拖拽（clickCount=0 按下 + clickCount=1 拖拽/抬起，无 Command 修饰键、不抢焦点，coord_delivery_profile='first_mouse_drag'），可覆盖多数 acceptsFirstMouse=false 原生/SwiftUI/Metal/AVLayer/WKWebView 画布并保持 Chromium 拖拽；"
                 "click 默认 click_delivery='standard'（保障 Chromium/Electron DOM click 合成），若后台原生/SwiftUI/自定义视图忽略 standard 点击，可显式改用 click_delivery='non_activating'（clickCount=0 按下，无 Command 副作用，但不合成 Chromium/WebKit DOM click）；"
                 "仍不保证对读取全局鼠标位置（NSEvent.mouseLocation）、检查 NSEvent.pressedMouseButtons、要求 isKeyWindow/isActive、依赖 WindowServer NSTrackingArea 悬停或独立子窗口（不同 CGWindowID）的视图生效；独立模式目前不支持通用 macOS 后台 hover/mouse_move（受 WindowServer NSTrackingArea 限制，网页悬停请用 CoBrowser）；直接 Unicode 输入不驱动拼音 IME 候选框；"
                 "组合键方面：primary+a（Cmd+A）在 macOS 后台已通过标准编辑键（Cmd+Up → Cmd+Shift+Down）通用适配各类文本输入框（Chrome/Electron input/textarea/contenteditable、AppKit NSTextField、SwiftUI TextField，但不用于非编辑网页全文选中）；其余绑定在 macOS NSMenu 的 Cmd+ 菜单快捷键（如 Cmd+C/V/X/Z/F/R/L/T/W）在后台因 keyWindow==nil 可能被菜单消费后丢弃（返回 shortcut_background_limitation 提示），应改用 type、标准编辑键（Cmd+Arrow*/Cmd+Backspace/Shift+Arrow*/Ctrl+A/E）、CoBrowser 或显式 shared_hardware；"
                 "同一进程（PID）多窗并行绑定时因 macOS 键盘按进程路由会被安全拒绝（same_pid_keyboard_window_ambiguous）；密码框（AXSecureTextField）与系统安全输入态（Secure Event Input）一律拒绝。"
-                "人机边界：仅切回查看该窗口或目标应用自激活（诚实返回 focus_stolen_by_target=true）不视为真人接管；当真人对该窗口发生真实物理点击/滚动/键入时，客户端会保留绑定、暂停本窗口（paused_for_human）并在未获授权前硬拒绝后续动作（human_collaboration_required），须通过 ask_user_question 请用户选择「允许本次绑定继续协作」或「保持暂停/停止解绑」；协作模式下若真人正在输入会自动让开（human_input_active_yield），调用 window_observe(wait_for_human_release=true) 停手重观察后继续，不再重复询问；派发后中断或 outcome_unknown（dispatched=true / retry_safe=false）严禁盲目重试，必须先重观察核对状态。必须显式传 device_id。"
+                "人机边界：仅切回查看该窗口、点击或输入其它应用窗口、点击桌面空白或 HUD 按钮、或目标应用自激活（诚实返回 focus_stolen_by_target=true）均不视为对本窗的真人接管；当真人对本绑定窗口发生真实物理点击/滚动/键入时，客户端会保留绑定、暂停本窗口（paused_for_human，窗口边框显示可点击的「允许 AI 继续协作 / 保持暂停 / 停止」控制条）并在未获授权前硬拒绝后续动作（human_collaboration_required），须通过 ask_user_question 请用户选择（用户也可直接在目标窗口暂停边框点击，两端原子去重不会重复恢复）；协作模式下若真人正在输入会自动让开（human_input_active_yield），调用 window_observe(wait_for_human_release=true) 停手重观察后继续，不再重复询问；派发后中断或 outcome_unknown（dispatched=true / retry_safe=false）严禁盲目重试，必须先重观察核对状态。必须显式传 device_id。"
             ),
             "parameters": {
                 "type": "object",
@@ -1408,6 +1411,23 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "value": {"description": "当 action='set_value' 时必填。要写入非密码输入框的字符串或有限数值。"},
                     "expected_value": {"type": "string", "description": "可选（action='set_value'）。观测到的旧字符串值；不符即拒。"},
                     "timeout_ms": {"type": "integer", "minimum": 200, "maximum": 5000, "default": 2500, "description": "可选。单次派发与读回超时毫秒数（200..5000，默认 2500）。"},
+                    "observe_after_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 5000,
+                        "default": 500,
+                        "description": "可选。交互成功派发后「被动看一眼」自动观察前的非阻塞等待毫秒数：默认 500（0.5 秒），可调如 1000（1 秒，上限 5000），设 0 关闭自动观察。自动观察仅采样一次后继画面并直注视觉通道，不自动断言业务成功，不替代独立的 local_computer_window_observe。",
+                    },
+                    "observe_include_screenshot": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "可选（observe_after_ms > 0 时生效）。自动观察是否采集并回注该绑定窗口截图（默认 true）。",
+                    },
+                    "observe_include_ui_tree": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "可选（observe_after_ms > 0 时生效）。自动观察是否同步采集该窗口有界 AX 控件树与新鲜 element_ref（默认 true）。",
+                    },
                     "device_id": {"type": "string", "description": "必填。目标桌面执行端 ID（不回落会话默认）。"},
                 },
                 "required": ["binding_id", "expected_session_frame_generation", "action"],

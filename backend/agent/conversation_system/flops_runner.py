@@ -85,13 +85,17 @@ from subsystems.push_system.apns import push_event as apns_push_event, spawn_pus
 from .chatv2_state_impl import ChatV2RunStore
 from . import run_memory_snapshot
 from .interrupt_helpers import (
+    build_cu_collab_overlay_answers,
     claim_interaction_resume,
     cleanup_interaction_record,
+    clear_cu_collab_pause,
     clear_inflight_awaiting,
     delete_pending_interaction_key_if_owned,
+    get_cu_collab_pause,
     get_pending_user_interaction,
     interaction_markers_match,
     is_interaction_still_pending,
+    record_cu_collab_pause,
     set_inflight_awaiting,
 )
 from .store import (
@@ -450,15 +454,32 @@ def record_ask_user_question(
     now = datetime.now(timezone.utc).isoformat()
     run_id = str(getattr(runner, "chat_run_id", "") or "")
     runner.aq_created_at = now
+    aq_record: Dict[str, Any] = {
+        "status": "pending",
+        "questions": questions,
+        "tool_index": tool_index,
+        "run_id": run_id,
+        "created_at": now,
+    }
+    # 若本会话刚因真人操作绑定窗口而暂停，附加非敏感 (device_id, binding_id) 路由元数据，
+    # 供桌面窗口边框按钮做精确匹配与原子去重（绝不串答无关的 ask_user_question）。
+    pause_rec = get_cu_collab_pause(redis_client_user, runner.user_id, runner.conversation_id)
+    if (
+        isinstance(pause_rec, dict)
+        and str(pause_rec.get("status") or "") == "pending"
+        and str(pause_rec.get("binding_id") or "").strip()
+        and (
+            not str(pause_rec.get("run_id") or "").strip()
+            or not run_id
+            or str(pause_rec.get("run_id") or "").strip() == run_id
+        )
+    ):
+        aq_record["cu_collab_device_id"] = str(pause_rec.get("device_id") or "").strip()
+        aq_record["cu_collab_binding_id"] = str(pause_rec.get("binding_id") or "").strip()
+        aq_record["cu_collab_interrupted_dispatched"] = bool(pause_rec.get("interrupted_dispatched"))
     redis_client_user.set(
         _get_ask_user_question_key(runner.user_id, runner.conversation_id),
-        json.dumps(seal_interaction({
-            "status": "pending",
-            "questions": questions,
-            "tool_index": tool_index,
-            "run_id": run_id,
-            "created_at": now,
-        }, "questions")),
+        json.dumps(seal_interaction(aq_record, "questions")),
         ex=ttl_seconds,
     )
     spawn_push(apns_push_event(
@@ -5673,6 +5694,60 @@ class FlopsRunner(Runner):
             _tool_dev = str(result.get("device_id") or "").strip()
             if _tool_dev:
                 _touch_conversation_mentioned_device(self.session.meta, device_id=_tool_dev)
+            if redis_clients.redis_client_user is not None:
+                _req_dev = _tool_dev or (
+                    str(cast(Dict[str, Any], parsed_tool_args).get("device_id") or "").strip()
+                    if isinstance(parsed_tool_args, dict)
+                    else ""
+                )
+                _res_bid = str(
+                    result.get("binding_id")
+                    or (
+                        cast(Dict[str, Any], parsed_tool_args).get("binding_id")
+                        if isinstance(parsed_tool_args, dict)
+                        else ""
+                    )
+                    or ""
+                ).strip()
+                if tool_name == "local_computer_window_action" and result.get("requires_user_choice") is True and _res_bid:
+                    _interrupted_disp = bool(
+                        result.get("interrupted_dispatched")
+                        or result.get("dispatched")
+                        or result.get("previous_interrupted_dispatched")
+                    )
+                    record_cu_collab_pause(
+                        redis_clients.redis_client_user,
+                        self.user_id,
+                        self.conversation_id,
+                        device_id=_req_dev,
+                        binding_id=_res_bid,
+                        run_id=str(self.chat_run_id or ""),
+                        interrupted_dispatched=_interrupted_disp,
+                        ttl_seconds=SUSPENDED_USER_INPUT_TTL_SECONDS,
+                    )
+                elif (
+                    tool_name == "local_computer_window_observe"
+                    and result.get("ok") is True
+                    and str(result.get("human_control_state") or "") == "collaborating"
+                    and _res_bid
+                ):
+                    clear_cu_collab_pause(
+                        redis_clients.redis_client_user,
+                        self.user_id,
+                        self.conversation_id,
+                        binding_id=_res_bid,
+                    )
+                elif (
+                    tool_name == "local_computer_unbind_window"
+                    and result.get("ok") is True
+                    and _res_bid
+                ):
+                    clear_cu_collab_pause(
+                        redis_clients.redis_client_user,
+                        self.user_id,
+                        self.conversation_id,
+                        binding_id=_res_bid,
+                    )
         if tool_name == "local_file_to_attachment_url" and isinstance(result, dict):
             result = cast(Dict[str, Any], result)
             if result.get("ok") is True or result.get("success") is True:
@@ -6117,7 +6192,39 @@ class FlopsRunner(Runner):
     @override
     async def on_interaction_request(self, call: Any, index: int, req: InteractionRequest) -> Any:
         """子 agent 转呈的提问不挂起 —— 子 agent 会话正在执行端等这个答案，改为原地阻塞等
-        （关挂起开关时独立提问同样原地等）：换成 presented 结果，after_execute 据此 wait_for。"""
+        （关挂起开关时独立提问同样原地等）：换成 presented 结果，after_execute 据此 wait_for。
+        此外，若用户已在目标窗口边框提前点击协作决定（early-click），直接返回结果不重复挂起提问。"""
+        if req.kind == "ask_user_question" and redis_clients.redis_client_user is not None:
+            pause_rec = get_cu_collab_pause(redis_clients.redis_client_user, self.user_id, self.conversation_id)
+            cur_run = str(self.chat_run_id or "").strip()
+            if (
+                isinstance(pause_rec, dict)
+                and str(pause_rec.get("status") or "") == "resolved"
+                and str(pause_rec.get("source") or "") == "window_overlay"
+                and str(pause_rec.get("decision") or "").strip()
+                and (not str(pause_rec.get("run_id") or "").strip() or str(pause_rec.get("run_id") or "").strip() == cur_run)
+            ):
+                qs = list(req.payload.get("questions") or [])
+                early_answers = build_cu_collab_overlay_answers(
+                    decision=str(pause_rec.get("decision") or ""),
+                    binding_id=str(pause_rec.get("binding_id") or ""),
+                    interrupted_dispatched=bool(pause_rec.get("interrupted_dispatched")),
+                    questions=qs,
+                )
+                clear_cu_collab_pause(
+                    redis_clients.redis_client_user,
+                    self.user_id,
+                    self.conversation_id,
+                    binding_id=str(pause_rec.get("binding_id") or "") or None,
+                )
+                return {
+                    "success": True,
+                    "status": "answered",
+                    "questions": qs,
+                    "answers": early_answers,
+                    "resolved_by": "window_overlay",
+                    "message": "用户已直接在目标窗口边框上做出协作选择（见 answers）。请据此继续，不要重复提问。",
+                }
         if req.kind == "ask_user_question" and (self.bridge_subagent_ctx or not SUSPEND_RESUME_USER_INPUT):
             return {"status": "presented", "questions": list(req.payload.get("questions") or [])}
         return req

@@ -139,9 +139,44 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     assert set(act_params["required"]) == {"binding_id", "expected_session_frame_generation", "action"}
     act_enum = act_params["properties"].get("action", {}).get("enum", [])
     assert {"press", "set_checkbox", "set_value", "click", "double_click", "right_click", "drag", "type", "press_key"}.issubset(set(act_enum))
-    for prop in ("element_ref", "x", "y", "from_x", "from_y", "to_x", "to_y", "duration_ms", "steps", "text", "key", "modifiers"):
+    for prop in (
+        "element_ref", "x", "y", "from_x", "from_y", "to_x", "to_y", "duration_ms", "steps", "text", "key", "modifiers",
+        "observe_after_ms", "observe_include_screenshot", "observe_include_ui_tree",
+    ):
         assert prop in act_params["properties"]
+    assert act_params["properties"]["observe_after_ms"]["default"] == 500
+    assert act_params["properties"]["observe_after_ms"]["minimum"] == 0
+    assert act_params["properties"]["observe_after_ms"]["maximum"] == 5000
+    assert "observe_after_ms" not in act_params.get("required", [])
     assert "shared_hardware" not in act_enum
+    assert "被动看一眼" in by_name["local_computer_window_action"]["description"]
+    assert "不自动断言业务成功" in by_name["local_computer_window_action"]["description"]
+    assert "不可替代" in by_name["local_computer_window_observe"]["description"]
+
+    # Post-action screenshot returned by local_computer_window_action MUST inject into Agent vision channel!
+    from agent.conversation_system.message_normalize import (  # noqa: PLC0415
+        _extract_agent_vision_attachments_from_tool_result,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    vision_items = _extract_agent_vision_attachments_from_tool_result(
+        {
+            "ok": True,
+            "dispatched": True,
+            "binding_id": "b1",
+            "post_observe": {"ok": True, "status": "observed", "delay_ms": 500},
+            "screenshot": {
+                "ok": True,
+                "kind": "image",
+                "url": "https://example.invalid/post-action-glance.png",
+                "width": 1200,
+                "height": 800,
+            },
+        },
+        tool_name="local_computer_window_action",
+    )
+    assert len(vision_items) == 1
+    assert vision_items[0]["url"] == "https://example.invalid/post-action-glance.png"
+    assert vision_items[0]["width"] == 1200
 
     # Window observe exposes binding-scoped human collaboration controls (no silent auto-approval!)
     obs_params = by_name["local_computer_window_observe"]["parameters"]
@@ -150,7 +185,7 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     assert obs_params["properties"]["wait_timeout_ms"]["type"] == "integer"
     assert "collaboration_decision" not in obs_params.get("required", [])
 
-    # Meta doc enforces ask_user_question choice, binding-scoped collaboration, and no blind retry
+    # Meta doc enforces ask_user_question choice, binding-scoped collaboration, passive glance boundary, and no blind retry
     from agent.tools.on_executor.meta import PACKAGES  # noqa: PLC0415
 
     cu_meta = next(m for m in PACKAGES if m["path"] == "/tools/on_executor/computer_use")
@@ -160,6 +195,8 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     assert "paused_for_human" in doc
     assert "focus_stolen_by_target" in doc
     assert "禁止盲目重放" in doc
+    assert "交互后被动看一眼" in doc
+    assert "observe_after_ms" in doc
 
 
 def test_computer_use_requires_explicit_device_id_and_blocks_shared_devices():

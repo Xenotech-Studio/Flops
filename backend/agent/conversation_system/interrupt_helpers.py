@@ -1108,3 +1108,205 @@ def resolve_awaiting_user_for_conversations(
         )
 
     return out
+
+
+# ── Computer Use 独立窗口暂停协作：窗口边框按钮 ↔ 对话 ask_user_question 双面去重 ──
+# 仅存储非敏感路由元数据（device_id / binding_id / run_id / interrupted_dispatched / decision），
+# 绝不存窗口标题或用户文本；与 aq Redis 记录共用 atomic_transition_pending_record 原子 CAS，
+# 保证窗口边框点击与聊天卡片点击最多只触发一次续起 run。
+
+CU_COLLAB_VALID_DECISIONS = frozenset({"allow_for_binding", "keep_paused", "stop_unbind"})
+CU_COLLAB_PAUSE_DEFAULT_TTL_SECONDS = 3600
+
+
+def cu_collab_pause_key(user_id: str, conversation_id: str) -> str:
+    return f"cu_collab_pause:{user_id}:{conversation_id}"
+
+
+def record_cu_collab_pause(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    device_id: str,
+    binding_id: str,
+    run_id: str = "",
+    interrupted_dispatched: bool = False,
+    ttl_seconds: int = CU_COLLAB_PAUSE_DEFAULT_TTL_SECONDS,
+) -> Optional[Dict[str, Any]]:
+    """记录某会话因真人操作绑定窗口而进入暂停等待用户选择的状态（非敏感元数据）。"""
+    if redis_client is None or not user_id or not conversation_id or not binding_id:
+        return None
+    from datetime import datetime, timezone
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rec: Dict[str, Any] = {
+        "status": "pending",
+        "device_id": str(device_id or "").strip(),
+        "binding_id": str(binding_id).strip(),
+        "run_id": str(run_id or "").strip(),
+        "interrupted_dispatched": bool(interrupted_dispatched),
+        "decision": "",
+        "source": "",
+        "created_at": now_iso,
+        "resolved_at": "",
+    }
+    try:
+        redis_client.set(
+            cu_collab_pause_key(user_id, conversation_id),
+            _json.dumps(rec, ensure_ascii=False),
+            ex=max(60, int(ttl_seconds)),
+        )
+        return rec
+    except Exception:
+        logger.debug("record_cu_collab_pause failed conv=%s", conversation_id, exc_info=True)
+        return None
+
+
+def get_cu_collab_pause(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+) -> Optional[Dict[str, Any]]:
+    if redis_client is None or not user_id or not conversation_id:
+        return None
+    try:
+        return _decode_redis_json(redis_client.get(cu_collab_pause_key(user_id, conversation_id)))
+    except Exception:
+        return None
+
+
+def clear_cu_collab_pause(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    binding_id: Optional[str] = None,
+) -> bool:
+    """清除已消费或已解绑的暂停协作记录；传 binding_id 时仅在匹配时清除。"""
+    if redis_client is None or not user_id or not conversation_id:
+        return False
+    key = cu_collab_pause_key(user_id, conversation_id)
+    try:
+        if binding_id:
+            existing = _decode_redis_json(redis_client.get(key))
+            if existing is None:
+                return False
+            if str(existing.get("binding_id") or "").strip() != str(binding_id).strip():
+                return False
+        return bool(int(redis_client.delete(key) or 0))
+    except Exception:
+        return False
+
+
+def resolve_cu_collab_pause(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    device_id: str,
+    binding_id: str,
+    decision: str,
+    source: str,
+    ttl_seconds: int = CU_COLLAB_PAUSE_DEFAULT_TTL_SECONDS,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """原子 CAS 把匹配的 cu_collab_pause 从 pending 转为 resolved。
+
+    返回 (transitioned, stored_rec, status_code)：
+    - status_code=='resolved' 且 transitioned=True：本次调用胜出；
+    - status_code=='already_resolved' 且 transitioned=False：已被另一面抢先解决；
+    - status_code=='mismatch'：记录属于另一台设备或另一个 binding_id，未修改；
+    - stored_rec is None：无记录。
+    """
+    if redis_client is None or not user_id or not conversation_id or not binding_id:
+        return False, None, "missing"
+    from datetime import datetime, timezone
+
+    want_dev = str(device_id or "").strip()
+    want_bid = str(binding_id).strip()
+    key = cu_collab_pause_key(user_id, conversation_id)
+
+    def _transform(raw_rec: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+        rec_bid = str(raw_rec.get("binding_id") or "").strip()
+        rec_dev = str(raw_rec.get("device_id") or "").strip()
+        if rec_bid != want_bid or (rec_dev and want_dev and rec_dev != want_dev):
+            return None, "mismatch"
+        cur_status = str(raw_rec.get("status") or "").strip()
+        if cur_status != "pending":
+            return None, "already_resolved"
+        updated = dict(raw_rec)
+        updated["status"] = "resolved"
+        updated["decision"] = str(decision or "").strip()
+        updated["source"] = str(source or "").strip()
+        updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        return updated, "resolved"
+
+    transitioned, stored, status_code = atomic_transition_pending_record(
+        redis_client,
+        key,
+        ttl_seconds=max(60, int(ttl_seconds)),
+        transform=_transform,
+    )
+    return transitioned, stored, str(status_code or "")
+
+
+def build_cu_collab_overlay_answers(
+    *,
+    decision: str,
+    binding_id: str,
+    interrupted_dispatched: bool = False,
+    questions: Optional[List[Any]] = None,
+) -> List[Dict[str, Any]]:
+    """将窗口边框按钮点击翻译为标准 ask_user_question answers 结构。
+
+    显式携带 binding_id 生命周期约束与 interrupted_dispatched 禁盲重试约束。
+    """
+    dec = str(decision or "").strip()
+    bid = str(binding_id or "").strip()
+    if dec == "allow_for_binding":
+        if interrupted_dispatched:
+            answer_text = (
+                f"允许 AI 在本次绑定内继续协作（用户已直接在目标窗口边框确认，binding_id={bid}，桌面端已解除暂停并进入 collaborating）。"
+                "重要：上次动作在派发后被中断或结果不明（interrupted_dispatched=true），严禁盲目重试原动作；"
+                "请先调用 local_computer_window_observe(binding_id=..., wait_for_human_release=true) 核对当前画面状态，再安全继续。"
+            )
+        else:
+            answer_text = (
+                f"允许 AI 在本次绑定内继续协作（用户已直接在目标窗口边框确认，binding_id={bid}，桌面端已解除暂停并进入 collaborating）。"
+                "请先调用 local_computer_window_observe(binding_id=..., wait_for_human_release=true) 获取最新画面与控件状态，再安全继续原任务；"
+                "授权仅限本次绑定生命周期，解绑/停止/断连即撤销。"
+            )
+    elif dec == "keep_paused":
+        answer_text = (
+            f"保持暂停，我先手动操作（用户已直接在目标窗口边框选择保持暂停，binding_id={bid}）。"
+            "请保持窗口绑定处于暂停状态，不要继续对该窗口执行动作，等待用户后续指示。"
+        )
+    else:
+        answer_text = (
+            f"停止并解绑该窗口（用户已直接在目标窗口边框点击停止，binding_id={bid}，桌面端已立即停止并解绑）。"
+            "请立即停止本窗口任务并向用户说明，不要重新绑定或重试。"
+        )
+
+    header = "窗口协作控制"
+    question_text = "目标窗口已为你暂停，请选择接下来的操作方式"
+    if isinstance(questions, list) and questions:
+        first_q = questions[0]
+        if isinstance(first_q, dict):
+            q_dict = cast(Dict[str, Any], first_q)
+            h = str(q_dict.get("header") or "").strip()
+            q = str(q_dict.get("question") or "").strip()
+            if h:
+                header = h
+            if q:
+                question_text = q
+    return [
+        {
+            "header": header,
+            "question": question_text,
+            "answer": answer_text,
+            "source": "window_overlay",
+            "decision": dec,
+            "binding_id": bid,
+            "interrupted_dispatched": bool(interrupted_dispatched),
+        }
+    ]

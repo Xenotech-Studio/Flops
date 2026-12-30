@@ -7581,12 +7581,15 @@ def _subagent_cli_task_finished_push(
 # ============================================================================
 # PUI 原语已迁 conversation_system.interrupt_helpers；保留旧名引用。
 from agent.conversation_system.interrupt_helpers import (
+    CU_COLLAB_VALID_DECISIONS as _CU_COLLAB_VALID_DECISIONS,
     atomic_transition_pending_record as _atomic_transition_pending_record,
+    build_cu_collab_overlay_answers as _build_cu_collab_overlay_answers,
     cleanup_interaction_record as _cleanup_interaction_record,
     clear_inflight_awaiting as _clear_inflight_awaiting,
     get_pending_user_interaction as _get_pending_user_interaction,
     is_marker_superseded_by_messages as _is_marker_superseded_by_messages,
     resolve_awaiting_user_for_conversations as _resolve_awaiting_user_for_conversations,
+    resolve_cu_collab_pause as _resolve_cu_collab_pause,
     conv_titles_req_key as _conv_titles_req_key,
     conv_access_req_key as _conv_access_req_key,
     stash_titles_plain as _stash_titles_plain,
@@ -23337,6 +23340,8 @@ async def submit_ask_user_question_answer(
         updated["answers"] = answers
         updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
         updated["resolved_by_device_id"] = (x_flops_device_id or "").strip() or None
+        if str(opened.get("cu_collab_binding_id") or "").strip():
+            updated["cu_collab_source"] = "chat_card"
         sealed = seal_interaction(updated, "questions", question_crypto)
         return sealed, "answered"
 
@@ -23368,6 +23373,20 @@ async def submit_ask_user_question_answer(
         redis_client_user, user_id, conversation_id,
         kind="ask_user_question", created_at=_aq_ts,
     )
+    _collab_bid = str(stored_rec.get("cu_collab_binding_id") or "").strip()
+    if _collab_bid:
+        _collab_dev = str(stored_rec.get("cu_collab_device_id") or "").strip()
+        await asyncio.to_thread(
+            _resolve_cu_collab_pause,
+            redis_client_user,
+            user_id,
+            conversation_id,
+            device_id=_collab_dev,
+            binding_id=_collab_bid,
+            decision="chat_answered",
+            source="chat_card",
+            ttl_seconds=_aq_ttl,
+        )
     if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
         await _inbox_sse_notify_conversation_awaiting_user(
             user_id, conversation_id, False, kind="ask_user_question", reason="resolved",
@@ -23383,6 +23402,192 @@ async def submit_ask_user_question_answer(
         )
 
     return {"ok": True, "status": "answered"}
+
+
+@app.post("/api/conversations/{conversation_id}/computer_use/collaboration_decision")
+async def submit_computer_use_collaboration_decision(
+    conversation_id: str,
+    request: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+    x_flops_device_id: str = Header(None, alias="X-Flops-Device-Id"),
+):
+    """桌面端独立窗口暂停边框直接提交协作决策（允许本次绑定继续协作 / 保持暂停 / 停止解绑）。
+
+    与 /ask/answer 共用同一个 Redis 键（aq_key）上的原子 CAS（_atomic_transition_pending_record），
+    严格校验 (device_id, binding_id) 匹配后才消费对应的挂起 ask_user_question，绝不误答无关问题，
+    也绝不与聊天卡片重复触发两次续跑。"""
+    binding_id = str(request.get("binding_id") or "").strip()
+    decision = str(request.get("decision") or "").strip()
+    device_id = str(request.get("device_id") or x_flops_device_id or "").strip()
+    interrupted_dispatched = bool(request.get("interrupted_dispatched"))
+    source = str(request.get("source") or "window_overlay").strip() or "window_overlay"
+    k_conv_wire = str(request.get("k_conv_wire") or "").strip() or None
+    k_agent_wire = str(request.get("k_agent_wire") or "").strip() or None
+
+    if not binding_id:
+        raise HTTPException(status_code=400, detail="binding_id is required")
+    if decision not in _CU_COLLAB_VALID_DECISIONS:
+        raise HTTPException(status_code=400, detail="invalid decision")
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id is required")
+
+    conv_key = f"conversation:{user_id}:{conversation_id}"
+    if not redis_client_user.exists(conv_key):  # pyright: ignore[reportOptionalMemberAccess]
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    aq_key = _get_ask_user_question_key(user_id, conversation_id)
+    _aq_ttl = SUSPENDED_USER_INPUT_TTL_SECONDS if SUSPEND_RESUME_USER_INPUT else ASK_USER_QUESTION_TTL_SECONDS
+    from agent.conversation_system.agent_run_crypto import seal_interaction
+
+    built_answers_box: List[List[Dict[str, Any]]] = []
+
+    def _apply_overlay_answer(raw_rec: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+        rec_bid = str(raw_rec.get("cu_collab_binding_id") or "").strip()
+        rec_dev = str(raw_rec.get("cu_collab_device_id") or "").strip()
+        if not rec_bid or rec_bid != binding_id or (rec_dev and rec_dev != device_id):
+            return None, "unrelated_ask"
+        opened, question_crypto = _open_protected_interaction_for_decision(
+            user_id, conversation_id, raw_rec, "questions", k_agent_wire,
+        )
+        cur_status = str(opened.get("status") or "")
+        if cur_status != "pending":
+            return None, f"already:{cur_status}:{str(opened.get('cu_collab_decision') or '')}"
+        eff_interrupted = bool(interrupted_dispatched or opened.get("cu_collab_interrupted_dispatched"))
+        q_raw = opened.get("questions")
+        overlay_answers = _build_cu_collab_overlay_answers(
+            decision=decision,
+            binding_id=binding_id,
+            interrupted_dispatched=eff_interrupted,
+            questions=cast(List[Any], q_raw) if isinstance(q_raw, list) else None,
+        )
+        built_answers_box.clear()
+        built_answers_box.append(overlay_answers)
+        updated = dict(opened)
+        updated["status"] = "answered"
+        updated["answers"] = overlay_answers
+        updated["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        updated["resolved_by_device_id"] = device_id
+        updated["cu_collab_decision"] = decision
+        updated["cu_collab_source"] = source
+        sealed = seal_interaction(updated, "questions", question_crypto)
+        return sealed, "answered"
+
+    transitioned, stored_rec, resolved_tag = _atomic_transition_pending_record(
+        redis_client_user, aq_key, ttl_seconds=_aq_ttl, transform=_apply_overlay_answer,
+    )
+
+    if transitioned and stored_rec is not None:
+        _aq_ts = str(stored_rec.get("created_at") or "").strip() or None
+        await asyncio.to_thread(
+            _clear_inflight_awaiting,
+            redis_client_user, user_id, conversation_id,
+            kind="ask_user_question", created_at=_aq_ts,
+        )
+        await asyncio.to_thread(
+            _resolve_cu_collab_pause,
+            redis_client_user,
+            user_id,
+            conversation_id,
+            device_id=device_id,
+            binding_id=binding_id,
+            decision=decision,
+            source=source,
+            ttl_seconds=_aq_ttl,
+        )
+        if await asyncio.to_thread(_is_conversation_awaiting_user_checked, user_id, conversation_id) is False:
+            await _inbox_sse_notify_conversation_awaiting_user(
+                user_id, conversation_id, False, kind="ask_user_question", reason="resolved",
+            )
+        final_answers = built_answers_box[0] if built_answers_box else _build_cu_collab_overlay_answers(
+            decision=decision,
+            binding_id=binding_id,
+            interrupted_dispatched=interrupted_dispatched,
+        )
+        if SUSPEND_RESUME_USER_INPUT:
+            asyncio.create_task(
+                _spawn_user_interaction_resume_run(
+                    user_id, conversation_id, k_conv_wire, k_agent_wire, answers=final_answers,
+                )
+            )
+        return {
+            "ok": True,
+            "state": "resumed" if SUSPEND_RESUME_USER_INPUT else "answered",
+            "decision": decision,
+            "binding_id": binding_id,
+            "matched_pending_ask": True,
+            "resumed": bool(SUSPEND_RESUME_USER_INPUT),
+            "already_resolved": False,
+        }
+
+    # Case 2: matching ask_user_question was already answered (by chat card or earlier click) — deduplicate!
+    tag_str = str(resolved_tag or "")
+    if stored_rec is not None and tag_str.startswith("already:"):
+        parts = tag_str.split(":", 2)
+        prior_dec = parts[2] if len(parts) >= 3 else ""
+        return {
+            "ok": True,
+            "state": "already_resolved",
+            "decision": decision,
+            "resolved_decision": prior_dec,
+            "binding_id": binding_id,
+            "matched_pending_ask": True,
+            "resumed": False,
+            "already_resolved": True,
+        }
+
+    # Case 3: early click before ask_user_question was staged — resolve cu_collab_pause atomically
+    pause_transitioned, pause_rec, pause_status = await asyncio.to_thread(
+        _resolve_cu_collab_pause,
+        redis_client_user,
+        user_id,
+        conversation_id,
+        device_id=device_id,
+        binding_id=binding_id,
+        decision=decision,
+        source=source,
+        ttl_seconds=_aq_ttl,
+    )
+    if pause_transitioned:
+        return {
+            "ok": True,
+            "state": "early_resolved",
+            "decision": decision,
+            "binding_id": binding_id,
+            "matched_pending_ask": False,
+            "resumed": False,
+            "already_resolved": False,
+        }
+    if pause_status == "already_resolved" and isinstance(pause_rec, dict):
+        return {
+            "ok": True,
+            "state": "already_resolved",
+            "decision": decision,
+            "resolved_decision": str(pause_rec.get("decision") or ""),
+            "binding_id": binding_id,
+            "matched_pending_ask": False,
+            "resumed": False,
+            "already_resolved": True,
+        }
+
+    if stored_rec is not None and tag_str == "unrelated_ask":
+        return {
+            "ok": False,
+            "error_code": "unrelated_pending_question",
+            "error": "当前对话存在其它待回应问题，与该窗口绑定不匹配，未覆盖。",
+            "binding_id": binding_id,
+            "matched_pending_ask": False,
+            "resumed": False,
+        }
+
+    return {
+        "ok": True,
+        "state": "no_pending_run",
+        "decision": decision,
+        "binding_id": binding_id,
+        "matched_pending_ask": False,
+        "resumed": False,
+        "already_resolved": False,
+    }
 
 
 def _get_client_ip_from_request(req: Request) -> Optional[str]:
