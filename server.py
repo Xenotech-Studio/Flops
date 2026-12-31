@@ -9398,27 +9398,101 @@ def _require_shared_tab_v2_executor(user_id: str, device_id: str) -> str:
     return active
 
 
+_COBROWSER_NO_STORE_HEADERS: Dict[str, str] = {"Cache-Control": "no-store"}
+
+
+def _require_restore_authority_user_id(request: Request) -> str:
+    """Fail-closed auth dependency for restore-authority (storage errors become 503 no-store)."""
+    try:
+        return get_current_user_id(
+            authorization=request.headers.get("authorization"),  # pyright: ignore[reportArgumentType] —— Header(None) 运行时接收 Optional[str]
+            estore_access_token=request.cookies.get("estore_access_token"),
+        )
+    except HTTPException as exc:
+        merged_headers = dict(exc.headers or {})
+        merged_headers.update(_COBROWSER_NO_STORE_HEADERS)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("cobrowser restore-authority auth storage failure: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="authentication storage unavailable",
+            headers=_COBROWSER_NO_STORE_HEADERS,
+        ) from exc
+
+
+def _verify_restore_authority_conversation_owner(user_id: str, conversation_id: str) -> bool:
+    """Pure read-only ownership check against SQLite canonical store + legacy Redis root key.
+
+    Never writes to SQLite or Redis (avoids hybrid_store cache backfill). Any storage
+    unavailability raises :class:`cobrowser_store.CobrowserStorageError` (fail-closed 503)
+    instead of falsely claiming 404 or verified empty.
+    """
+    try:
+        if hybrid_store.conversation_exists(conversation_id, user_id):
+            return True
+    except Exception as exc:  # noqa: BLE001
+        raise cobrowser_store.CobrowserStorageError(
+            f"conversation ownership SQLite check failed: {exc}"
+        ) from exc
+    if not redis_client_user:
+        raise cobrowser_store.CobrowserStorageError("redis client unavailable")
+    try:
+        return bool(redis_client_user.exists(f"conversation:{user_id}:{conversation_id}"))
+    except Exception as exc:  # noqa: BLE001
+        raise cobrowser_store.CobrowserStorageError(
+            f"conversation ownership Redis check failed: {exc}"
+        ) from exc
+
+
 @app.get("/api/cobrowser/restore-authority")
 async def cobrowser_restore_authority(
     conversation_id: str = "",
-    user_id: str = Depends(get_current_user_id),
+    user_id: str = Depends(_require_restore_authority_user_id),
 ):
     """认证只读：为重启恢复提供严格、无副作用的权威标签集合（shared_tabs + windows）。
 
-    与旧列表接口不同：全程不执行 SREM / legacy newtab 迁移 / EXPIRE 等任何写操作；
-    任一存储不可用、单项读取失败、响应损坏或结构非法均返回 503，绝不返回假空或部分列表。
-    旧服务端无此路由（自然 404），客户端据此区分“远端已关闭”与“存储/服务端不可判定”。
+    - 先对对话存在性与当前用户归属执行纯只读校验：无权或不存在返回 404，校验存储不可用返回 503，
+      绝不向异账号或无效 conversation_id 返回 storage_verified=true 的空列表。
+    - 真实 Redis 上以单次只读 Lua 原子快照读取 shared_tabs 与 windows（含 sharedtomb /
+      newtab-migrated / sharedlegacy），全程不执行 SREM / 迁移 / EXPIRE 等任何写操作。
+    - 任一存储不可用、单项读取失败、响应损坏、结构非法或索引命中但条目 nil 且无墓碑均返回 503。
+    - 全部响应带 Cache-Control: no-store；旧服务端无此路由（自然 404）。
     """
     cid = str(conversation_id or "").strip()
     if not cid:
-        raise HTTPException(status_code=400, detail="conversation_id is required")
+        raise HTTPException(
+            status_code=400,
+            detail="conversation_id is required",
+            headers=_COBROWSER_NO_STORE_HEADERS,
+        )
     try:
-        return await asyncio.to_thread(
+        owned = await asyncio.to_thread(_verify_restore_authority_conversation_owner, user_id, cid)
+    except cobrowser_store.CobrowserStorageError as exc:
+        logger.warning("cobrowser restore-authority ownership check failure conv=%s: %s", cid, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="cobrowser storage unavailable",
+            headers=_COBROWSER_NO_STORE_HEADERS,
+        ) from exc
+    if not owned:
+        raise HTTPException(
+            status_code=404,
+            detail="conversation not found",
+            headers=_COBROWSER_NO_STORE_HEADERS,
+        )
+    try:
+        payload = await asyncio.to_thread(
             cobrowser_store.read_restore_authority, redis_client_user, user_id, cid
         )
     except cobrowser_store.CobrowserStorageError as exc:
         logger.warning("cobrowser restore-authority storage failure conv=%s: %s", cid, exc)
-        raise HTTPException(status_code=503, detail="cobrowser storage unavailable") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="cobrowser storage unavailable",
+            headers=_COBROWSER_NO_STORE_HEADERS,
+        ) from exc
+    return JSONResponse(payload, headers=_COBROWSER_NO_STORE_HEADERS)
 
 
 @app.get("/api/cobrowser/shared_tabs")
@@ -9427,14 +9501,11 @@ async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = D
     if not cid:
         raise HTTPException(status_code=400, detail="conversation_id is required")
     try:
-        rows = await asyncio.to_thread(
-            cobrowser_store.list_shared_tabs, redis_client_user, user_id, cid, strict=True
+        rows, order = await asyncio.to_thread(
+            cobrowser_store.list_shared_tabs_with_order, redis_client_user, user_id, cid, strict=True
         )
         selection = await asyncio.to_thread(
             cobrowser_store.get_shared_selection, redis_client_user, user_id, cid, strict=True
-        )
-        order = await asyncio.to_thread(
-            cobrowser_store.get_shared_order, redis_client_user, user_id, cid, strict=True
         )
     except cobrowser_store.CobrowserStorageError as exc:
         logger.warning("cobrowser shared_tabs storage failure conv=%s: %s", cid, exc)

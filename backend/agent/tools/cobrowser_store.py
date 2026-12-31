@@ -73,6 +73,9 @@ TTL_SECONDS = 30 * 24 * 3600
 
 # 单对话窗口数上限：防御异常执行端把注册表刷爆（正常用法远低于此）。
 MAX_WINDOWS_PER_CONV = 200
+# restore-authority 单次 Lua 原子快照的每索引集合条目上限：防御异常客户端把 sharedconv/conv
+# 刷到数千上万条导致单线程 Redis Lua 长时间阻塞；正常对话远低于此。超出时 fail-closed 返回 503。
+MAX_RESTORE_AUTHORITY_ENTRIES = 2000
 NEW_TAB_URL = "flops://newtab"
 
 # v2 deliberately separates the durable, cross-device tab identity from an
@@ -319,7 +322,12 @@ def _check_int_field(value: Any, *, field: str, default: int = 0) -> int:
         raise CobrowserStorageError(f"invalid integer in {field}") from exc
 
 
-def _validate_window_record(rec: Dict[str, Any], *, expected_wid: str = "") -> Dict[str, Any]:
+def _validate_window_record(
+    rec: Dict[str, Any],
+    *,
+    expected_wid: str = "",
+    expected_cid: str = "",
+) -> Dict[str, Any]:
     raw_wid: Any = rec.get("window_id")
     if not isinstance(raw_wid, str) or not raw_wid.strip():
         raise CobrowserStorageError("window record missing window_id")
@@ -330,14 +338,26 @@ def _validate_window_record(rec: Dict[str, Any], *, expected_wid: str = "") -> D
     if not isinstance(raw_owner, str) or not raw_owner.strip():
         raise CobrowserStorageError(f"window record {wid} missing owner_conversation_id")
     raw_shared: Any = rec.get("shared_with")
-    if raw_shared is not None and not isinstance(raw_shared, list):
-        raise CobrowserStorageError(f"window record {wid} has invalid shared_with")
+    if raw_shared is not None:
+        if not isinstance(raw_shared, list):
+            raise CobrowserStorageError(f"window record {wid} has invalid shared_with")
+        for item in cast("List[Any]", raw_shared):
+            if not isinstance(item, str):
+                raise CobrowserStorageError(f"window record {wid} has non-string shared_with entry")
+    if expected_cid and expected_cid not in _conv_ids_of(rec):
+        raise CobrowserStorageError(f"window record {wid} does not belong to conversation {expected_cid}")
     _check_int_field(rec.get("created_at"), field=f"window {wid} created_at")
     _check_int_field(rec.get("updated_at"), field=f"window {wid} updated_at")
     raw_sk: Any = rec.get("sort_key")
     if raw_sk is not None and raw_sk != "":
         _check_int_field(raw_sk, field=f"window {wid} sort_key")
     return rec
+
+
+def _validate_shared_tombstone_record(tomb: Dict[str, Any], *, expected_tab_id: str) -> None:
+    raw_tid: Any = tomb.get("shared_tab_id")
+    if not isinstance(raw_tid, str) or raw_tid.strip() != expected_tab_id:
+        raise CobrowserStorageError(f"corrupt shared tombstone for {expected_tab_id}")
 
 
 def _validate_shared_tab_record(
@@ -393,10 +413,10 @@ def _migrate_legacy_newtab_state(
     redis_client: Any,
     user_id: str,
     window_id: str,
-) -> Tuple[str, Optional[Dict[str, Any]], Optional[Exception]]:
+) -> Tuple[str, Optional[Dict[str, Any]], Optional[Exception], str]:
     """CAS migration: preserve membership/order, retire the device-bound identity permanently.
 
-    Returns explicit ``(status, record, error)`` so Redis/JSON failures never mimic missing keys.
+    Returns explicit ``(status, record, error, expected_wid)`` so Redis/JSON failures never mimic missing keys.
     The alias is also a sync tombstone. Refreshing it on rejected sync prevents a still-running
     legacy session from resurrecting the old record, including after the neutral tab is closed.
     WATCH covers navigation/sync racing the migration; never convert a newly navigated webpage.
@@ -415,16 +435,17 @@ def _migrate_legacy_newtab_state(
                 try:
                     migrated = _decode_strict_str(raw_alias, field=alias)
                 except CobrowserStorageError as exc:
-                    return "corrupt", None, exc
+                    return "corrupt", None, exc, window_id
                 if not migrated:
-                    return "corrupt", None, CobrowserStorageError(f"empty migration alias at {alias}")
-                return _read_json_dict(redis_client, _win_key(user_id, migrated))
+                    return "corrupt", None, CobrowserStorageError(f"empty migration alias at {alias}"), window_id
+                st, rec, err = _read_json_dict(redis_client, _win_key(user_id, migrated))
+                return st, rec, err, migrated
             raw: Any = pipe.get(key)
             status, rec, err = _parse_json_dict(raw, key=key)
             if status != "ok" or rec is None:
-                return status, None, err
+                return status, None, err, window_id
             if rec.get("special") == "newtab" or not is_newtab_url(_s(rec.get("url"))):
-                return "ok", rec, None
+                return "ok", rec, None, window_id
             new_id = "newtab-" + hashlib.sha256(window_id.encode()).hexdigest()[:16]
             old_eid = _s(rec.get("executor_id"))
             rec.update(window_id=new_id, executor_id="", special="newtab", url=NEW_TAB_URL)
@@ -441,18 +462,23 @@ def _migrate_legacy_newtab_state(
             pipe.sadd(_newtab_key(user_id), new_id)
             pipe.expire(_newtab_key(user_id), TTL_SECONDS)
             pipe.execute()
-            return "ok", rec, None
+            return "ok", rec, None, new_id
         except WatchError:
             continue
         except Exception as exc:  # noqa: BLE001
-            return "read_error", None, exc
+            return "read_error", None, exc, window_id
         finally:
             if pipe is not None:
                 try:
                     pipe.reset()
                 except Exception:  # noqa: BLE001
                     pass
-    return "read_error", None, CobrowserStorageError("Default-page migration raced repeated updates; retry the read")
+    return (
+        "read_error",
+        None,
+        CobrowserStorageError("Default-page migration raced repeated updates; retry the read"),
+        window_id,
+    )
 
 
 def _insertion_updates(redis_client: Any, pipe: Any, user_id: str, rec: Dict[str, Any],
@@ -793,43 +819,165 @@ def _read_window_readonly_state(
     window_id: str,
     *,
     strict: bool,
-) -> Tuple[str, Optional[Dict[str, Any]], Optional[Exception]]:
+    expected_cid: str = "",
+) -> Tuple[str, Optional[Dict[str, Any]], Optional[Exception], str]:
     """Pure read-only window load (no migration, no EXPIRE, no SREM).
 
-    Reads the window key first and only checks the legacy newtab migration alias
-    when the window key is confirmed nil, avoiding an extra round-trip in the common
-    case while still resolving a concurrent legacy-newtab migration without writes.
+    Reads the window key first; if confirmed nil, checks both the legacy newtab
+    migration alias (``cobrowser:newtab-migrated:*``) and the permanent v1->v2
+    shared-tab migration fence (``cobrowser:sharedlegacy:*``) without any writes.
+    Returns ``(status, record, error, migrated_shared_tab_id)``.
     """
     status, rec, err = _read_json_dict(redis_client, _win_key(user_id, window_id))
     if status == "ok" and rec is not None:
         try:
-            _validate_window_record(rec, expected_wid=window_id if strict else "")
+            _validate_window_record(
+                rec,
+                expected_wid=window_id if strict else "",
+                expected_cid=expected_cid,
+            )
         except CobrowserStorageError as exc:
-            return "corrupt", None, exc
-        return "ok", rec, None
+            return "corrupt", None, exc, ""
+        return "ok", rec, None, ""
     if status != "missing":
-        return status, None, err
+        return status, None, err, ""
+
     alias = _migration_key(user_id, window_id)
     try:
         raw_alias: Any = redis_client.get(alias)
     except Exception as exc:  # noqa: BLE001
-        return "read_error", None, exc
-    if raw_alias is None:
-        return "missing", None, None
-    try:
-        target_wid = _decode_strict_str(raw_alias, field=alias)
-    except CobrowserStorageError as exc:
-        return "corrupt", None, exc
-    if not target_wid:
-        return "corrupt", None, CobrowserStorageError(f"empty migration alias at {alias}")
-    status, rec, err = _read_json_dict(redis_client, _win_key(user_id, target_wid))
-    if status == "ok" and rec is not None:
+        return "read_error", None, exc, ""
+    if raw_alias is not None:
         try:
-            _validate_window_record(rec, expected_wid=target_wid if strict else "")
+            target_wid = _decode_strict_str(raw_alias, field=alias)
         except CobrowserStorageError as exc:
-            return "corrupt", None, exc
-        return "ok", rec, None
-    return status, rec, err
+            return "corrupt", None, exc, ""
+        if not target_wid:
+            return "corrupt", None, CobrowserStorageError(f"empty migration alias at {alias}"), ""
+        status, rec, err = _read_json_dict(redis_client, _win_key(user_id, target_wid))
+        if status == "ok" and rec is not None:
+            try:
+                _validate_window_record(
+                    rec,
+                    expected_wid=target_wid if strict else "",
+                    expected_cid=expected_cid,
+                )
+            except CobrowserStorageError as exc:
+                return "corrupt", None, exc, ""
+            return "ok", rec, None, ""
+        if status == "missing":
+            return (
+                "missing_migrated",
+                None,
+                CobrowserStorageError(f"migrated newtab {target_wid} (from {window_id}) missing from storage"),
+                "",
+            )
+        return status, rec, err, ""
+
+    shared_alias = _shared_legacy_alias_key(user_id, window_id)
+    try:
+        raw_shared_alias: Any = redis_client.get(shared_alias)
+    except Exception as exc:  # noqa: BLE001
+        return "read_error", None, exc, ""
+    if raw_shared_alias is not None:
+        try:
+            migrated_tid = _decode_strict_str(raw_shared_alias, field=shared_alias)
+        except CobrowserStorageError as exc:
+            return "corrupt", None, exc, ""
+        if not migrated_tid:
+            return "corrupt", None, CobrowserStorageError(f"empty shared legacy alias at {shared_alias}"), ""
+        return "migrated_to_shared", None, None, migrated_tid
+
+    return "missing", None, None, ""
+
+
+def _list_conversation_windows_internal(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    strict: bool = False,
+    read_only: bool = False,
+    allow_missing_entries: bool = True,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    uid, cid = _s(user_id), _s(conversation_id)
+    if not uid or not cid:
+        return [], []
+    if not redis_client:
+        if strict:
+            raise CobrowserStorageError("redis client unavailable")
+        return [], []
+    ckey = _conv_key(uid, cid)
+    wids = _read_smembers(redis_client, ckey, strict=strict)
+    if not strict:
+        wids = wids[:MAX_WINDOWS_PER_CONV]
+    out: List[Dict[str, Any]] = []
+    seen_wids: set[str] = set()
+    migrated_shared_ids: List[str] = []
+    stale: List[str] = []
+    for wid in wids:
+        if read_only:
+            status, rec, err, migrated_tid = _read_window_readonly_state(
+                redis_client, uid, wid, strict=strict, expected_cid=cid
+            )
+        else:
+            migrated_tid = ""
+            status, rec, err, expected_wid = _migrate_legacy_newtab_state(redis_client, uid, wid)
+            if status == "ok" and rec is not None:
+                try:
+                    _validate_window_record(rec, expected_wid=expected_wid, expected_cid=cid)
+                except CobrowserStorageError as exc:
+                    status, rec, err = "corrupt", None, exc
+        if status == "ok" and rec is not None:
+            resolved_wid = _s(rec.get("window_id"))
+            if not resolved_wid:
+                if strict:
+                    raise CobrowserStorageError(f"window record {wid} missing window_id")
+                continue
+            if resolved_wid not in seen_wids:
+                seen_wids.add(resolved_wid)
+                out.append(rec)
+            if not read_only and rec.get("special") == "newtab":
+                try:
+                    redis_client.expire(_win_key(uid, resolved_wid), TTL_SECONDS)
+                    redis_client.expire(_newtab_key(uid), TTL_SECONDS)
+                    redis_client.expire(ckey, TTL_SECONDS)
+                except Exception as exc:  # noqa: BLE001
+                    if strict:
+                        raise CobrowserStorageError(f"failed to refresh newtab TTL for {resolved_wid}") from exc
+                    logger.warning("cobrowser newtab expire failed for %s", resolved_wid, exc_info=True)
+        elif status == "migrated_to_shared":
+            if migrated_tid and migrated_tid not in migrated_shared_ids:
+                migrated_shared_ids.append(migrated_tid)
+        elif status == "missing":
+            if not allow_missing_entries:
+                raise CobrowserStorageError(f"window {wid} listed in conversation index but missing from storage")
+            # 只有确认 Redis nil 的 win 键才算悬挂索引（read_only 模式绝不写）。
+            if not read_only:
+                stale.append(wid)
+        elif status == "missing_migrated":
+            if not allow_missing_entries or strict:
+                if isinstance(err, CobrowserStorageError):
+                    raise err
+                raise CobrowserStorageError(f"migrated window {wid} missing from storage") from err
+        else:
+            if strict:
+                if isinstance(err, CobrowserStorageError):
+                    raise err
+                raise CobrowserStorageError(f"failed to load window {wid}: {status}") from err
+            logger.warning(
+                "cobrowser window %s %s; preserving index",
+                wid,
+                status,
+                exc_info=err if status == "read_error" else None,
+            )
+    if stale and not read_only:
+        try:
+            redis_client.srem(ckey, *stale)
+        except Exception:  # noqa: BLE001
+            pass
+    out.sort(key=_order_key)
+    return out, migrated_shared_ids
 
 
 def list_conversation_windows(
@@ -852,70 +1000,15 @@ def list_conversation_windows(
     没排过的排在其后按创建时间，最后用 window_id 兜底保证**全序**——少了这一层，
     created_at 相同的几条记录顺序就取决于 Redis Set 的返回次序，每次刷新都可能不同。
     """
-    uid, cid = _s(user_id), _s(conversation_id)
-    if not uid or not cid:
-        return []
-    if not redis_client:
-        if strict:
-            raise CobrowserStorageError("redis client unavailable")
-        return []
-    ckey = _conv_key(uid, cid)
-    wids = _read_smembers(redis_client, ckey, strict=strict)
-    if not strict:
-        wids = wids[:MAX_WINDOWS_PER_CONV]
-    out: List[Dict[str, Any]] = []
-    seen_wids: set[str] = set()
-    stale: List[str] = []
-    for wid in wids:
-        if read_only:
-            status, rec, err = _read_window_readonly_state(redis_client, uid, wid, strict=strict)
-        else:
-            status, rec, err = _migrate_legacy_newtab_state(redis_client, uid, wid)
-            if status == "ok" and rec is not None:
-                try:
-                    _validate_window_record(rec)
-                except CobrowserStorageError as exc:
-                    status, rec, err = "corrupt", None, exc
-        if status == "ok" and rec is not None:
-            resolved_wid = _s(rec.get("window_id"))
-            if not resolved_wid:
-                if strict:
-                    raise CobrowserStorageError(f"window record {wid} missing window_id")
-                continue
-            if resolved_wid not in seen_wids:
-                seen_wids.add(resolved_wid)
-                out.append(rec)
-            if not read_only and rec.get("special") == "newtab":
-                try:
-                    redis_client.expire(_win_key(uid, resolved_wid), TTL_SECONDS)
-                    redis_client.expire(_newtab_key(uid), TTL_SECONDS)
-                    redis_client.expire(ckey, TTL_SECONDS)
-                except Exception as exc:  # noqa: BLE001
-                    if strict:
-                        raise CobrowserStorageError(f"failed to refresh newtab TTL for {resolved_wid}") from exc
-                    logger.warning("cobrowser newtab expire failed for %s", resolved_wid, exc_info=True)
-        elif status == "missing":
-            # 只有确认 Redis nil 的 win 键才算悬挂索引（read_only 模式绝不写）。
-            if not read_only:
-                stale.append(wid)
-        else:
-            if strict:
-                if isinstance(err, CobrowserStorageError):
-                    raise err
-                raise CobrowserStorageError(f"failed to load window {wid}: {status}") from err
-            logger.warning(
-                "cobrowser window %s %s; preserving index",
-                wid,
-                status,
-                exc_info=err if status == "read_error" else None,
-            )
-    if stale and not read_only:
-        try:
-            redis_client.srem(ckey, *stale)
-        except Exception:  # noqa: BLE001
-            pass
-    out.sort(key=_order_key)
-    return out
+    windows, _migrated = _list_conversation_windows_internal(
+        redis_client,
+        user_id,
+        conversation_id,
+        strict=strict,
+        read_only=read_only,
+        allow_missing_entries=True,
+    )
+    return windows
 
 
 def list_executor_window_ids(redis_client: Any, user_id: str, executor_id: str) -> List[str]:
@@ -1225,60 +1318,8 @@ def migrate_legacy_window_to_shared(
             pass
 
 
-def list_shared_tabs(
-    redis_client: Any,
-    user_id: str,
-    conversation_id: str,
-    *,
-    strict: bool = False,
-    read_only: bool = False,
-) -> List[Dict[str, Any]]:
-    uid, cid = _s(user_id), _s(conversation_id)
-    if not uid or not cid:
-        return []
-    if not redis_client:
-        if strict:
-            raise CobrowserStorageError("redis client unavailable")
-        return []
-    conv_key = _shared_conv_key(uid, cid)
-    ids = _read_smembers(redis_client, conv_key, strict=strict)
-    rows: List[Dict[str, Any]] = []
-    stale: List[str] = []
-    for tab_id in ids:
-        status, tab, err = _read_json_dict(redis_client, _shared_tab_key(uid, tab_id))
-        if status == "ok" and tab is not None:
-            try:
-                pub = _validate_shared_tab_record(tab, expected_tab_id=tab_id, expected_cid=cid)
-            except CobrowserStorageError:
-                if strict:
-                    raise
-                logger.warning("cobrowser shared tab %s has invalid structure; preserving index", tab_id)
-                continue
-            rows.append(pub)
-        elif status == "missing":
-            # Only a confirmed Redis nil response qualifies as missing; read_only never writes.
-            if not read_only:
-                stale.append(tab_id)
-        else:
-            # GET exceptions and corrupt payloads must NEVER be treated as missing or SREM'd.
-            if strict:
-                if isinstance(err, CobrowserStorageError):
-                    raise err
-                raise CobrowserStorageError(f"failed to load shared tab {tab_id}: {status}") from err
-            logger.warning(
-                "cobrowser shared tab %s %s; preserving index",
-                tab_id,
-                status,
-                exc_info=err if status == "read_error" else None,
-            )
-    if stale and not read_only:
-        try:
-            redis_client.srem(conv_key, *stale)
-        except Exception:  # noqa: BLE001
-            pass
-    raw_order = get_shared_order(redis_client, uid, cid, strict=strict).get("order")
-    order = cast("List[Any]", raw_order) if isinstance(raw_order, list) else []
-    positions = {str(tab_id): index for index, tab_id in enumerate(order)}
+def _sort_shared_tabs(rows: Iterable[Dict[str, Any]], order_list: List[str]) -> List[Dict[str, Any]]:
+    positions = {str(tab_id): index for index, tab_id in enumerate(order_list)}
     return sorted(rows, key=lambda row: (
         0 if str(row.get("shared_tab_id") or "") in positions else 1,
         positions.get(str(row.get("shared_tab_id") or ""), int(row.get("created_at") or 0)),
@@ -1286,51 +1327,8 @@ def list_shared_tabs(
     ))
 
 
-def read_restore_authority(
-    redis_client: Any,
-    user_id: str,
-    conversation_id: str,
-) -> Dict[str, Any]:
-    """Strict, side-effect-free read of v2 shared_tabs and v1 windows for restart recovery.
-
-    Any storage outage, single-key read failure, invalid Redis payload, or corrupt
-    JSON/record structure raises :class:`CobrowserStorageError` instead of returning
-    an empty or partial list. Performs zero Redis writes (no SREM, no migration, no EXPIRE).
-
-    Limitation: reads across shared_tabs, shared_order, and legacy windows are separate
-    Redis commands rather than an atomic multi-key snapshot, and Redis cannot distinguish
-    a flushed/evicted database from a genuinely empty conversation.
-    """
-    uid, cid = _s(user_id), _s(conversation_id)
-    if not uid or not cid:
-        raise ValueError("user_id and conversation_id are required")
-    if not redis_client:
-        raise CobrowserStorageError("redis client unavailable")
-    shared_tabs = list_shared_tabs(redis_client, uid, cid, strict=True, read_only=True)
-    windows = list_conversation_windows(redis_client, uid, cid, strict=True, read_only=True)
-    return {
-        "ok": True,
-        "storage_verified": True,
-        "shared_tabs": shared_tabs,
-        "windows": windows,
-    }
-
-
-def get_shared_order(
-    redis_client: Any,
-    user_id: str,
-    conversation_id: str,
-    *,
-    strict: bool = False,
-) -> Dict[str, Any]:
-    uid, cid = _s(user_id), _s(conversation_id)
-    if not uid or not cid:
-        return {"order": [], "revision": 0}
-    if not redis_client:
-        if strict:
-            raise CobrowserStorageError("redis client unavailable")
-        return {"order": [], "revision": 0}
-    status, parsed, err = _read_json_dict(redis_client, _shared_order_key(uid, cid))
+def _parse_shared_order_raw(raw: Any, *, key: str, strict: bool) -> Dict[str, Any]:
+    status, parsed, err = _parse_json_dict(raw, key=key)
     if status == "missing":
         return {"order": [], "revision": 0}
     if status != "ok" or parsed is None:
@@ -1363,6 +1361,485 @@ def get_shared_order(
             raise
         return {"order": [], "revision": 0}
     return {"order": cleaned, "revision": revision}
+
+
+def list_shared_tabs_with_order(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    strict: bool = False,
+    read_only: bool = False,
+    require_tombstone_on_missing: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    uid, cid = _s(user_id), _s(conversation_id)
+    if not uid or not cid:
+        return [], {"order": [], "revision": 0}
+    if not redis_client:
+        if strict:
+            raise CobrowserStorageError("redis client unavailable")
+        return [], {"order": [], "revision": 0}
+    conv_key = _shared_conv_key(uid, cid)
+    ids = _read_smembers(redis_client, conv_key, strict=strict)
+    rows: List[Dict[str, Any]] = []
+    stale: List[str] = []
+    for tab_id in ids:
+        status, tab, err = _read_json_dict(redis_client, _shared_tab_key(uid, tab_id))
+        if status == "ok" and tab is not None:
+            try:
+                pub = _validate_shared_tab_record(tab, expected_tab_id=tab_id, expected_cid=cid)
+            except CobrowserStorageError:
+                if strict:
+                    raise
+                logger.warning("cobrowser shared tab %s has invalid structure; preserving index", tab_id)
+                continue
+            rows.append(pub)
+        elif status == "missing":
+            if require_tombstone_on_missing:
+                t_status, tomb, t_err = _read_json_dict(redis_client, _shared_tombstone_key(uid, tab_id))
+                if t_status == "ok" and tomb is not None:
+                    _validate_shared_tombstone_record(tomb, expected_tab_id=tab_id)
+                    continue
+                if t_status == "missing":
+                    raise CobrowserStorageError(
+                        f"shared tab {tab_id} listed in index but missing from storage without tombstone"
+                    )
+                if isinstance(t_err, CobrowserStorageError):
+                    raise t_err
+                raise CobrowserStorageError(
+                    f"failed to verify tombstone for missing shared tab {tab_id}: {t_status}"
+                ) from t_err
+            # Only a confirmed Redis nil response qualifies as missing; read_only never writes.
+            if not read_only:
+                stale.append(tab_id)
+        else:
+            # GET exceptions and corrupt payloads must NEVER be treated as missing or SREM'd.
+            if strict:
+                if isinstance(err, CobrowserStorageError):
+                    raise err
+                raise CobrowserStorageError(f"failed to load shared tab {tab_id}: {status}") from err
+            logger.warning(
+                "cobrowser shared tab %s %s; preserving index",
+                tab_id,
+                status,
+                exc_info=err if status == "read_error" else None,
+            )
+    if stale and not read_only:
+        try:
+            redis_client.srem(conv_key, *stale)
+        except Exception:  # noqa: BLE001
+            pass
+    order_info = get_shared_order(redis_client, uid, cid, strict=strict)
+    raw_order = order_info.get("order")
+    order_list = [str(x) for x in cast("List[Any]", raw_order)] if isinstance(raw_order, list) else []
+    return _sort_shared_tabs(rows, order_list), order_info
+
+
+def list_shared_tabs(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    strict: bool = False,
+    read_only: bool = False,
+) -> List[Dict[str, Any]]:
+    rows, _order = list_shared_tabs_with_order(
+        redis_client,
+        user_id,
+        conversation_id,
+        strict=strict,
+        read_only=read_only,
+    )
+    return rows
+
+
+# Single-execution read-only Redis Lua snapshot for restore-authority.
+# Calls ONLY SCARD, SMEMBERS, and GET (zero writes), so concurrent v1->v2
+# migrations, legacy newtab migrations, reorders, and deletes cannot interleave.
+#
+# Deployment & ACL requirements:
+# - Requires Redis ACL permissions `+eval` plus `+scard`, `+smembers`, `+get`
+#   (covered by `+@read`) on key pattern `~cobrowser:*` (plus `+exists` on
+#   `~conversation:*` and auth token reads on `~access_token*`).
+# - Requires single-node primary Redis (current Flops deployment). Incompatible
+#   with Redis Cluster (CROSSSLOT on undeclared dynamic ARGV-derived keys) and
+#   Redis 6 read-only replicas (no EVAL_RO before Redis 7.0).
+# - Checks SCARD in O(1) BEFORE SMEMBERS and aborts immediately if either index
+#   set exceeds ARGV[6] (MAX_RESTORE_AUTHORITY_ENTRIES), avoiding O(N) SMEMBERS
+#   table allocation and per-item GET loops on runaway sets.
+_READ_RESTORE_AUTHORITY_LUA = """
+local shared_conv_key = KEYS[1]
+local shared_order_key = KEYS[2]
+local conv_key = KEYS[3]
+local shared_tab_prefix = ARGV[1]
+local shared_tomb_prefix = ARGV[2]
+local win_prefix = ARGV[3]
+local newtab_alias_prefix = ARGV[4]
+local shared_legacy_prefix = ARGV[5]
+local max_entries = tonumber(ARGV[6]) or 2000
+
+local shared_count = redis.call('SCARD', shared_conv_key)
+local win_count = redis.call('SCARD', conv_key)
+if shared_count > max_entries or win_count > max_entries then
+  return {false, 'too_many_entries', shared_count, win_count}
+end
+
+local shared_ids = redis.call('SMEMBERS', shared_conv_key)
+local win_ids = redis.call('SMEMBERS', conv_key)
+
+local shared_entries = {}
+for i = 1, #shared_ids do
+  local tid = shared_ids[i]
+  local raw_tab = redis.call('GET', shared_tab_prefix .. tid)
+  local raw_tomb = false
+  if not raw_tab then
+    raw_tomb = redis.call('GET', shared_tomb_prefix .. tid)
+  end
+  shared_entries[i] = {tid, raw_tab, raw_tomb}
+end
+
+local raw_order = redis.call('GET', shared_order_key)
+
+local win_entries = {}
+for i = 1, #win_ids do
+  local wid = win_ids[i]
+  local raw_win = redis.call('GET', win_prefix .. wid)
+  local raw_nt_alias = false
+  local raw_nt_target = false
+  local raw_sh_alias = false
+  local raw_sh_tab = false
+  local raw_sh_tomb = false
+  if not raw_win then
+    raw_nt_alias = redis.call('GET', newtab_alias_prefix .. wid)
+    if raw_nt_alias then
+      raw_nt_target = redis.call('GET', win_prefix .. raw_nt_alias)
+    else
+      raw_sh_alias = redis.call('GET', shared_legacy_prefix .. wid)
+      if raw_sh_alias then
+        raw_sh_tab = redis.call('GET', shared_tab_prefix .. raw_sh_alias)
+        if not raw_sh_tab then
+          raw_sh_tomb = redis.call('GET', shared_tomb_prefix .. raw_sh_alias)
+        end
+      end
+    end
+  end
+  win_entries[i] = {wid, raw_win, raw_nt_alias, raw_nt_target, raw_sh_alias, raw_sh_tab, raw_sh_tomb}
+end
+
+return {shared_entries, raw_order, win_entries}
+"""
+
+
+def _read_restore_authority_lua(
+    redis_client: Any,
+    uid: str,
+    cid: str,
+) -> Dict[str, Any]:
+    shared_conv_key = _shared_conv_key(uid, cid)
+    shared_order_key = _shared_order_key(uid, cid)
+    conv_key = _conv_key(uid, cid)
+    try:
+        raw_result: Any = redis_client.eval(
+            _READ_RESTORE_AUTHORITY_LUA,
+            3,
+            shared_conv_key,
+            shared_order_key,
+            conv_key,
+            f"{SHARED_TAB_PREFIX}:{uid}:",
+            f"{SHARED_TOMBSTONE_PREFIX}:{uid}:",
+            f"cobrowser:win:{uid}:",
+            f"cobrowser:newtab-migrated:{uid}:",
+            f"{SHARED_LEGACY_ALIAS_PREFIX}:{uid}:",
+            str(MAX_RESTORE_AUTHORITY_ENTRIES),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise CobrowserStorageError(f"restore-authority atomic snapshot failed: {exc}") from exc
+
+    if isinstance(raw_result, (list, tuple)):
+        sentinel = cast("List[Any]", raw_result)
+        if len(sentinel) == 4 and sentinel[0] is None and _s(sentinel[1]) == "too_many_entries":
+            raise CobrowserStorageError(
+                f"restore-authority entry count exceeds cap {MAX_RESTORE_AUTHORITY_ENTRIES} "
+                f"(shared={sentinel[2]}, windows={sentinel[3]})"
+            )
+    if not isinstance(raw_result, (list, tuple)) or len(cast("List[Any]", raw_result)) != 3:
+        raise CobrowserStorageError("invalid restore-authority Lua snapshot response")
+    parts = cast("List[Any]", raw_result)
+    raw_shared_entries, raw_order, raw_win_entries = parts[0], parts[1], parts[2]
+    if not isinstance(raw_shared_entries, (list, tuple)) or not isinstance(raw_win_entries, (list, tuple)):
+        raise CobrowserStorageError("invalid restore-authority snapshot collections")
+
+    shared_by_id: Dict[str, Dict[str, Any]] = {}
+    for entry in cast("List[Any]", raw_shared_entries):
+        if not isinstance(entry, (list, tuple)) or len(cast("List[Any]", entry)) != 3:
+            raise CobrowserStorageError("invalid shared tab snapshot entry")
+        e = cast("List[Any]", entry)
+        tid = _decode_strict_str(e[0], field=f"set member of {shared_conv_key}")
+        if not tid:
+            raise CobrowserStorageError(f"empty member id in {shared_conv_key}")
+        status, tab, err = _parse_json_dict(e[1], key=_shared_tab_key(uid, tid))
+        if status == "ok" and tab is not None:
+            shared_by_id[tid] = _validate_shared_tab_record(tab, expected_tab_id=tid, expected_cid=cid)
+        elif status == "missing":
+            t_status, tomb, t_err = _parse_json_dict(e[2], key=_shared_tombstone_key(uid, tid))
+            if t_status == "ok" and tomb is not None:
+                _validate_shared_tombstone_record(tomb, expected_tab_id=tid)
+                continue
+            if t_status == "missing":
+                raise CobrowserStorageError(
+                    f"shared tab {tid} listed in index but missing from storage without tombstone"
+                )
+            if isinstance(t_err, CobrowserStorageError):
+                raise t_err
+            raise CobrowserStorageError(f"corrupt tombstone for shared tab {tid}") from t_err
+        else:
+            if isinstance(err, CobrowserStorageError):
+                raise err
+            raise CobrowserStorageError(f"failed to parse shared tab {tid}: {status}") from err
+
+    order_info = _parse_shared_order_raw(raw_order, key=shared_order_key, strict=True)
+    order_list = [str(x) for x in cast("List[Any]", order_info.get("order") or [])]
+
+    windows_by_id: Dict[str, Dict[str, Any]] = {}
+    for entry in cast("List[Any]", raw_win_entries):
+        if not isinstance(entry, (list, tuple)) or len(cast("List[Any]", entry)) != 7:
+            raise CobrowserStorageError("invalid window snapshot entry")
+        e = cast("List[Any]", entry)
+        wid = _decode_strict_str(e[0], field=f"set member of {conv_key}")
+        if not wid:
+            raise CobrowserStorageError(f"empty member id in {conv_key}")
+        w_status, rec, w_err = _parse_json_dict(e[1], key=_win_key(uid, wid))
+        if w_status == "ok" and rec is not None:
+            _validate_window_record(rec, expected_wid=wid, expected_cid=cid)
+            windows_by_id[wid] = rec
+            continue
+        if w_status != "missing":
+            if isinstance(w_err, CobrowserStorageError):
+                raise w_err
+            raise CobrowserStorageError(f"failed to parse window {wid}: {w_status}") from w_err
+
+        raw_nt_alias, raw_nt_target, raw_sh_alias, raw_sh_tab, raw_sh_tomb = e[2], e[3], e[4], e[5], e[6]
+        if raw_nt_alias is not None:
+            nt_wid = _decode_strict_str(raw_nt_alias, field=_migration_key(uid, wid))
+            if not nt_wid:
+                raise CobrowserStorageError(f"empty migration alias at {_migration_key(uid, wid)}")
+            t_status, nt_rec, t_err = _parse_json_dict(raw_nt_target, key=_win_key(uid, nt_wid))
+            if t_status == "ok" and nt_rec is not None:
+                _validate_window_record(nt_rec, expected_wid=nt_wid, expected_cid=cid)
+                windows_by_id[nt_wid] = nt_rec
+                continue
+            if t_status == "missing":
+                raise CobrowserStorageError(
+                    f"v1_index_missing_entry: migrated newtab {nt_wid} (from {wid}) missing from storage"
+                )
+            if isinstance(t_err, CobrowserStorageError):
+                raise t_err
+            raise CobrowserStorageError(f"failed to parse migrated newtab {nt_wid}: {t_status}") from t_err
+
+        if raw_sh_alias is not None:
+            migrated_tid = _decode_strict_str(raw_sh_alias, field=_shared_legacy_alias_key(uid, wid))
+            if not migrated_tid:
+                raise CobrowserStorageError(f"empty shared legacy alias at {_shared_legacy_alias_key(uid, wid)}")
+            st_status, st_rec, st_err = _parse_json_dict(raw_sh_tab, key=_shared_tab_key(uid, migrated_tid))
+            if st_status == "ok" and st_rec is not None:
+                shared_by_id[migrated_tid] = _validate_shared_tab_record(
+                    st_rec, expected_tab_id=migrated_tid, expected_cid=cid
+                )
+                continue
+            if st_status == "missing":
+                tb_status, tomb, tb_err = _parse_json_dict(
+                    raw_sh_tomb, key=_shared_tombstone_key(uid, migrated_tid)
+                )
+                if tb_status == "ok" and tomb is not None:
+                    _validate_shared_tombstone_record(tomb, expected_tab_id=migrated_tid)
+                    continue
+                if tb_status == "missing":
+                    raise CobrowserStorageError(
+                        f"migrated shared tab {migrated_tid} (from {wid}) missing from storage without tombstone"
+                    )
+                if isinstance(tb_err, CobrowserStorageError):
+                    raise tb_err
+                raise CobrowserStorageError(f"corrupt tombstone for migrated shared tab {migrated_tid}") from tb_err
+            if isinstance(st_err, CobrowserStorageError):
+                raise st_err
+            raise CobrowserStorageError(
+                f"failed to parse migrated shared tab {migrated_tid}: {st_status}"
+            ) from st_err
+
+        raise CobrowserStorageError(
+            f"v1_index_missing_entry: window {wid} listed in conversation index but missing from storage"
+        )
+
+    shared_tabs = _sort_shared_tabs(shared_by_id.values(), order_list)
+    windows = sorted(windows_by_id.values(), key=_order_key)
+    return {
+        "ok": True,
+        "storage_verified": True,
+        "shared_tabs": shared_tabs,
+        "windows": windows,
+    }
+
+
+def _read_restore_authority_fallback(
+    redis_client: Any,
+    uid: str,
+    cid: str,
+) -> Dict[str, Any]:
+    """Explicit opt-in non-Lua fallback for minimal test clients without ``eval``.
+
+    Never activated automatically in production (``read_restore_authority`` fails
+    closed with :class:`CobrowserStorageError` if ``eval`` is missing unless
+    ``allow_non_atomic_fallback=True``). Checks SCARD before SMEMBERS, reads v1
+    windows BEFORE v2 shared_tabs, and follows ``cobrowser:sharedlegacy:*`` aliases.
+    """
+    scard_fn = getattr(redis_client, "scard", None)
+    if callable(scard_fn):
+        try:
+            win_count = _check_int_field(scard_fn(_conv_key(uid, cid)), field="conv scard")
+            shared_count = _check_int_field(scard_fn(_shared_conv_key(uid, cid)), field="sharedconv scard")
+        except CobrowserStorageError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise CobrowserStorageError(f"failed to check index cardinality: {exc}") from exc
+        if shared_count > MAX_RESTORE_AUTHORITY_ENTRIES or win_count > MAX_RESTORE_AUTHORITY_ENTRIES:
+            raise CobrowserStorageError(
+                f"restore-authority entry count exceeds cap {MAX_RESTORE_AUTHORITY_ENTRIES} "
+                f"(shared={shared_count}, windows={win_count})"
+            )
+    windows, migrated_shared_ids = _list_conversation_windows_internal(
+        redis_client,
+        uid,
+        cid,
+        strict=True,
+        read_only=True,
+        allow_missing_entries=False,
+    )
+    if len(windows) > MAX_RESTORE_AUTHORITY_ENTRIES:
+        raise CobrowserStorageError(
+            f"restore-authority window count exceeds cap {MAX_RESTORE_AUTHORITY_ENTRIES}"
+        )
+    shared_rows, order_info = list_shared_tabs_with_order(
+        redis_client,
+        uid,
+        cid,
+        strict=True,
+        read_only=True,
+        require_tombstone_on_missing=True,
+    )
+    if len(shared_rows) > MAX_RESTORE_AUTHORITY_ENTRIES:
+        raise CobrowserStorageError(
+            f"restore-authority shared tab count exceeds cap {MAX_RESTORE_AUTHORITY_ENTRIES}"
+        )
+    shared_by_id: Dict[str, Dict[str, Any]] = {
+        str(row["shared_tab_id"]): row for row in shared_rows
+    }
+    for migrated_tid in migrated_shared_ids:
+        if migrated_tid in shared_by_id:
+            continue
+        status, tab, err = _read_json_dict(redis_client, _shared_tab_key(uid, migrated_tid))
+        if status == "ok" and tab is not None:
+            shared_by_id[migrated_tid] = _validate_shared_tab_record(
+                tab, expected_tab_id=migrated_tid, expected_cid=cid
+            )
+        elif status == "missing":
+            t_status, tomb, t_err = _read_json_dict(redis_client, _shared_tombstone_key(uid, migrated_tid))
+            if t_status == "ok" and tomb is not None:
+                _validate_shared_tombstone_record(tomb, expected_tab_id=migrated_tid)
+                continue
+            if t_status == "missing":
+                raise CobrowserStorageError(
+                    f"migrated shared tab {migrated_tid} missing from storage without tombstone"
+                )
+            if isinstance(t_err, CobrowserStorageError):
+                raise t_err
+            raise CobrowserStorageError(
+                f"failed to verify tombstone for migrated shared tab {migrated_tid}: {t_status}"
+            ) from t_err
+        else:
+            if isinstance(err, CobrowserStorageError):
+                raise err
+            raise CobrowserStorageError(
+                f"failed to load migrated shared tab {migrated_tid}: {status}"
+            ) from err
+
+    order_list = [str(x) for x in cast("List[Any]", order_info.get("order") or [])]
+    return {
+        "ok": True,
+        "storage_verified": True,
+        "shared_tabs": _sort_shared_tabs(shared_by_id.values(), order_list),
+        "windows": windows,
+    }
+
+
+def read_restore_authority(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    allow_non_atomic_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Strict, side-effect-free read of v2 shared_tabs and v1 windows for restart recovery.
+
+    Executes a single atomic read-only Redis Lua script (``EVAL``) across
+    ``sharedconv``, ``sharedtab``, ``sharedtomb``, ``sharedorder``, ``conv``,
+    ``win``, ``newtab-migrated``, and ``sharedlegacy`` so concurrent v1->v2
+    migrations and deletes cannot split across reads. Performs zero Redis writes
+    (no SREM, no migration, no EXPIRE).
+
+    Deployment / ACL requirements (see ``docs/devdoc/COBROWSER-RESTORE-AUTHORITY.md``):
+    - Named Redis ACL users must grant ``+eval``, ``+scard``, ``+smembers``,
+      ``+get`` (or ``+@read`` + ``+eval``), ``+exists``, ``+select`` on
+      ``~cobrowser:*``, ``~conversation:*``, and ``~access_token*``.
+    - Requires single-node primary Redis; incompatible with Redis Cluster
+      (``CROSSSLOT``) and Redis 6 read-only replicas (no ``EVAL_RO``).
+    - If ``redis_client`` does not expose callable ``eval``, fails closed with
+      :class:`CobrowserStorageError` unless ``allow_non_atomic_fallback=True``
+      is explicitly passed by tests.
+
+    Known boundaries:
+    - Redis cannot distinguish a flushed/evicted database (both indexes empty)
+      from a genuinely empty conversation.
+    - A 30-day TTL-expired v1 window still referenced in ``conv`` triggers
+      fail-closed ``CobrowserStorageError`` (503) because v1 has no tombstone;
+      legacy ``GET /api/cobrowser/windows`` safely cleans confirmed-nil entries.
+    - Conversation ownership lives in SQLite + legacy Redis root key; callers
+      must verify ownership separately and fail closed on store uncertainty.
+    """
+    uid, cid = _s(user_id), _s(conversation_id)
+    if not uid or not cid:
+        raise ValueError("user_id and conversation_id are required")
+    if not redis_client:
+        raise CobrowserStorageError("redis client unavailable")
+    if callable(getattr(redis_client, "eval", None)):
+        return _read_restore_authority_lua(redis_client, uid, cid)
+    if not allow_non_atomic_fallback:
+        raise CobrowserStorageError("redis client does not support atomic eval snapshot")
+    logger.warning("cobrowser restore-authority using explicit non-atomic fallback conv=%s", cid)
+    return _read_restore_authority_fallback(redis_client, uid, cid)
+
+
+def get_shared_order(
+    redis_client: Any,
+    user_id: str,
+    conversation_id: str,
+    *,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    uid, cid = _s(user_id), _s(conversation_id)
+    if not uid or not cid:
+        return {"order": [], "revision": 0}
+    if not redis_client:
+        if strict:
+            raise CobrowserStorageError("redis client unavailable")
+        return {"order": [], "revision": 0}
+    key = _shared_order_key(uid, cid)
+    try:
+        raw: Any = redis_client.get(key)
+    except Exception as exc:  # noqa: BLE001
+        if strict:
+            raise CobrowserStorageError(f"failed to load shared order: read_error") from exc
+        return {"order": [], "revision": 0}
+    return _parse_shared_order_raw(raw, key=key, strict=strict)
 
 
 def reorder_shared_tabs(redis_client: Any, user_id: str, conversation_id: str,
@@ -1831,6 +2308,7 @@ __all__ = [
     "CobrowserStorageError",
     "TTL_SECONDS",
     "MAX_WINDOWS_PER_CONV",
+    "MAX_RESTORE_AUTHORITY_ENTRIES",
     "NEW_TAB_URL",
     "is_newtab_url",
     "is_newtab_id",
@@ -1845,6 +2323,7 @@ __all__ = [
     "close_window",
     "remove_windows",
     "list_shared_tabs",
+    "list_shared_tabs_with_order",
     "read_restore_authority",
     "list_conversation_windows",
     "list_executor_window_ids",
