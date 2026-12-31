@@ -5,7 +5,7 @@
 在本机通过只读核查（`ps`、`ss`、`/proc/*/fd`、Nginx 配置与 SQLite `?mode=ro`）确认的真实部署形态：
 
 - **SQLite 数据库**：单库文件 `/home/ubuntu/database/flops.sqlite`（WAL 模式，`FLOPS_SQLITE_PATH` 可覆盖），已存在 `conversation_archive_revisions` 历史数据，因此新版代码启动后闸门默认 **fail-closed 停留在 `draining`**。
-- **后端写节点**：单机**单 worker**（`workers=1`，由 `/home/ubuntu/database/flops-conversation-shard-0.lock` 互斥 `flock` 强制单活）。启动入口为 `start.sh` 创建的 `SCREEN -dmS flops` 下的标准 Uvicorn（`--host 0.0.0.0 --port 9994 --proxy-headers --forwarded-allow-ips 127.0.0.1 --reload`）。
+- **后端写节点**：单机**单 worker**（`workers=1`，由 `/home/ubuntu/database/flops-conversation-shard-0.lock` 互斥 `flock` 强制单活）。启动入口为 `start.sh` 创建的 `SCREEN -dmS flops` 下的标准 Uvicorn（`--host 0.0.0.0 --port 9994 --proxy-headers --forwarded-allow-ips 127.0.0.1 --reload`）。另外，该 worker 经 `multiprocessing.forkserver` 拉起的 `flops-browser-worker`（Playwright 渲染子进程）在模块导入期也可能持有 `flops.sqlite` 只读/空闲句柄（不执行归档写入），可通过 `status` 输出的 `ppid` 核验其父子谱系。
 - **双 Nginx 入口（指向同一单 worker）**：
   1. `nginx.conf`（`flops.xenotech.studio`）→ `http://127.0.0.1:9994`
   2. `/etc/nginx/conf.d/flops-relay-origin.conf`（`flops-relay.xenotech.studio`，`172.16.16.15:18443` mTLS 回源）→ `http://127.0.0.1:9994`
@@ -47,7 +47,8 @@
    ```bash
    python3 scripts/archive_cas_gate.py status --db /home/ubuntu/database/flops.sqlite
    ```
-   确认 `schema.ok == true`（6 张表 + 7 个触发器完整）且 `local_sqlite_holders` 仅含预期新 worker PID。
+   确认 `schema.ok == true`（6 张表 + 7 个触发器完整）且 `local_sqlite_holders` 仅含预期新 worker PID（及其已核验 `ppid` 谱系的同版本只读/浏览器子进程；执行 `enable` 时可重复传入 `--expected-writer-pid` 逐一登记）。
+   - **零重启生效**：在未设置 `FLOPS_ARCHIVE_CAS_GATE=draining` 时，后端每次请求直接读取 SQLite 中的 `conversation_archive_writer_gate`，将闸门切换至 `enforced` **无需重启或触发 `--reload`**，不中断在线长连接；已打开的 Web/Desktop 客户端在刷新、切回标签页或重连后自动感知 `cas_supported=true` 恢复归档写入。
 4. **先 `--dry-run` 预检，再受控审计启用并逐节点 `200`/`409` 验证**
    - 准备隔离的专测账号 Token（存入环境变量 `FLOPS_ARCHIVE_PROBE_TOKEN`）及该测试账号下的一条测试会话 ID（`--probe-conv-id`，脚本使用同状态条件写，不改变归属/列表成员，不会触碰真实用户数据）。
    ```bash

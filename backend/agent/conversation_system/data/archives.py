@@ -122,7 +122,7 @@ SCHEMA = (
     """,
     """
     CREATE TRIGGER IF NOT EXISTS conversation_archive_owner_change
-    BEFORE UPDATE OF user_id ON conversations
+    AFTER UPDATE OF user_id ON conversations
     WHEN OLD.user_id <> NEW.user_id
     BEGIN
         DELETE FROM conversation_archives WHERE conversation_id = OLD.id;
@@ -244,6 +244,31 @@ def _sanitize_audit_value(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _upgrade_owner_change_trigger_if_needed(conn: Connection) -> bool:
+    """Replace legacy BEFORE UPDATE owner-change trigger with AFTER UPDATE.
+
+    A BEFORE UPDATE trigger deletes from `conversation_archives` while `conversations`
+    still holds `OLD.user_id`, which falsely triggers `conversation_archive_legacy_delete_guard`.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'conversation_archive_owner_change'"
+    ).fetchone()
+    if row is None or "BEFORE UPDATE" not in str(row["sql"] or "").upper():
+        return False
+    conn.execute("DROP TRIGGER IF EXISTS conversation_archive_owner_change")
+    conn.execute(
+        """
+        CREATE TRIGGER conversation_archive_owner_change
+        AFTER UPDATE OF user_id ON conversations
+        WHEN OLD.user_id <> NEW.user_id
+        BEGIN
+            DELETE FROM conversation_archives WHERE conversation_id = OLD.id;
+        END
+        """
+    )
+    return True
 
 
 def verify_archive_schema(conn: Connection) -> dict[str, Any]:
@@ -505,6 +530,8 @@ def confirm_old_writers_drained(
                 )
             rejected_msg = "; ".join(errors)
         else:
+            owner_trigger_upgraded = _upgrade_owner_change_trigger_if_needed(conn)
+            audit_evidence["owner_change_trigger_upgraded"] = owner_trigger_upgraded
             conn.execute(
                 """INSERT INTO conversation_archive_writer_gate
                        (id, mode, active_v2_tx, legacy_writer_detected_at, updated_at)

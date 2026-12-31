@@ -97,7 +97,15 @@ def _list_local_sqlite_holders(db_path: Path) -> list[dict[str, Any]]:
                         cmd = raw_cmd.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
                     except OSError:
                         cmd = ""
-                    holders.append({"pid": pid, "path": link, "cmd": cmd[:180]})
+                    ppid: int | None = None
+                    try:
+                        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+                            if line.startswith("PPid:"):
+                                ppid = int(line.split(":", 1)[1].strip())
+                                break
+                    except (OSError, ValueError):
+                        ppid = None
+                    holders.append({"pid": pid, "ppid": ppid, "path": link, "cmd": cmd[:180]})
                     break
         except OSError:
             continue

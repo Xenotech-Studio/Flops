@@ -770,6 +770,7 @@ def test_archive_cas_gate_cli_end_to_end_isolated_db(archive_api, monkeypatch, c
         assert archive_store.get_cas_gate_status()["mode"] == "draining"
 
         # 3B. Unaccounted local process holding the isolated SQLite DB MUST block enable (stays draining)!
+        import os as _os
         import subprocess as _sp
         import sys as _sys
         holder_proc = _sp.Popen(
@@ -786,7 +787,7 @@ def test_archive_cas_gate_cli_end_to_end_isolated_db(archive_api, monkeypatch, c
                 "--probe-conv-id", probe_conv,
             ])
             assert rc == 1 and fail_holder["stage"] == "local_holder_check"
-            assert any(h["pid"] == holder_proc.pid for h in fail_holder["unaccounted_holders"])
+            assert any(h["pid"] == holder_proc.pid and h["ppid"] == _os.getpid() for h in fail_holder["unaccounted_holders"])
             assert archive_store.get_cas_gate_status()["mode"] == "draining"
         finally:
             holder_proc.terminate()
@@ -852,3 +853,109 @@ def test_archive_cas_gate_cli_end_to_end_isolated_db(archive_api, monkeypatch, c
         old_httpd.server_close()
         uv_thread.join(timeout=5)
         old_thread.join(timeout=5)
+
+
+def test_conversation_archive_owner_change_does_not_trip_legacy_guard(archive_api):
+    """Owner transfer on an archived conversation must NOT falsely trip legacy_writer_detected,
+    while a genuine legacy-writer DELETE on conversation_archives must still trip and fail-closed.
+    Also verifies legacy BEFORE UPDATE owner-change trigger is upgraded cleanly during drain confirm.
+    """
+    server, backing = archive_api
+    from agent.conversation_system.data import archives as archive_store
+    from infra.sqlite import transaction
+
+    user_a = str(uuid4())
+    user_b = str(uuid4())
+    tok_a = f"tok-{uuid4().hex}"
+    tok_b = f"tok-{uuid4().hex}"
+    backing.setex(f"access_token_lookup:{tok_a}", 120, user_a)
+    backing.setex(f"access_token:{user_a}:{tok_a}", 120, "owner-change-test")
+    backing.setex(f"access_token_lookup:{tok_b}", 120, user_b)
+    backing.setex(f"access_token:{user_b}:{tok_b}", 120, "owner-change-test")
+    auth_a = {"Authorization": f"Bearer {tok_a}"}
+    auth_b = {"Authorization": f"Bearer {tok_b}"}
+    route = "/api/user/conversation-archives"
+
+    c_owned = f"conv-owner-{uuid4().hex[:8]}"
+    server.hybrid_store.save_conversation({"id": c_owned, "user_id": user_a, "title": "Owner test", "meta": {}})
+
+    client = TestClient(server.app)
+    try:
+        # 1. Simulate an existing DB that still has the legacy BEFORE UPDATE trigger while draining,
+        # then verify confirm_old_writers_drained() upgrades it cleanly to AFTER UPDATE and enables enforced.
+        with transaction(immediate=True) as conn:
+            conn.execute("DROP TRIGGER IF EXISTS conversation_archive_owner_change")
+            conn.execute(
+                """
+                CREATE TRIGGER conversation_archive_owner_change
+                BEFORE UPDATE OF user_id ON conversations
+                WHEN OLD.user_id <> NEW.user_id
+                BEGIN
+                    DELETE FROM conversation_archives WHERE conversation_id = OLD.id;
+                END
+                """
+            )
+        archive_store.set_cas_gate_draining(
+            operator="ops-tester",
+            change_id="chg-owner-trig-1",
+            reason="simulate pre-upgrade drain",
+        )
+        archive_store.confirm_old_writers_drained(
+            operator="ops-tester",
+            change_id="chg-owner-trig-2",
+            verified_nodes=[{
+                "node": "http://127.0.0.1:9994",
+                "cas_code_present": True,
+                "old_writers_stopped": True,
+                "in_flight_drained": True,
+            }],
+            drain_evidence="single worker verified",
+            allow_legacy_reset=True,
+        )
+        audits = archive_store.read_gate_audit(limit=1)
+        assert audits and audits[0]["evidence"].get("owner_change_trigger_upgraded") is True
+
+        # 2. Archive c_owned under user_a now that gate is enforced
+        r1 = client.put(
+            f"{route}/{c_owned}",
+            headers=auth_a,
+            json={"archived": True, "op_id": "op-owner-1", "expected_item_rev": 0},
+        )
+        assert r1.status_code == 200 and r1.json()["item_rev"] == 1
+        assert archive_store.get_cas_gate_status()["mode"] == "enforced"
+
+        # 3. Transfer ownership user_a -> user_b: archive row removed, item_rev bumped for both users,
+        # and gate MUST remain enforced (NOT falsely tripped to legacy_writer_detected!).
+        with transaction(immediate=True) as conn:
+            conn.execute("UPDATE conversations SET user_id = ? WHERE id = ?", (user_b, c_owned))
+
+        assert archive_store.get_cas_gate_status()["mode"] == "enforced"
+        snap_a = client.get(f"{route}?include_item_revs=1", headers=auth_a).json()
+        snap_b = client.get(f"{route}?include_item_revs=1", headers=auth_b).json()
+        assert snap_a["cas_supported"] is True and c_owned not in snap_a["conversation_ids"]
+        assert snap_b["cas_supported"] is True and snap_b["item_revs"][c_owned] == 1
+
+        # New owner user_b can still perform conditional archive PUT using current item_rev=1
+        r_b = client.put(
+            f"{route}/{c_owned}",
+            headers=auth_b,
+            json={"archived": True, "op_id": "op-owner-b-1", "expected_item_rev": 1},
+        )
+        assert r_b.status_code == 200 and r_b.json()["item_rev"] == 2
+
+        # 4. Genuine rogue legacy-writer DELETE (same owner, active_v2_tx=0) STILL trips legacy_writer_detected!
+        with transaction(immediate=True) as conn:
+            conn.execute(
+                "DELETE FROM conversation_archives WHERE conversation_id = ? AND user_id = ?",
+                (c_owned, user_b),
+            )
+        assert archive_store.get_cas_gate_status()["mode"] == "legacy_writer_detected"
+        r_blocked = client.put(
+            f"{route}/{c_owned}",
+            headers=auth_b,
+            json={"archived": True, "op_id": "op-owner-b-blocked", "expected_item_rev": 2},
+        )
+        assert r_blocked.status_code == 503
+        assert r_blocked.json()["detail"]["cas_gate_mode"] == "legacy_writer_detected"
+    finally:
+        client.close()
