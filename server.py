@@ -9398,14 +9398,47 @@ def _require_shared_tab_v2_executor(user_id: str, device_id: str) -> str:
     return active
 
 
+@app.get("/api/cobrowser/restore-authority")
+async def cobrowser_restore_authority(
+    conversation_id: str = "",
+    user_id: str = Depends(get_current_user_id),
+):
+    """认证只读：为重启恢复提供严格、无副作用的权威标签集合（shared_tabs + windows）。
+
+    与旧列表接口不同：全程不执行 SREM / legacy newtab 迁移 / EXPIRE 等任何写操作；
+    任一存储不可用、单项读取失败、响应损坏或结构非法均返回 503，绝不返回假空或部分列表。
+    旧服务端无此路由（自然 404），客户端据此区分“远端已关闭”与“存储/服务端不可判定”。
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    try:
+        return await asyncio.to_thread(
+            cobrowser_store.read_restore_authority, redis_client_user, user_id, cid
+        )
+    except cobrowser_store.CobrowserStorageError as exc:
+        logger.warning("cobrowser restore-authority storage failure conv=%s: %s", cid, exc)
+        raise HTTPException(status_code=503, detail="cobrowser storage unavailable") from exc
+
+
 @app.get("/api/cobrowser/shared_tabs")
 async def cobrowser_shared_tabs_list(conversation_id: str = "", user_id: str = Depends(get_current_user_id)):
     cid = str(conversation_id or "").strip()
     if not cid:
         raise HTTPException(status_code=400, detail="conversation_id is required")
-    rows = await asyncio.to_thread(cobrowser_store.list_shared_tabs, redis_client_user, user_id, cid)
-    selection = await asyncio.to_thread(cobrowser_store.get_shared_selection, redis_client_user, user_id, cid)
-    order = await asyncio.to_thread(cobrowser_store.get_shared_order, redis_client_user, user_id, cid)
+    try:
+        rows = await asyncio.to_thread(
+            cobrowser_store.list_shared_tabs, redis_client_user, user_id, cid, strict=True
+        )
+        selection = await asyncio.to_thread(
+            cobrowser_store.get_shared_selection, redis_client_user, user_id, cid, strict=True
+        )
+        order = await asyncio.to_thread(
+            cobrowser_store.get_shared_order, redis_client_user, user_id, cid, strict=True
+        )
+    except cobrowser_store.CobrowserStorageError as exc:
+        logger.warning("cobrowser shared_tabs storage failure conv=%s: %s", cid, exc)
+        raise HTTPException(status_code=503, detail="cobrowser storage unavailable") from exc
     return {"ok": True, "shared_tabs": rows, "shared_selection": selection,
             "shared_order_revision": int(order.get("revision") or 0)}
 
@@ -9714,9 +9747,13 @@ async def cobrowser_windows_list(
     cid = str(conversation_id or "").strip()
     if not cid:
         raise HTTPException(status_code=400, detail="conversation_id is required")
-    windows = await asyncio.to_thread(
-        cobrowser_store.list_conversation_windows, redis_client_user, user_id, cid
-    )
+    try:
+        windows = await asyncio.to_thread(
+            cobrowser_store.list_conversation_windows, redis_client_user, user_id, cid, strict=True
+        )
+    except cobrowser_store.CobrowserStorageError as exc:
+        logger.warning("cobrowser windows storage failure conv=%s: %s", cid, exc)
+        raise HTTPException(status_code=503, detail="cobrowser storage unavailable") from exc
     return {"ok": True, "windows": windows}
 
 
@@ -9737,9 +9774,13 @@ async def cobrowser_executor_windows(
     eid = str(executor_id or "").strip()
     if not eid:
         raise HTTPException(status_code=400, detail="executor_id is required")
-    wids = await asyncio.to_thread(
-        cobrowser_store.list_executor_window_ids, redis_client_user, user_id, eid
-    )
+    try:
+        wids = await asyncio.to_thread(
+            cobrowser_store.list_executor_window_ids, redis_client_user, user_id, eid
+        )
+    except cobrowser_store.CobrowserStorageError as exc:
+        logger.warning("cobrowser executor_windows storage failure exec=%s: %s", eid, exc)
+        raise HTTPException(status_code=503, detail="cobrowser storage unavailable") from exc
     return {"ok": True, "executor_id": eid, "window_ids": wids}
 
 
