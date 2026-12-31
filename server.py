@@ -10446,11 +10446,13 @@ async def cocoder_terminal_open_in_system_app(
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
-    """在终端所属执行端打开全新的系统终端应用（Mac Terminal / Windows Terminal→PowerShell）。
+    """在当前用户自有执行端打开全新的系统终端应用（Mac Terminal / Windows Terminal→PowerShell）。
 
     body: { "device_id": str, "term_id": str, "cwd"?: str }
-    - 始终路由到 ``device_id`` 对应的执行端（绝不由前端本机代开）。
-    - 共享执行端沿用现有授权与实时撤权机制，执行端按 ``owner_scope`` 与 ``workspace_root`` 严格校验。
+    - 服务端基于已认证 ``user_id`` 权威拒绝共享执行端（``@shared:`` → HTTP 403，且 ``SHARED_BLOCKED_CAPABILITY_PREFIXES``
+      同样剥离该能力位），禁止跨账号远端触发。
+    - 同账号下 HTTP Bearer Token / SSO Cookie 为账号级而非设备密码学绑定，因此「仅当前本机显示/触发」由
+      Desktop/Web 前端结合本机 ``localDeviceId`` 门控，服务端不依赖可伪造请求头冒充强设备鉴权。
     - 返回 ``{ ok: True, launched: True, cwd, launcher, new_terminal: True }`` 或
       ``{ ok: False, code: "cwd_confirm_required"|"cwd_required"|"access_denied"|"unsupported_environment"|"launch_failed", ... }``。
     """
@@ -10458,9 +10460,19 @@ async def cocoder_terminal_open_in_system_app(
     term_id = str(body.get("term_id") or "").strip()
     if not term_id or not _TERMINAL_ID_RE.match(term_id):
         raise HTTPException(status_code=400, detail="valid term_id is required")
+    if _xshare.parse_shared_id(device_id) is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Opening system terminal app is only supported on your own local device, not shared devices",
+        )
     active_device_id = _cocoder_require_online_executor(
         user_id, device_id, "local_terminal_open_in_system_app"
     )
+    if _xshare.parse_shared_id(active_device_id) is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Opening system terminal app is only supported on your own local device, not shared devices",
+        )
     arguments: Dict[str, Any] = {
         "device_id": active_device_id,
         "term_id": term_id,
@@ -18087,6 +18099,12 @@ async def _send_run_tool_and_wait_stream(
         _cu = _shared_computer_use_refusal(user_id, device_id, tool_name)
         if _cu:
             return {"success": False, "error": _cu, "error_code": "shared_executor_computer_use_disabled"}
+        if tool_name == "local_terminal_open_in_system_app":
+            return {
+                "success": False,
+                "error": "共享执行端不支持打开系统终端应用（仅支持当前用户自有本机执行端）",
+                "error_code": "shared_executor_system_terminal_disabled",
+            }
         if tool_name == "_flops_uninstall_skill":
             return {
                 "success": False,

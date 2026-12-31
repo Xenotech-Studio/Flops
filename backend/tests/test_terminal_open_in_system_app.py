@@ -71,7 +71,7 @@ def _register_device(r: Any, owner_uid: str, device_id: str, capabilities: List[
     )
 
 
-def test_capability_registered_as_ui_only_and_not_blocked_on_shared_devices():
+def test_capability_registered_as_ui_only_and_blocked_on_shared_devices():
     assert LOCAL_TOOL_CAPABILITY_REQUIREMENTS.get("local_terminal_open_in_system_app") == [
         "executor.terminal.system_app.v1"
     ]
@@ -84,16 +84,18 @@ def test_capability_registered_as_ui_only_and_not_blocked_on_shared_devices():
     for domain_tools in LOCAL_EXECUTOR_TOOLS_BY_DOMAIN.values():
         assert "local_terminal_open_in_system_app" not in domain_tools
 
-    # Shared devices keep owner-equivalent terminal capability (not stripped like browser/computer_use).
+    # Shared devices are never the caller's own local computer -> system_app capability is stripped.
+    assert "executor.terminal.system_app" in _xshare.SHARED_BLOCKED_CAPABILITY_PREFIXES
     filtered = _xshare.filter_shared_capabilities(
         ["executor.terminal", "executor.terminal.system_app.v1", "executor.browser", "executor.computer_use"]
     )
-    assert "executor.terminal.system_app.v1" in filtered
+    assert "executor.terminal" in filtered
+    assert "executor.terminal.system_app.v1" not in filtered
     assert "executor.browser" not in filtered
     assert "executor.computer_use" not in filtered
 
 
-def test_endpoint_routes_to_target_device_gates_old_core_and_honors_shared_revocation(monkeypatch: pytest.MonkeyPatch):
+def test_endpoint_routes_to_owner_device_gates_old_core_and_rejects_shared_devices(monkeypatch: pytest.MonkeyPatch):
     r = _boot_sandbox_redis(monkeypatch)
     tag = uuid.uuid4().hex[:8]
     owner_uid = f"test-owner-sys-term-{tag}"
@@ -186,25 +188,22 @@ def test_endpoint_routes_to_target_device_gates_old_core_and_honors_shared_revoc
         assert dc["code"] == "cwd_confirm_required"
         assert dc["last_cwd"] == "/Users/owner/project"
 
-        # 5) Shared grantee with active grant can dispatch to shared_public_id
+        # 5) Shared grantee with active grant is authoritatively rejected (403, never dispatched)
         current_user["uid"] = grantee_uid
+        before_count = len(dispatched)
         resp_shared = client.post(
             "/api/cocoder/terminal/open_in_system_app",
             json={"device_id": shared_public_id, "term_id": "sharedterm1234"},
         )
-        assert resp_shared.status_code == 200, resp_shared.text
-        assert resp_shared.json()["ok"] is True
-        assert dispatched[-1]["user_id"] == grantee_uid
-        assert dispatched[-1]["device_id"] == shared_public_id
+        assert resp_shared.status_code == 403, resp_shared.text
+        assert len(dispatched) == before_count
 
-        # 6) Once owner revokes share -> grantee immediately rejected (no dispatch)
-        assert _xshare.revoke(r, owner_uid, new_dev, grantee_uid) is True
-        before_count = len(dispatched)
-        resp_revoked = client.post(
+        # 6) Shared grantee omitting device_id when only shared device exists is also rejected (403/400, no dispatch)
+        resp_implicit_shared = client.post(
             "/api/cocoder/terminal/open_in_system_app",
-            json={"device_id": shared_public_id, "term_id": "sharedterm1234"},
+            json={"device_id": "", "term_id": "sharedterm1234"},
         )
-        assert resp_revoked.status_code == 400
+        assert resp_implicit_shared.status_code in (400, 403)
         assert len(dispatched) == before_count
     finally:
         if prev_override is None:
@@ -214,7 +213,7 @@ def test_endpoint_routes_to_target_device_gates_old_core_and_honors_shared_revoc
 
 
 @pytest.mark.asyncio
-async def test_ws_dispatch_sets_owner_dispatched_and_actor_user_id_for_owner_and_shared(monkeypatch: pytest.MonkeyPatch):
+async def test_ws_dispatch_allows_owner_and_blocks_shared_via_capability_filter(monkeypatch: pytest.MonkeyPatch):
     r = _boot_sandbox_redis(monkeypatch)
     tag = uuid.uuid4().hex[:8]
     owner_uid = f"test-owner-ws-sys-{tag}"
@@ -257,7 +256,8 @@ async def test_ws_dispatch_sets_owner_dispatched_and_actor_user_id_for_owner_and
     assert sent_frames[-1]["actor_user_id"] == owner_uid
     assert sent_frames[-1]["arguments"]["device_id"] == raw_dev
 
-    # Shared dispatch -> owner_dispatched=False, actor_user_id=grantee_uid, raw device_id unwrapped
+    # Shared dispatch -> blocked by SHARED_BLOCKED_CAPABILITY_PREFIXES before touching WS
+    before = len(sent_frames)
     res_shared = await srv._send_run_tool_and_wait_stream(
         user_id=grantee_uid,
         device_id=shared_public_id,
@@ -267,23 +267,6 @@ async def test_ws_dispatch_sets_owner_dispatched_and_actor_user_id_for_owner_and
         stream_sink=None,
         timeout_seconds=5.0,
     )
-    assert res_shared["ok"] is True
-    assert sent_frames[-1]["owner_dispatched"] is False
-    assert sent_frames[-1]["actor_user_id"] == grantee_uid
-    assert sent_frames[-1]["arguments"]["device_id"] == raw_dev
-
-    # Revoked share -> rejected before touching WS
-    assert _xshare.revoke(r, owner_uid, raw_dev, grantee_uid) is True
-    before = len(sent_frames)
-    res_revoked = await srv._send_run_tool_and_wait_stream(
-        user_id=grantee_uid,
-        device_id=shared_public_id,
-        task_id=f"task-revoked-{tag}",
-        tool_name="local_terminal_open_in_system_app",
-        arguments={"device_id": shared_public_id, "term_id": "term87654321"},
-        stream_sink=None,
-        timeout_seconds=5.0,
-    )
-    assert res_revoked["success"] is False
-    assert res_revoked["error_code"] == "executor_not_registered"
+    assert res_shared.get("ok") is not True
+    assert res_shared.get("success") is False
     assert len(sent_frames) == before
