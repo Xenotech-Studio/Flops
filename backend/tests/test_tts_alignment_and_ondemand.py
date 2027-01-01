@@ -1033,3 +1033,84 @@ def test_http_streaming_endpoints_and_hybrid_store_in_run_injection_turn(
         assert r_404.status_code == 404
 
 
+def test_word_level_alignment_handles_split_clauses_merged_headings_tn_repeats_and_unmatched() -> None:
+    """Reproduces the real Doubao TTS 2.0 misalignment cases:
+    - Heading merged with following paragraph/list item -> uses exact word boundary timestamps
+    - Long list item split at comma into 2 subtitles -> stays inside same segment, ZERO shift to next items
+    - Repeated list items, emoji surrogate pairs, and TN drift (`2026` -> `二零二六`)
+    - Unmatched garbage subtitle -> skipped without fabricating fake units or corrupting cursor
+    """
+    md = (
+        "# 排查与优化方案\n\n"
+        "下面总结😀 2026 测试结果。\n\n"
+        "- **第一点**：长段落包含 **加粗** 和逗号，需要观察字幕怎么切分。\n"
+        "- **第二点**：确认配置。\n"
+        "- **第三点**：确认配置。\n"
+    )
+    segs = extract_speakable_segments(md, block_idx=0)
+    tracker = SessionAlignmentTracker(seg_idx=0, sample_rate=24000)
+    for s in segs:
+        tracker.record_fed(s)
+    tracker.on_audio_bytes(24000 * 2 * 25)  # 25s PCM
+
+    def _words(pairs: List[Tuple[str, float, float]]) -> Dict[str, Any]:
+        return {"words": [{"word": w, "startTime": st, "endTime": et} for w, st, et in pairs]}
+
+    # 1) Heading merged with paragraph (exact word boundary at 0.88s, NOT char ratio!) + TN `二零二六`
+    u_live_1 = tracker.on_subtitle(
+        "排查与优化方案下面总结二零二六测试结果。",
+        _words([
+            ("排", 0.0, 0.15), ("查", 0.15, 0.30), ("与", 0.30, 0.42),
+            ("优", 0.42, 0.55), ("化", 0.55, 0.68), ("方", 0.68, 0.80), ("案", 0.80, 0.88),
+            ("下", 0.88, 1.05), ("面", 1.05, 1.20), ("总", 1.20, 1.35), ("结", 1.35, 1.50),
+            ("二", 1.50, 1.65), ("零", 1.65, 1.80), ("二", 1.80, 1.95), ("六", 1.95, 2.10),
+            ("测", 2.10, 2.25), ("试", 2.25, 2.40), ("结", 2.40, 2.60), ("果。", 2.60, 2.90),
+        ]),
+    )
+    assert len(u_live_1) == 2
+    assert _utf16_slice(md, u_live_1[0].raw_start, u_live_1[0].raw_end) == "排查与优化方案"
+    assert (u_live_1[0].start_ms, u_live_1[0].end_ms) == (0, 880)
+    assert "2026" in _utf16_slice(md, u_live_1[1].raw_start, u_live_1[1].raw_end)
+    assert (u_live_1[1].start_ms, u_live_1[1].end_ms) == (880, 2900)
+
+    # 2) Corrupted/unrelated subtitle -> MUST NOT fabricate fake unit or shift cursor
+    u_bad = tracker.on_subtitle("完全无关的乱码串", _words([("完全无关的乱码串", 2.95, 3.50)]))
+    assert u_bad == []
+
+    # 3) Long list item split at comma into TWO subtitles -> BOTH map inside seg[2], ZERO shift!
+    u_live_2a = tracker.on_subtitle(
+        "第一点：长段落包含 加粗 和逗号，",
+        _words([
+            ("第一点：", 3.60, 4.20), ("长段落包含", 4.20, 5.10), ("加粗", 5.10, 5.50), ("和逗号，", 5.50, 6.20),
+        ]),
+    )
+    assert len(u_live_2a) == 1
+    assert "和逗号" in _utf16_slice(md, u_live_2a[0].raw_start, u_live_2a[0].raw_end)
+    assert "需要观察" not in _utf16_slice(md, u_live_2a[0].raw_start, u_live_2a[0].raw_end)
+    assert (u_live_2a[0].start_ms, u_live_2a[0].end_ms) == (3600, 6200)
+
+    u_live_2b = tracker.on_subtitle(
+        "需要观察字幕怎么切分。",
+        _words([("需要观察", 6.50, 7.30), ("字幕怎么切分。", 7.30, 8.60)]),
+    )
+    assert len(u_live_2b) == 1
+    assert _utf16_slice(md, u_live_2b[0].raw_start, u_live_2b[0].raw_end) == "需要观察字幕怎么切分。"
+    assert (u_live_2b[0].start_ms, u_live_2b[0].end_ms) == (6500, 8600)
+
+    # 4) Repeated list items map monotonically to 2nd then 3rd item (never duplicating or skipping)
+    u_live_3 = tracker.on_subtitle("第二点：确认配置。", _words([("第二点：", 9.0, 9.6), ("确认配置。", 9.6, 10.8)]))
+    u_live_4 = tracker.on_subtitle("第三点：确认配置。", _words([("第三点：", 11.2, 11.8), ("确认配置。", 11.8, 13.0)]))
+    assert "第二点" in _utf16_slice(md, u_live_3[0].raw_start, u_live_3[0].raw_end)
+    assert "第三点" in _utf16_slice(md, u_live_4[0].raw_start, u_live_4[0].raw_end)
+    assert u_live_3[0].raw_end < u_live_4[0].raw_start
+
+    # Live incremental units == finalized persisted units bit-for-bit!
+    all_live = u_live_1 + u_live_2a + u_live_2b + u_live_3 + u_live_4
+    final_units, prec = tracker.finalize()
+    assert prec == "subtitle"
+    assert [(u.raw_start, u.raw_end, u.start_ms, u.end_ms) for u in all_live] == [
+        (u.raw_start, u.raw_end, u.start_ms, u.end_ms) for u in final_units
+    ]
+
+
+

@@ -12,7 +12,11 @@
  *   且不主动断连、不扰动其他设备选声。
  */
 
-import { messageAudioController } from '../flops-chat-ui';
+import {
+  messageAudioController,
+  getAudioOutputContextTime,
+  resolveScheduledPcmPosition,
+} from '../flops-chat-ui';
 
 const _RECONNECT_DELAYS = [1000, 2000, 5000];
 
@@ -82,7 +86,8 @@ export class VoiceAudioSubscriber {
     this._activeSources = new Set();
     this._currentRunId = null;           // 当前正在播放的段
     this._currentSegIdx = 0;
-    this._burstStartCtxTime = null;      // 首块 PCM 排入 AudioContext 的起点时刻（用于声卡级实时高亮时钟）
+    this._scheduledChunks = [];          // 已排程的 PCM 块时间映射（抗欠载漂移 + 声卡输出延迟校准）
+    this._burstPcmMs = 0;
     this._syncUnits = [];
     this._syncRafId = 0;
     this._audible = false;               // 当前 burst 是否允许出声（speak_start 锁存；开麦置 false）
@@ -187,15 +192,22 @@ export class VoiceAudioSubscriber {
         this._syncRafId = 0;
         return;
       }
-      if (this._burstStartCtxTime != null) {
-        const timeMs = Math.max(0, Math.round((this._audioCtx.currentTime - this._burstStartCtxTime) * 1000));
+      const outTime = getAudioOutputContextTime(this._audioCtx);
+      while (
+        this._scheduledChunks.length > 2 &&
+        this._scheduledChunks[1].endCtxTime < outTime - 1.5
+      ) {
+        this._scheduledChunks.shift();
+      }
+      const pos = resolveScheduledPcmPosition(this._scheduledChunks, outTime);
+      if (pos) {
         try {
           this.onLiveSync?.({
             playing: true,
             conversationId: this.conversationId,
             runId: this._currentRunId,
-            segIdx: this._currentSegIdx,
-            timeMs,
+            segIdx: pos.segIdx,
+            timeMs: pos.timeMs,
             units: this._syncUnits,
           });
         } catch { /* ignore */ }
@@ -239,7 +251,8 @@ export class VoiceAudioSubscriber {
     this._burstEnded = true;
     this._stopSyncLoop();
     this._stopActiveSources();
-    this._burstStartCtxTime = null;
+    this._scheduledChunks = [];
+    this._burstPcmMs = 0;
     this._syncUnits = [];
     this._notifyPlayback(false);
     this._currentRunId = null;
@@ -372,7 +385,8 @@ export class VoiceAudioSubscriber {
       }
       this._currentRunId = msg.run_id || null;
       this._currentSegIdx = Number.isFinite(Number(msg.seg)) ? Number(msg.seg) : 0;
-      this._burstStartCtxTime = null;
+      this._scheduledChunks = [];
+      this._burstPcmMs = 0;
       this._syncUnits = this._syncUnits.filter((u) => Number(u.seg ?? 0) !== this._currentSegIdx);
       this._audible = true;
       this._burstEnded = false;
@@ -433,10 +447,18 @@ export class VoiceAudioSubscriber {
     const now = ctx.currentTime;
     if (this._playhead < now + 0.05) this._playhead = now + 0.05; // 首帧留点缓冲,防欠载
     const startAt = this._playhead;
-    if (this._burstStartCtxTime == null) {
-      this._burstStartCtxTime = startAt;
-      if (this._syncUnits.length > 0) this._startSyncLoop();
-    }
+    const endAt = startAt + buffer.duration;
+    const pcmStartMs = this._burstPcmMs;
+    const pcmEndMs = pcmStartMs + buffer.duration * 1000;
+    this._burstPcmMs = pcmEndMs;
+    this._scheduledChunks.push({
+      segIdx: this._currentSegIdx,
+      startCtxTime: startAt,
+      endCtxTime: endAt,
+      pcmStartMs,
+      pcmEndMs,
+    });
+    if (this._syncUnits.length > 0) this._startSyncLoop();
     this._activeSources.add(src);
     src.onended = () => {
       this._activeSources.delete(src);
@@ -445,7 +467,7 @@ export class VoiceAudioSubscriber {
       }
     };
     try { src.start(startAt); } catch { /* ctx 已关 */ }
-    this._playhead = startAt + buffer.duration;
+    this._playhead = endAt;
   }
 
   _stopActiveSources() {

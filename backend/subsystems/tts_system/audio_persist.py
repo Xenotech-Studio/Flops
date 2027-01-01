@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import subprocess
+import tempfile
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
@@ -74,25 +75,43 @@ def should_persist(conv_id: str, has_kconv: bool = False) -> bool:
 
 
 def encode_pcm_to_mp3(pcm: bytes, sample_rate: int) -> Optional[bytes]:
-    """raw s16le mono PCM → mp3(96kbps mono)。ffmpeg 管道，失败返回 None。"""
+    """raw s16le mono PCM → mp3(96kbps mono) with seekable Xing/LAME gapless delay header.
+
+    Writing to a temporary file (instead of non-seekable `pipe:1`) lets libmp3lame write the
+    Xing/Info `enc_delay` tag so browsers/decoders strip the ~46ms LAME priming silence and
+    keep cached MP3 `currentTime` sample-accurate against PCM alignment timestamps.
+    """
     if not pcm:
         return None
+    tmp_path: Optional[str] = None
     try:
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+            tmp_path = tf.name
         proc = subprocess.run(
             [
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "s16le", "-ar", str(int(sample_rate)), "-ac", "1", "-i", "pipe:0",
-                "-b:a", _MP3_BITRATE, "-ac", "1", "-f", "mp3", "pipe:1",
+                "-b:a", _MP3_BITRATE, "-ac", "1", tmp_path,
             ],
             input=pcm, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_ENCODE_TIMEOUT,
         )
-        if proc.returncode != 0 or not proc.stdout:
+        if proc.returncode != 0:
             logger.warning("ffmpeg pcm->mp3 failed rc=%s: %s", proc.returncode, proc.stderr[:200])
             return None
-        return proc.stdout
+        with open(tmp_path, "rb") as f:
+            mp3_bytes = f.read()
+        if not mp3_bytes:
+            return None
+        return mp3_bytes
     except Exception as e:  # noqa: BLE001
         logger.warning("ffmpeg encode error: %s", e)
         return None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # 向后兼容别名

@@ -21,6 +21,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -476,14 +477,24 @@ def _norm_for_match(text: str) -> str:
     return _NORM_COMPARE_RE.sub("", (text or "").lower())
 
 
-def _extract_subtitle_time_ms(payload: Dict[str, Any], duration_ms: int) -> Optional[Tuple[int, int]]:
-    """Extract (start_ms, end_ms) from a Doubao TTS 2.0 event=364 TTSSubtitle payload."""
+@dataclass
+class _WordTiming:
+    text: str
+    norm: str
+    start_ms: int
+    end_ms: int
+
+
+def _extract_subtitle_words(
+    payload: Dict[str, Any],
+    duration_ms: int,
+) -> Tuple[Optional[Tuple[int, int]], List[_WordTiming]]:
+    """Extract overall (start_ms, end_ms) AND per-word timings from Doubao TTS 2.0 event=364."""
     raw_words = payload.get("words")
     if not isinstance(raw_words, list) or not raw_words:
-        return None
+        return None, []
     words = cast(List[Any], raw_words)
-    starts: List[float] = []
-    ends: List[float] = []
+    parsed_raw: List[Tuple[str, float, float]] = []
     for raw_w in words:
         if not isinstance(raw_w, dict):
             continue
@@ -496,25 +507,52 @@ def _extract_subtitle_time_ms(payload: Dict[str, Any], duration_ms: int) -> Opti
             et = w.get("end_time")
         if isinstance(st, (int, float)) and isinstance(et, (int, float)):
             if st >= 0 and et >= st:
-                starts.append(float(st))
-                ends.append(float(et))
-    if not starts or not ends:
-        return None
+                w_text = str(w.get("word") or w.get("text") or "")
+                parsed_raw.append((w_text, float(st), float(et)))
+    if not parsed_raw:
+        return None, []
+
+    raw_start = min(item[1] for item in parsed_raw)
+    raw_end = max(item[2] for item in parsed_raw)
     # Doubao 2.0 TTSSubtitle uses seconds (float). Guard in case an upstream variant uses ms.
-    raw_start = min(starts)
-    raw_end = max(ends)
-    if duration_ms > 0 and raw_end > (duration_ms / 1000.0) * 10.0 and raw_end <= duration_ms * 1.5:
-        s_ms = int(round(raw_start))
-        e_ms = int(round(raw_end))
-    else:
-        s_ms = int(round(raw_start * 1000.0))
-        e_ms = int(round(raw_end * 1000.0))
-    if duration_ms > 0:
-        s_ms = max(0, min(s_ms, duration_ms))
-        e_ms = max(s_ms, min(e_ms, duration_ms))
+    use_ms_directly = bool(
+        duration_ms > 0 and raw_end > (duration_ms / 1000.0) * 10.0 and raw_end <= duration_ms * 1.5
+    )
+    scale = 1.0 if use_ms_directly else 1000.0
+    max_cap = max(duration_ms, int(round(raw_end * scale))) if duration_ms > 0 else int(round(raw_end * scale))
+
+    word_timings: List[_WordTiming] = []
+    for w_text, st_f, et_f in parsed_raw:
+        ws = max(0, min(max_cap, int(round(st_f * scale))))
+        we = max(ws, min(max_cap, int(round(et_f * scale))))
+        word_timings.append(
+            _WordTiming(
+                text=w_text,
+                norm=_norm_for_match(w_text),
+                start_ms=ws,
+                end_ms=we,
+            )
+        )
+
+    s_ms = max(0, min(max_cap, int(round(raw_start * scale))))
+    e_ms = max(s_ms, min(max_cap, int(round(raw_end * scale))))
     if e_ms <= s_ms:
-        return None
-    return s_ms, e_ms
+        return None, []
+    return (s_ms, e_ms), word_timings
+
+
+def _empty_word_list() -> List[_WordTiming]:
+    return []
+
+
+@dataclass
+class _FedChar:
+    ch: str
+    seg_pos: int
+    block_idx: int
+    para_idx: int
+    raw_start: int
+    raw_end: int
 
 
 @dataclass
@@ -522,6 +560,7 @@ class _SubtitleRecord:
     text: str
     start_ms: int
     end_ms: int
+    words: List[_WordTiming] = field(default_factory=_empty_word_list)
 
 
 @dataclass
@@ -534,9 +573,16 @@ class _SentencePcmRecord:
 class SessionAlignmentTracker:
     """Tracks one TTS session (one burst / MP3 segment) and builds aligned units.
 
-    Supports both:
-    - Incremental live cue generation (emitting sync units as `TTSSubtitle` / `TTSSentenceEnd` arrive)
-    - Finalization at session end with graceful fallback (`subtitle` -> `sentence_pcm` -> `burst_approx`)
+    Uses monotonic character/word-level alignment against the exact UTF-16 `char_map`
+    of fed `SpeakableSegment`s so:
+    - Long sentences split by Volcengine at commas map each clause accurately without
+      ever shifting subsequent sentences/headings ahead.
+    - Short headings/list items merged by Volcengine into a single subtitle use the
+      real per-word `startTime`/`endTime` timestamps at the exact boundary instead of
+      character-ratio guesses.
+    - Unmatched/corrupted subtitles are skipped rather than fabricating false positions.
+    - Both live streaming (`on_subtitle`) and cached persistence (`finalize`) share the
+      exact same monotonic aligner.
     """
 
     def __init__(self, seg_idx: int, sample_rate: int = 24000) -> None:
@@ -544,10 +590,15 @@ class SessionAlignmentTracker:
         self.sample_rate = max(1, int(sample_rate))
         self.pcm_bytes = 0
         self.fed_segments: List[SpeakableSegment] = []
+        self._fed_chars: List[_FedChar] = []
+        self._fed_norm_chars: List[str] = []
+        self._seg_first_char_idx: List[int] = []
+        self._seg_last_char_idx: List[int] = []
         self._cur_sentence_start_ms: Optional[int] = None
         self._subtitles: List[_SubtitleRecord] = []
         self._sentence_pcms: List[_SentencePcmRecord] = []
-        self._live_cursor = 0
+        self._live_char_cursor = 0
+        self._live_prev_end_ms = 0
         self._next_unit_idx = 0
 
     @property
@@ -555,7 +606,42 @@ class SessionAlignmentTracker:
         return int(round(self.pcm_bytes / (self.sample_rate * 2) * 1000.0))
 
     def record_fed(self, seg: SpeakableSegment) -> None:
+        seg_pos = len(self.fed_segments)
         self.fed_segments.append(seg)
+        first_idx = -1
+        last_idx = -1
+        spoken = seg.spoken_text or ""
+        n_spoken = len(spoken)
+        has_exact_map = len(seg.char_map) == n_spoken and n_spoken > 0
+        span_u16 = max(1, seg.raw_end - seg.raw_start)
+        for j, ch in enumerate(spoken):
+            if _NORM_COMPARE_RE.match(ch):
+                continue
+            if has_exact_map:
+                c_start = seg.char_map[j]
+            else:
+                c_start = seg.raw_start + int(round((j / max(1, n_spoken)) * span_u16))
+            u16_w = 2 if ord(ch) > 0xFFFF else 1
+            c_end = min(seg.raw_end, c_start + u16_w)
+            if c_end <= c_start:
+                c_end = c_start + 1
+            idx = len(self._fed_chars)
+            if first_idx < 0:
+                first_idx = idx
+            last_idx = idx
+            self._fed_chars.append(
+                _FedChar(
+                    ch=ch.lower(),
+                    seg_pos=seg_pos,
+                    block_idx=seg.block_idx,
+                    para_idx=seg.para_idx,
+                    raw_start=c_start,
+                    raw_end=c_end,
+                )
+            )
+            self._fed_norm_chars.append(ch.lower())
+        self._seg_first_char_idx.append(first_idx)
+        self._seg_last_char_idx.append(last_idx)
 
     def on_audio_bytes(self, nbytes: int) -> None:
         if nbytes > 0:
@@ -574,56 +660,255 @@ class SessionAlignmentTracker:
 
     def on_subtitle(self, text: str, payload: Dict[str, Any]) -> List[AlignmentUnit]:
         """Consume a Doubao TTS 2.0 event=364 subtitle frame; return newly mapped live units."""
-        span = _extract_subtitle_time_ms(payload, max(self.pcm_ms, 1))
+        span, words = _extract_subtitle_words(payload, max(self.pcm_ms, 1))
         if span is None:
             return []
         s_ms, e_ms = span
-        self._subtitles.append(_SubtitleRecord(text=text or "", start_ms=s_ms, end_ms=e_ms))
-        return self._match_live_subtitle(text or "", s_ms, e_ms)
+        rec = _SubtitleRecord(text=text or "", start_ms=s_ms, end_ms=e_ms, words=words)
+        self._subtitles.append(rec)
+        units, next_cursor, next_end = self._align_record_monotonic(
+            rec.text,
+            rec.start_ms,
+            rec.end_ms,
+            rec.words,
+            cursor=self._live_char_cursor,
+            prev_end_ms=self._live_prev_end_ms,
+            precision="subtitle",
+        )
+        self._live_char_cursor = next_cursor
+        self._live_prev_end_ms = next_end
+        return units
 
-    def _match_live_subtitle(self, sub_text: str, start_ms: int, end_ms: int) -> List[AlignmentUnit]:
-        """Best-effort incremental match for streaming `speak_sync` frames."""
-        if not self.fed_segments or self._live_cursor >= len(self.fed_segments):
-            return []
-        norm_sub = _norm_for_match(sub_text)
+    def _locate_span_in_fed(self, norm_text: str, cursor: int) -> Optional[Tuple[int, int]]:
+        """Find monotonic [match_start, match_end) in `self._fed_norm_chars[cursor:]`."""
+        total = len(self._fed_norm_chars)
+        if not norm_text or cursor >= total:
+            return None
+
+        sub_len = len(norm_text)
+        exact_win_end = min(total, cursor + max(sub_len * 3, 120))
+        fed_window = "".join(self._fed_norm_chars[cursor:exact_win_end])
+
+        # 1) Fast exact substring match (earliest occurrence at or after cursor)
+        rel = fed_window.find(norm_text)
+        if rel >= 0 and rel <= max(48, sub_len):
+            m_start = cursor + rel
+            return m_start, m_start + sub_len
+
+        # 2) Anchored SequenceMatcher for TN drift (e.g. `2026` vs `二零二六`) or minor drops
+        fuzzy_len = min(len(fed_window), max(int(sub_len * 2.2) + 28, 72))
+        fuzzy_window = fed_window[:fuzzy_len]
+        sm = difflib.SequenceMatcher(None, norm_text, fuzzy_window, autojunk=False)
+        blocks = [b for b in sm.get_matching_blocks() if b.size > 0]
+        if not blocks:
+            return None
+
+        matched_chars = sum(b.size for b in blocks)
+        longest = max(b.size for b in blocks)
+        coverage = matched_chars / max(1, sub_len)
+        if sub_len <= 3:
+            if coverage < 0.65:
+                return None
+        else:
+            if coverage < 0.45 or (longest < 2 and coverage < 0.65):
+                return None
+
+        first = blocks[0]
+        last = blocks[-1]
+        # Avoid false jumps way ahead in the window on tiny partial matches
+        est_rel_start = max(0, first.b - first.a)
+        if est_rel_start > max(48, sub_len * 2):
+            return None
+        trailing = sub_len - (last.a + last.size)
+        est_rel_end = min(len(fuzzy_window), last.b + last.size + max(0, trailing))
+        m_start = cursor + est_rel_start
+        m_end = cursor + est_rel_end
+        if m_end <= m_start:
+            return None
+        return m_start, m_end
+
+    def _assign_char_timings(
+        self,
+        words: Sequence[_WordTiming],
+        start_ms: int,
+        end_ms: int,
+        match_start: int,
+        match_end: int,
+    ) -> Optional[Tuple[List[int], List[int]]]:
+        """Map per-word timings onto every fed char in `[match_start, match_end)`.
+
+        Returns `(char_starts, char_ends)` when real dense word timings cover the span,
+        or `None` if word timings are absent/sparse.
+        """
+        span_len = match_end - match_start
+        if span_len <= 0 or not words:
+            return None
+
+        w_chars: List[str] = []
+        w_starts: List[int] = []
+        w_ends: List[int] = []
+        for w in words:
+            if not w.norm:
+                continue
+            for ch in w.norm:
+                w_chars.append(ch)
+                w_starts.append(w.start_ms)
+                w_ends.append(w.end_ms)
+
+        if not w_chars or len(w_chars) < span_len * 0.6:
+            return None
+
+        word_str = "".join(w_chars)
+        fed_slice = "".join(self._fed_norm_chars[match_start:match_end])
+        sm = difflib.SequenceMatcher(None, word_str, fed_slice, autojunk=False)
+        c_starts: List[int] = [-1] * span_len
+        c_ends: List[int] = [-1] * span_len
+
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if j1 >= j2:
+                continue
+            if tag == "equal":
+                for offset in range(j2 - j1):
+                    c_starts[j1 + offset] = w_starts[i1 + offset]
+                    c_ends[j1 + offset] = w_ends[i1 + offset]
+            elif tag == "replace" and i1 < i2:
+                blk_s = w_starts[i1]
+                blk_e = w_ends[i2 - 1]
+                for j in range(j1, j2):
+                    c_starts[j] = blk_s
+                    c_ends[j] = blk_e
+
+        # Fill any unmatched ("insert") fed chars from adjacent measured timings (monotonic)
+        for j in range(span_len):
+            if c_starts[j] >= 0:
+                continue
+            prev_e = start_ms
+            for k in range(j - 1, -1, -1):
+                if c_ends[k] >= 0:
+                    prev_e = c_ends[k]
+                    break
+            next_s = end_ms
+            for k in range(j + 1, span_len):
+                if c_starts[k] >= 0:
+                    next_s = c_starts[k]
+                    break
+            c_starts[j] = min(prev_e, next_s)
+            c_ends[j] = max(prev_e, next_s)
+
+        return c_starts, c_ends
+
+    def _align_record_monotonic(
+        self,
+        rec_text: str,
+        start_ms: int,
+        end_ms: int,
+        words: Sequence[_WordTiming],
+        *,
+        cursor: int,
+        prev_end_ms: int,
+        precision: str,
+    ) -> Tuple[List[AlignmentUnit], int, int]:
+        if end_ms <= start_ms or not self._fed_chars:
+            return [], cursor, prev_end_ms
+        norm_sub = _norm_for_match(rec_text)
+        if not norm_sub and words:
+            norm_sub = "".join(w.norm for w in words)
         if not norm_sub:
-            return []
+            return [], cursor, prev_end_ms
 
-        # Try matching 1..N consecutive fed segments starting near _live_cursor.
-        matched_indices: List[int] = []
-        acc = ""
-        search_start = self._live_cursor
-        # Small lookahead (up to 3 segments) in case a tiny punctuation/symbol segment was skipped by TTS.
-        for probe in range(search_start, min(len(self.fed_segments), search_start + 4)):
-            cand = _norm_for_match(self.fed_segments[probe].spoken_text)
-            if not cand:
-                continue
-            if cand in norm_sub or norm_sub in cand or (len(cand) >= 2 and norm_sub.startswith(cand[:2])):
-                search_start = probe
-                break
+        span = self._locate_span_in_fed(norm_sub, cursor)
+        if span is None:
+            return [], cursor, prev_end_ms
+        match_start, match_end = span
 
-        for idx in range(search_start, len(self.fed_segments)):
-            cand = _norm_for_match(self.fed_segments[idx].spoken_text)
-            if not cand:
-                continue
-            if not matched_indices:
-                matched_indices.append(idx)
-                acc = cand
-                if len(acc) >= len(norm_sub) * 0.85:
-                    break
-            else:
-                if len(acc) + len(cand) <= len(norm_sub) * 1.25 and (cand in norm_sub or norm_sub.endswith(cand[-2:])):
-                    matched_indices.append(idx)
-                    acc += cand
-                    if len(acc) >= len(norm_sub) * 0.9:
-                        break
-                else:
-                    break
+        # Group matched fed chars into contiguous runs per SpeakableSegment (never merges
+        # heading + paragraph or two list items into a single highlight unit).
+        runs: List[Tuple[int, int, int]] = []  # (seg_pos, r0, r1_inclusive)
+        run_seg = self._fed_chars[match_start].seg_pos
+        run_start = match_start
+        for k in range(match_start + 1, match_end):
+            sp = self._fed_chars[k].seg_pos
+            if sp != run_seg:
+                runs.append((run_seg, run_start, k - 1))
+                run_seg = sp
+                run_start = k
+        runs.append((run_seg, run_start, match_end - 1))
 
-        if not matched_indices:
-            return []
-        self._live_cursor = matched_indices[-1] + 1
-        return self._distribute_interval(matched_indices, start_ms, end_ms, precision="subtitle")
+        word_char_timings = self._assign_char_timings(words, start_ms, end_ms, match_start, match_end)
+
+        units: List[AlignmentUnit] = []
+        cur_prev_end = prev_end_ms
+        if word_char_timings is not None:
+            c_starts, c_ends = word_char_timings
+            for seg_pos, r0, r1 in runs:
+                seg = self.fed_segments[seg_pos]
+                raw_s, raw_e = self._compute_run_raw_span(seg_pos, r0, r1)
+                u_s = max(cur_prev_end, c_starts[r0 - match_start])
+                u_e = max(u_s + 1, c_ends[r1 - match_start])
+                cur_prev_end = u_e
+                units.append(
+                    AlignmentUnit(
+                        unit_idx=self._next_unit_idx,
+                        seg_idx=self.seg_idx,
+                        block_idx=seg.block_idx,
+                        para_idx=seg.para_idx,
+                        raw_start=raw_s,
+                        raw_end=raw_e,
+                        start_ms=u_s,
+                        end_ms=u_e,
+                        precision=precision,
+                    )
+                )
+                self._next_unit_idx += 1
+        else:
+            # Sparse/sentence-level timing fallback (no dense word timestamps)
+            weights = [max(1, r1 - r0 + 1) for _, r0, r1 in runs]
+            total_w = sum(weights)
+            eff_start = max(cur_prev_end, start_ms)
+            eff_end = max(eff_start + 1, end_ms)
+            dur = eff_end - eff_start
+            t_cur = float(eff_start)
+            for idx_run, ((seg_pos, r0, r1), w) in enumerate(zip(runs, weights)):
+                seg = self.fed_segments[seg_pos]
+                raw_s, raw_e = self._compute_run_raw_span(seg_pos, r0, r1)
+                u_s = max(cur_prev_end, int(round(t_cur)))
+                u_e = eff_end if idx_run == len(runs) - 1 else int(round(t_cur + dur * (w / total_w)))
+                u_e = max(u_s + 1, min(eff_end, u_e))
+                t_cur += dur * (w / total_w)
+                cur_prev_end = u_e
+                units.append(
+                    AlignmentUnit(
+                        unit_idx=self._next_unit_idx,
+                        seg_idx=self.seg_idx,
+                        block_idx=seg.block_idx,
+                        para_idx=seg.para_idx,
+                        raw_start=raw_s,
+                        raw_end=raw_e,
+                        start_ms=u_s,
+                        end_ms=u_e,
+                        precision=precision,
+                    )
+                )
+                self._next_unit_idx += 1
+
+        return units, match_end, cur_prev_end
+
+    def _compute_run_raw_span(self, seg_pos: int, r0: int, r1: int) -> Tuple[int, int]:
+        seg = self.fed_segments[seg_pos]
+        first_c = self._seg_first_char_idx[seg_pos]
+        last_c = self._seg_last_char_idx[seg_pos]
+        raw_s = seg.raw_start if r0 == first_c else self._fed_chars[r0].raw_start
+        if r1 == last_c:
+            raw_e = seg.raw_end
+        elif r1 + 1 < len(self._fed_chars) and self._fed_chars[r1 + 1].seg_pos == seg_pos:
+            # Include trailing punctuation between clause r1 and next clause r1+1 cleanly
+            nxt_s = self._fed_chars[r1 + 1].raw_start
+            raw_e = nxt_s if nxt_s > self._fed_chars[r1].raw_end else self._fed_chars[r1].raw_end
+        else:
+            raw_e = self._fed_chars[r1].raw_end
+        if raw_e <= raw_s:
+            raw_e = raw_s + 1
+        return raw_s, raw_e
 
     def _distribute_interval(
         self,
@@ -670,126 +955,57 @@ class SessionAlignmentTracker:
 
         self._next_unit_idx = unit_idx_offset
 
-        # Level 1: Doubao TTS 2.0 TTSSubtitle (event=364)
+        # Level 1: Doubao TTS 2.0 TTSSubtitle (event=364) with word-level monotonic aligner
         if self._subtitles:
-            units = self._align_records_to_segments(self._subtitles, precision="subtitle", duration_ms=duration_ms)
+            units: List[AlignmentUnit] = []
+            cursor = 0
+            prev_end = 0
+            for rec in self._subtitles:
+                r_units, cursor, prev_end = self._align_record_monotonic(
+                    rec.text,
+                    rec.start_ms,
+                    rec.end_ms,
+                    rec.words,
+                    cursor=cursor,
+                    prev_end_ms=prev_end,
+                    precision="subtitle",
+                )
+                units.extend(r_units)
             if units:
                 return units, "subtitle"
 
         # Level 2: TTSSentenceStart(350) / TTSSentenceEnd(351) + PCM byte clock
         if self._sentence_pcms:
-            units = self._align_records_to_segments(self._sentence_pcms, precision="sentence_pcm", duration_ms=duration_ms)
-            if units:
-                return units, "sentence_pcm"
+            units_pcm: List[AlignmentUnit] = []
+            cursor = 0
+            prev_end = 0
+            has_text = any(_norm_for_match(r.text) for r in self._sentence_pcms)
+            if has_text:
+                for rec in self._sentence_pcms:
+                    r_units, cursor, prev_end = self._align_record_monotonic(
+                        rec.text,
+                        rec.start_ms,
+                        rec.end_ms,
+                        [],
+                        cursor=cursor,
+                        prev_end_ms=prev_end,
+                        precision="sentence_pcm",
+                    )
+                    units_pcm.extend(r_units)
+            if not units_pcm:
+                t0 = max(0, min(self._sentence_pcms[0].start_ms, duration_ms))
+                t1 = max(t0, min(self._sentence_pcms[-1].end_ms, duration_ms))
+                if t1 > t0:
+                    units_pcm = self._distribute_interval(
+                        list(range(len(self.fed_segments))), t0, t1, precision="sentence_pcm",
+                    )
+            if units_pcm:
+                return units_pcm, "sentence_pcm"
 
         # Level 3: Whole-burst character-proportional fallback
         all_indices = list(range(len(self.fed_segments)))
-        units = self._distribute_interval(all_indices, 0, duration_ms, precision="burst_approx")
-        return units, "burst_approx"
-
-    def _align_records_to_segments(
-        self,
-        records: Sequence[Any],
-        *,
-        precision: str,
-        duration_ms: int,
-    ) -> List[AlignmentUnit]:
-        """Align a chronological sequence of timed text records onto `self.fed_segments`."""
-        n_segs = len(self.fed_segments)
-        if n_segs == 0 or not records:
-            return []
-
-        # Build cumulative character positions for fed segments (normalized)
-        seg_norms = [_norm_for_match(s.spoken_text) for s in self.fed_segments]
-        seg_lens = [max(1, len(x)) for x in seg_norms]
-        total_seg_chars = sum(seg_lens)
-        if total_seg_chars <= 0:
-            return []
-
-        # Build timed anchor intervals along normalized spoken character axis
-        rec_norms = [_norm_for_match(getattr(r, "text", "")) for r in records]
-        rec_lens = [len(x) for x in rec_norms]
-        total_rec_chars = sum(rec_lens)
-
-        # If record texts are mostly empty or severely mismatched in count, map proportionally by record count/time.
-        units: List[AlignmentUnit] = []
-        if total_rec_chars == 0:
-            t0 = max(0, min(int(records[0].start_ms), duration_ms))
-            t1 = max(t0, min(int(records[-1].end_ms), duration_ms))
-            if t1 <= t0:
-                return []
-            return self._distribute_interval(list(range(n_segs)), t0, t1, precision=precision)
-
-        # Sequential greedy alignment: partition fed_segments across records using cumulative normalized length ratio.
-        seg_cursor = 0
-        rec_char_acc = 0
-        seg_char_acc = 0
-        for r_idx, rec in enumerate(records):
-            r_start = max(0, min(int(rec.start_ms), duration_ms))
-            r_end = max(r_start, min(int(rec.end_ms), duration_ms))
-            rec_char_acc += max(1, rec_lens[r_idx])
-            if seg_cursor >= n_segs:
-                # Extra subtitle split within the last segment: expand last unit's end_ms cleanly.
-                if units and r_end > units[-1].end_ms:
-                    units[-1].end_ms = r_end
-                continue
-
-            if r_idx == len(records) - 1:
-                assigned = list(range(seg_cursor, n_segs))
-                seg_cursor = n_segs
-            else:
-                target_ratio = rec_char_acc / max(1, total_rec_chars)
-                target_seg_chars = target_ratio * total_seg_chars
-                assigned: List[int] = []
-                while seg_cursor < n_segs:
-                    next_acc = seg_char_acc + seg_lens[seg_cursor]
-                    if not assigned:
-                        # Always check if this record is a sub-part of a longer fed segment
-                        if next_acc > target_seg_chars * 1.45 and r_idx + 1 < len(records):
-                            break
-                        assigned.append(seg_cursor)
-                        seg_char_acc = next_acc
-                        seg_cursor += 1
-                    else:
-                        if abs(next_acc - target_seg_chars) < abs(seg_char_acc - target_seg_chars):
-                            assigned.append(seg_cursor)
-                            seg_char_acc = next_acc
-                            seg_cursor += 1
-                        else:
-                            break
-                if not assigned:
-                    # Multiple subtitles inside one fed_segment: attach to current segment and extend on next record
-                    seg = self.fed_segments[seg_cursor]
-                    if units and units[-1].block_idx == seg.block_idx and units[-1].raw_start == seg.raw_start and units[-1].raw_end == seg.raw_end:
-                        units[-1].end_ms = max(units[-1].end_ms, r_end)
-                    else:
-                        units.append(
-                            AlignmentUnit(
-                                unit_idx=self._next_unit_idx,
-                                seg_idx=self.seg_idx,
-                                block_idx=seg.block_idx,
-                                para_idx=seg.para_idx,
-                                raw_start=seg.raw_start,
-                                raw_end=seg.raw_end,
-                                start_ms=r_start,
-                                end_ms=max(r_start + 1, r_end),
-                                precision=precision,
-                            )
-                        )
-                        self._next_unit_idx += 1
-                    continue
-
-            units.extend(self._distribute_interval(assigned, r_start, r_end, precision=precision))
-
-        # Ensure monotonic non-overlapping times within this segment
-        prev_end = 0
-        for u in units:
-            if u.start_ms < prev_end:
-                u.start_ms = prev_end
-            if u.end_ms < u.start_ms:
-                u.end_ms = u.start_ms
-            prev_end = u.end_ms
-        return units
+        units_approx = self._distribute_interval(all_indices, 0, duration_ms, precision="burst_approx")
+        return units_approx, "burst_approx"
 
 
 def build_alignment_manifest(
