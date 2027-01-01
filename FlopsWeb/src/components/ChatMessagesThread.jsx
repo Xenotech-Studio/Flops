@@ -183,6 +183,8 @@ function ChatMessagesThreadInner({
             audioMessageId={regenOpts?.audioMessageId || ''}
             audioRunId={regenOpts?.audioRunId || ''}
             audioBlockIdx={regenOpts?.audioBlockIdx ?? 0}
+            audioBlockCount={regenOpts?.audioBlockCount ?? 1}
+            audioShowButton={regenOpts?.audioShowButton}
             audioCanSynthesize={Boolean(regenOpts?.audioCanSynthesize)}
             audioLiveStreaming={Boolean(regenOpts?.audioLiveStreaming)}
             onAudioStopLive={regenOpts?.onAudioStopLive}

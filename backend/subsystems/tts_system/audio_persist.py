@@ -206,6 +206,11 @@ async def persist_burst_audio(
     speaker: str = "",
     speech_rate: int = 0,
     msg_id: Optional[str] = None,
+    scope: Optional[str] = None,
+    target_block_idx: Optional[int] = None,
+    block_count: Optional[int] = None,
+    target_text_tag: Optional[str] = None,
+    attach_to_message: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """编码→(加密)→上传→落库一段 burst 音频及可选音文映射。
 
@@ -269,6 +274,15 @@ async def persist_burst_audio(
         audio_meta["speech_rate"] = int(speech_rate)
     if alignment_url:
         audio_meta["alignment_url"] = alignment_url
+    if scope:
+        audio_meta["scope"] = scope
+    if target_block_idx is not None:
+        audio_meta["target_block_idx"] = int(target_block_idx)
+    if block_count is not None:
+        audio_meta["block_count"] = int(block_count)
+    if target_text_tag:
+        audio_meta["target_text_tag"] = target_text_tag
 
-    await asyncio.to_thread(_attach_with_retry, conv_id, run_id, audio_meta, msg_id=msg_id)
+    if attach_to_message:
+        await asyncio.to_thread(_attach_with_retry, conv_id, run_id, audio_meta, msg_id=msg_id)
     return audio_meta

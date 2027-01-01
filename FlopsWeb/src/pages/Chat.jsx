@@ -1182,6 +1182,12 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       if (conversationId) messageAudioController.stopForConversation(conversationId);
     };
   }, [conversationId]);
+  // 本地互斥：开始历史/选区按需朗读时，若本标签正在播放实时语音则先停播，避免两路叠音
+  useEffect(() => {
+    return messageAudioController.registerLiveStopper(() => {
+      audioSubRef.current?.stopIfPlaying();
+    });
+  }, []);
   // 连/断由 [ttsAutoplay, conversationId, token] 驱动：开启即订阅本对话音频，切会话带新 id 重连。
   // connect() 在开关点击引发的 effect 内运行，仍处用户手势的 sticky activation 窗口内，AudioContext 可 resume。
   useEffect(() => {
@@ -1351,12 +1357,13 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const ttsPlaybackContextValue = useMemo(
     () => ({
       conversationId: conversationId || '',
-      synthesizeMessage: async ({ conversationId: cid, msgId, runId }) => {
+      synthesizeMessage: async ({ conversationId: cid, msgId, runId, force = false }) => {
         const targetCid = String(cid || conversationId || '').trim();
         const body = {
           conversation_id: targetCid,
           ...(msgId ? { msg_id: String(msgId) } : {}),
           ...(runId ? { run_id: String(runId) } : {}),
+          ...(force ? { force: true } : {}),
         };
         if (conversation?.encrypted) {
           const wire = await makeKConvWire(targetCid);
@@ -1378,6 +1385,35 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
         }
         return resp.json();
       },
+      synthesizeMessageStream: async ({ conversationId: cid, msgId, runId, force = false, signal }) => {
+        const targetCid = String(cid || conversationId || '').trim();
+        const body = {
+          conversation_id: targetCid,
+          ...(msgId ? { msg_id: String(msgId) } : {}),
+          ...(runId ? { run_id: String(runId) } : {}),
+          ...(force ? { force: true } : {}),
+        };
+        if (conversation?.encrypted) {
+          const wire = await makeKConvWire(targetCid);
+          if (!wire) throw new Error('加密对话尚未解锁，请刷新或解锁后再朗读');
+          body.k_conv_wire = wire;
+        }
+        const resp = await fetch(`${API_BASE}/tts/messages/synthesize/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          body: JSON.stringify(body),
+          signal,
+        });
+        if (!resp.ok) {
+          let detail = `语音合成失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp;
+      },
       synthesizeSelection: async ({ conversationId: cid, text }) => {
         const targetCid = String(cid || conversationId || '').trim();
         const resp = await fetch(`${API_BASE}/tts/selection/synthesize`, {
@@ -1397,6 +1433,27 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           throw new Error(detail);
         }
         return resp.json();
+      },
+      synthesizeSelectionStream: async ({ conversationId: cid, text, signal }) => {
+        const targetCid = String(cid || conversationId || '').trim();
+        const resp = await fetch(`${API_BASE}/tts/selection/synthesize/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          body: JSON.stringify({
+            text: String(text || ''),
+            ...(targetCid ? { conversation_id: targetCid } : {}),
+          }),
+          signal,
+        });
+        if (!resp.ok) {
+          let detail = `选区朗读失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp;
       },
       fetchBlob: async (url) => {
         const resp = await fetch(`${API_BASE}/tts/blob?url=${encodeURIComponent(url)}`, {

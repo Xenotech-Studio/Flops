@@ -407,3 +407,629 @@ def test_single_flight_deduplicates_concurrent_message_synthesis(monkeypatch: py
     assert len(results) == 3
     assert _FakeVolcSession.created_count == 1
     assert all(r["audio"]["segments"][0].endswith(".mp3") for r in results)
+
+
+# ── 5. Streaming on-demand synthesis, final-block scoping, cancel & recovery ─
+
+def _parse_binary_frames(raw: bytes) -> List[Tuple[str, Any]]:
+    frames: List[Tuple[str, Any]] = []
+    pos = 0
+    while pos + 5 <= len(raw):
+        ftype, flen = struct.unpack(">BI", raw[pos : pos + 5])
+        pos += 5
+        payload = raw[pos : pos + flen]
+        pos += flen
+        if ftype == on_demand.FRAME_JSON:
+            frames.append(("json", json.loads(payload.decode("utf-8"))))
+        elif ftype == on_demand.FRAME_PCM:
+            frames.append(("pcm", payload))
+        else:
+            raise AssertionError(f"Unknown frame type {ftype}")
+    assert pos == len(raw)
+    return frames
+
+
+def test_streaming_message_first_chunk_before_finish_and_final_block_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves:
+    1) First PCM frame arrives BEFORE synthesis finishes and BEFORE MP3/COS persist.
+    2) Multi-block turn (separated by tool calls + in-run injection) synthesizes ONLY
+       the final assistant text block (all its paragraphs), NEVER earlier pre-tool text.
+    3) Background persistence attaches `scope=final_block` cache so next call is a 0-TTS cache hit.
+    """
+    fed_history: List[List[str]] = []
+    persist_started = False
+    first_pcm_seen_before_second_chunk = False
+    second_chunk_gate = asyncio.Event()
+    persist_gate = asyncio.Event()
+    uploaded_blobs: Dict[str, bytes] = {}
+    conv = {"id": "conv-multi", "user_id": "u-stream", "encrypted": False}
+    turn_msgs: List[Dict[str, Any]] = [
+        {"_msg_id": "m-1", "run_id": "r-multi", "role": "assistant", "content": "先查一下日志，请稍等。", "metadata": {}},
+        {
+            "_msg_id": "m-2",
+            "run_id": "r-multi",
+            "role": "assistant",
+            "content": "这是最终回复第一段。\n\n这是最终回复第二段结论。",
+            "metadata": {},
+        },
+    ]
+
+    class _PacedVolcSession:
+        def __init__(self, settings: VolcTTSSettings, *, uid: str = "", connect_timeout: float = 10.0) -> None:
+            self.settings = settings
+            self.texts: List[str] = []
+
+        async def connect(self) -> None:
+            pass
+
+        async def send_text(self, text: str) -> None:
+            self.texts.append(text)
+
+        async def finish(self) -> None:
+            fed_history.append(list(self.texts))
+
+        async def events(self):
+            yield TTSEvent(kind="sentence_start", text="")
+            yield TTSEvent(kind="audio", audio=b"\x01\x00" * 4800)  # 200ms PCM chunk 1
+            await second_chunk_gate.wait()
+            yield TTSEvent(kind="audio", audio=b"\x02\x00" * 4800)  # 200ms PCM chunk 2
+            joined = "".join(self.texts)
+            yield TTSEvent(kind="sentence_end", text=joined)
+            yield TTSEvent(
+                kind="subtitle",
+                text="这是最终回复第一段。",
+                payload={"words": [{"word": "这", "startTime": 0.0, "endTime": 0.18}]},
+            )
+            yield TTSEvent(
+                kind="subtitle",
+                text="这是最终回复第二段结论。",
+                payload={"words": [{"word": "这", "startTime": 0.2, "endTime": 0.39}]},
+            )
+            yield TTSEvent(kind="done", is_last=True)
+
+        async def close(self) -> None:
+            pass
+
+    async def fake_persist_burst_audio(
+        user_id: str,
+        conv_id: str,
+        run_id: str,
+        pcm: bytes,
+        sample_rate: int,
+        segments_so_far: List[str],
+        k_conv: Optional[bytes] = None,
+        *,
+        alignment_manifest: Optional[Dict[str, Any]] = None,
+        durations_ms: Optional[List[int]] = None,
+        speaker: str = "",
+        speech_rate: int = 0,
+        msg_id: Optional[str] = None,
+        scope: Optional[str] = None,
+        target_block_idx: Optional[int] = None,
+        block_count: Optional[int] = None,
+        target_text_tag: Optional[str] = None,
+        attach_to_message: bool = True,
+    ) -> Dict[str, Any]:
+        nonlocal persist_started
+        persist_started = True
+        await persist_gate.wait()
+        url = f"https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/{user_id}/tts/{conv_id}_final.mp3"
+        align_url = f"https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/{user_id}/tts/{conv_id}_final.align.json"
+        uploaded_blobs[url] = b"ID3-FINAL"
+        if alignment_manifest:
+            uploaded_blobs[align_url] = json.dumps(alignment_manifest, ensure_ascii=False).encode("utf-8")
+        meta: Dict[str, Any] = {
+            "version": 2,
+            "format": "mp3",
+            "sample_rate": sample_rate,
+            "segments": list(segments_so_far) + [url],
+            "encrypted": False,
+            "durations_ms": list(durations_ms or [400]),
+            "has_alignment": True,
+            "alignment_url": align_url,
+            "precision": "subtitle",
+            "scope": scope,
+            "target_block_idx": target_block_idx,
+            "block_count": block_count,
+            "target_text_tag": target_text_tag,
+        }
+        if attach_to_message:
+            turn_msgs[-1]["metadata"]["audio"] = meta
+        return meta
+
+    monkeypatch.setattr(on_demand, "VolcTTSSession", _PacedVolcSession)
+    monkeypatch.setattr(
+        on_demand,
+        "resolve_user_tts_settings",
+        lambda uid: VolcTTSSettings(api_key="test-key", resource_id=V2_RESOURCE_ID, speaker=VOICE_A_SPEAKER_ID),
+    )
+    monkeypatch.setattr(audio_persist, "persist_burst_audio", fake_persist_burst_audio)
+    on_demand.configure(
+        get_conversation=lambda cid: conv if cid == "conv-multi" else None,
+        get_assistant_turn_messages=lambda cid, **kw: turn_msgs if cid == "conv-multi" else [],
+        decrypt_message=lambda m, k: m,
+    )
+
+    async def _run() -> None:
+        nonlocal first_pcm_seen_before_second_chunk
+        stream = await on_demand.prepare_message_audio_stream(
+            "u-stream", conversation_id="conv-multi", msg_id="m-2",
+        )
+        seen: List[Tuple[str, Any]] = []
+        stream_end_before_persist = False
+        async for chunk in stream:
+            parsed = _parse_binary_frames(chunk)
+            seen.extend(parsed)
+            for kind, payload in parsed:
+                if kind == "pcm" and not second_chunk_gate.is_set():
+                    first_pcm_seen_before_second_chunk = True
+                    assert persist_started is False  # First PCM arrived BEFORE persistence!
+                    second_chunk_gate.set()
+                elif kind == "json" and payload.get("type") == "stream_end":
+                    stream_end_before_persist = not persist_gate.is_set()
+                    persist_gate.set()
+
+        assert first_pcm_seen_before_second_chunk is True
+        assert stream_end_before_persist is True
+        # ONLY final block's paragraphs were fed to Volcengine (NOT "先查一下日志")!
+        assert len(fed_history) == 1
+        fed_joined = "".join(fed_history[0])
+        assert "先查一下日志" not in fed_joined
+        assert "这是最终回复第一段" in fed_joined
+        assert "这是最终回复第二段结论" in fed_joined
+
+        # Check saved audio metadata & alignment block_idx == 1
+        saved_frames = [p for k, p in seen if k == "json" and p.get("type") == "audio_saved"]
+        assert len(saved_frames) == 1
+        saved_audio = saved_frames[0]["audio"]
+        assert saved_audio["scope"] == "final_block"
+        assert saved_audio["target_block_idx"] == 1
+        assert saved_audio["block_count"] == 2
+        assert saved_audio["target_text_tag"].startswith("sha256:")
+        assert all(u["block_idx"] == 1 for u in saved_frames[0]["alignment"]["units"])
+
+        # Second request hits cache immediately with ZERO Volcengine calls!
+        stream2 = await on_demand.prepare_message_audio_stream(
+            "u-stream", conversation_id="conv-multi", msg_id="m-2",
+        )
+        raw2 = b"".join([c async for c in stream2])
+        frames2 = _parse_binary_frames(raw2)
+        assert frames2[0][0] == "json" and frames2[0][1]["type"] == "cached"
+        assert len(fed_history) == 1
+
+    asyncio.run(_run())
+
+
+def test_multi_block_legacy_cache_never_misplays_earlier_text_and_empty_tail_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies:
+    - Multi-block turn with legacy v1 cache (no alignment_url) does NOT return cached;
+      it synthesizes ONLY the final block.
+    - Multi-block turn with live v2 aligned cache returns cached (0 synthesis).
+    - Turn with empty final assistant msg after tool falls back to last non-empty text block.
+    - Turn with non-speakable code-only final block returns 422 instead of reading earlier text.
+    """
+    fed_texts: List[str] = []
+
+    class _RecordingSession(_FakeVolcSession):
+        async def finish(self) -> None:
+            fed_texts.append("".join(self.texts))
+
+    conv = {"id": "conv-edge", "user_id": "u-edge", "encrypted": False}
+    cases: Dict[str, List[Dict[str, Any]]] = {
+        "m-legacy-multi": [
+            {"_msg_id": "m-lm-1", "run_id": "r-lm", "role": "assistant", "content": "前文探索过程。", "metadata": {}},
+            {
+                "_msg_id": "m-legacy-multi",
+                "run_id": "r-lm",
+                "role": "assistant",
+                "content": "真正最终结论。",
+                "metadata": {
+                    "audio": {
+                        "format": "mp3",
+                        "sample_rate": 24000,
+                        "segments": ["https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/u-edge/tts/old_multi.mp3"],
+                        "encrypted": False,
+                    }
+                },
+            },
+        ],
+        "m-live-multi": [
+            {"_msg_id": "m-lv-1", "run_id": "r-lv", "role": "assistant", "content": "第一段。", "metadata": {}},
+            {
+                "_msg_id": "m-live-multi",
+                "run_id": "r-lv",
+                "role": "assistant",
+                "content": "第二段。",
+                "metadata": {
+                    "audio": {
+                        "version": 2,
+                        "format": "mp3",
+                        "sample_rate": 24000,
+                        "segments": [
+                            "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/u-edge/tts/s0.mp3",
+                            "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/u-edge/tts/s1.mp3",
+                        ],
+                        "encrypted": False,
+                        "has_alignment": True,
+                        "alignment_url": "https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/u-edge/tts/live.align.json",
+                        "precision": "subtitle",
+                    }
+                },
+            },
+        ],
+        "m-empty-tail": [
+            {"_msg_id": "m-et-1", "run_id": "r-et", "role": "assistant", "content": "已为你打开文档。", "metadata": {}},
+            {"_msg_id": "m-empty-tail", "run_id": "r-et", "role": "assistant", "content": "   ", "metadata": {}},
+        ],
+        "m-code-tail": [
+            {"_msg_id": "m-ct-1", "run_id": "r-ct", "role": "assistant", "content": "我先查一下代码。", "metadata": {}},
+            {"_msg_id": "m-code-tail", "run_id": "r-ct", "role": "assistant", "content": "```python\nprint(1)\n```", "metadata": {}},
+        ],
+    }
+
+    monkeypatch.setattr(on_demand, "VolcTTSSession", _RecordingSession)
+    monkeypatch.setattr(
+        on_demand,
+        "resolve_user_tts_settings",
+        lambda uid: VolcTTSSettings(api_key="test-key", resource_id=V2_RESOURCE_ID, speaker=VOICE_A_SPEAKER_ID),
+    )
+    monkeypatch.setattr(audio_persist, "encode_pcm_to_mp3", lambda pcm, sr: b"ID3-EDGE")
+    monkeypatch.setattr(
+        audio_persist,
+        "_upload_bytes",
+        lambda data, user_id, conv_id, tag_id, *, ext, content_type: f"https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/{user_id}/tts/{tag_id}.{ext}",
+    )
+    audio_persist.configure(
+        get_conversation=lambda cid: conv if cid == "conv-edge" else None,
+        attach_message_audio=lambda cid, rid, meta: True,
+        attach_message_audio_by_msg_id=lambda cid, mid, meta: True,
+    )
+    on_demand.configure(
+        get_conversation=lambda cid: conv if cid == "conv-edge" else None,
+        get_assistant_turn_messages=lambda cid, msg_id=None, run_id=None: cases.get(msg_id or "", []),
+        decrypt_message=lambda m, k: m,
+    )
+
+    async def _run() -> None:
+        # 1) Legacy multi-block cache -> NOT cached; synthesizes ONLY "真正最终结论。"
+        s1 = await on_demand.prepare_message_audio_stream("u-edge", conversation_id="conv-edge", msg_id="m-legacy-multi")
+        f1 = _parse_binary_frames(b"".join([c async for c in s1]))
+        assert any(k == "pcm" for k, _ in f1)
+        assert fed_texts[-1] == "真正最终结论。"
+
+        # 2) Live-streamed multi-block v2 cache with subtitle alignment -> cached (0 Volc calls)
+        count_before = len(fed_texts)
+        s2 = await on_demand.prepare_message_audio_stream("u-edge", conversation_id="conv-edge", msg_id="m-live-multi")
+        f2 = _parse_binary_frames(b"".join([c async for c in s2]))
+        assert f2[0][1]["type"] == "cached"
+        assert len(fed_texts) == count_before
+
+        # 3) Empty whitespace final assistant message after tool -> reads last non-empty text block
+        s3 = await on_demand.prepare_message_audio_stream("u-edge", conversation_id="conv-edge", msg_id="m-empty-tail")
+        _ = b"".join([c async for c in s3])
+        assert fed_texts[-1] == "已为你打开文档。"
+
+        # 4) Code-only non-speakable final block -> 422, does NOT leak back to earlier block!
+        with pytest.raises(Exception) as exc_info:
+            await on_demand.prepare_message_audio_stream("u-edge", conversation_id="conv-edge", msg_id="m-code-tail")
+        assert getattr(exc_info.value, "status_code", None) == 422
+
+    asyncio.run(_run())
+
+
+def test_streaming_cancel_error_empty_audio_encrypted_and_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies cancellation before finish aborts upstream without persisting corrupt cache,
+    empty audio / upstream errors recover cleanly, encrypted stream leaks zero plaintext,
+    and selection streaming works ephemerally without COS/DB writes."""
+    k_conv = os.urandom(32)
+    uploaded: List[Tuple[str, bytes]] = []
+    attached: List[Dict[str, Any]] = []
+    closed_sessions = 0
+    mode = {"behavior": "hang_after_first"}
+
+    class _DynamicVolcSession:
+        def __init__(self, settings: VolcTTSSettings, *, uid: str = "", connect_timeout: float = 10.0) -> None:
+            self.settings = settings
+            self.texts: List[str] = []
+
+        async def connect(self) -> None:
+            if mode["behavior"] == "upstream_error":
+                raise on_demand.VolcTTSError(5001, "mock upstream boom")
+
+        async def send_text(self, text: str) -> None:
+            self.texts.append(text)
+
+        async def finish(self) -> None:
+            pass
+
+        async def events(self):
+            if mode["behavior"] == "empty":
+                yield TTSEvent(kind="done", is_last=True)
+                return
+            yield TTSEvent(kind="sentence_start", text="")
+            yield TTSEvent(kind="audio", audio=b"\x03\x00" * 2400)
+            if mode["behavior"] == "hang_after_first":
+                await asyncio.sleep(30)
+            joined = "".join(self.texts)
+            yield TTSEvent(kind="sentence_end", text=joined)
+            yield TTSEvent(
+                kind="subtitle",
+                text=joined,
+                payload={"words": [{"word": joined[:1], "startTime": 0.0, "endTime": 0.1}]},
+            )
+            yield TTSEvent(kind="done", is_last=True)
+
+        async def close(self) -> None:
+            nonlocal closed_sessions
+            closed_sessions += 1
+
+    conv_enc = {"id": "conv-enc-s", "user_id": "u-sec", "encrypted": True}
+    msg_enc = {
+        "_msg_id": "m-enc-s",
+        "run_id": "r-enc-s",
+        "role": "assistant",
+        "content": "",
+        "content_ciphertext": base64.b64encode(aes_gcm_encrypt("绝密加密段落。".encode("utf-8"), k_conv)).decode("ascii"),
+        "metadata": {},
+    }
+
+    def fake_upload(data: bytes, user_id: str, conv_id: str, tag_id: str, *, ext: str, content_type: str) -> str:
+        url = f"https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/{user_id}/tts/{tag_id}_{len(uploaded)}.{ext}"
+        uploaded.append((url, data))
+        return url
+
+    monkeypatch.setattr(on_demand, "VolcTTSSession", _DynamicVolcSession)
+    monkeypatch.setattr(
+        on_demand,
+        "resolve_user_tts_settings",
+        lambda uid: VolcTTSSettings(api_key="test-key", resource_id=V2_RESOURCE_ID, speaker=VOICE_A_SPEAKER_ID),
+    )
+    monkeypatch.setattr(audio_persist, "encode_pcm_to_mp3", lambda pcm, sr: b"ID3-SEC")
+    monkeypatch.setattr(audio_persist, "_upload_bytes", fake_upload)
+    audio_persist.configure(
+        get_conversation=lambda cid: conv_enc if cid == "conv-enc-s" else None,
+        attach_message_audio=lambda cid, rid, meta: (attached.append(meta) or True),
+        attach_message_audio_by_msg_id=lambda cid, mid, meta: (attached.append(meta) or True),
+    )
+    on_demand.configure(
+        get_conversation=lambda cid: conv_enc if cid == "conv-enc-s" else None,
+        get_assistant_turn_messages=lambda cid, **kw: [msg_enc] if cid == "conv-enc-s" else [],
+        decrypt_message=lambda m, k: {**m, "content": aes_gcm_decrypt(base64.b64decode(m["content_ciphertext"]), k).decode("utf-8")},
+        unwrap_k_conv_wire=lambda wire: base64.b64decode(wire),
+    )
+
+    wire = base64.b64encode(k_conv).decode("ascii")
+
+    async def _run() -> None:
+        # 1) Cancel mid-stream: reads first PCM chunk then closes iterator -> upstream closed, NO cache persisted!
+        s_cancel = await on_demand.prepare_message_audio_stream(
+            "u-sec", conversation_id="conv-enc-s", msg_id="m-enc-s", k_conv_wire=wire,
+        )
+        got_pcm = False
+        try:
+            async for chunk in s_cancel:
+                frames = _parse_binary_frames(chunk)
+                if any(k == "pcm" for k, _ in frames):
+                    got_pcm = True
+                    break
+        finally:
+            await s_cancel.aclose()  # type: ignore[attr-defined]
+        await asyncio.sleep(0.05)
+        assert got_pcm is True
+        assert closed_sessions >= 1
+        assert len(uploaded) == 0
+        assert len(attached) == 0
+
+        # 2) Upstream error -> emits error frame, no cache persisted, recoverable!
+        mode["behavior"] = "upstream_error"
+        s_err = await on_demand.prepare_message_audio_stream(
+            "u-sec", conversation_id="conv-enc-s", msg_id="m-enc-s", k_conv_wire=wire,
+        )
+        f_err = _parse_binary_frames(b"".join([c async for c in s_err]))
+        assert any(k == "json" and p.get("type") == "error" for k, p in f_err)
+        assert len(uploaded) == 0
+
+        # 3) Empty audio -> emits error frame, no cache persisted, recoverable!
+        mode["behavior"] = "empty"
+        s_empty = await on_demand.prepare_message_audio_stream(
+            "u-sec", conversation_id="conv-enc-s", msg_id="m-enc-s", k_conv_wire=wire,
+        )
+        f_empty = _parse_binary_frames(b"".join([c async for c in s_empty]))
+        assert any(k == "json" and p.get("type") == "error" for k, p in f_empty)
+        assert len(uploaded) == 0
+
+        # 4) Recovery & encrypted stream success: zero plaintext alignment over wire, HMAC tag in metadata!
+        mode["behavior"] = "ok"
+        s_ok = await on_demand.prepare_message_audio_stream(
+            "u-sec", conversation_id="conv-enc-s", msg_id="m-enc-s", k_conv_wire=wire,
+        )
+        f_ok = _parse_binary_frames(b"".join([c async for c in s_ok]))
+        saved = [p for k, p in f_ok if k == "json" and p.get("type") == "audio_saved"]
+        assert len(saved) == 1
+        assert "alignment" not in saved[0]
+        assert "alignment_ciphertext_b64" in saved[0]
+        assert saved[0]["audio"]["encrypted"] is True
+        assert saved[0]["audio"]["target_text_tag"].startswith("hmac:")
+        assert "绝密" not in json.dumps(saved[0]["audio"], ensure_ascii=False)
+
+        # 5) Selection streaming: ephemeral (0 new uploads, 0 new DB attaches), streams PCM + sync!
+        uploads_before = len(uploaded)
+        attaches_before = len(attached)
+        s_sel = await on_demand.prepare_selection_audio_stream(
+            "u-sec", conversation_id="conv-enc-s", text="选区任意前文片段。",
+        )
+        f_sel = _parse_binary_frames(b"".join([c async for c in s_sel]))
+        assert any(k == "pcm" for k, _ in f_sel)
+        assert any(k == "json" and p.get("type") == "sync" for k, p in f_sel)
+        assert len(uploaded) == uploads_before
+        assert len(attached) == attaches_before
+
+    asyncio.run(_run())
+
+
+def test_streaming_single_flight_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    created = 0
+    gate = asyncio.Event()
+
+    class _SlowSession(_FakeVolcSession):
+        def __init__(self, settings: VolcTTSSettings, *, uid: str = "", connect_timeout: float = 10.0) -> None:
+            nonlocal created
+            created += 1
+            super().__init__(settings, uid=uid, connect_timeout=connect_timeout)
+
+        async def events(self):
+            yield TTSEvent(kind="sentence_start", text="")
+            yield TTSEvent(kind="audio", audio=b"\x05\x00" * 2400)
+            await gate.wait()
+            yield TTSEvent(kind="audio", audio=b"\x06\x00" * 2400)
+            yield TTSEvent(kind="sentence_end", text="并发流式测试。")
+            yield TTSEvent(kind="done", is_last=True)
+
+    conv = {"id": "conv-sf-s", "user_id": "u-sfs", "encrypted": False}
+    msg = {"_msg_id": "m-sfs", "run_id": "r-sfs", "role": "assistant", "content": "并发流式测试。", "metadata": {}}
+
+    monkeypatch.setattr(on_demand, "VolcTTSSession", _SlowSession)
+    monkeypatch.setattr(
+        on_demand,
+        "resolve_user_tts_settings",
+        lambda uid: VolcTTSSettings(api_key="test-key", resource_id=V2_RESOURCE_ID, speaker=VOICE_A_SPEAKER_ID),
+    )
+    monkeypatch.setattr(audio_persist, "encode_pcm_to_mp3", lambda pcm, sr: b"ID3-SFS")
+    monkeypatch.setattr(
+        audio_persist,
+        "_upload_bytes",
+        lambda data, user_id, conv_id, tag_id, *, ext, content_type: f"https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/{user_id}/tts/{tag_id}.{ext}",
+    )
+    audio_persist.configure(
+        get_conversation=lambda cid: conv,
+        attach_message_audio=lambda cid, rid, meta: True,
+        attach_message_audio_by_msg_id=lambda cid, mid, meta: True,
+    )
+    on_demand.configure(
+        get_conversation=lambda cid: conv,
+        get_assistant_turn_messages=lambda cid, **kw: [msg],
+        decrypt_message=lambda m, k: m,
+    )
+
+    async def _run() -> None:
+        s1 = await on_demand.prepare_message_audio_stream("u-sfs", conversation_id="conv-sf-s", msg_id="m-sfs")
+        s2 = await on_demand.prepare_message_audio_stream("u-sfs", conversation_id="conv-sf-s", msg_id="m-sfs")
+
+        async def _consume(it: Any) -> bytes:
+            out: List[bytes] = []
+            async for c in it:
+                out.append(c)
+                if not gate.is_set() and any(k == "pcm" for k, _ in _parse_binary_frames(c)):
+                    gate.set()
+            return b"".join(out)
+
+        r1, r2 = await asyncio.gather(_consume(s1), _consume(s2))
+        assert created == 1
+        f1 = _parse_binary_frames(r1)
+        f2 = _parse_binary_frames(r2)
+        assert sum(len(p) for k, p in f1 if k == "pcm") == 9600
+        assert sum(len(p) for k, p in f2 if k == "pcm") == 9600
+
+    asyncio.run(_run())
+
+
+def test_http_streaming_endpoints_and_hybrid_store_in_run_injection_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercises real FastAPI StreamingResponse routes (/api/tts/messages/synthesize/stream
+    and /api/tts/selection/synthesize/stream) plus hybrid_store.get_assistant_turn_messages
+    across multiple tool calls and an in-run user injection."""
+    from agent.conversation_system.data import hybrid_store
+
+    fake_conv_msgs = [
+        {"_msg_id": "u-1", "role": "user", "content": "帮我查一下"},
+        {"_msg_id": "a-1", "run_id": "r-inj", "role": "assistant", "content": "先查第一个工具。"},
+        {"_msg_id": "t-1", "role": "tool", "content": "{}"},
+        {"_msg_id": "u-inj", "role": "user", "arrival": "injection", "content": "顺便也看下状态"},
+        {"_msg_id": "a-2", "run_id": "r-inj", "role": "assistant", "content": "再查第二个工具。"},
+        {"_msg_id": "t-2", "role": "tool", "content": "{}"},
+        {"_msg_id": "a-3", "run_id": "r-inj", "role": "assistant", "content": "最终完整结论在这里。", "metadata": {}},
+    ]
+    monkeypatch.setattr(hybrid_store, "get_conv_messages", lambda cid: fake_conv_msgs if cid == "conv-http" else [])
+    turn = hybrid_store.get_assistant_turn_messages("conv-http", msg_id="a-3")
+    assert [m["_msg_id"] for m in turn] == ["a-1", "a-2", "a-3"]
+
+    conv = {"id": "conv-http", "user_id": "u-http", "encrypted": False}
+    monkeypatch.setattr(on_demand, "VolcTTSSession", _FakeVolcSession)
+    monkeypatch.setattr(
+        on_demand,
+        "resolve_user_tts_settings",
+        lambda uid: VolcTTSSettings(api_key="test-key", resource_id=V2_RESOURCE_ID, speaker=VOICE_A_SPEAKER_ID),
+    )
+    monkeypatch.setattr(audio_persist, "encode_pcm_to_mp3", lambda pcm, sr: b"ID3-HTTP")
+    monkeypatch.setattr(
+        audio_persist,
+        "_upload_bytes",
+        lambda data, user_id, conv_id, tag_id, *, ext, content_type: f"https://flowtask-1302933783.cos.ap-guangzhou.myqcloud.com/CHAT_FILES/{user_id}/tts/{tag_id}.{ext}",
+    )
+    audio_persist.configure(
+        get_conversation=lambda cid: conv if cid == "conv-http" else None,
+        attach_message_audio=lambda cid, rid, meta: (fake_conv_msgs[-1]["metadata"].update({"audio": meta}) or True),
+        attach_message_audio_by_msg_id=lambda cid, mid, meta: (fake_conv_msgs[-1]["metadata"].update({"audio": meta}) or True),
+    )
+    on_demand.configure(
+        get_conversation=lambda cid: conv if cid == "conv-http" else None,
+        get_assistant_turn_messages=hybrid_store.get_assistant_turn_messages,
+        decrypt_message=lambda m, k: m,
+    )
+
+    app = FastAPI()
+    app.include_router(tts_api.router)
+    app.dependency_overrides[get_current_user_id] = lambda: "u-http"
+
+    with TestClient(app) as client:
+        r_msg = client.post(
+            "/api/tts/messages/synthesize/stream",
+            json={"conversation_id": "conv-http", "msg_id": "a-3"},
+        )
+        assert r_msg.status_code == 200
+        assert r_msg.headers.get("x-accel-buffering") == "no"
+        frames = _parse_binary_frames(r_msg.content)
+        ready = next(p for k, p in frames if k == "json" and p.get("type") == "ready")
+        assert ready["target_block_idx"] == 2
+        assert ready["block_count"] == 3
+        assert any(k == "pcm" for k, _ in frames)
+        saved = next(p for k, p in frames if k == "json" and p.get("type") == "audio_saved")
+        assert saved["audio"]["scope"] == "final_block"
+        assert saved["audio"]["target_block_idx"] == 2
+        assert all(u["block_idx"] == 2 for u in saved["alignment"]["units"])
+
+        # Second call hits cache with 0 synthesis
+        r_hit = client.post(
+            "/api/tts/messages/synthesize/stream",
+            json={"conversation_id": "conv-http", "msg_id": "a-3"},
+        )
+        assert r_hit.status_code == 200
+        hit_frames = _parse_binary_frames(r_hit.content)
+        assert hit_frames[0][1]["type"] == "cached"
+
+        # Selection streaming route
+        r_sel = client.post(
+            "/api/tts/selection/synthesize/stream",
+            json={"conversation_id": "conv-http", "text": "先查第一个工具。"},
+        )
+        assert r_sel.status_code == 200
+        assert r_sel.headers.get("x-accel-buffering") == "no"
+        sel_frames = _parse_binary_frames(r_sel.content)
+        assert any(k == "pcm" for k, _ in sel_frames)
+        assert any(k == "json" and p.get("type") == "stream_end" for k, p in sel_frames)
+
+        # Cross-account isolation returns 404 before streaming starts
+        r_404 = client.post(
+            "/api/tts/messages/synthesize/stream",
+            json={"conversation_id": "conv-other", "msg_id": "a-3"},
+        )
+        assert r_404.status_code == 404
+
+

@@ -451,6 +451,9 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
     );
 
     // Count 0-based text block ordinal matching backend `block_idx` across interleaved tool blocks.
+    const totalTextBlocks = Array.isArray(msg.blocks)
+      ? msg.blocks.filter((b) => b?.type === 'text').length
+      : 1;
     let textBlockCounter = 0;
 
     return (
@@ -488,6 +491,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                             audioMessageId: msgIdStr,
                             audioRunId: runIdStr,
                             audioBlockIdx: textBlockIdx,
+                            audioBlockCount: Math.max(1, totalTextBlocks),
+                            audioShowButton: showEndToolbar,
                             audioCanSynthesize: canSynthesizeAudio,
                             audioLiveStreaming: showEndToolbar && audioLiveStreaming,
                             onAudioStopLive: onStopLiveVoice,
@@ -497,6 +502,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                             audioMessageId: msgIdStr,
                             audioRunId: runIdStr,
                             audioBlockIdx: textBlockIdx,
+                            audioBlockCount: Math.max(1, totalTextBlocks),
+                            audioShowButton: false,
                             audioCanSynthesize: false,
                             audioLiveStreaming: false,
                           }
@@ -568,6 +575,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     audioMessageId={msgIdStr}
                     audioRunId={runIdStr}
                     audioBlockIdx={Math.max(0, textBlockCounter - 1)}
+                    audioBlockCount={Math.max(1, textBlockCounter)}
+                    audioShowButton={true}
                     audioCanSynthesize={canSynthesizeAudio}
                     audioLiveStreaming={audioLiveStreaming}
                     onAudioStopLive={onStopLiveVoice}
@@ -606,6 +615,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                   audioMessageId={msgIdStr}
                   audioRunId={runIdStr}
                   audioBlockIdx={0}
+                  audioBlockCount={1}
+                  audioShowButton={showEndToolbar}
                   audioCanSynthesize={canSynthesizeAudio}
                   audioLiveStreaming={showEndToolbar && audioLiveStreaming}
                   onAudioStopLive={onStopLiveVoice}

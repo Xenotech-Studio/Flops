@@ -12,6 +12,8 @@
  *   且不主动断连、不扰动其他设备选声。
  */
 
+import { messageAudioController } from '../flops-chat-ui';
+
 const _RECONNECT_DELAYS = [1000, 2000, 5000];
 
 const _activeMicHolders = new Set();
@@ -27,6 +29,7 @@ export function acquireVoiceMicGuard(holderId) {
   const wasActive = _activeMicHolders.size > 0;
   _activeMicHolders.add(key);
   if (!wasActive) {
+    try { messageAudioController.stop(); } catch { /* ignore */ }
     for (const sub of _liveSubscribers) {
       try { sub._onMicStateChanged(true); } catch { /* ignore */ }
     }
@@ -139,6 +142,13 @@ export class VoiceAudioSubscriber {
       this._send({ type: 'stop_playback', conversation_id: this.conversationId });
     }
     this._haltPlayback();
+  }
+
+  /** 仅当本端当前确在播报实时朗读时停止（供按需历史/选区播放互斥调用，绝不误伤被压制/他端）。 */
+  stopIfPlaying() {
+    if (this._playing || this._activeSources.size > 0) {
+      this.stop();
+    }
   }
 
   // -------------------- internal --------------------

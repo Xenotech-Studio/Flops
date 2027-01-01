@@ -130,7 +130,7 @@ async def synthesize_message_tts(
     body: SynthesizeMessageRequest,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
-    """历史 AI 回复按需查缓存 / 即时合成并落库复用。"""
+    """历史 AI 回复末段按需查缓存 / 即时合成并落库复用（非流式兼容端点）。"""
     return await tts_on_demand.synthesize_message_audio(
         user_id,
         conversation_id=body.conversation_id,
@@ -141,16 +141,61 @@ async def synthesize_message_tts(
     )
 
 
+@router.post("/api/tts/messages/synthesize/stream")
+async def synthesize_message_tts_stream(
+    body: SynthesizeMessageRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> StreamingResponse:
+    """历史 AI 回复末段按需流式合成：首包 PCM 立即下发播放，合成完成后后台落库复用。"""
+    stream = await tts_on_demand.prepare_message_audio_stream(
+        user_id,
+        conversation_id=body.conversation_id,
+        msg_id=body.msg_id,
+        run_id=body.run_id,
+        k_conv_wire=body.k_conv_wire,
+        force=body.force,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/api/tts/selection/synthesize")
 async def synthesize_selection_tts(
     body: SynthesizeSelectionRequest,
     user_id: str = Depends(get_current_user_id),
 ) -> Dict[str, Any]:
-    """选中文本片段即时合成（无落盘、无明文日志、不覆盖全文缓存）。"""
+    """选中文本片段即时合成（无落盘、无明文日志、不覆盖全文缓存，非流式兼容端点）。"""
     return await tts_on_demand.synthesize_selection_audio(
         user_id,
         text=body.text,
         conversation_id=body.conversation_id,
+    )
+
+
+@router.post("/api/tts/selection/synthesize/stream")
+async def synthesize_selection_tts_stream(
+    body: SynthesizeSelectionRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> StreamingResponse:
+    """选中文本片段按需流式合成：首包 PCM 立即下发播放（无落盘、无明文日志、不覆盖全文缓存）。"""
+    stream = await tts_on_demand.prepare_selection_audio_stream(
+        user_id,
+        text=body.text,
+        conversation_id=body.conversation_id,
+    )
+    return StreamingResponse(
+        stream,
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

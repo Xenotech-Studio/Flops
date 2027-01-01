@@ -378,6 +378,26 @@ def attach_message_audio_by_msg_id(conv_id: str, msg_id: str, audio_meta: dict[s
     return ok
 
 
+def _is_in_turn_transparent_msg(msg: Dict[str, Any]) -> bool:
+    """Return True if `msg` stays inside an assistant turn bubble without splitting it
+    (matches frontend `rawMessagesToLocal` / `coalesceAssistantTurn` semantics)."""
+    role = msg.get("role")
+    if role in ("assistant", "tool", "system"):
+        return True
+    if role == "user":
+        arrival = msg.get("arrival")
+        kind = msg.get("kind")
+        raw_meta = msg.get("metadata")
+        is_meta = msg.get("isMeta") is True or (
+            isinstance(raw_meta, dict) and cast(Dict[str, Any], raw_meta).get("isMeta") is True
+        )
+        if kind == "task_event":
+            return arrival == "injection"
+        if arrival == "injection" or is_meta:
+            return True
+    return False
+
+
 def get_assistant_turn_messages(
     conv_id: str,
     *,
@@ -410,19 +430,17 @@ def get_assistant_turn_messages(
     start = target_idx
     while start > 0:
         prev = all_msgs[start - 1]
-        role = prev.get("role")
-        if role not in ("assistant", "tool"):
+        if not _is_in_turn_transparent_msg(prev):
             break
-        if role == "assistant" and target_run and prev.get("run_id") and str(prev.get("run_id")) != target_run:
+        if prev.get("role") == "assistant" and target_run and prev.get("run_id") and str(prev.get("run_id")) != target_run:
             break
         start -= 1
     end = target_idx
     while end + 1 < len(all_msgs):
         nxt = all_msgs[end + 1]
-        role = nxt.get("role")
-        if role not in ("assistant", "tool"):
+        if not _is_in_turn_transparent_msg(nxt):
             break
-        if role == "assistant" and target_run and nxt.get("run_id") and str(nxt.get("run_id")) != target_run:
+        if nxt.get("role") == "assistant" and target_run and nxt.get("run_id") and str(nxt.get("run_id")) != target_run:
             break
         end += 1
 
