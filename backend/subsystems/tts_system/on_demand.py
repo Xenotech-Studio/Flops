@@ -55,6 +55,9 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_TTS_CHARS = 20_000
 MAX_SELECTION_TTS_CHARS = 4_000
+# Streaming selection playback also serves short-selection "read from here to end of block"
+# without buffering full MP3s or writing COS/DB, so allow up to the full single-block cap.
+MAX_SELECTION_STREAM_TTS_CHARS = MAX_MESSAGE_TTS_CHARS
 _MAX_SESSION_SPOKEN_CHARS = 1_600
 _MAX_CONCURRENT_PER_USER = 3
 _CONNECT_TIMEOUT = 12.0
@@ -871,10 +874,10 @@ async def prepare_selection_audio_stream(
     raw_text = str(text or "")
     if not raw_text.strip():
         raise HTTPException(status_code=400, detail="选中内容为空")
-    if len(raw_text) > MAX_SELECTION_TTS_CHARS:
+    if len(raw_text) > MAX_SELECTION_STREAM_TTS_CHARS:
         raise HTTPException(
             status_code=413,
-            detail=f"选中内容过长（最多支持 {MAX_SELECTION_TTS_CHARS} 字），请缩短选区后朗读",
+            detail=f"选中朗读范围过长（最多支持 {MAX_SELECTION_STREAM_TTS_CHARS} 字），请缩小范围后朗读",
         )
 
     speakable = extract_speakable_segments(raw_text, block_idx=0)

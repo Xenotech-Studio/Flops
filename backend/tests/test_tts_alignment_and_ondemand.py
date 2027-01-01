@@ -1113,4 +1113,59 @@ def test_word_level_alignment_handles_split_clauses_merged_headings_tn_repeats_a
     ]
 
 
+def test_selection_stream_supports_long_from_here_to_end_tail_and_rejects_over_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Short-selection 'read from here to end' may stream a long single-block tail (>4000 chars, <=20000 chars)
+    across multiple TTS sessions ephemerally (zero COS/DB writes) and still reject >20000 chars with 413."""
+    _FakeVolcSession.created_count = 0
+    monkeypatch.setattr(on_demand, "VolcTTSSession", _FakeVolcSession)
+    monkeypatch.setattr(
+        on_demand,
+        "resolve_user_tts_settings",
+        lambda _uid: VolcTTSSettings(
+            api_key="test-key",
+            resource_id=V2_RESOURCE_ID,
+            speaker=VOICE_A_SPEAKER_ID,
+            audio_format="pcm",
+            sample_rate=24000,
+        ),
+    )
+    monkeypatch.setattr(
+        on_demand,
+        "_get_conversation",
+        lambda cid: {"id": cid, "user_id": "u-tail-1", "encrypted": False} if cid == "conv-tail" else None,
+    )
+
+    long_tail = ("这是一段用于测试从此处朗读至末尾的长回复句子。" * 210)  # ~4620 chars (> 4000, <= 20000)
+    assert on_demand.MAX_SELECTION_TTS_CHARS < len(long_tail) <= on_demand.MAX_SELECTION_STREAM_TTS_CHARS
+
+    async def _run() -> None:
+        stream = await on_demand.prepare_selection_audio_stream(
+            "u-tail-1",
+            text=long_tail,
+            conversation_id="conv-tail",
+        )
+        chunks: List[bytes] = []
+        async for chunk in stream:
+            chunks.append(chunk)
+        frames = _parse_binary_frames(b"".join(chunks))
+        seg_starts = [p.get("seg") for k, p in frames if k == "json" and p.get("type") == "seg_start"]
+        assert len(seg_starts) >= 3  # partitioned across multiple <=1600-char batches
+        assert any(k == "pcm" for k, _ in frames)
+        assert any(k == "json" and p.get("type") == "stream_end" for k, p in frames)
+
+        # Over MAX_SELECTION_STREAM_TTS_CHARS (20_000) -> 413 before streaming starts
+        with pytest.raises(on_demand.HTTPException) as exc_info:
+            await on_demand.prepare_selection_audio_stream(
+                "u-tail-1",
+                text="字" * (on_demand.MAX_SELECTION_STREAM_TTS_CHARS + 1),
+                conversation_id="conv-tail",
+            )
+        assert exc_info.value.status_code == 413
+
+    asyncio.run(_run())
+
+
+
 
