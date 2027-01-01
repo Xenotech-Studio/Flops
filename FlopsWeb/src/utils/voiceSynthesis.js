@@ -53,6 +53,8 @@ export class VoiceAudioSubscriber {
     onAudioSaved,
     onStateChange,
     onStatusChange,
+    onPlaybackChange,
+    onLiveSync,
   } = {}) {
     this.token = token || '';
     this.conversationId = conversationId || '';
@@ -61,6 +63,8 @@ export class VoiceAudioSubscriber {
     this.onAudioSaved = typeof onAudioSaved === 'function' ? onAudioSaved : null;
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null;
     this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : null;
+    this.onPlaybackChange = typeof onPlaybackChange === 'function' ? onPlaybackChange : null;
+    this.onLiveSync = typeof onLiveSync === 'function' ? onLiveSync : null;
 
     this.state = 'idle'; // idle | connecting | open | disconnected
     this._wantConnected = false;
@@ -74,6 +78,10 @@ export class VoiceAudioSubscriber {
     this._playhead = 0;                  // 下一段音频应开始播放的 AudioContext 时间
     this._activeSources = new Set();
     this._currentRunId = null;           // 当前正在播放的段
+    this._currentSegIdx = 0;
+    this._burstStartCtxTime = null;      // 首块 PCM 排入 AudioContext 的起点时刻（用于声卡级实时高亮时钟）
+    this._syncUnits = [];
+    this._syncRafId = 0;
     this._audible = false;               // 当前 burst 是否允许出声（speak_start 锁存；开麦置 false）
     this._playing = false;
     this._burstEnded = true;
@@ -125,7 +133,67 @@ export class VoiceAudioSubscriber {
     this._haltPlayback();
   }
 
+  /** 点击回复按钮上的停止图标：通知服务端 abort 本对话当前实时朗读，同时本地立即消音。 */
+  stop() {
+    if (this.conversationId && !this._suppressed) {
+      this._send({ type: 'stop_playback', conversation_id: this.conversationId });
+    }
+    this._haltPlayback();
+  }
+
   // -------------------- internal --------------------
+
+  _notifyPlayback(playing) {
+    const prev = this._playing;
+    this._playing = Boolean(playing);
+    if (prev !== this._playing) {
+      try {
+        this.onPlaybackChange?.({
+          playing: this._playing,
+          conversationId: this._playing ? this.conversationId : '',
+          runId: this._playing ? this._currentRunId : null,
+        });
+      } catch { /* ignore */ }
+    }
+    if (!this._playing) {
+      this._stopSyncLoop();
+      try {
+        this.onLiveSync?.({ playing: false, conversationId: '', runId: null, segIdx: 0, timeMs: 0, units: [] });
+      } catch { /* ignore */ }
+    }
+  }
+
+  _stopSyncLoop() {
+    if (this._syncRafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._syncRafId);
+    }
+    this._syncRafId = 0;
+  }
+
+  _startSyncLoop() {
+    if (this._syncRafId || typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      if (!this._playing || !this._audible || !this._audioCtx) {
+        this._syncRafId = 0;
+        return;
+      }
+      if (this._burstStartCtxTime != null) {
+        const timeMs = Math.max(0, Math.round((this._audioCtx.currentTime - this._burstStartCtxTime) * 1000));
+        try {
+          this.onLiveSync?.({
+            playing: true,
+            conversationId: this.conversationId,
+            runId: this._currentRunId,
+            segIdx: this._currentSegIdx,
+            timeMs,
+            units: this._syncUnits,
+          });
+        } catch { /* ignore */ }
+      }
+      this._syncRafId = requestAnimationFrame(tick);
+    };
+    this._syncRafId = requestAnimationFrame(tick);
+  }
 
   _setState(next) {
     if (next === this.state) return;
@@ -159,8 +227,11 @@ export class VoiceAudioSubscriber {
   _haltPlayback() {
     this._audible = false;
     this._burstEnded = true;
-    this._playing = false;
+    this._stopSyncLoop();
     this._stopActiveSources();
+    this._burstStartCtxTime = null;
+    this._syncUnits = [];
+    this._notifyPlayback(false);
     this._currentRunId = null;
   }
 
@@ -280,24 +351,36 @@ export class VoiceAudioSubscriber {
       if (isVoiceMicActive()) {
         this._audible = false;
         this._burstEnded = false;
-        this._playing = false;
+        this._notifyPlayback(false);
         this._currentRunId = msg.run_id || null;
         return;
       }
       // 新段:若 run 变了,清掉旧排程(抢占/改口场景服务端已停旧段,这里保证客户端不叠音)
       if (this._currentRunId && msg.run_id && msg.run_id !== this._currentRunId) {
         this._stopActiveSources();
+        this._syncUnits = [];
       }
       this._currentRunId = msg.run_id || null;
+      this._currentSegIdx = Number.isFinite(Number(msg.seg)) ? Number(msg.seg) : 0;
+      this._burstStartCtxTime = null;
+      this._syncUnits = this._syncUnits.filter((u) => Number(u.seg ?? 0) !== this._currentSegIdx);
       this._audible = true;
       this._burstEnded = false;
-      this._playing = true;
+      this._notifyPlayback(true);
+      return;
+    }
+    if (msg.type === 'speak_sync') {
+      const units = Array.isArray(msg.units) ? msg.units : [];
+      if (units.length > 0 && this._audible) {
+        this._syncUnits = [...this._syncUnits, ...units];
+        this._startSyncLoop();
+      }
       return;
     }
     if (msg.type === 'speak_end') {
       this._burstEnded = true;
       if (this._activeSources.size === 0) {
-        this._playing = false;
+        this._notifyPlayback(false);
       }
       return;
     }
@@ -340,11 +423,15 @@ export class VoiceAudioSubscriber {
     const now = ctx.currentTime;
     if (this._playhead < now + 0.05) this._playhead = now + 0.05; // 首帧留点缓冲,防欠载
     const startAt = this._playhead;
+    if (this._burstStartCtxTime == null) {
+      this._burstStartCtxTime = startAt;
+      if (this._syncUnits.length > 0) this._startSyncLoop();
+    }
     this._activeSources.add(src);
     src.onended = () => {
       this._activeSources.delete(src);
       if (this._burstEnded && this._activeSources.size === 0) {
-        this._playing = false;
+        this._notifyPlayback(false);
       }
     };
     try { src.start(startAt); } catch { /* ctx 已关 */ }

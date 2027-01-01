@@ -359,6 +359,76 @@ def forget_message_index(conv_id: str, msg_id: str) -> None:
     r.zrem(_conv_msgs_key(conv_id), msg_id)
 
 
+def attach_message_audio_by_msg_id(conv_id: str, msg_id: str, audio_meta: dict[str, Any]) -> bool:
+    """把服务端 TTS 生成的音频信息按 msg_id 直接写入 assistant 消息的 ``metadata['audio']``。"""
+    msg = message_data.get_message(conv_id, msg_id)
+    if msg is None or msg.get("role") != "assistant":
+        return False
+    raw_meta = msg.get("metadata")
+    meta: dict[str, Any] = dict(cast(dict[str, Any], raw_meta)) if isinstance(raw_meta, dict) else {}
+    meta["audio"] = audio_meta
+    ok = message_data.update_message_metadata(conv_id, msg_id, meta)
+    if ok:
+        r = _redis()
+        if r is not None:
+            try:
+                r.delete(_msg_cache_key(conv_id, msg_id))
+            except Exception as e:
+                logger.warning("attach_message_audio_by_msg_id cache invalidate failed %s/%s: %s", conv_id, msg_id, e)
+    return ok
+
+
+def get_assistant_turn_messages(
+    conv_id: str,
+    *,
+    msg_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """按 canonical 顺序返回该条 assistant 气泡（同 run 或连续 assistant/tool 回合）内的全部 assistant 消息。"""
+    all_msgs = get_conv_messages(conv_id)
+    if not all_msgs:
+        return []
+    target_idx: Optional[int] = None
+    if msg_id:
+        for i, m in enumerate(all_msgs):
+            if str(m.get("_msg_id") or "") == str(msg_id) and m.get("role") == "assistant":
+                target_idx = i
+                break
+    if target_idx is None and run_id:
+        for i in range(len(all_msgs) - 1, -1, -1):
+            m = all_msgs[i]
+            if str(m.get("run_id") or "") == str(run_id) and m.get("role") == "assistant":
+                target_idx = i
+                break
+    if target_idx is None:
+        return []
+
+    target_msg = all_msgs[target_idx]
+    target_run = str(target_msg.get("run_id") or run_id or "").strip()
+
+    # 若有 run_id，优先按同 run_id 收集连续回合内全部 assistant 消息（与前端 coalesceAssistantTurn 对齐）
+    start = target_idx
+    while start > 0:
+        prev = all_msgs[start - 1]
+        role = prev.get("role")
+        if role not in ("assistant", "tool"):
+            break
+        if role == "assistant" and target_run and prev.get("run_id") and str(prev.get("run_id")) != target_run:
+            break
+        start -= 1
+    end = target_idx
+    while end + 1 < len(all_msgs):
+        nxt = all_msgs[end + 1]
+        role = nxt.get("role")
+        if role not in ("assistant", "tool"):
+            break
+        if role == "assistant" and target_run and nxt.get("run_id") and str(nxt.get("run_id")) != target_run:
+            break
+        end += 1
+
+    return [m for m in all_msgs[start : end + 1] if m.get("role") == "assistant"]
+
+
 def attach_message_audio(conv_id: str, run_id: str, audio_meta: dict[str, Any]) -> bool:
     """把服务端 TTS 生成的音频信息写进本 run 对应 assistant 消息的 ``metadata['audio']``。
 

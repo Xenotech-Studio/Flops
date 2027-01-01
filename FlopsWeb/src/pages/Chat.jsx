@@ -50,6 +50,8 @@ import {
   ConversationIdContext,
   ModelVisionContext,
   ToolCardDiagContext,
+  TtsPlaybackContext,
+  messageAudioController,
   // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
   //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
@@ -1165,9 +1167,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [voiceSuppressed, setVoiceSuppressed] = useState(false);
   const [voiceSuppressedBy, setVoiceSuppressedBy] = useState('');
   const [voiceConnState, setVoiceConnState] = useState('idle');
+  const [liveVoicePlayback, setLiveVoicePlayback] = useState({ playing: false, conversationId: '', runId: null });
+  const handleStopLiveVoice = useCallback(() => {
+    audioSubRef.current?.stop();
+    messageAudioController.clearLiveStreaming();
+    setLiveVoicePlayback({ playing: false, conversationId: '', runId: null });
+  }, []);
   const toggleTtsAutoplay = useCallback(() => {
     setTtsAutoplay(!ttsAutoplay); // 本机即时生效并持久化；下方 effect 据此连/断
   }, [ttsAutoplay, setTtsAutoplay]);
+  // 切换对话时停止旧对话的历史回放/选区朗读并清理高亮
+  useEffect(() => {
+    return () => {
+      if (conversationId) messageAudioController.stopForConversation(conversationId);
+    };
+  }, [conversationId]);
   // 连/断由 [ttsAutoplay, conversationId, token] 驱动：开启即订阅本对话音频，切会话带新 id 重连。
   // connect() 在开关点击引发的 effect 内运行，仍处用户手势的 sticky activation 窗口内，AudioContext 可 resume。
   useEffect(() => {
@@ -1175,6 +1189,8 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     setVoiceSuppressed(false);
     setVoiceSuppressedBy('');
     setVoiceConnState('idle');
+    setLiveVoicePlayback({ playing: false, conversationId: '', runId: null });
+    messageAudioController.clearLiveStreaming();
     if (ttsAutoplay && conversationId && token) {
       try {
         const sub = new VoiceAudioSubscriber({
@@ -1185,6 +1201,16 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           onStatusChange: ({ suppressed, suppressedBy }) => {
             setVoiceSuppressed(Boolean(suppressed));
             setVoiceSuppressedBy(suppressedBy || '');
+          },
+          onPlaybackChange: (snap) => {
+            setLiveVoicePlayback(snap || { playing: false, conversationId: '', runId: null });
+          },
+          onLiveSync: (sync) => {
+            if (sync?.playing) {
+              messageAudioController.updateLiveStreaming(sync);
+            } else {
+              messageAudioController.clearLiveStreaming();
+            }
           },
           // 音频落库完成推送：给该 run 的 assistant 消息即时注入 metadata.audio → 播放按钮立刻出现，
           // 不用等下次刷新（persist 是异步的，晚于流结束的 done-refetch）。
@@ -1205,6 +1231,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
     }
     return () => {
       if (audioSubRef.current) { audioSubRef.current.disconnect(); audioSubRef.current = null; }
+      messageAudioController.clearLiveStreaming();
     };
   }, [ttsAutoplay, conversationId, token]);
   useEffect(() => {
@@ -1320,6 +1347,83 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const handleShowMessageDetails = useCallback((msg) => {
     if (msg) setMessageDetailsTarget(msg);
   }, []);
+
+  const ttsPlaybackContextValue = useMemo(
+    () => ({
+      conversationId: conversationId || '',
+      synthesizeMessage: async ({ conversationId: cid, msgId, runId }) => {
+        const targetCid = String(cid || conversationId || '').trim();
+        const body = {
+          conversation_id: targetCid,
+          ...(msgId ? { msg_id: String(msgId) } : {}),
+          ...(runId ? { run_id: String(runId) } : {}),
+        };
+        if (conversation?.encrypted) {
+          const wire = await makeKConvWire(targetCid);
+          if (!wire) throw new Error('加密对话尚未解锁，请刷新或解锁后再朗读');
+          body.k_conv_wire = wire;
+        }
+        const resp = await fetch(`${API_BASE}/tts/messages/synthesize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+          let detail = `语音合成失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp.json();
+      },
+      synthesizeSelection: async ({ conversationId: cid, text }) => {
+        const targetCid = String(cid || conversationId || '').trim();
+        const resp = await fetch(`${API_BASE}/tts/selection/synthesize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          body: JSON.stringify({
+            text: String(text || ''),
+            ...(targetCid ? { conversation_id: targetCid } : {}),
+          }),
+        });
+        if (!resp.ok) {
+          let detail = `选区朗读失败（HTTP ${resp.status}）`;
+          try {
+            const errJson = await resp.json();
+            if (errJson?.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          throw new Error(detail);
+        }
+        return resp.json();
+      },
+      fetchBlob: async (url) => {
+        const resp = await fetch(`${API_BASE}/tts/blob?url=${encodeURIComponent(url)}`, {
+          headers: getAuthHeaders(),
+        });
+        if (!resp.ok) throw new Error(`音频代理拉取失败（HTTP ${resp.status}）`);
+        return new Uint8Array(await resp.arrayBuffer());
+      },
+      onAudioCached: ({ msgId, runId, audio }) => {
+        if (!audio || !Array.isArray(audio.segments) || audio.segments.length === 0) return;
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (!m || m.role !== 'assistant') return m;
+            const matchById = msgId && String(m._msg_id ?? '') === String(msgId);
+            const matchByRun = runId && String(m.run_id ?? '') === String(runId);
+            return matchById || matchByRun
+              ? { ...m, metadata: { ...(m.metadata || {}), audio } }
+              : m;
+          }),
+        );
+      },
+      onQuoteSelection: (refPayload) => {
+        if (refPayload) insertRefIntoComposer(refPayload);
+      },
+    }),
+    [conversationId, conversation?.encrypted, makeKConvWire, insertRefIntoComposer],
+  );
   /** 复制诊断资料弹窗（K_conv [+ K_agent] → flops-diag:v1 blob → clipboard） */
   const [diagModalOpen, setDiagModalOpen] = useState(false);
   const [attachmentsPreviewOpen, setAttachmentsPreviewOpen] = useState(false);
@@ -11469,6 +11573,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                         onClick={() => retryConversationLoad(attempt => attempt + 1)}>重试</button>
                     </div>
                   ) : null}
+                  <TtsPlaybackContext.Provider value={ttsPlaybackContextValue}>
                   <ChatMessagesThread
                     messagesEndRef={messagesEndRef}
                     virtualMessageListRef={virtualMessageListRef}
@@ -11529,7 +11634,10 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
                     landingLang={landingLang}
                     onOpenModelSettings={handleOpenModelSettings}
                     onRetryModelConfig={handleRetryModelConfig}
+                    liveVoicePlayback={liveVoicePlayback}
+                    onStopLiveVoice={handleStopLiveVoice}
                   />
+                  </TtsPlaybackContext.Provider>
                   {reloadPending ? (
                     <div className="chat-reload-pending-banner" aria-live="polite">
                       <span className="chat-reload-pending-banner__dot" />

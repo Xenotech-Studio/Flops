@@ -25,9 +25,18 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
-from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+from collections import deque
+from dataclasses import dataclass, replace
+from typing import Any, Deque, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
+from subsystems.tts_system.text_alignment import (
+    AlignmentUnit,
+    SessionAlignmentTracker,
+    SpeakableSegment,
+    build_alignment_manifest,
+    extract_speakable_segments,
+    merge_precisions,
+)
 from subsystems.tts_system.voices import resolve_user_tts_settings
 from subsystems.tts_system.volc_client import VolcTTSSession, VolcTTSSettings
 
@@ -351,45 +360,124 @@ class RunTtsSynthesizer:
 
         self._buf = ""                       # 未成句的尾巴（切句用）
         self._buf_text_seq = 0               # 未成句文本中首个 token 的序号
-        self._text_q: "asyncio.Queue[Any]" = asyncio.Queue()  # (文本, 首 token 序号) 或 _SENTINEL
+        self._buf_raw_start_u16 = 0          # 当前 _buf 在当前 block 中的 UTF-16 起点
+        self._block_idx = 0                  # 当前正文块序号（工具调用后递进，匹配 UI coalesced text blocks）
+        self._block_raw_u16 = 0              # 当前 block 已累计原始文本 UTF-16 长度
+        self._raw_blocks: List[str] = [""]   # 每个 text block 的原始 Markdown 文本（用于对齐哈希与偏移）
+        self._in_fence: Optional[Tuple[str, int]] = None  # 跨行流式围栏代码块状态
+        self._line_buf = ""                  # 行缓冲，用于精准检测流式代码块开关
+        self._text_q: "asyncio.Queue[Any]" = asyncio.Queue()  # (spoken_text, 首 token 序号) 或 _SENTINEL
+        self._seg_meta_q: "Deque[SpeakableSegment]" = deque() # 与 _text_q 一一对应的 SpeakableSegment 元信息
         self._started = False                # drain task 已起
         self._disabled = False               # 无订阅者 / 未配置 / 出错 → 停用
         self._finished_feeding = False       # 文本流已收尾
         self._aborted = False                # 被同对话新 run 抢占
         self._task: "Optional[asyncio.Task[None]]" = None
 
-        # 音频落库（非加密对话）：每 burst 合成完 → mp3 → COS → 挂到 assistant 消息 metadata。
-        self._persist_audio: Optional[bool] = None   # None=未判定；_run 里查一次（非加密才开）
-        self._audio_urls: list[str] = []             # 本 run 已上传的各 burst 音频 URL（累积）
+        # 音频落库与对齐累积（跨 burst 合并）：每 burst 合成完 → mp3 + alignment → COS → 挂到 assistant 消息。
+        self._persist_audio: Optional[bool] = None   # None=未判定；_run 里查一次（非加密/加密均支持）
+        self._audio_urls: List[str] = []             # 本 run 已上传的各 burst 音频 URL（累积）
+        self._burst_durations_ms: List[int] = []     # 每个已上传 burst 的时长（ms）
+        self._all_units: List[AlignmentUnit] = []    # 跨 burst 累积的音文对齐单元
+        self._burst_precisions: List[str] = []       # 每个 burst 的对齐精度
+        self._burst_counter = 0                      # 已启动的 burst/segment 编号（0, 1, 2...）
+        self._active_tracker: Optional[SessionAlignmentTracker] = None
         self._persist_lock = asyncio.Lock()          # 串行化各 burst 的编码/上传/落库，保证 segment 有序
         self._persist_tasks: "Set[asyncio.Task[None]]" = set()  # 持有 fire-and-forget 落库任务引用，防 GC
 
-    # -------- 供 server.py 调用（同步非阻塞，token 循环里安全）--------
+    @staticmethod
+    def _utf16_len(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
+
+    def next_block(self) -> None:
+        """工具调用后切到下一个正文块，保证多段 text block 与前端气泡 block_idx 一一对应。"""
+        if self._disabled or self._aborted or self._finished_feeding:
+            return
+        if self._buf.strip():
+            self._flush_buffer(self._buf_text_seq)
+        else:
+            self._buf = ""
+        if self._raw_blocks[self._block_idx]:
+            self._block_idx += 1
+            self._raw_blocks.append("")
+            self._block_raw_u16 = 0
+            self._buf_raw_start_u16 = 0
+            self._in_fence = None
+            self._line_buf = ""
+
+    # -------- 供 server.py / flops_runner.py 调用（同步非阻塞，token 循环里安全）--------
     def feed(self, token: str) -> None:
-        """喂一个 LLM 文本 token（可为半句/多句）。凑满整句即入队。"""
+        """喂一个 LLM 文本 token（可为半句/多句）。清洗 Markdown 后按句入队，同时保留原文 UTF-16 偏移。"""
         if self._disabled or self._aborted or self._finished_feeding or not token:
             return
         text_seq = self._hub.mark_text()
-        if not self._buf.strip():
+        self._raw_blocks[self._block_idx] += token
+        if not self._buf:
+            self._buf_raw_start_u16 = self._block_raw_u16
+            self._buf_text_seq = text_seq
+        elif not self._buf.strip():
             self._buf_text_seq = text_seq
         self._buf += token
+        self._block_raw_u16 += self._utf16_len(token)
+
+        # 流式围栏代码块保护：处于 ``` / ~~~ 内时不喂给火山，等闭合后再切句
+        if "```" in self._buf or "~~~" in self._buf or self._in_fence is not None:
+            if "\n" not in self._buf:
+                return
+            lines = self._buf.splitlines(keepends=True)
+            # 保留最后一行（可能未换行完成）
+            if not self._buf.endswith("\n"):
+                tail = lines.pop()
+            else:
+                tail = ""
+            consumed_len = 0
+            for ln in lines:
+                ln_u16 = self._utf16_len(ln)
+                st = ln.strip()
+                m = None
+                if st.startswith("```") or st.startswith("~~~"):
+                    marker = st[:3]
+                    cnt = 0
+                    while cnt < len(st) and st[cnt] == marker[0]:
+                        cnt += 1
+                    rest = st[cnt:].strip()
+                    m = (marker[0], cnt, rest)
+                if self._in_fence is not None:
+                    if m and m[0] == self._in_fence[0] and m[1] >= self._in_fence[1] and not m[2]:
+                        self._in_fence = None
+                elif m is not None:
+                    self._in_fence = (m[0], m[1])
+                else:
+                    self._enqueue_raw_chunk(ln, self._buf_raw_start_u16 + consumed_len, self._buf_text_seq)
+                consumed_len += ln_u16
+            self._buf = tail
+            self._buf_raw_start_u16 += consumed_len
+            self._buf_text_seq = text_seq
+            return
+
         idx = self._last_boundary_index(self._buf)
         if idx >= 0:
             complete = self._buf[: idx + 1]
-            self._buf = self._buf[idx + 1 :]
-            self._enqueue_sentence(complete, self._buf_text_seq)
-            # 上次留下的尾巴没有标点，本次切句后的余量都来自当前 token。
+            rem = self._buf[idx + 1 :]
+            complete_u16 = self._utf16_len(complete)
+            self._enqueue_raw_chunk(complete, self._buf_raw_start_u16, self._buf_text_seq)
+            self._buf = rem
+            self._buf_raw_start_u16 += complete_u16
             self._buf_text_seq = text_seq
+
+    def _flush_buffer(self, text_seq: int) -> None:
+        tail = self._buf
+        start_u16 = self._buf_raw_start_u16
+        self._buf = ""
+        if self._in_fence is None and tail.strip():
+            self._enqueue_raw_chunk(tail, start_u16, text_seq)
 
     def finish(self) -> None:
         """文本流结束：把残余半句也入队，再放哨兵通知合成侧收尾。"""
         if self._disabled or self._aborted or self._finished_feeding:
             return
         self._finished_feeding = True
-        tail = self._buf
-        self._buf = ""
-        if tail.strip():
-            self._enqueue_sentence(tail, self._buf_text_seq)
+        self._flush_buffer(self._buf_text_seq)
         try:
             self._text_q.put_nowait(_SENTINEL)
         except Exception:
@@ -409,13 +497,29 @@ class RunTtsSynthesizer:
         self._registry.pop_if(self._key, self)
 
     # -------- 内部 --------
-    def _enqueue_sentence(self, text: str, text_seq: int) -> None:
-        t = text.strip()
+    def _enqueue_raw_chunk(self, raw_chunk: str, base_u16: int, text_seq: int) -> None:
+        segs = extract_speakable_segments(raw_chunk, block_idx=self._block_idx)
+        for seg in segs:
+            adjusted = SpeakableSegment(
+                block_idx=self._block_idx,
+                para_idx=seg.para_idx,
+                raw_start=base_u16 + seg.raw_start,
+                raw_end=base_u16 + seg.raw_end,
+                spoken_text=seg.spoken_text,
+                char_map=[base_u16 + o for o in seg.char_map],
+            )
+            self._enqueue_segment(adjusted, text_seq)
+
+    def _enqueue_segment(self, seg: SpeakableSegment, text_seq: int) -> None:
+        t = seg.spoken_text.strip()
         if not t:
             return
         try:
+            self._seg_meta_q.append(seg)
             self._text_q.put_nowait((t, text_seq))
         except Exception:
+            if self._seg_meta_q:
+                self._seg_meta_q.pop()
             return
         if not self._started:
             self._started = True
@@ -468,7 +572,18 @@ class RunTtsSynthesizer:
 
             while not self._aborted and not self._disabled:
                 first_text, first_text_seq = first
-                run_done = await self._synthesize_burst(lock, settings, sr, first_text, first_text_seq)
+                first_seg = (
+                    self._seg_meta_q.popleft()
+                    if self._seg_meta_q
+                    else SpeakableSegment(
+                        block_idx=self._block_idx,
+                        para_idx=0,
+                        raw_start=0,
+                        raw_end=len(str(first_text)),
+                        spoken_text=str(first_text),
+                    )
+                )
+                run_done = await self._synthesize_burst(lock, settings, sr, first_seg, first_text_seq)
                 if run_done or self._disabled or self._aborted:
                     break
                 # 结束标记可能已被发送侧读走，随后接收侧才报错。
@@ -488,19 +603,74 @@ class RunTtsSynthesizer:
         finally:
             self._registry.pop_if(self._key, self)
 
-    def _spawn_audio_persist(self, pcm: bytes, sr: int) -> None:
-        """后台落库一段 burst 音频（fire-and-forget）。_persist_lock 串行化，保证多 burst 的
-        segment 顺序累积；异常全吞，绝不影响 TTS/LLM。"""
+    def _spawn_audio_persist(
+        self,
+        pcm: bytes,
+        sr: int,
+        *,
+        burst_units: List[AlignmentUnit],
+        burst_precision: str,
+        speaker: str,
+        speech_rate: int,
+    ) -> None:
+        """后台落库一段 burst 音频与累积音文映射（fire-and-forget）。_persist_lock 串行化，保证多 burst 的
+        segment 与对齐单元顺序累积；异常全吞，绝不影响 TTS/LLM。"""
+        raw_blocks_snapshot = list(self._raw_blocks)
+        burst_dur_ms = int(round(len(pcm) / (max(1, sr) * 2) * 1000.0))
+
         async def _job() -> None:
             try:
                 from subsystems.tts_system import audio_persist
                 async with self._persist_lock:
+                    seg_idx = len(self._audio_urls)
+                    unit_offset = len(self._all_units)
+                    reindexed_units = [
+                        AlignmentUnit(
+                            unit_idx=unit_offset + i,
+                            seg_idx=seg_idx,
+                            block_idx=u.block_idx,
+                            para_idx=u.para_idx,
+                            raw_start=u.raw_start,
+                            raw_end=u.raw_end,
+                            start_ms=u.start_ms,
+                            end_ms=u.end_ms,
+                            precision=u.precision,
+                        )
+                        for i, u in enumerate(burst_units)
+                    ]
+                    candidate_units = list(self._all_units) + reindexed_units
+                    candidate_durs = list(self._burst_durations_ms) + [burst_dur_ms]
+                    candidate_precs = list(self._burst_precisions) + [burst_precision]
+                    manifest = (
+                        build_alignment_manifest(
+                            blocks=raw_blocks_snapshot,
+                            speaker=speaker,
+                            speech_rate=speech_rate,
+                            segment_durations_ms=candidate_durs,
+                            units=candidate_units,
+                            precision=merge_precisions(candidate_precs),
+                        )
+                        if candidate_units
+                        else None
+                    )
                     audio_meta = await audio_persist.persist_burst_audio(
-                        self._user_id, self._conversation_id, self._run_id,
-                        pcm, sr, self._audio_urls, self._k_conv,
+                        self._user_id,
+                        self._conversation_id,
+                        self._run_id,
+                        pcm,
+                        sr,
+                        self._audio_urls,
+                        self._k_conv,
+                        alignment_manifest=manifest,
+                        durations_ms=candidate_durs,
+                        speaker=speaker,
+                        speech_rate=speech_rate,
                     )
                     if audio_meta:
                         self._audio_urls = list(audio_meta.get("segments") or [])
+                        self._burst_durations_ms = candidate_durs
+                        self._all_units = candidate_units
+                        self._burst_precisions = candidate_precs
                         # 落库完成 → 推 audio_saved 控制帧给本对话订阅者，前端即时点亮播放按钮（不用刷新）
                         try:
                             self._hub.publish(
@@ -518,10 +688,17 @@ class RunTtsSynthesizer:
         self._persist_tasks.add(t)
         t.add_done_callback(self._persist_tasks.discard)
 
-    async def _feed_burst(self, first_text: str, session: Optional[VolcTTSSession]) -> bool:
+    async def _feed_burst(
+        self,
+        first_seg: SpeakableSegment,
+        session: Optional[VolcTTSSession],
+    ) -> bool:
         """按静默窗口收尾；没有接收端时也用相同边界丢弃旧段。"""
+        tracker = self._active_tracker
         if session is not None:
-            await session.send_text(first_text)
+            if tracker is not None:
+                tracker.record_fed(first_seg)
+            await session.send_text(first_seg.spoken_text)
         saw_sentinel = False
         while True:
             try:
@@ -531,17 +708,30 @@ class RunTtsSynthesizer:
             if item is _SENTINEL:
                 saw_sentinel = True
                 break
+            seg = self._seg_meta_q.popleft() if self._seg_meta_q else None
             if session is not None:
                 text, _ = item
-                await session.send_text(text)
+                if tracker is not None:
+                    tracker.record_fed(
+                        seg
+                        if seg is not None
+                        else SpeakableSegment(
+                            block_idx=self._block_idx,
+                            para_idx=0,
+                            raw_start=0,
+                            raw_end=len(str(text)),
+                            spoken_text=str(text),
+                        )
+                    )
+                await session.send_text(str(text))
         if session is not None:
             await session.finish()
         return saw_sentinel
 
     async def _synthesize_burst(
-        self, lock: asyncio.Lock, settings: VolcTTSSettings, sr: int, first_text: str, first_text_seq: int
+        self, lock: asyncio.Lock, settings: VolcTTSSettings, sr: int, first_seg: SpeakableSegment, first_text_seq: int
     ) -> bool:
-        """跑一个 agent 循环的合成：抢档 → 建连 → 发文本（含 first_text）→ 静默 grace 收尾 → 播放
+        """跑一个 agent 循环的合成：抢档 → 建连 → 发文本（含 first_seg）→ 静默 grace 收尾 → 播放
         延时 → 放档。返回 True 表示本 burst 末尾收到 _SENTINEL（整 run 结束）。"""
         session: Optional[VolcTTSSession] = None
         slot_held = False
@@ -550,6 +740,8 @@ class RunTtsSynthesizer:
         cancelled = False        # 被 abort（regen 抢占）→ 收尾跳过播放延时，让新 run 立刻接手
         total_bytes = 0          # 本 burst 已扇出的 PCM 总字节数，用于按播放时长延时放档
         burst_pcm: List[bytes] = []  # 本 burst 扇出的 PCM（仅落库开启时累积），burst 结束后编码上传
+        burst_seg_idx = self._burst_counter
+        tracker = SessionAlignmentTracker(seg_idx=burst_seg_idx, sample_rate=sr)
         try:
             # 抢说话档：一个 burst 一抢。首句已在队列、马上建连合成。
             await lock.acquire()
@@ -564,56 +756,114 @@ class RunTtsSynthesizer:
                 # 只有恢复连接的手机想听，整段跳过。让其他对话先用说话档。
                 lock.release()
                 slot_held = False
-                return await self._feed_burst(first_text, None)
-            # 本段后续文本按 FIFO 追加，火山 PCM 不提供句子边界。整段沿用首文本序号，
-            # 避免把旧句和新句混在同一段时，把旧音频从段中间交给重连的手机。
+                return await self._feed_burst(first_seg, None)
+            self._burst_counter += 1
             self._hub.begin_burst(self._user_id, self._conversation_id, first_text_seq)
             burst_started = True
-            session = VolcTTSSession(settings, uid=self._user_id)
+            rid = str(getattr(settings, "resource_id", "") or "")
+            use_subtitle = "2.0" in rid.lower()
+            burst_settings: VolcTTSSettings = (
+                replace(settings, enable_subtitle=use_subtitle)
+                if type(settings) is VolcTTSSettings
+                else settings
+            )
+            session = VolcTTSSession(burst_settings, uid=self._user_id)
             await asyncio.wait_for(session.connect(), timeout=_CONNECT_TIMEOUT)
 
             self._hub.publish(
                 self._user_id, self._conversation_id,
-                AudioFrame(kind="speak_start", run_id=self._run_id, sample_rate=sr),
+                AudioFrame(
+                    kind="speak_start",
+                    run_id=self._run_id,
+                    sample_rate=sr,
+                    meta={"seg": burst_seg_idx},
+                ),
             )
             speak_started = True
 
             async def _receiver() -> None:
                 nonlocal total_bytes
+                seen_subtitle_in_burst = False
+                seen_sentence_event = False
                 async for ev in session.events():
                     if ev.kind == "audio" and ev.audio:
                         total_bytes += len(ev.audio)
+                        tracker.on_audio_bytes(len(ev.audio))
                         self._hub.publish(
                             self._user_id, self._conversation_id,
                             AudioFrame(kind="audio", run_id=self._run_id, audio=ev.audio, sample_rate=sr),
                         )
                         if self._persist_audio:
                             burst_pcm.append(ev.audio)  # 落库用：攒本 burst 全部 PCM
+                    elif ev.kind == "sentence_start":
+                        seen_sentence_event = True
+                        tracker.on_sentence_start()
+                    elif ev.kind == "sentence_end":
+                        seen_sentence_event = True
+                        tracker.on_sentence_end(ev.text)
+                    elif ev.kind == "subtitle":
+                        seen_subtitle_in_burst = True
+                        live_units = tracker.on_subtitle(ev.text, ev.payload)
+                        if live_units:
+                            self._hub.publish(
+                                self._user_id,
+                                self._conversation_id,
+                                AudioFrame(
+                                    kind="speak_sync",
+                                    run_id=self._run_id,
+                                    meta={"seg": burst_seg_idx, "units": [u.to_dict() for u in live_units]},
+                                ),
+                            )
+                # 若服务端下发了句边界(350/351)但无 subtitle(364)（如语言不支持），仍用 PCM 句界补发同步提示
+                if not seen_subtitle_in_burst and seen_sentence_event and total_bytes > 0:
+                    fb_units, _ = tracker.finalize()
+                    if fb_units:
+                        self._hub.publish(
+                            self._user_id,
+                            self._conversation_id,
+                            AudioFrame(
+                                kind="speak_sync",
+                                run_id=self._run_id,
+                                meta={"seg": burst_seg_idx, "units": [u.to_dict() for u in fb_units]},
+                            ),
+                        )
 
-            sender = asyncio.create_task(self._feed_burst(first_text, session))
+            self._active_tracker = tracker
+            sender = asyncio.create_task(self._feed_burst(first_seg, session))
             receiver = asyncio.create_task(_receiver())
             try:
                 saw_sentinel, _ = await asyncio.gather(sender, receiver)
             finally:
+                self._active_tracker = None
                 # gather 遇异常会先返回，释放说话档前必须等同段另一侧停下。
                 for task in (sender, receiver):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(sender, receiver, return_exceptions=True)
-            # 本 burst 合成完：非加密对话 → 后台编码 mp3 + 上传 COS + 挂到 assistant 消息（不占说话档）。
+            # 本 burst 合成完：后台编码 mp3 + 音文映射 + 上传 COS + 挂到 assistant 消息（不占说话档）。
             if self._persist_audio and burst_pcm:
-                self._spawn_audio_persist(b"".join(burst_pcm), sr)
+                final_units, final_precision = tracker.finalize()
+                self._spawn_audio_persist(
+                    b"".join(burst_pcm),
+                    sr,
+                    burst_units=final_units,
+                    burst_precision=final_precision,
+                    speaker=str(getattr(settings, "speaker", "") or ""),
+                    speech_rate=int(getattr(settings, "speech_rate", 0) or 0),
+                )
             return saw_sentinel
         except asyncio.CancelledError:
-            # abort（regen 抢占 / 用户点打断）：不再往下合成；speak_end 在 finally 补发让客户端收段，
-            # 且跳过播放延时。本 burst 已扇出的部分 PCM（已发给客户端、已播过）也落库 + 发 audio_saved：
-            # 否则这条被打断的 assistant 消息 metadata.audio 为空 → 前端 segments.length===0 → 播放按钮
-            # 消失（明明有可回放的音频却点不亮）。落库走 fire-and-forget（不阻塞、不占说话档，锁在 finally
-            # 立即释放让排队对话接手），audio_saved 待落库完成后才发。若本 burst 一段 PCM 都没收到
-            # （burst_pcm 空）则不落不推——没有可回放的东西。
             cancelled = True
             if self._persist_audio and burst_pcm:
-                self._spawn_audio_persist(b"".join(burst_pcm), sr)
+                final_units, final_precision = tracker.finalize()
+                self._spawn_audio_persist(
+                    b"".join(burst_pcm),
+                    sr,
+                    burst_units=final_units,
+                    burst_precision=final_precision,
+                    speaker=str(getattr(settings, "speaker", "") or ""),
+                    speech_rate=int(getattr(settings, "speech_rate", 0) or 0),
+                )
             raise
         except Exception as e:
             logger.warning(

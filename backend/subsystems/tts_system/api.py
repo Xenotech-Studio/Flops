@@ -27,9 +27,11 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Set,
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
 
 from infra import redis_clients
+from subsystems.tts_system import on_demand as tts_on_demand
 from subsystems.tts_system.voices import (
     VOICE_PREVIEW_TEXT,
     build_voices_payload,
@@ -108,6 +110,72 @@ async def list_tts_voices(
 ) -> Dict[str, Any]:
     """返回当前服务端支持的豆包朗读音色目录及该账号当前的音色偏好。"""
     return await asyncio.to_thread(build_voices_payload, user_id)
+
+
+class SynthesizeMessageRequest(BaseModel):
+    conversation_id: str
+    msg_id: Optional[str] = None
+    run_id: Optional[str] = None
+    k_conv_wire: Optional[str] = None
+    force: bool = False
+
+
+class SynthesizeSelectionRequest(BaseModel):
+    text: str
+    conversation_id: Optional[str] = None
+
+
+@router.post("/api/tts/messages/synthesize")
+async def synthesize_message_tts(
+    body: SynthesizeMessageRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """历史 AI 回复按需查缓存 / 即时合成并落库复用。"""
+    return await tts_on_demand.synthesize_message_audio(
+        user_id,
+        conversation_id=body.conversation_id,
+        msg_id=body.msg_id,
+        run_id=body.run_id,
+        k_conv_wire=body.k_conv_wire,
+        force=body.force,
+    )
+
+
+@router.post("/api/tts/selection/synthesize")
+async def synthesize_selection_tts(
+    body: SynthesizeSelectionRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """选中文本片段即时合成（无落盘、无明文日志、不覆盖全文缓存）。"""
+    return await tts_on_demand.synthesize_selection_audio(
+        user_id,
+        text=body.text,
+        conversation_id=body.conversation_id,
+    )
+
+
+@router.get("/api/tts/blob")
+async def proxy_user_tts_blob(
+    url: str = Query(..., description="该用户自己的 TTS COS 对象 URL"),
+    user_id: str = Depends(get_current_user_id),
+) -> Response:
+    """鉴权代理读取当前用户的 TTS 音频或对齐文件（绕开跨源限制并校验账号路径隔离）。"""
+    safe_url, content_type = tts_on_demand.validate_user_tts_blob_url(user_id, url)
+
+    def _fetch() -> bytes:
+        import requests
+
+        resp = requests.get(safe_url, timeout=(10, 30), proxies={})
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"TTS blob fetch failed ({resp.status_code})")
+        return resp.content
+
+    data = await asyncio.to_thread(_fetch)
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.get("/api/tts/preview.mp3")
@@ -375,9 +443,24 @@ async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame: "
     if frame.kind == "audio":
         await websocket.send_bytes(frame.audio)
     elif frame.kind == "speak_start":
+        payload: Dict[str, Any] = {
+            "type": "speak_start",
+            "conversation_id": conversation_id,
+            "run_id": frame.run_id,
+            "sample_rate": frame.sample_rate,
+        }
+        if frame.meta and "seg" in frame.meta:
+            payload["seg"] = frame.meta["seg"]
+        await websocket.send_json(payload)
+    elif frame.kind == "speak_sync":
+        # 实时音文同步帧：供客户端按声卡播放时钟高亮当前朗读句/段。
         await websocket.send_json(
-            {"type": "speak_start", "conversation_id": conversation_id,
-             "run_id": frame.run_id, "sample_rate": frame.sample_rate}
+            {
+                "type": "speak_sync",
+                "conversation_id": conversation_id,
+                "run_id": frame.run_id,
+                **(frame.meta or {}),
+            }
         )
     elif frame.kind == "speak_end":
         await websocket.send_json(

@@ -4613,11 +4613,19 @@ app.include_router(_r_beacon.router)  # 设备信标：四端实时在线目录�
 
 # 子系统需要的 agent 层函数在这里注入（子系统不 import agent 层，分层见 docs/devdoc/BACKEND-LAYOUT.md）
 from subsystems.tts_system import audio_persist as _audio_persist
+from subsystems.tts_system import on_demand as _tts_on_demand
 from subsystems.resource_node_system import api as _resource_node_api
 from agent.llm_system.model_runtime_params import get_model_runtime_params as _get_model_runtime_params
+from agent.conversation_system.message_crypto import decrypt_message_for_use as _decrypt_message_for_use
 _audio_persist.configure(
     get_conversation=hybrid_store.get_conversation,
     attach_message_audio=hybrid_store.attach_message_audio,
+    attach_message_audio_by_msg_id=hybrid_store.attach_message_audio_by_msg_id,
+)
+_tts_on_demand.configure(
+    get_conversation=hybrid_store.get_conversation,
+    get_assistant_turn_messages=hybrid_store.get_assistant_turn_messages,
+    decrypt_message=_decrypt_message_for_use,
 )
 _resource_node_api.configure(runtime_params_lookup=_get_model_runtime_params)
 from agent.realtime_system import (

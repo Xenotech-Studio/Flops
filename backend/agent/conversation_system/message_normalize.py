@@ -876,6 +876,8 @@ def _flops_ref_kind_label(kind: str) -> str:
         return "Flops 对话"
     if kind == "conversation_message":
         return "Flops 消息/工作"
+    if kind == "conversation_message_selection":
+        return "对话回复片段"
     if kind in ("flowdoc_full", "flowdoc_selection"):
         return "FlowDoc 文档"
     if kind in ("local_file_full", "local_file_lines"):
@@ -958,6 +960,8 @@ def _flops_ref_excerpt_attrs(r: Dict[str, Any]) -> str:
         "term_id", "term_name", "anchor_sha256", "anchor_nth_from_end", "cwd",
         # cobrowser：window_id 是身份，其余是引用那一刻的观测属性（用于漂移检测/降级）
         "window_id", "executor_id", "scroll_ratio",
+        # conversation_message_selection：对话内局部消息选区锚点
+        "conversation_id", "msg_id", "run_id", "message_role", "block_idx", "raw_start", "raw_end",
     ):
         sv = source.get(sk)
         if sv is None or sv == "":

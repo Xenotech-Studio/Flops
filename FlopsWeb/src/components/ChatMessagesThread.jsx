@@ -65,7 +65,9 @@ function areChatMessagesThreadPropsEqual(prev, next) {
     prev.selectedModelLabel === next.selectedModelLabel &&
     prev.landingLang === next.landingLang &&
     prev.onOpenModelSettings === next.onOpenModelSettings &&
-    prev.onRetryModelConfig === next.onRetryModelConfig
+    prev.onRetryModelConfig === next.onRetryModelConfig &&
+    prev.liveVoicePlayback === next.liveVoicePlayback &&
+    prev.onStopLiveVoice === next.onStopLiveVoice
   );
 }
 
@@ -121,6 +123,8 @@ function ChatMessagesThreadInner({
   landingLang,
   onOpenModelSettings,
   onRetryModelConfig,
+  liveVoicePlayback = null,
+  onStopLiveVoice = null,
 }) {
   const referenceExecutorContext = useMemo(
     () => ({ executorDeviceNames: conversation?.executor_device_names }),
@@ -176,6 +180,12 @@ function ChatMessagesThreadInner({
             continueAgentDisabled={regenOpts?.continueAgentDisabled}
             audio={regenOpts?.audio}
             audioConversationId={conversationId}
+            audioMessageId={regenOpts?.audioMessageId || ''}
+            audioRunId={regenOpts?.audioRunId || ''}
+            audioBlockIdx={regenOpts?.audioBlockIdx ?? 0}
+            audioCanSynthesize={Boolean(regenOpts?.audioCanSynthesize)}
+            audioLiveStreaming={Boolean(regenOpts?.audioLiveStreaming)}
+            onAudioStopLive={regenOpts?.onAudioStopLive}
             usageHint={usageHint || undefined}
             usageHoverTitle={usageHoverTitle || undefined}
             compressHint={compressHint || undefined}
@@ -354,6 +364,8 @@ function ChatMessagesThreadInner({
           onShowMessageDetails={onShowMessageDetails}
           onOpenSubagentView={onOpenSubagentView}
           onOpenConversation={onOpenConversation}
+          liveVoicePlayback={liveVoicePlayback}
+          onStopLiveVoice={onStopLiveVoice}
         />
       )}
       <div ref={messagesEndRef} />

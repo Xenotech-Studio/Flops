@@ -4893,6 +4893,12 @@ class FlopsRunner(Runner):
     @override
     async def on_tool_executing(self, call: Any, index: int) -> None:
         """产品 tool_start 帧 + 流打开 ToolResultDelta（紧随 ToolExecuting 之后）。"""
+        tts = self.tts_synth
+        if tts is not None and hasattr(tts, "next_block"):
+            try:
+                tts.next_block()
+            except Exception:
+                pass
         tool_name = call.function.name
         from agent.tools.computer_use_visual_lifecycle import (
             clear_run as clear_computer_use_visual_run,

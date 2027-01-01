@@ -73,6 +73,7 @@ EVENT_TASK_REQUEST = 200
 EVENT_TTS_SENTENCE_START = 350
 EVENT_TTS_SENTENCE_END = 351
 EVENT_TTS_RESPONSE = 352
+EVENT_TTS_SUBTITLE = 364
 
 
 def _client_header() -> bytes:
@@ -206,4 +207,6 @@ def parse_server_frame(data: bytes) -> ServerFrame:
         return ServerFrame(kind="sentence_start", event=event, session_id=session_id, payload=payload)
     if event == EVENT_TTS_SENTENCE_END:
         return ServerFrame(kind="sentence_end", event=event, session_id=session_id, payload=payload)
+    if event == EVENT_TTS_SUBTITLE:
+        return ServerFrame(kind="subtitle", event=event, session_id=session_id, payload=payload)
     return ServerFrame(kind="other", event=event, session_id=session_id, payload=payload)

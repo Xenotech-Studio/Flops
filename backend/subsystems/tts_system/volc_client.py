@@ -21,10 +21,14 @@ import asyncio
 import logging
 import os
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Optional
 
 from subsystems.tts_system import volc_protocol as proto
+
+
+def _empty_payload() -> Dict[str, Any]:
+    return {}
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,7 @@ class VolcTTSSettings:
     sample_rate: int = DEFAULT_SAMPLE_RATE
     speech_rate: int = 0               # 语速 [-50,100],0 为默认
     loudness_rate: int = 0             # 音量 [-50,100],0 为默认
+    enable_subtitle: bool = False      # 豆包 TTS 2.0 字幕时间戳开关（event=364 TTSSubtitle）
 
     @classmethod
     def from_config(cls) -> "VolcTTSSettings":
@@ -115,10 +120,11 @@ class VolcTTSSettings:
 class TTSEvent:
     """一次服务端回包归一化后的事件。"""
 
-    kind: str                 # "audio" | "sentence_start" | "sentence_end" | "done"
+    kind: str                 # "audio" | "sentence_start" | "sentence_end" | "subtitle" | "done"
     audio: bytes = b""        # kind=audio 时为原始音频字节(s16le PCM)
-    text: str = ""            # kind=sentence_start 时为该句文本
+    text: str = ""            # kind=sentence_start / sentence_end / subtitle 时的句文本
     is_last: bool = False     # kind=done 时为 True
+    payload: Dict[str, Any] = field(default_factory=_empty_payload)
 
 
 class VolcTTSError(Exception):
@@ -151,15 +157,18 @@ class VolcTTSSession:
         self._closed = False
 
     def _req_params(self, text: str = "") -> Dict[str, Any]:
+        audio_params: Dict[str, Any] = {
+            "format": self.settings.audio_format,
+            "sample_rate": int(self.settings.sample_rate),
+            "speech_rate": int(self.settings.speech_rate),
+            "loudness_rate": int(self.settings.loudness_rate),
+        }
+        if self.settings.enable_subtitle:
+            audio_params["enable_subtitle"] = True
         return {
             "text": text,
             "speaker": self.settings.speaker,
-            "audio_params": {
-                "format": self.settings.audio_format,
-                "sample_rate": int(self.settings.sample_rate),
-                "speech_rate": int(self.settings.speech_rate),
-                "loudness_rate": int(self.settings.loudness_rate),
-            },
+            "audio_params": audio_params,
         }
 
     def _payload(self, event: int, text: str = "") -> Dict[str, Any]:
@@ -287,10 +296,25 @@ class VolcTTSSession:
                     yield TTSEvent(kind="audio", audio=frame.audio)
                 continue
             if frame.kind == "sentence_start":
-                yield TTSEvent(kind="sentence_start", text=str(frame.payload.get("text", "")))
+                yield TTSEvent(
+                    kind="sentence_start",
+                    text=str(frame.payload.get("text", "")),
+                    payload=frame.payload,
+                )
                 continue
             if frame.kind == "sentence_end":
-                yield TTSEvent(kind="sentence_end")
+                yield TTSEvent(
+                    kind="sentence_end",
+                    text=str(frame.payload.get("text", "")),
+                    payload=frame.payload,
+                )
+                continue
+            if frame.kind == "subtitle":
+                yield TTSEvent(
+                    kind="subtitle",
+                    text=str(frame.payload.get("text", "")),
+                    payload=frame.payload,
+                )
                 continue
             if frame.kind == "session_finished":
                 yield TTSEvent(kind="done", is_last=True)
