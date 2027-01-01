@@ -505,7 +505,8 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                             audioBlockCount: Math.max(1, totalTextBlocks),
                             audioShowButton: false,
                             audioCanSynthesize: false,
-                            audioLiveStreaming: false,
+                            audioLiveStreaming,
+                            onAudioStopLive: onStopLiveVoice,
                           }
                       : null;
                   const usageHintForBlock =
@@ -632,20 +633,43 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             <div className="assistant-continue-stream" aria-live="polite">
               {streamBlocksForRender.length > 0 || trailingThinkingText ? (
                 <div className="tool-cards-wrap">
-                  {streamBlocksForRender.map((block, blockIdx) =>
-                    renderBlock(
-                      block,
-                      blockIdx,
-                      'stream-cont',
-                      null,
-                      undefined,
-                      undefined,
-                      null,
-                      null,
-                      null,
-                      onActivateCowriterFromDoc,
-                    ),
-                  )}
+                  {(() => {
+                    const liveStreamRunId =
+                      liveVoicePlayback?.playing &&
+                      liveVoicePlayback.runId != null &&
+                      String(liveVoicePlayback.conversationId || '') === String(conversationId || '')
+                        ? String(liveVoicePlayback.runId)
+                        : '';
+                    const totalStreamTextBlocks = streamBlocksForRender.filter((b) => b?.type === 'text').length;
+                    let streamTextCounter = 0;
+                    return streamBlocksForRender.map((block, blockIdx) => {
+                      const sTextIdx = block?.type === 'text' ? streamTextCounter++ : -1;
+                      const streamRegenOpts =
+                        block?.type === 'text' && liveStreamRunId
+                          ? {
+                              audioRunId: liveStreamRunId,
+                              audioBlockIdx: sTextIdx,
+                              audioBlockCount: Math.max(1, totalStreamTextBlocks),
+                              audioShowButton: false,
+                              audioCanSynthesize: false,
+                              audioLiveStreaming: true,
+                              onAudioStopLive: onStopLiveVoice,
+                            }
+                          : null;
+                      return renderBlock(
+                        block,
+                        blockIdx,
+                        'stream-cont',
+                        streamRegenOpts,
+                        undefined,
+                        undefined,
+                        null,
+                        null,
+                        null,
+                        onActivateCowriterFromDoc,
+                      );
+                    });
+                  })()}
                   {trailingThinkingText ? (
                     <ThinkingHeartbeatSlot
                       text={trailingThinkingText}
@@ -660,9 +684,25 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     .map((b) => b.content)
                     .join('')
                     .trim();
+                  const liveStreamRunId =
+                    liveVoicePlayback?.playing &&
+                    liveVoicePlayback.runId != null &&
+                    String(liveVoicePlayback.conversationId || '') === String(conversationId || '')
+                      ? String(liveVoicePlayback.runId)
+                      : '';
                   return _text ? (
                     <div className="assistant-text-block assistant-continue-hint">
-                      <AssistantMarkdownWithRefs streaming deferredMarkdown={false} text={_text} />
+                      <AssistantMarkdownWithRefs
+                        streaming
+                        deferredMarkdown={false}
+                        text={_text}
+                        audioConversationId={conversationId}
+                        audioRunId={liveStreamRunId}
+                        audioBlockIdx={0}
+                        audioShowButton={false}
+                        audioLiveStreaming={Boolean(liveStreamRunId)}
+                        onAudioStopLive={onStopLiveVoice}
+                      />
                     </div>
                   ) : null;
                 })()
@@ -737,7 +777,15 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
           </div>
         );
       }
-      case 'stream':
+      case 'stream': {
+        const liveStreamRunId =
+          liveVoicePlayback?.playing &&
+          liveVoicePlayback.runId != null &&
+          String(liveVoicePlayback.conversationId || '') === String(conversationId || '')
+            ? String(liveVoicePlayback.runId)
+            : '';
+        const totalStreamTextBlocks = streamBlocksForRender.filter((b) => b?.type === 'text').length;
+        let streamTextCounter = 0;
         return (
           <div className="assistant-bubble-wrap">
             <div className="bubble assistant-bubble">
@@ -748,20 +796,33 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
               ) : null}
               {streamBlocksForRender.length > 0 || trailingThinkingText ? (
                 <div className="tool-cards-wrap">
-                  {streamBlocksForRender.map((block, blockIdx) =>
-                    renderBlock(
+                  {streamBlocksForRender.map((block, blockIdx) => {
+                    const sTextIdx = block?.type === 'text' ? streamTextCounter++ : -1;
+                    const streamRegenOpts =
+                      block?.type === 'text' && liveStreamRunId
+                        ? {
+                            audioRunId: liveStreamRunId,
+                            audioBlockIdx: sTextIdx,
+                            audioBlockCount: Math.max(1, totalStreamTextBlocks),
+                            audioShowButton: false,
+                            audioCanSynthesize: false,
+                            audioLiveStreaming: true,
+                            onAudioStopLive: onStopLiveVoice,
+                          }
+                        : null;
+                    return renderBlock(
                       block,
                       blockIdx,
                       'stream',
-                      null,
+                      streamRegenOpts,
                       undefined,
                       undefined,
                       null,
                       null,
                       null,
                       onActivateCowriterFromDoc,
-                    ),
-                  )}
+                    );
+                  })}
                   {trailingThinkingText ? (
                     <ThinkingHeartbeatSlot text={trailingThinkingText} />
                   ) : null}
@@ -775,7 +836,17 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
                     .trim();
                   return _text ? (
                     <div className="assistant-text-block">
-                      <AssistantMarkdownWithRefs streaming deferredMarkdown={false} text={_text} />
+                      <AssistantMarkdownWithRefs
+                        streaming
+                        deferredMarkdown={false}
+                        text={_text}
+                        audioConversationId={conversationId}
+                        audioRunId={liveStreamRunId}
+                        audioBlockIdx={0}
+                        audioShowButton={false}
+                        audioLiveStreaming={Boolean(liveStreamRunId)}
+                        onAudioStopLive={onStopLiveVoice}
+                      />
                     </div>
                   ) : null;
                 })()
@@ -784,6 +855,7 @@ const VirtualMessageList = forwardRef(function VirtualMessageList(
             </div>
           </div>
         );
+      }
       default:
         return null;
     }
