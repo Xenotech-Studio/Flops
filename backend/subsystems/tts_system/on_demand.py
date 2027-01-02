@@ -698,6 +698,13 @@ class _StreamingMessageJob:
                     self.task.cancel()
 
 
+def _resolve_tts_settings_for_conv(user_id: str, conversation_id: Optional[str]) -> VolcTTSSettings:
+    try:
+        return resolve_user_tts_settings(user_id, conversation_id=conversation_id)
+    except TypeError:
+        return resolve_user_tts_settings(user_id)
+
+
 async def _prepare_message_context(
     user_id: str,
     *,
@@ -772,7 +779,9 @@ async def _prepare_message_context(
     ):
         return existing, cid, is_encrypted, k_conv, None, None, "", resolved
 
-    settings = await asyncio.to_thread(resolve_user_tts_settings, user_id)
+    settings = await asyncio.to_thread(
+        _resolve_tts_settings_for_conv, user_id, cid,
+    )
     if not settings.configured:
         raise HTTPException(status_code=503, detail="当前服务端尚未配置语音合成凭据")
 
@@ -868,8 +877,9 @@ async def prepare_selection_audio_stream(
 
     Zero COS uploads, zero DB writes, zero plaintext logging.
     """
-    if conversation_id and conversation_id.strip():
-        await asyncio.to_thread(_verify_conversation_owner, user_id, conversation_id.strip())
+    sel_cid = conversation_id.strip() if conversation_id and conversation_id.strip() else None
+    if sel_cid:
+        await asyncio.to_thread(_verify_conversation_owner, user_id, sel_cid)
 
     raw_text = str(text or "")
     if not raw_text.strip():
@@ -884,7 +894,9 @@ async def prepare_selection_audio_stream(
     if not speakable:
         raise HTTPException(status_code=422, detail="选中内容不包含可朗读文本")
 
-    settings = await asyncio.to_thread(resolve_user_tts_settings, user_id)
+    settings = await asyncio.to_thread(
+        _resolve_tts_settings_for_conv, user_id, sel_cid,
+    )
     if not settings.configured:
         raise HTTPException(status_code=503, detail="当前服务端尚未配置语音合成凭据")
 
@@ -1150,8 +1162,9 @@ async def synthesize_selection_audio(
     conversation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Synthesize ONLY a selected text snippet ephemerally (no COS upload, no DB write, no plaintext log)."""
-    if conversation_id and conversation_id.strip():
-        await asyncio.to_thread(_verify_conversation_owner, user_id, conversation_id.strip())
+    sel_cid = conversation_id.strip() if conversation_id and conversation_id.strip() else None
+    if sel_cid:
+        await asyncio.to_thread(_verify_conversation_owner, user_id, sel_cid)
 
     raw_text = str(text or "")
     if not raw_text.strip():
@@ -1166,7 +1179,9 @@ async def synthesize_selection_audio(
     if not speakable:
         raise HTTPException(status_code=422, detail="选中内容不包含可朗读文本")
 
-    settings = await asyncio.to_thread(resolve_user_tts_settings, user_id)
+    settings = await asyncio.to_thread(
+        _resolve_tts_settings_for_conv, user_id, sel_cid,
+    )
     if not settings.configured:
         raise HTTPException(status_code=503, detail="当前服务端尚未配置语音合成凭据")
 

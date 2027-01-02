@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+
+from fastapi import HTTPException
 
 from infra import redis_clients
 from subsystems.tts_system.volc_client import VolcTTSSettings
@@ -23,7 +25,23 @@ from subsystems.tts_system.volc_client import VolcTTSSettings
 TTS_SPEECH_RATE_PREF_KEY = "tts_speech_rate"
 TTS_SPEAKER_PREF_KEY = "tts_speaker"
 _USER_LAYOUT_PREFS_KEY_PREFIX = "user_layout_preferences:"
+_CONVERSATION_ROOT_KEY_PREFIX = "conversation:"
 V2_RESOURCE_ID = "seed-tts-2.0"
+
+_get_conversation: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
+_set_conversation_tts_speech_rate: Optional[Callable[[str, str, Optional[int]], bool]] = None
+
+
+def configure(
+    *,
+    get_conversation: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    set_conversation_tts_speech_rate: Optional[Callable[[str, str, Optional[int]], bool]] = None,
+) -> None:
+    """Layer 4 (server.py) 注入会话级 TTS 偏好读写函数（Layer 2 不 import agent 层）。"""
+    if get_conversation is not None:
+        globals()["_get_conversation"] = get_conversation
+    if set_conversation_tts_speech_rate is not None:
+        globals()["_set_conversation_tts_speech_rate"] = set_conversation_tts_speech_rate
 
 VOICE_A_SPEAKER_ID = "zh_female_cancan_uranus_bigtts"  # 知性灿灿 2.0
 VOICE_B_SPEAKER_ID = "zh_male_m191_uranus_bigtts"  # 云舟 2.0
@@ -151,9 +169,130 @@ def read_user_preferred_speaker(
     return normalize_speaker(prefs.get(TTS_SPEAKER_PREF_KEY))
 
 
+def read_user_preferred_speech_rate(
+    user_id: str, *, redis_client: Any = None,
+) -> int:
+    prefs = _read_user_tts_preferences(user_id, redis_client)
+    rate = normalize_speech_rate(prefs.get(TTS_SPEECH_RATE_PREF_KEY))
+    return rate if rate is not None else 0
+
+
+def _extract_speech_rate_from_conv(conv: Dict[str, Any]) -> Optional[int]:
+    direct = normalize_speech_rate(conv.get(TTS_SPEECH_RATE_PREF_KEY))
+    if direct is not None:
+        return direct
+    raw_meta = conv.get("meta")
+    if isinstance(raw_meta, dict):
+        return normalize_speech_rate(cast(Dict[str, Any], raw_meta).get(TTS_SPEECH_RATE_PREF_KEY))
+    return None
+
+
+def read_conversation_speech_rate(
+    user_id: str,
+    conversation_id: Optional[str],
+    *,
+    redis_client: Any = None,
+) -> Optional[int]:
+    """读取对话级语速覆盖值（[-50, 100] 整数）；未设置/非法/无权限返回 None（回退全局默认）。"""
+    uid = str(user_id or "").strip()
+    cid = str(conversation_id or "").strip()
+    if not uid or not cid:
+        return None
+    if _get_conversation is not None:
+        try:
+            conv = _get_conversation(cid)
+        except Exception:
+            conv = None
+        if isinstance(conv, dict) and str(conv.get("user_id") or "") == uid:
+            return _extract_speech_rate_from_conv(conv)
+        if conv is not None:
+            # 明确存在但不属于该用户，绝不读取
+            return None
+    r = redis_client if redis_client is not None else redis_clients.redis_client_user
+    if r is None:
+        return None
+    try:
+        raw = r.get(f"{_CONVERSATION_ROOT_KEY_PREFIX}{uid}:{cid}")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        loaded = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    return _extract_speech_rate_from_conv(cast(Dict[str, Any], loaded))
+
+
+def get_conversation_speech_rate_payload(
+    user_id: str,
+    conversation_id: str,
+    *,
+    redis_client: Any = None,
+) -> Dict[str, Any]:
+    """校验归属并返回某对话的语速覆盖状态与最终生效值。"""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    if _get_conversation is None:
+        raise HTTPException(status_code=503, detail="TTS conversation store not configured")
+    conv = _get_conversation(cid)
+    if conv is None or str(conv.get("user_id") or "") != str(user_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    conv_rate = _extract_speech_rate_from_conv(conv)
+    global_rate = read_user_preferred_speech_rate(user_id, redis_client=redis_client)
+    return {
+        "conversation_id": cid,
+        "conversation_speech_rate": conv_rate,
+        "global_speech_rate": global_rate,
+        "effective_speech_rate": conv_rate if conv_rate is not None else global_rate,
+    }
+
+
+def write_conversation_speech_rate(
+    user_id: str,
+    conversation_id: str,
+    speech_rate: Any,
+    *,
+    redis_client: Any = None,
+) -> Dict[str, Any]:
+    """写入或清除（None）对话级语速覆盖；校验归属与范围，不触碰加密字段与 messages。"""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="conversation_id is required")
+    if _get_conversation is None or _set_conversation_tts_speech_rate is None:
+        raise HTTPException(status_code=503, detail="TTS conversation store not configured")
+    normalized: Optional[int]
+    if speech_rate is None:
+        normalized = None
+    else:
+        normalized = normalize_speech_rate(speech_rate)
+        if normalized is None:
+            raise HTTPException(status_code=422, detail="朗读语速必须是 -50 到 100 的整数或 null")
+    conv = _get_conversation(cid)
+    if conv is None or str(conv.get("user_id") or "") != str(user_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    ok = _set_conversation_tts_speech_rate(user_id, cid, normalized)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    global_rate = read_user_preferred_speech_rate(user_id, redis_client=redis_client)
+    return {
+        "message": "ok",
+        "conversation_id": cid,
+        "conversation_speech_rate": normalized,
+        "global_speech_rate": global_rate,
+        "effective_speech_rate": normalized if normalized is not None else global_rate,
+    }
+
+
 def resolve_user_tts_settings(
     user_id: str,
     *,
+    conversation_id: Optional[str] = None,
     override_speaker: Any = None,
     override_speech_rate: Optional[int] = None,
     redis_client: Any = None,
@@ -161,7 +300,8 @@ def resolve_user_tts_settings(
 ) -> VolcTTSSettings:
     """解析一次合成实际应传给火山引擎的 `VolcTTSSettings`。
 
-    优先级：合法请求级 `override_speaker`（仅 A/B）> 用户已保存的合法 `tts_speaker`（仅 A/B）> 音色 A（知性灿灿 2.0）。
+    音色优先级：合法请求级 `override_speaker`（仅 A/B）> 用户已保存的合法 `tts_speaker`（仅 A/B）> 音色 A（知性灿灿 2.0）。
+    语速优先级：合法请求级 `override_speech_rate` > 对话级 `tts_speech_rate`（含显式 0）> 账号级全局默认 `tts_speech_rate` > 0。
     绝不静默沿用 `config.py` 中 A/B 之外的隐藏音色。
     """
     base = base_settings or VolcTTSSettings.from_config()
@@ -174,9 +314,11 @@ def resolve_user_tts_settings(
         or DEFAULT_TTS_SPEAKER
     )
     rate = normalize_speech_rate(override_speech_rate)
+    if rate is None and conversation_id:
+        rate = read_conversation_speech_rate(user_id, conversation_id, redis_client=redis_client)
     if rate is None:
         rate = normalize_speech_rate(prefs.get(TTS_SPEECH_RATE_PREF_KEY))
-    return replace(base, speaker=speaker, resource_id=resource_id, speech_rate=rate or 0)
+    return replace(base, speaker=speaker, resource_id=resource_id, speech_rate=rate if rate is not None else 0)
 
 
 def build_voices_payload(

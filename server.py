@@ -4617,9 +4617,45 @@ app.include_router(_r_beacon.router)  # 设备信标：四端实时在线目录�
 # 子系统需要的 agent 层函数在这里注入（子系统不 import agent 层，分层见 docs/devdoc/BACKEND-LAYOUT.md）
 from subsystems.tts_system import audio_persist as _audio_persist
 from subsystems.tts_system import on_demand as _tts_on_demand
+from subsystems.tts_system import voices as _tts_voices
 from subsystems.resource_node_system import api as _resource_node_api
 from agent.llm_system.model_runtime_params import get_model_runtime_params as _get_model_runtime_params
 from agent.conversation_system.message_crypto import decrypt_message_for_use as _decrypt_message_for_use
+from agent.conversation_system.data import conversation as _conv_data_tts
+
+
+def _set_conversation_tts_speech_rate_for_tts(
+    uid: str, cid: str, speech_rate: Optional[int]
+) -> bool:
+    """SQLite 事务级原子 patch conversations.meta_json['tts_speech_rate'] + 镜像 Redis 根 meta（不改 updated_at、不碰加密字段）。"""
+    patched = (
+        _conv_data_tts.patch_conversation_meta_fields(
+            cid, uid, patch={"tts_speech_rate": int(speech_rate)},
+        )
+        if speech_rate is not None
+        else _conv_data_tts.patch_conversation_meta_fields(
+            cid, uid, remove_fields=["tts_speech_rate"],
+        )
+    )
+    if patched is None:
+        return False
+    hybrid_store.invalidate_conversation_meta_cache(cid)
+    if redis_client_user is not None:
+        conv_key = f"conversation:{uid}:{cid}"
+        try:
+            if speech_rate is not None:
+                patch_conversation_root_meta(
+                    redis_client_user, conv_key, {"tts_speech_rate": int(speech_rate)},
+                )
+            else:
+                patch_conversation_root_meta(
+                    redis_client_user, conv_key, remove_fields=["tts_speech_rate"],
+                )
+        except Exception:
+            pass
+    return True
+
+
 _audio_persist.configure(
     get_conversation=hybrid_store.get_conversation,
     attach_message_audio=hybrid_store.attach_message_audio,
@@ -4629,6 +4665,10 @@ _tts_on_demand.configure(
     get_conversation=hybrid_store.get_conversation,
     get_assistant_turn_messages=hybrid_store.get_assistant_turn_messages,
     decrypt_message=_decrypt_message_for_use,
+)
+_tts_voices.configure(
+    get_conversation=hybrid_store.get_conversation,
+    set_conversation_tts_speech_rate=_set_conversation_tts_speech_rate_for_tts,
 )
 _resource_node_api.configure(runtime_params_lookup=_get_model_runtime_params)
 from agent.realtime_system import (

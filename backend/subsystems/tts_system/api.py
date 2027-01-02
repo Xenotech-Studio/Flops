@@ -35,9 +35,11 @@ from subsystems.tts_system import on_demand as tts_on_demand
 from subsystems.tts_system.voices import (
     VOICE_PREVIEW_TEXT,
     build_voices_payload,
+    get_conversation_speech_rate_payload,
     normalize_speaker,
     normalize_speech_rate,
     resolve_user_tts_settings,
+    write_conversation_speech_rate,
 )
 from subsystems.tts_system.volc_client import VolcTTSError, VolcTTSSession, VolcTTSSettings
 from subsystems.user_system import get_user_id_from_token
@@ -110,6 +112,36 @@ async def list_tts_voices(
 ) -> Dict[str, Any]:
     """返回当前服务端支持的豆包朗读音色目录及该账号当前的音色偏好。"""
     return await asyncio.to_thread(build_voices_payload, user_id)
+
+
+class ConversationSpeechRateRequest(BaseModel):
+    speech_rate: Optional[int] = None
+
+
+@router.get("/api/tts/conversations/{conversation_id}/speech-rate")
+async def get_conversation_tts_speech_rate(
+    conversation_id: str,
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """读取某对话的语速覆盖值与当前最终生效语速（对话级覆盖全局默认）。"""
+    return await asyncio.to_thread(get_conversation_speech_rate_payload, user_id, conversation_id)
+
+
+@router.post("/api/tts/conversations/{conversation_id}/speech-rate")
+async def set_conversation_tts_speech_rate(
+    conversation_id: str,
+    body: Dict[str, Any],
+    user_id: str = Depends(get_current_user_id),
+) -> Dict[str, Any]:
+    """设置或清除（null）某对话的语速覆盖值（[-50, 100] 整数，不触碰加密正文与消息历史）。"""
+    if "speech_rate" not in body:
+        raise HTTPException(status_code=422, detail="speech_rate 字段必填（-50 到 100 的整数或 null）")
+    return await asyncio.to_thread(
+        write_conversation_speech_rate,
+        user_id,
+        conversation_id,
+        body.get("speech_rate"),
+    )
 
 
 class SynthesizeMessageRequest(BaseModel):
@@ -353,8 +385,12 @@ async def ws_tts(websocket: WebSocket) -> None:
             await websocket.close()
             return
     else:
+        conv_id = _query_param(websocket, "conversation_id") or None
         settings = await asyncio.to_thread(
-            resolve_user_tts_settings, user_id, override_speaker=requested_speaker
+            resolve_user_tts_settings,
+            user_id,
+            conversation_id=conv_id,
+            override_speaker=requested_speaker,
         )
         if not settings.configured:
             await websocket.close(
@@ -496,6 +532,8 @@ async def _send_audio_frame(websocket: WebSocket, conversation_id: str, frame: "
         }
         if frame.meta and "seg" in frame.meta:
             payload["seg"] = frame.meta["seg"]
+        if frame.meta and "speech_rate" in frame.meta:
+            payload["speech_rate"] = frame.meta["speech_rate"]
         await websocket.send_json(payload)
     elif frame.kind == "speak_sync":
         # 实时音文同步帧：供客户端按声卡播放时钟高亮当前朗读句/段。

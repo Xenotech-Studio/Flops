@@ -335,6 +335,13 @@ class SynthRegistry:
         return hit
 
 
+def _resolve_tts_settings_for_conv(user_id: str, conversation_id: Optional[str]) -> VolcTTSSettings:
+    try:
+        return resolve_user_tts_settings(user_id, conversation_id=conversation_id)
+    except TypeError:
+        return resolve_user_tts_settings(user_id)
+
+
 # ─────────────────────────── RunTtsSynthesizer ───────────────────────────
 class RunTtsSynthesizer:
     """绑一个 chat_v2 run 的服务端合成器。见模块 docstring 的懒启动 / 隔离约束。"""
@@ -553,7 +560,9 @@ class RunTtsSynthesizer:
             ):
                 self._disabled = True
                 return
-            settings = await asyncio.to_thread(resolve_user_tts_settings, self._user_id)
+            settings = await asyncio.to_thread(
+                _resolve_tts_settings_for_conv, self._user_id, self._conversation_id,
+            )
             if not settings.configured:
                 self._disabled = True
                 return
@@ -757,6 +766,17 @@ class RunTtsSynthesizer:
                 lock.release()
                 slot_held = False
                 return await self._feed_burst(first_seg, None)
+            # 每个 burst 抢档前刷新一次对话/账号级 TTS 设置（对话中途切语速后，下一个 burst 即用新语速合成）
+            try:
+                fresh_settings = await asyncio.to_thread(
+                    _resolve_tts_settings_for_conv, self._user_id, self._conversation_id,
+                )
+                if fresh_settings.configured:
+                    settings = fresh_settings
+                    sr = int(settings.sample_rate)
+                    tracker = SessionAlignmentTracker(seg_idx=burst_seg_idx, sample_rate=sr)
+            except Exception:
+                pass
             self._burst_counter += 1
             self._hub.begin_burst(self._user_id, self._conversation_id, first_text_seq)
             burst_started = True
@@ -776,7 +796,10 @@ class RunTtsSynthesizer:
                     kind="speak_start",
                     run_id=self._run_id,
                     sample_rate=sr,
-                    meta={"seg": burst_seg_idx},
+                    meta={
+                        "seg": burst_seg_idx,
+                        "speech_rate": int(getattr(settings, "speech_rate", 0) or 0),
+                    },
                 ),
             )
             speak_started = True

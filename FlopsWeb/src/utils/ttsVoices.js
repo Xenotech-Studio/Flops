@@ -140,6 +140,40 @@ export function saveTtsSpeechRatePreference(value, options) {
   return saveTtsPreference(TTS_SPEECH_RATE_PREF_KEY, value, options);
 }
 
+/**
+ * 写入或清除（null）指定对话的朗读语速覆盖值（对话级覆盖全局默认，不触碰加密正文与消息历史）。
+ */
+export async function saveConversationTtsSpeechRate(
+  conversationId,
+  value,
+  { fetchImpl = fetch, headers = {} } = {},
+) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) throw new Error('conversationId is required');
+  if (value !== null && !isTtsSpeechRate(value)) {
+    throw new RangeError('语速必须是 -50 到 100 的整数或 null');
+  }
+  const res = await fetchImpl(`/api/tts/conversations/${encodeURIComponent(cid)}/speech-rate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: JSON.stringify({ speech_rate: value }),
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = String(body.detail);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
 async function saveTtsPreference(key, value, { fetchImpl = fetch, headers = {} } = {}) {
   const res = await fetchImpl(API_LAYOUT_PREFS, {
     method: 'POST',

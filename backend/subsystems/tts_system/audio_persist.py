@@ -289,8 +289,7 @@ async def persist_burst_audio(
     }
     if speaker:
         audio_meta["speaker"] = speaker
-    if speech_rate:
-        audio_meta["speech_rate"] = int(speech_rate)
+    audio_meta["speech_rate"] = int(speech_rate)
     if alignment_url:
         audio_meta["alignment_url"] = alignment_url
     if scope:

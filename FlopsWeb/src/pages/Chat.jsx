@@ -52,6 +52,7 @@ import {
   ToolCardDiagContext,
   TtsPlaybackContext,
   messageAudioController,
+  resolveEffectiveSpeechRate,
   // 客户端消息加密层 —— 从 userSystem 搬出来后由 chat-ui 维护
   // (K_conv / K_agent 派生、缓存、消息字段解密、SSE encrypted_chunk 透传解密、
   //  以及拉对话后的 orchestration helper decryptIncomingConvIfNeeded)
@@ -140,6 +141,11 @@ import {
 } from '../utils/subagentAccessEvents.js';
 import { encodeDiagBlob } from '../utils/diagBlob.js';
 import { VoiceDictationSession } from '../utils/voiceDictation.js';
+import {
+  fetchTtsVoicesState,
+  isTtsSpeechRate,
+  saveConversationTtsSpeechRate,
+} from '../utils/ttsVoices.js';
 import {
   VoiceAudioSubscriber,
   acquireVoiceMicGuard,
@@ -1167,26 +1173,86 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
   const [voiceSuppressed, setVoiceSuppressed] = useState(false);
   const [voiceSuppressedBy, setVoiceSuppressedBy] = useState('');
   const [voiceConnState, setVoiceConnState] = useState('idle');
-  const [liveVoicePlayback, setLiveVoicePlayback] = useState({ playing: false, conversationId: '', runId: null });
+  const [liveVoicePlayback, setLiveVoicePlayback] = useState({ playing: false, paused: false, conversationId: '', runId: null });
+  const [globalTtsSpeechRate, setGlobalTtsSpeechRate] = useState(0);
+  const [convTtsSpeechRateOverride, setConvTtsSpeechRateOverride] = useState(null);
+  const effectiveTtsSpeechRate = useMemo(
+    () => resolveEffectiveSpeechRate(convTtsSpeechRateOverride, globalTtsSpeechRate),
+    [convTtsSpeechRateOverride, globalTtsSpeechRate],
+  );
+  // 拉取账号级全局默认语速（不干扰设置页现有体验）
+  useEffect(() => {
+    if (!token) return undefined;
+    let cancelled = false;
+    void fetchTtsVoicesState({ headers: getAuthHeaders() })
+      .then((state) => {
+        if (!cancelled && isTtsSpeechRate(state?.speechRate)) {
+          setGlobalTtsSpeechRate(state.speechRate);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+  // 切换或刷新对话时同步对话级语速覆盖（未设置则为 null → 继承全局默认）
+  useEffect(() => {
+    const raw = conversation?.tts_speech_rate;
+    setConvTtsSpeechRateOverride(isTtsSpeechRate(raw) ? raw : null);
+  }, [conversationId, conversation?.tts_speech_rate]);
+  // 将生效语速即时同步到全局播放控制器与实时订阅者
+  useEffect(() => {
+    messageAudioController.setTargetSpeechRate(effectiveTtsSpeechRate);
+    audioSubRef.current?.setSpeechRate(effectiveTtsSpeechRate);
+  }, [effectiveTtsSpeechRate]);
+  const handleSetConversationSpeechRate = useCallback(
+    async (nextRate) => {
+      if (!isTtsSpeechRate(nextRate)) return;
+      setConvTtsSpeechRateOverride(nextRate);
+      messageAudioController.setTargetSpeechRate(nextRate);
+      audioSubRef.current?.setSpeechRate(nextRate);
+      const cid = String(conversationId || '').trim();
+      if (!cid) return;
+      setConversation((prev) =>
+        prev && String(prev.id || '') === cid ? { ...prev, tts_speech_rate: nextRate } : prev,
+      );
+      try {
+        await saveConversationTtsSpeechRate(cid, nextRate, { headers: getAuthHeaders() });
+      } catch (e) {
+        console.warn('[tts speech rate] persist failed:', e?.message || e);
+      }
+    },
+    [conversationId],
+  );
   const handleStopLiveVoice = useCallback(() => {
     audioSubRef.current?.stop();
     messageAudioController.clearLiveStreaming();
-    setLiveVoicePlayback({ playing: false, conversationId: '', runId: null });
+    setLiveVoicePlayback({ playing: false, paused: false, conversationId: '', runId: null });
   }, []);
   const toggleTtsAutoplay = useCallback(() => {
     setTtsAutoplay(!ttsAutoplay); // 本机即时生效并持久化；下方 effect 据此连/断
   }, [ttsAutoplay, setTtsAutoplay]);
-  // 切换对话时停止旧对话的历史回放/选区朗读并清理高亮
+  // 切换对话时停止旧对话的历史回放/选区朗读/暂停态并清理高亮
   useEffect(() => {
     return () => {
       if (conversationId) messageAudioController.stopForConversation(conversationId);
     };
   }, [conversationId]);
-  // 本地互斥：开始历史/选区按需朗读时，若本标签正在播放实时语音则先停播，避免两路叠音
+  // 本地互斥与实时流控制桥接（支持真暂停/继续/结束/热切速）
   useEffect(() => {
-    return messageAudioController.registerLiveStopper(() => {
+    const unregStopper = messageAudioController.registerLiveStopper(() => {
       audioSubRef.current?.stopIfPlaying();
     });
+    const unregControls = messageAudioController.registerLiveControls({
+      pause: () => audioSubRef.current?.pause() ?? false,
+      resume: () => audioSubRef.current?.resume() ?? false,
+      stop: () => audioSubRef.current?.stopIfPlaying(),
+      setSpeechRate: (rate) => audioSubRef.current?.setSpeechRate(rate),
+    });
+    return () => {
+      unregStopper();
+      unregControls();
+    };
   }, []);
   // 连/断由 [ttsAutoplay, conversationId, token] 驱动：开启即订阅本对话音频，切会话带新 id 重连。
   // connect() 在开关点击引发的 effect 内运行，仍处用户手势的 sticky activation 窗口内，AudioContext 可 resume。
@@ -1203,16 +1269,17 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
           token,
           conversationId,
           deviceId: getVoiceDeviceId(),
+          speechRate: messageAudioController.getTargetSpeechRate(),
           onStateChange: (nextState) => setVoiceConnState(nextState),
           onStatusChange: ({ suppressed, suppressedBy }) => {
             setVoiceSuppressed(Boolean(suppressed));
             setVoiceSuppressedBy(suppressedBy || '');
           },
           onPlaybackChange: (snap) => {
-            setLiveVoicePlayback(snap || { playing: false, conversationId: '', runId: null });
+            setLiveVoicePlayback(snap || { playing: false, paused: false, conversationId: '', runId: null });
           },
           onLiveSync: (sync) => {
-            if (sync?.playing) {
+            if (sync?.playing || sync?.paused) {
               messageAudioController.updateLiveStreaming(sync);
             } else {
               messageAudioController.clearLiveStreaming();
@@ -1478,8 +1545,21 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
       onQuoteSelection: (refPayload) => {
         if (refPayload) insertRefIntoComposer(refPayload);
       },
+      effectiveSpeechRate: effectiveTtsSpeechRate,
+      conversationSpeechRate: convTtsSpeechRateOverride,
+      globalSpeechRate: globalTtsSpeechRate,
+      onSetConversationSpeechRate: handleSetConversationSpeechRate,
     }),
-    [conversationId, conversation?.encrypted, makeKConvWire, insertRefIntoComposer],
+    [
+      conversationId,
+      conversation?.encrypted,
+      makeKConvWire,
+      insertRefIntoComposer,
+      effectiveTtsSpeechRate,
+      convTtsSpeechRateOverride,
+      globalTtsSpeechRate,
+      handleSetConversationSpeechRate,
+    ],
   );
   /** 复制诊断资料弹窗（K_conv [+ K_agent] → flops-diag:v1 blob → clipboard） */
   const [diagModalOpen, setDiagModalOpen] = useState(false);
