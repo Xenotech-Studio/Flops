@@ -17,7 +17,9 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path, Header
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from redis import Redis
+from redis.exceptions import RedisError
 import json
+import weakref
 
 # 会话列表热点用的快解析器：全量 GET /api/conversations 要解该用户全部对话的 Redis 根 blob
 # （实测 12.7MB），stdlib json 191ms、orjson 93ms（2.1×）。orjson 非硬依赖，缺了退回 stdlib。
@@ -352,7 +354,7 @@ from agent.conversation_system.store import (
 )
 from agent.conversation_system import archive_events
 from agent.conversation_system.data import archives as conversation_archives
-from subsystems.user_prefs_system import patch_pins, read_pins
+from subsystems.user_prefs_system import patch_pins, read_pins, remove_pin_if_present
 from agent.llm_system.cowriter_layout import (
     BUCKETLESS_MODES,
     LAYOUT_MODES,
@@ -14860,6 +14862,25 @@ async def get_conversation_archives(
     )
 
 
+_USER_CONV_ORG_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _conversation_org_lock(user_id: str) -> asyncio.Lock:
+    """Serialize archive + pin mutations for the same user within this event loop."""
+    loop = asyncio.get_running_loop()
+    per_loop = _USER_CONV_ORG_LOCKS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _USER_CONV_ORG_LOCKS[loop] = per_loop
+    lock = per_loop.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[user_id] = lock
+    return lock
+
+
 @app.put("/api/user/conversation-archives/{conversation_id}")
 async def put_conversation_archive(
     conversation_id: str,
@@ -14871,45 +14892,111 @@ async def put_conversation_archive(
         raise HTTPException(status_code=422, detail="Invalid archive operation")
     normalized_op_id = _validate_archive_op_id(body.get("op_id"))
     expected_item_rev = _validate_expected_item_rev(body.get("expected_item_rev"))
-    try:
-        result = await asyncio.to_thread(
-            conversation_archives.set_archived_with_snapshot,
-            user_id,
-            conversation_id,
-            archived,
-            normalized_op_id,
-            expected_item_rev,
+    async with _conversation_org_lock(user_id):
+        if archived:
+            if not redis_client_user:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "archive_unpin_unavailable",
+                        "message": "置顶同步服务暂不可用，未执行归档以避免状态不一致，请稍后重试",
+                        "conversation_id": conversation_id,
+                        "archived_committed": False,
+                        "unpinned": False,
+                    },
+                )
+            try:
+                await asyncio.to_thread(read_pins, redis_client_user, user_id)
+            except (RedisError, OSError) as pin_probe_err:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "archive_unpin_unavailable",
+                        "message": "置顶同步服务暂不可用，未执行归档以避免状态不一致，请稍后重试",
+                        "conversation_id": conversation_id,
+                        "archived_committed": False,
+                        "unpinned": False,
+                    },
+                ) from pin_probe_err
+        try:
+            result = await asyncio.to_thread(
+                conversation_archives.set_archived_with_snapshot,
+                user_id,
+                conversation_id,
+                archived,
+                normalized_op_id,
+                expected_item_rev,
+            )
+        except conversation_archives.ArchiveCasGateNotEnforced as gate_err:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "archive_cas_gate_not_enforced",
+                    "cas_gate_mode": gate_err.mode,
+                    "legacy_writer_detected_at": gate_err.legacy_writer_detected_at,
+                    "message": "服务端尚未排空旧写节点，归档条件写入已暂时禁用以防止并发覆盖，请待升级完成后再试",
+                },
+            ) from gate_err
+        except conversation_archives.ArchiveItemRevisionConflict as conflict:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "archive_item_rev_conflict",
+                    "message": "该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作",
+                    "conversation_id": conflict.conversation_id,
+                    "expected_item_rev": conflict.expected_item_rev,
+                    "current_item_rev": conflict.current_item_rev,
+                    "snapshot": conflict.snapshot,
+                },
+            ) from conflict
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        changed, snap = result
+        op_status_obj = snap.get("op_status")
+        is_replay = isinstance(op_status_obj, dict) and bool(
+            cast(Dict[str, Any], op_status_obj).get("replayed")
         )
-    except conversation_archives.ArchiveCasGateNotEnforced as gate_err:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "archive_cas_gate_not_enforced",
-                "cas_gate_mode": gate_err.mode,
-                "legacy_writer_detected_at": gate_err.legacy_writer_detected_at,
-                "message": "服务端尚未排空旧写节点，归档条件写入已暂时禁用以防止并发覆盖，请待升级完成后再试",
-            },
-        ) from gate_err
-    except conversation_archives.ArchiveItemRevisionConflict as conflict:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "archive_item_rev_conflict",
-                "message": "该对话归档状态已在服务端更新，已同步最新状态，请确认后再操作",
-                "conversation_id": conflict.conversation_id,
-                "expected_item_rev": conflict.expected_item_rev,
-                "current_item_rev": conflict.current_item_rev,
-                "snapshot": conflict.snapshot,
-            },
-        ) from conflict
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if result is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    changed, snap = result
-    if changed:
-        await asyncio.to_thread(archive_events.publish, redis_client_user, user_id)
-    return snap
+        include_extended_fields = normalized_op_id is not None or expected_item_rev is not None
+        if archived and not is_replay:
+            try:
+                pin_changed, pin_state = await asyncio.to_thread(
+                    remove_pin_if_present, redis_client_user, user_id, conversation_id,
+                )
+            except (RedisError, OSError) as pin_err:
+                if changed:
+                    try:
+                        await asyncio.to_thread(archive_events.publish, redis_client_user, user_id)
+                    except Exception:
+                        pass
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "archive_unpin_failed",
+                        "message": "对话已归档，但取消置顶同步失败，已同步最新归档状态，请稍后重试或手动取消置顶",
+                        "conversation_id": conversation_id,
+                        "archived_committed": True,
+                        "unpinned": False,
+                        "snapshot": snap,
+                    },
+                ) from pin_err
+            if changed:
+                await asyncio.to_thread(archive_events.publish, redis_client_user, user_id)
+            if pin_changed:
+                await _inbox_sse_broadcast_line(
+                    user_id,
+                    f"data: {json.dumps({'type': 'conversation_pins', **pin_state})}\n\n",
+                )
+            if include_extended_fields:
+                snap["unpinned"] = pin_changed
+                snap["pins"] = pin_state
+        else:
+            if changed:
+                await asyncio.to_thread(archive_events.publish, redis_client_user, user_id)
+            if archived and is_replay and include_extended_fields:
+                snap["unpinned"] = False
+        return snap
 
 
 @app.get("/api/user/conversation-pins")
@@ -14957,9 +15044,10 @@ async def post_conversation_pins(
         if any(k in op and not isinstance(op[k], bool) for k in ("after", "start")):
             raise HTTPException(status_code=422, detail="after/start must be boolean")
         operations.append(op)
-    state = await asyncio.to_thread(patch_pins, redis_client_user, user_id, operations)
-    await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps({'type': 'conversation_pins', **state})}\n\n")
-    return state
+    async with _conversation_org_lock(user_id):
+        state = await asyncio.to_thread(patch_pins, redis_client_user, user_id, operations)
+        await _inbox_sse_broadcast_line(user_id, f"data: {json.dumps({'type': 'conversation_pins', **state})}\n\n")
+        return state
 
 
 async def _inbox_sse_notify_conversation_history_changed(

@@ -162,6 +162,9 @@ export function useConversationArchives({
             let conflictMessage = '';
             let casGateMode = '';
             let casGateMessage = '';
+            let archiveErrorCode = '';
+            let archiveErrorMessage = '';
+            let archiveSnapshot = null;
             try {
               const body = await res.json();
               if (body && typeof body.detail === 'string') {
@@ -170,9 +173,14 @@ export function useConversationArchives({
                 if (typeof body.detail.message === 'string') {
                   detail = body.detail.message;
                   conflictMessage = body.detail.message;
+                  archiveErrorMessage = body.detail.message;
                 }
                 if (body.detail.snapshot && typeof body.detail.snapshot === 'object') {
                   conflictSnapshot = body.detail.snapshot;
+                  archiveSnapshot = body.detail.snapshot;
+                }
+                if (typeof body.detail.code === 'string') {
+                  archiveErrorCode = body.detail.code;
                 }
                 if (
                   body.detail.code === 'archive_cas_gate_not_enforced' &&
@@ -190,6 +198,9 @@ export function useConversationArchives({
             if (conflictMessage) extra.conflictMessage = conflictMessage;
             if (casGateMode) extra.casGateMode = casGateMode;
             if (casGateMessage) extra.casGateMessage = casGateMessage;
+            if (archiveErrorCode) extra.archiveErrorCode = archiveErrorCode;
+            if (archiveErrorMessage) extra.archiveErrorMessage = archiveErrorMessage;
+            if (archiveSnapshot) extra.archiveSnapshot = archiveSnapshot;
             throw createArchiveHttpError(
               res.status,
               detail ? `归档同步失败（${res.status}）：${detail}` : `归档同步失败（${res.status}）`,
@@ -251,7 +262,12 @@ export function useConversationArchives({
         setErrorState({
           accountKey,
           message,
-          sticky: Boolean(err?.resultUnknown || err?.authoritativeConflict),
+          sticky: Boolean(
+            err?.resultUnknown ||
+            err?.authoritativeConflict ||
+            err?.archiveUnpinFailed ||
+            err?.archiveUnpinUnavailable,
+          ),
         });
       },
     });
@@ -350,6 +366,90 @@ export function useConversationArchives({
     return ordered;
   }, [accountKey, activeServerSnapshot?.archiveIds, effectiveArchivedIds]);
 
+  /**
+   * Fallback unpin ONLY when archiving against an older backend that returned PUT 200 without
+   * server-side `unpinned` / `pins` coordination (or when preSync short-circuited an already-archived
+   * conversation). Never mutates Redis if the conversation is not pinned; never falsely reports success
+   * if GET or POST `/api/user/conversation-pins` fails.
+   */
+  const unpinIfNeededOnLegacyServer = useCallback(
+    async (sid, entry) => {
+      const headers = { ...(getAuthHeadersRef.current?.() || {}) };
+      const { signal: getSignal, cleanup: getCleanup } = makeComposedSignal(undefined, 12000);
+      let pinState = null;
+      try {
+        const res = await fetch(`${API_BASE}/user/conversation-pins`, {
+          method: 'GET',
+          headers,
+          signal: getSignal,
+        });
+        if (res.status === 404 || res.status === 405 || res.status === 501) {
+          return { unpinned: false };
+        }
+        if (!res.ok) {
+          throw createArchiveHttpError(res.status, `读取置顶状态失败（${res.status}）`);
+        }
+        pinState = await res.json();
+      } catch (err) {
+        if (syncEntryRef.current !== entry) {
+          const disp = new Error('归档会话已切换');
+          disp.disposed = true;
+          throw disp;
+        }
+        const failErr = new Error(
+          '对话已归档，但核验/取消置顶失败，请稍后重试或在其他设备手动取消置顶。',
+        );
+        failErr.archiveUnpinFailed = true;
+        failErr.archivedCommitted = true;
+        failErr.unpinned = false;
+        failErr.cause = err;
+        setErrorState({ accountKey, message: failErr.message, sticky: true });
+        throw failErr;
+      } finally {
+        getCleanup();
+      }
+
+      const ids = Array.isArray(pinState?.conversation_ids) ? pinState.conversation_ids : [];
+      const collapsedIds = Array.isArray(pinState?.collapsed_ids) ? pinState.collapsed_ids : [];
+      if (!ids.includes(sid) && !collapsedIds.includes(sid)) {
+        return { unpinned: false };
+      }
+
+      const { signal: postSignal, cleanup: postCleanup } = makeComposedSignal(undefined, 12000);
+      try {
+        const postRes = await fetch(`${API_BASE}/user/conversation-pins`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          signal: postSignal,
+          body: JSON.stringify({ operations: [{ op: 'remove', id: sid }] }),
+        });
+        if (!postRes.ok) {
+          throw createArchiveHttpError(postRes.status, `取消置顶失败（${postRes.status}）`);
+        }
+        const nextPins = await postRes.json();
+        return { unpinned: true, pins: nextPins };
+      } catch (err) {
+        if (syncEntryRef.current !== entry) {
+          const disp = new Error('归档会话已切换');
+          disp.disposed = true;
+          throw disp;
+        }
+        const failErr = new Error(
+          '对话已归档，但取消置顶失败，请稍后重试或在其他设备手动取消置顶。',
+        );
+        failErr.archiveUnpinFailed = true;
+        failErr.archivedCommitted = true;
+        failErr.unpinned = false;
+        failErr.cause = err;
+        setErrorState({ accountKey, message: failErr.message, sticky: true });
+        throw failErr;
+      } finally {
+        postCleanup();
+      }
+    },
+    [accountKey],
+  );
+
   const setConversationArchived = useCallback(
     async (id, archived) => {
       const sid = String(id ?? '').trim();
@@ -378,7 +478,14 @@ export function useConversationArchives({
       const snap = serverSnapshotRef.current;
       if (archived) {
         if (snap?.supported) {
-          return entry.sync.setArchived(sid, true);
+          const res = await entry.sync.setArchived(sid, true);
+          // Modern backend atomically unpins in Redis during PUT /api/user/conversation-archives/{id}
+          // and returns `unpinned` + `pins`. Only fall back when talking to an older backend (or
+          // preSync short-circuit) that did not report `unpinned`.
+          if (res && typeof res.unpinned !== 'boolean' && syncEntryRef.current === entry) {
+            await unpinIfNeededOnLegacyServer(sid, entry);
+          }
+          return res;
         }
         if (snap?.unsupported) {
           const nextOverlay = recordAccountLegacyLocalArchive(
@@ -415,7 +522,7 @@ export function useConversationArchives({
       setOverlayState({ accountKey, overlay: nextOverlay });
       return null;
     },
-    [accountKey],
+    [accountKey, unpinIfNeededOnLegacyServer],
   );
 
   /** Explicit user action: upload a legacy browser-local archive entry to the account. */

@@ -959,3 +959,303 @@ def test_conversation_archive_owner_change_does_not_trip_legacy_guard(archive_ap
         assert r_blocked.json()["detail"]["cas_gate_mode"] == "legacy_writer_detected"
     finally:
         client.close()
+
+
+def test_conversation_archive_unpins_cross_device_failures_and_races(archive_api, monkeypatch):
+    """Verify archive + pin coordination end-to-end:
+    1. Archiving an unpinned conversation does NOT touch/initialize Redis pins or bump pin seq.
+    2. Archiving a pinned (+ collapsed) conversation atomically unpins & uncollapses it,
+       returns authoritative `pins` + `unpinned=True`, and broadcasts `conversation_pins` SSE.
+    3. Restoring an archived conversation NEVER auto-pins it.
+    4. Archive rejections (404 / 409 CAS / 503 CAS gate / 422) leave Redis pins untouched.
+    5. Pre-commit Redis outage returns 503 `archive_unpin_unavailable` (`archived_committed=False`)
+       with ZERO SQLite mutation.
+    6. Post-commit Redis unpin failure returns 503 `archive_unpin_failed` (`archived_committed=True`,
+       authoritative `snapshot`), NEVER falsely returns 200; retry after recovery completes unpin.
+    7. Idempotent `op_id` replay of an earlier archive does NOT unpin a later re-opened/re-pinned conv.
+    8. Real concurrent archive + pin mutations converge cleanly without resurrection or lost pins.
+    """
+    import asyncio
+    import json
+    import httpx
+    from redis.exceptions import ConnectionError as RedisConnectionError
+    from agent.conversation_system.data import archives as archive_store
+
+    server, backing = archive_api
+    # Ensure CAS gate is enforced even if an earlier test tripped legacy_writer_detected.
+    archive_store.confirm_old_writers_drained(
+        operator="test",
+        change_id="chg-unpin-test-setup",
+        verified_nodes=[{
+            "node": "test", "cas_code_present": True,
+            "old_writers_stopped": True, "in_flight_drained": True,
+        }],
+        drain_evidence="test setup reset",
+        allow_legacy_reset=True,
+    )
+    user_id, token = str(uuid4()), uuid4().hex
+    backing.setex(f"access_token_lookup:{token}", 120, user_id)
+    backing.setex(f"access_token:{user_id}:{token}", 120, "synthetic")
+    auth = {"Authorization": f"Bearer {token}"}
+
+    c_unpinned, c_pinned, c_keep, c_fail_pre, c_fail_post, c_race_a, c_race_b = [
+        str(uuid4()) for _ in range(7)
+    ]
+    for cid in (c_unpinned, c_pinned, c_keep, c_fail_pre, c_fail_post, c_race_a, c_race_b):
+        server.hybrid_store.save_conversation({
+            "id": cid, "user_id": user_id, "title": f"Fixture {cid[:6]}",
+            "meta": {},
+        })
+        backing.set(f"conversation:{user_id}:{cid}", json.dumps({"id": cid, "user_id": user_id}))
+        backing.sadd(f"conversations:{user_id}", cid)
+
+    archive_route = "/api/user/conversation-archives"
+    pins_route = "/api/user/conversation-pins"
+    client = TestClient(server.app)
+    try:
+        # 1. Uninitialized pins: archiving an unpinned conversation MUST NOT initialize pins.
+        assert client.get(pins_route, headers=auth).json() == {
+            "conversation_ids": [], "seq": 0, "initialized": False,
+        }
+        r_unpin_init = client.put(
+            f"{archive_route}/{c_unpinned}",
+            headers=auth,
+            json={"archived": True, "op_id": "op-unpinned-1", "expected_item_rev": 0},
+        )
+        assert r_unpin_init.status_code == 200
+        b_unpin_init = r_unpin_init.json()
+        assert b_unpin_init["unpinned"] is False
+        assert b_unpin_init["pins"] == {"conversation_ids": [], "seq": 0, "initialized": False}
+        assert client.get(pins_route, headers=auth).json() == {
+            "conversation_ids": [], "seq": 0, "initialized": False,
+        }
+
+        # Initialize pins with c_keep, c_pinned (collapsed), c_fail_pre, c_fail_post
+        r_pin = client.post(
+            pins_route,
+            headers=auth,
+            json={"operations": [
+                {"op": "add", "id": c_keep},
+                {"op": "add", "id": c_pinned},
+                {"op": "set_collapsed", "id": c_pinned, "collapsed": True},
+                {"op": "add", "id": c_fail_pre},
+                {"op": "add", "id": c_fail_post},
+            ]},
+        )
+        assert r_pin.status_code == 200
+        pins_before = r_pin.json()
+        assert pins_before["conversation_ids"] == [c_keep, c_pinned, c_fail_pre, c_fail_post]
+        assert pins_before["collapsed_ids"] == [c_pinned]
+
+        # 2. Archiving c_pinned unpins & uncollapses it, preserves other pins, and broadcasts SSE.
+        async def verify_sse_unpin_and_restore():
+            shutdown = asyncio.Event()
+            monkeypatch.setattr(server, "_chatv2_shutdown_event", shutdown)
+            path = "/api/conversations/inbox/stream"
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://test",
+            ) as ac:
+                messages: asyncio.Queue = asyncio.Queue()
+                disconnected = asyncio.Event()
+                scope = {
+                    "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                    "method": "GET", "path": path, "query_string": b"",
+                    "headers": [(b"authorization", auth["Authorization"].encode())],
+                }
+
+                async def receive():
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+
+                task = asyncio.create_task(server.app(scope, receive, messages.put))
+                try:
+                    assert (await asyncio.wait_for(messages.get(), 3))["status"] == 200
+
+                    async def next_ev():
+                        frame = await asyncio.wait_for(messages.get(), 3)
+                        return json.loads(frame["body"].removeprefix(b"data: "))
+
+                    assert (await next_ev())["type"] == "inbox_snapshot"
+                    assert (await next_ev())["type"] == "conversation_pins"
+                    assert (await next_ev())["type"] == "conversation_archives"
+
+                    resp = await ac.put(
+                        f"{archive_route}/{c_pinned}",
+                        headers=auth,
+                        json={"archived": True, "op_id": "op-pin-arch-1", "expected_item_rev": 0},
+                    )
+                    assert resp.status_code == 200
+                    body = resp.json()
+                    assert body["unpinned"] is True
+                    assert c_pinned in body["conversation_ids"]
+                    assert body["pins"]["conversation_ids"] == [c_keep, c_fail_pre, c_fail_post]
+                    assert body["pins"]["collapsed_ids"] == []
+                    assert body["pins"]["seq"] == pins_before["seq"] + 1
+
+                    # Collect both SSE broadcasts (order between pin broadcast and archive wakeup may vary)
+                    seen_types = {}
+                    for _ in range(2):
+                        ev = await next_ev()
+                        seen_types[ev["type"]] = ev
+                    assert "conversation_pins" in seen_types
+                    assert "conversation_archives" in seen_types
+                    assert seen_types["conversation_pins"]["conversation_ids"] == [c_keep, c_fail_pre, c_fail_post]
+                    assert seen_types["conversation_pins"]["collapsed_ids"] == []
+                    assert c_pinned in seen_types["conversation_archives"]["conversation_ids"]
+
+                    # 3. Restore archived conversation MUST NOT auto-pin or emit conversation_pins!
+                    restore_resp = await ac.put(
+                        f"{archive_route}/{c_pinned}",
+                        headers=auth,
+                        json={"archived": False, "op_id": "op-pin-restore-1", "expected_item_rev": 1},
+                    )
+                    assert restore_resp.status_code == 200
+                    restore_body = restore_resp.json()
+                    assert c_pinned not in restore_body["conversation_ids"]
+                    assert "unpinned" not in restore_body
+                    ev_restore = await next_ev()
+                    assert ev_restore["type"] == "conversation_archives"
+                    assert c_pinned not in ev_restore["conversation_ids"]
+                    with pytest.raises(asyncio.TimeoutError):
+                        await asyncio.wait_for(messages.get(), 0.15)
+                finally:
+                    shutdown.set()
+                    disconnected.set()
+                    await asyncio.wait_for(task, 3)
+
+        asyncio.run(verify_sse_unpin_and_restore())
+        pins_after_restore = client.get(pins_route, headers=auth).json()
+        assert pins_after_restore["conversation_ids"] == [c_keep, c_fail_pre, c_fail_post]
+        assert pins_after_restore["seq"] == pins_before["seq"] + 1
+
+        # 4. Archive rejections (409 CAS conflict, 404, 503 CAS gate) MUST leave pins untouched!
+        r_409 = client.put(
+            f"{archive_route}/{c_keep}",
+            headers=auth,
+            json={"archived": True, "op_id": "op-409-1", "expected_item_rev": 999},
+        )
+        assert r_409.status_code == 409
+        assert client.get(pins_route, headers=auth).json() == pins_after_restore
+
+        archive_store.set_cas_gate_draining(operator="test", change_id="chg-pin-gate")
+        try:
+            r_gate = client.put(
+                f"{archive_route}/{c_keep}",
+                headers=auth,
+                json={"archived": True, "op_id": "op-gate-1", "expected_item_rev": 0},
+            )
+            assert r_gate.status_code == 503
+            assert r_gate.json()["detail"]["code"] == "archive_cas_gate_not_enforced"
+            assert client.get(pins_route, headers=auth).json() == pins_after_restore
+        finally:
+            archive_store.confirm_old_writers_drained(
+                operator="test",
+                change_id="chg-pin-gate-re-enable",
+                verified_nodes=[{
+                    "node": "test", "cas_code_present": True,
+                    "old_writers_stopped": True, "in_flight_drained": True,
+                }],
+                drain_evidence="test re-enable",
+            )
+
+        # 5. Pre-commit Redis outage -> 503 archive_unpin_unavailable, archived_committed=False,
+        #    neither SQLite archive nor Redis pins mutated!
+        def fail_read_pins(*_args, **_kwargs):
+            raise RedisConnectionError("synthetic redis outage before commit")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(server, "read_pins", fail_read_pins)
+            r_pre = client.put(
+                f"{archive_route}/{c_fail_pre}",
+                headers=auth,
+                json={"archived": True, "op_id": "op-pre-fail-1", "expected_item_rev": 0},
+            )
+        assert r_pre.status_code == 503
+        pre_detail = r_pre.json()["detail"]
+        assert pre_detail["code"] == "archive_unpin_unavailable"
+        assert pre_detail["archived_committed"] is False
+        assert pre_detail["unpinned"] is False
+        assert c_fail_pre not in client.get(archive_route, headers=auth).json()["conversation_ids"]
+        assert c_fail_pre in client.get(pins_route, headers=auth).json()["conversation_ids"]
+
+        # 6. Post-commit Redis unpin failure -> 503 archive_unpin_failed, archived_committed=True,
+        #    includes authoritative archive snapshot, NEVER returns 200 falsely!
+        def fail_remove_pin(*_args, **_kwargs):
+            raise RedisConnectionError("synthetic redis failure after sqlite commit")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(server, "remove_pin_if_present", fail_remove_pin)
+            r_post = client.put(
+                f"{archive_route}/{c_fail_post}",
+                headers=auth,
+                json={"archived": True, "op_id": "op-post-fail-1", "expected_item_rev": 0},
+            )
+        assert r_post.status_code == 503
+        post_detail = r_post.json()["detail"]
+        assert post_detail["code"] == "archive_unpin_failed"
+        assert post_detail["archived_committed"] is True
+        assert post_detail["unpinned"] is False
+        assert c_fail_post in post_detail["snapshot"]["conversation_ids"]
+        assert post_detail["snapshot"]["item_rev"] == 1
+        assert c_fail_post in client.get(pins_route, headers=auth).json()["conversation_ids"]
+
+        # Retry with a fresh op_id & updated item_rev=1 once Redis recovers -> cleanly finishes unpin!
+        r_retry = client.put(
+            f"{archive_route}/{c_fail_post}",
+            headers=auth,
+            json={"archived": True, "op_id": "op-post-retry-2", "expected_item_rev": 1},
+        )
+        assert r_retry.status_code == 200
+        assert r_retry.json()["unpinned"] is True
+        assert c_fail_post not in client.get(pins_route, headers=auth).json()["conversation_ids"]
+
+        # 7. Idempotent op_id replay of an earlier archive MUST NOT unpin a later re-pinned conv!
+        assert client.post(
+            pins_route, headers=auth, json={"operations": [{"op": "add", "id": c_pinned}]},
+        ).status_code == 200
+        assert c_pinned in client.get(pins_route, headers=auth).json()["conversation_ids"]
+        r_replay = client.put(
+            f"{archive_route}/{c_pinned}",
+            headers=auth,
+            json={"archived": True, "op_id": "op-pin-arch-1", "expected_item_rev": 0},
+        )
+        assert r_replay.status_code == 200
+        assert r_replay.json()["op_status"]["replayed"] is True
+        assert r_replay.json()["unpinned"] is False
+        assert c_pinned in client.get(pins_route, headers=auth).json()["conversation_ids"]
+
+        # 8. Real concurrent archive + pin mutations (move/collapse/archive) converge cleanly.
+        assert client.post(
+            pins_route,
+            headers=auth,
+            json={"operations": [{"op": "add", "id": c_race_a}, {"op": "add", "id": c_race_b}]},
+        ).status_code == 200
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_arch_a = pool.submit(
+                client.put, f"{archive_route}/{c_race_a}",
+                headers=auth, json={"archived": True, "op_id": "op-race-a", "expected_item_rev": 0},
+            )
+            f_arch_b = pool.submit(
+                client.put, f"{archive_route}/{c_race_b}",
+                headers=auth, json={"archived": True, "op_id": "op-race-b", "expected_item_rev": 0},
+            )
+            f_collapse_a = pool.submit(
+                client.post, pins_route,
+                headers=auth, json={"operations": [{"op": "set_collapsed", "id": c_race_a, "collapsed": True}]},
+            )
+            f_move_b = pool.submit(
+                client.post, pins_route,
+                headers=auth, json={"operations": [{"op": "move", "id": c_race_b, "start": True}]},
+            )
+            for fut in (f_arch_a, f_arch_b, f_collapse_a, f_move_b):
+                assert fut.result().status_code == 200
+        final_archives = client.get(archive_route, headers=auth).json()
+        final_pins = client.get(pins_route, headers=auth).json()
+        assert c_race_a in final_archives["conversation_ids"]
+        assert c_race_b in final_archives["conversation_ids"]
+        assert c_race_a not in final_pins["conversation_ids"]
+        assert c_race_b not in final_pins["conversation_ids"]
+        assert c_race_a not in final_pins.get("collapsed_ids", [])
+        assert c_keep in final_pins["conversation_ids"]
+    finally:
+        client.close()

@@ -92,7 +92,10 @@ def test_archive_delivery_across_processes(monkeypatch, pytestconfig, request):
     assert archive(last).json()["seq"] == 10
     assert archive(last, other, False).json() == {"conversation_ids": [], "epoch": "0", "seq": 0}
     assert client.get(ROUTE, headers=own).json()["seq"] == 10
-    assert client.get(pins, headers=own).json() == original_pins
+    after_archive_pins = client.get(pins, headers=own).json()
+    assert after_archive_pins["conversation_ids"] == []
+    assert after_archive_pins["collapsed_ids"] == []
+    assert after_archive_pins["seq"] == original_pins["seq"] + 1
     cards_route = "/api/conversations/by_ids"
     assert client.post(cards_route, headers=other, json={"ids":ids}).json() == []
     assert client.post(cards_route, headers=own, json={"ids":[first]*501}).status_code == 400
@@ -193,7 +196,9 @@ def test_archive_delivery_across_processes(monkeypatch, pytestconfig, request):
             assert owner not in server._inbox_sse_subscribers
 
     asyncio.run(check_sse())
-    assert client.get(pins, headers=own).json()["collapsed_ids"] == [last]
+    # Restoring `last` during check_sse MUST NOT auto-pin or restore collapsed_ids.
+    assert client.get(pins, headers=own).json()["conversation_ids"] == []
+    assert client.get(pins, headers=own).json()["collapsed_ids"] == []
     assert client.post(cards_route, headers=own, json={"ids": [ids[1]]}).json() == []
     racing_id = ids[3]
     assert client.delete(f"/api/conversations/{racing_id}", headers=other).status_code == 404

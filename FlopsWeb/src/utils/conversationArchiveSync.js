@@ -136,6 +136,28 @@ function createLegacyWriteBlockedError() {
   return err;
 }
 
+function createArchiveUnpinUnavailableError(customMessage = '') {
+  const err = new Error(
+    customMessage || '置顶同步服务暂不可用，未执行归档以避免状态不一致，请稍后重试。',
+  );
+  err.status = 503;
+  err.archiveUnpinUnavailable = true;
+  err.archivedCommitted = false;
+  err.unpinned = false;
+  return err;
+}
+
+function createArchiveUnpinFailedError(customMessage = '') {
+  const err = new Error(
+    customMessage || '对话已归档，但取消置顶同步失败，已同步最新归档状态，请稍后重试或手动取消置顶。',
+  );
+  err.status = 503;
+  err.archiveUnpinFailed = true;
+  err.archivedCommitted = true;
+  err.unpinned = false;
+  return err;
+}
+
 function isDefinitiveClientRejection(error) {
   const status = Number(error?.status);
   return status === 400 || status === 401 || status === 403 || status === 404 || status === 422;
@@ -159,6 +181,7 @@ export function createConversationArchiveSync({
   request,
   onChange,
   onError,
+  onPinFrame,
   allowLegacyNoCasWrites = true,
 }) {
   let serverFrame = null;
@@ -795,8 +818,20 @@ export function createConversationArchiveSync({
           unknownOps.delete(current.id);
           emit();
 
+          if (isPlainObject(raw.pins)) {
+            onPinFrame?.(raw.pins);
+          }
+
           if (serverFrame && serverFrame.conversation_ids.includes(current.id) === current.archived) {
-            current.resolve(serverFrame);
+            const resolvedResult =
+              typeof raw.unpinned === 'boolean' || isPlainObject(raw.pins)
+                ? {
+                    ...serverFrame,
+                    ...(typeof raw.unpinned === 'boolean' ? { unpinned: raw.unpinned } : {}),
+                    ...(isPlainObject(raw.pins) ? { pins: raw.pins } : {}),
+                  }
+                : serverFrame;
+            current.resolve(resolvedResult);
           } else {
             const conflictErr = createAuthoritativeConflictError(current.archived);
             onError?.(conflictErr);
@@ -816,6 +851,28 @@ export function createConversationArchiveSync({
             gateErr.status = 503;
             onError?.(gateErr);
             current.reject(gateErr);
+          } else if (Number(error?.status) === 503 && error?.archiveErrorCode === 'archive_unpin_unavailable') {
+            // Definitive pre-commit rejection: neither SQLite archive nor Redis unpin occurred.
+            emit();
+            const unavailableErr = createArchiveUnpinUnavailableError(error.archiveErrorMessage || '');
+            onError?.(unavailableErr);
+            current.reject(unavailableErr);
+          } else if (Number(error?.status) === 503 && error?.archiveErrorCode === 'archive_unpin_failed') {
+            // SQLite archive committed, Redis unpin failed: apply authoritative archive snapshot
+            // truthfully and reject with explicit unpin failure (never falsely show success).
+            if (error?.archiveSnapshot && validArchiveFrame(error.archiveSnapshot)) {
+              accept(error.archiveSnapshot, {
+                allowEpochChange: true,
+                allowRollback: false,
+                source: 'conflict',
+              });
+            } else {
+              emit();
+              void refreshInternal({ silentOnError: true, includeItemRevs: true });
+            }
+            const unpinFailedErr = createArchiveUnpinFailedError(error.archiveErrorMessage || '');
+            onError?.(unpinFailedErr);
+            current.reject(unpinFailedErr);
           } else if (Number(error?.status) === 409) {
             if (error?.conflictSnapshot && validArchiveFrame(error.conflictSnapshot)) {
               accept(error.conflictSnapshot, {

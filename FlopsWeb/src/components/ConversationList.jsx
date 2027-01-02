@@ -3128,7 +3128,7 @@ export default function ConversationList({
                 ) : null
               ) : (
                 <>
-                  {canArchive && onSetConversationArchived && !unconfirmedArchiveIds.has(String(conv.id)) ? (
+                  {canArchive && onSetConversationArchived && !unconfirmedArchiveIds.has(String(rowContextMenu.conv.id)) ? (
                     <button
                       type="button"
                       role="menuitem"

@@ -11211,6 +11211,7 @@ export default function Chat({ routeConversationId, routeFlowtaskProjectId }) {
               onToggleArchive={
                 conversation &&
                 conversationId &&
+                !unconfirmedArchiveIds.has(String(conversationId)) &&
                 (canArchive || archivedConversationIds.has(String(conversationId)))
                   ? () => {
                       const sid = String(conversationId);
