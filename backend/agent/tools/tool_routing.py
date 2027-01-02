@@ -155,6 +155,34 @@ def normalize_local_browser_console_arguments(arguments: Any) -> Dict[str, Any]:
     return out
 
 
+def normalize_local_computer_window_observe_arguments(arguments: Any) -> Dict[str, Any]:
+    """Normalize neutral collaboration_decision fillers before executor dispatch.
+
+    - Omitted / None / empty string / 'none' are dropped so normal observations
+      never transmit a state-mutating collaboration decision.
+    - 'allow_for_binding' and 'keep_paused' are trimmed and forwarded.
+    - Unknown strings or non-string values are preserved verbatim so the executor
+      and Desktop fail closed with invalid_arguments instead of silently coercing.
+    """
+    raw: Dict[str, Any] = cast(Dict[str, Any], arguments) if isinstance(arguments, dict) else {}
+    out: Dict[str, Any] = dict(raw)
+    if "collaboration_decision" not in out:
+        return out
+    decision = out["collaboration_decision"]
+    if decision is None:
+        out.pop("collaboration_decision", None)
+        return out
+    if isinstance(decision, str):
+        trimmed = decision.strip()
+        if trimmed in ("", "none"):
+            out.pop("collaboration_decision", None)
+            return out
+        if trimmed in ("allow_for_binding", "keep_paused"):
+            out["collaboration_decision"] = trimmed
+            return out
+    return out
+
+
 SUBAGENT_TOOL_NAMES = frozenset(
     {"subagent_start", "subagent_continue", "subagent_find_sessions", "subagent_get_session", "subagent_stop", "subagent_list_models"}
 )

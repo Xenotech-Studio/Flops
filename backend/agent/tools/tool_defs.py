@@ -1305,7 +1305,10 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                 "【默认独立模式 · 主动只读观察（不可替代）】对当前对话已绑定的窗口（binding_id）执行单窗后台截图（ScreenCaptureKit，可看被遮挡/后台窗口）与有界脱敏辅助功能控件树采集（自动跳过密码框读值）。"
                 "适用场景：操作前定位目标坐标/控件、主动复查异步加载或动画后的界面变化、或真人操作后等待停手复核；即使 local_computer_window_action 支持交互后自动看一眼，本工具仍是独立的主动观察入口。"
                 "返回最新 session_frame_generation、human_control_state（active / paused_for_human / collaborating）及本帧临时有效的 element_ref 与 supported_actions；不移动真人鼠标、不抢焦点、不隐藏提示框。"
-                "当真人操作该窗口导致暂停（paused_for_human）并经用户通过 ask_user_question 或直接在目标窗口暂停边框明确同意继续协作后，可传 collaboration_decision='allow_for_binding' 与 wait_for_human_release=true 等真人停手并重新观察（权限仅限当前 binding_id 生命周期，解绑/停止/断连即撤销）。必须显式传 device_id。"
+                "普通观察请省略 collaboration_decision，或显式传 null / 'none'（绝不改变窗口协作状态）。"
+                "仅当真人真实物理输入导致该窗口已进入暂停（paused_for_human）并经用户通过 ask_user_question 或直接在目标窗口暂停边框明确选择后，才可传非中性值："
+                "collaboration_decision='allow_for_binding' 与 wait_for_human_release=true 等真人停手并重新观察（权限仅限当前 binding_id 生命周期，解绑/停止/断连即撤销）；"
+                "或 collaboration_decision='keep_paused' 维持当前已暂停状态（不能把 active 窗口置为暂停）。必须显式传 device_id。"
             ),
             "parameters": {
                 "type": "object",
@@ -1317,9 +1320,16 @@ LOCAL_EXECUTOR_TOOLS: List[Dict[str, Any]] = [
                     "max_nodes": {"type": "integer", "minimum": 1, "maximum": 250, "default": 120, "description": "可选。AX 树最大返回节点数（1..250，默认 120）。"},
                     "timeout_ms": {"type": "integer", "minimum": 200, "maximum": 3000, "default": 1500, "description": "可选。单次观察超时毫秒数（200..3000）。"},
                     "collaboration_decision": {
-                        "type": "string",
-                        "enum": ["allow_for_binding", "keep_paused"],
-                        "description": "可选。仅在用户通过 ask_user_question 明确选择后传入：'allow_for_binding' 允许本绑定生命周期内与真人协作操作该窗口（解绑/取消/急停/断连自动撤销）；'keep_paused' 保持暂停。严禁在未获用户明确同意前传入 'allow_for_binding'。",
+                        "type": ["string", "null"],
+                        "enum": ["none", "allow_for_binding", "keep_paused", None],
+                        "default": None,
+                        "description": (
+                            "可选（普通观察请省略、传 null 或 'none'，绝不改变窗口状态）。"
+                            "仅当窗口因真人真实物理输入已处于 paused_for_human 且用户通过 ask_user_question 明确选择后才可传非中性值："
+                            "'allow_for_binding' 允许本绑定生命周期内与真人协作操作该窗口（解绑/取消/急停/断连自动撤销）；"
+                            "'keep_paused' 仅用于维持已处于 paused_for_human 的暂停状态（绝不会把 active 窗口置为暂停）。"
+                            "严禁在未获用户明确同意前传入 'allow_for_binding'。"
+                        ),
                     },
                     "wait_for_human_release": {
                         "type": "boolean",

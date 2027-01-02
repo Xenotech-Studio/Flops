@@ -2459,6 +2459,9 @@ async def _execute_via_executor_inner(
     if function_name == "local_browser_console":
         arguments = normalize_local_browser_console_arguments(arguments)
 
+    if function_name == "local_computer_window_observe":
+        arguments = normalize_local_computer_window_observe_arguments(arguments)
+
     if function_name == "local_url_to_workspace_file" and isinstance(arguments, dict):
         _dl_url = str(cast(Dict[str, Any], arguments).get("url") or "").strip()
         if _dl_url and url_mentions_doc_attachments(_dl_url):
@@ -11283,6 +11286,7 @@ from agent.tools.tool_routing import (
     _subagent_track,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     _subagent_translate_to_executor,  # pyright: ignore[reportPrivateUsage] —— 产品层跨模块共用的内部 helper
     normalize_local_browser_console_arguments,
+    normalize_local_computer_window_observe_arguments,
     validate_subagent_track,
     validate_subagent_title,
 )

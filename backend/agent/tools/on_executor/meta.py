@@ -222,6 +222,7 @@ PACKAGES = [
 - **真人接管、暂停与同窗协作规则（系统强制执行）**：
   - **查看窗口 / 异窗交互 ≠ 真人接管**：独立模式下，真人**普通移动鼠标**、**在其它应用窗口/同进程其它窗口/桌面空白/HUD 上点击、滚动或键入**、或仅**切换回前台查看本绑定窗口**，均不会中断或暂停本窗口；另请注意部分应用的 AX 动作（如打开弹窗/菜单）可能引发目标应用自激活（会诚实返回 `focus_stolen_by_target=true`），这也不会被误判为真人接管。
   - **同窗真实物理输入 → 保留绑定并暂停，交由用户选择**：当真人在**本绑定窗口**上发生真实物理点击/滚动/键入时（或动作在途遇焦点切换瞬间无法归属的物理键盘输入），系统**不会解绑、也不会直接放弃任务**，而是仅暂停**本窗口**（`human_control_state="paused_for_human"`、边框转为琥珀色并附带可点击的「允许 AI 继续协作 / 保持暂停 / 停止」控制条、其它绑定窗口不受影响），并在获批前由客户端硬拒绝该窗口后续动作（`human_collaboration_required` / `requires_user_choice=true`）。
+  - **普通观察绝不改变协作状态**：日常调用 `local_computer_window_observe` 时应省略 `collaboration_decision`（或传 `null` / `"none"`）；`keep_paused` 仅能维持已经处于 `paused_for_human` 的真实暂停状态，绝不会把 `active` 窗口置为暂停。
   - 此时**必须调用 `ask_user_question`** 向用户提供明确选择（例如：①「允许 AI 在本次绑定内继续协作」②「保持暂停，我先手动操作」③「停止并解绑该窗口」）。用户既可在对话卡片中选择，也可直接在目标窗口的暂停边框上点击，两端经服务端原子去重不会重复恢复。**严禁未经用户明确同意擅自传入 `collaboration_decision="allow_for_binding"`**。
   - **本次绑定生命周期内的同窗协作**：
     - 用户允许后，调用 `local_computer_window_observe(binding_id=..., collaboration_decision="allow_for_binding", wait_for_human_release=true)` 进入协作态（`collaborating`）。授权**仅限本次 `binding_id` 生命周期**，用户停止/取消、急停、解绑、断连或关闭窗口即自动撤销。

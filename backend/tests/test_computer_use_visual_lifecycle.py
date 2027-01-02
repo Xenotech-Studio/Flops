@@ -765,6 +765,7 @@ def test_flops_runner_on_tool_executing_before_tool_and_finalize_wiring(monkeypa
         runner.resuming = {}
         runner._attribution_input = ""
         runner._attribution_origin = ""
+        runner.tts_synth = None
 
         async def _noop_async(*_a: Any, **_kw: Any) -> None:
             return None

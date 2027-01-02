@@ -178,12 +178,71 @@ def test_computer_use_visibility_gated_by_capability_and_package_open():
     assert vision_items[0]["url"] == "https://example.invalid/post-action-glance.png"
     assert vision_items[0]["width"] == 1200
 
-    # Window observe exposes binding-scoped human collaboration controls (no silent auto-approval!)
+    # Window observe exposes binding-scoped human collaboration controls (neutral nullable/none + no forced binary choice!)
     obs_params = by_name["local_computer_window_observe"]["parameters"]
-    assert obs_params["properties"]["collaboration_decision"]["enum"] == ["allow_for_binding", "keep_paused"]
+    collab_schema = obs_params["properties"]["collaboration_decision"]
+    assert collab_schema["type"] == ["string", "null"]
+    assert collab_schema["enum"] == ["none", "allow_for_binding", "keep_paused", None]
+    assert collab_schema["default"] is None
     assert obs_params["properties"]["wait_for_human_release"]["type"] == "boolean"
     assert obs_params["properties"]["wait_timeout_ms"]["type"] == "integer"
     assert "collaboration_decision" not in obs_params.get("required", [])
+
+    # Multi-provider schema conversion: OpenAI Responses / Codex / Xingchi, Gemini native, Anthropic Messages
+    from agent.llm_system.anthropic_messages import build_anthropic_payload  # noqa: PLC0415
+    from agent.llm_system.gemini_native import sanitize_gemini_schema  # noqa: PLC0415
+    from agent.llm_system.responses_backend import convert_tools  # noqa: PLC0415
+
+    obs_tool = next(t for t in visible_open if t["function"]["name"] == "local_computer_window_observe")
+
+    resp_tool = convert_tools([obs_tool])[0]
+    resp_collab = resp_tool["parameters"]["properties"]["collaboration_decision"]
+    assert resp_collab["type"] == ["string", "null"]
+    assert resp_collab["enum"] == ["none", "allow_for_binding", "keep_paused", None]
+    assert resp_collab["default"] is None
+    assert "collaboration_decision" not in resp_tool["parameters"].get("required", [])
+
+    gem_params = sanitize_gemini_schema(obs_tool["function"]["parameters"])
+    gem_collab = gem_params["properties"]["collaboration_decision"]
+    assert gem_collab["type"] == "string"
+    assert gem_collab["nullable"] is True
+    assert gem_collab["enum"] == ["none", "allow_for_binding", "keep_paused"]
+    assert "default" not in gem_collab
+    assert "collaboration_decision" not in gem_params.get("required", [])
+
+    _anth_model, anth_req = build_anthropic_payload(
+        {
+            "model": "anthropic/claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "check"}],
+            "tools": [obs_tool],
+        },
+    )
+    anth_collab = anth_req["tools"][0]["input_schema"]["properties"]["collaboration_decision"]
+    assert anth_collab["type"] == ["string", "null"]
+    assert anth_collab["enum"] == ["none", "allow_for_binding", "keep_paused", None]
+    assert anth_collab["default"] is None
+    assert "collaboration_decision" not in anth_req["tools"][0]["input_schema"].get("required", [])
+
+    # Backend dispatch normalizer drops neutral fillers while preserving invalid values for fail-closed validation
+    from agent.tools.tool_routing import normalize_local_computer_window_observe_arguments  # noqa: PLC0415
+
+    assert normalize_local_computer_window_observe_arguments({"binding_id": "b1", "device_id": "d1"}) == {
+        "binding_id": "b1", "device_id": "d1",
+    }
+    for neutral in (None, "", "   ", "none", " none "):
+        assert normalize_local_computer_window_observe_arguments({
+            "binding_id": "b1", "device_id": "d1", "collaboration_decision": neutral,
+        }) == {"binding_id": "b1", "device_id": "d1"}
+    assert normalize_local_computer_window_observe_arguments({
+        "binding_id": "b1", "collaboration_decision": " allow_for_binding ",
+    })["collaboration_decision"] == "allow_for_binding"
+    assert normalize_local_computer_window_observe_arguments({
+        "binding_id": "b1", "collaboration_decision": "keep_paused",
+    })["collaboration_decision"] == "keep_paused"
+    for invalid in ("forever_ignore_human", 123, True, {"decision": "keep_paused"}):
+        assert normalize_local_computer_window_observe_arguments({
+            "binding_id": "b1", "collaboration_decision": invalid,
+        })["collaboration_decision"] == invalid
 
     # Meta doc enforces ask_user_question choice, binding-scoped collaboration, passive glance boundary, and no blind retry
     from agent.tools.on_executor.meta import PACKAGES  # noqa: PLC0415
