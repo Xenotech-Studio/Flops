@@ -5715,7 +5715,11 @@ class FlopsRunner(Runner):
                     )
                     or ""
                 ).strip()
-                if tool_name == "local_computer_window_action" and result.get("requires_user_choice") is True and _res_bid:
+                if (
+                    tool_name in ("local_computer_window_action", "local_computer_window_observe")
+                    and result.get("requires_user_choice") is True
+                    and _res_bid
+                ):
                     _interrupted_disp = bool(
                         result.get("interrupted_dispatched")
                         or result.get("dispatched")

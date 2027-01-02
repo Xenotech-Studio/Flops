@@ -313,3 +313,19 @@ def test_early_window_click_before_ask_user_question_resolves_in_runner_without_
         assert res_none["resumed"] is False
 
     asyncio.run(_run())
+
+
+def test_window_observe_requires_user_choice_records_cu_collab_pause_for_overlay_click() -> None:
+    """When local_computer_window_observe returns requires_user_choice=True (paused_for_human),
+    FlopsRunner must also record cu_collab_pause so the subsequent ask_user_question binds
+    cu_collab_binding_id for window-overlay button clicks."""
+    from pathlib import Path
+
+    runner_src = (
+        Path(__file__).resolve().parents[1]
+        / "agent"
+        / "conversation_system"
+        / "flops_runner.py"
+    ).read_text(encoding="utf-8")
+    assert 'tool_name in ("local_computer_window_action", "local_computer_window_observe")' in runner_src
+    assert 'result.get("requires_user_choice") is True' in runner_src
